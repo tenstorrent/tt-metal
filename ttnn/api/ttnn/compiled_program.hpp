@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -20,9 +21,13 @@
 namespace ttnn::device_operation {
 
 // A device operation's mesh workload, compiled and laid out for one set of operation attributes and tensors
-// (device_operation::compile), outside the program cache. device_operation::run launches it with any operation
-// attributes and tensors that have the same program cache key, applying their runtime arguments as a cache hit does,
-// optionally from a kernel config buffer (create_kernel_config_buffer).
+// (device_operation::compile). device_operation::run launches it with any operation attributes and tensors that have
+// the same program cache key, applying their runtime arguments as a cache hit does, optionally from a kernel config
+// buffer (create_kernel_config_buffer).
+//
+// It shares its workload with the program cache entry of its key when the cache is enabled: compiling an operation
+// whose key is cached takes that entry instead of building the workload again, and a launch of that key uses the
+// workload compile built. It keeps the workload alive after the cache drops the entry.
 //
 // Tied to the MeshDevice it was compiled for, which it records by ID only. Move-only.
 class CompiledProgram {
@@ -32,7 +37,7 @@ public:
         tt::tt_metal::distributed::MeshWorkload& (*)(tt::tt_metal::program_cache::detail::CachedProgramFactory&);
 
     CompiledProgram(
-        tt::tt_metal::program_cache::detail::CachedProgramFactory cached_program_factory,
+        std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> cached_program_factory,
         WorkloadOf workload_of,
         tt::tt_metal::program_cache::detail::ProgramCacheKey key,
         std::string operation_name,
@@ -48,11 +53,11 @@ public:
     CompiledProgram(const CompiledProgram&) = delete;
     CompiledProgram& operator=(const CompiledProgram&) = delete;
 
-    tt::tt_metal::distributed::MeshWorkload& workload() { return workload_of_(cached_program_factory_); }
+    tt::tt_metal::distributed::MeshWorkload& workload() { return workload_of_(*cached_program_factory_); }
     tt::tt_metal::program_cache::detail::CachedProgramFactory& cached_program_factory() {
-        return cached_program_factory_;
+        return *cached_program_factory_;
     }
-    std::size_t program_factory_index() const { return cached_program_factory_.program_factory_index; }
+    std::size_t program_factory_index() const { return cached_program_factory_->program_factory_index; }
     const tt::tt_metal::program_cache::detail::ProgramCacheKey& key() const { return key_; }
     // The device operation it was compiled from.
     const std::string& operation_name() const { return operation_name_; }
@@ -60,7 +65,7 @@ public:
     int mesh_device_id() const { return mesh_device_id_; }
 
 private:
-    tt::tt_metal::program_cache::detail::CachedProgramFactory cached_program_factory_;
+    std::shared_ptr<tt::tt_metal::program_cache::detail::CachedProgramFactory> cached_program_factory_;
     WorkloadOf workload_of_;
     tt::tt_metal::program_cache::detail::ProgramCacheKey key_;
     std::string operation_name_;

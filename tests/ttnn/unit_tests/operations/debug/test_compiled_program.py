@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """generic_op compiled ahead of time (ttnn.experimental.compile_generic_op) and run with
-ttnn.experimental.run_compiled_program, optionally from a kernel config buffer.
+ttnn.experimental.run_compiled_program, optionally from a kernel config buffer. The compiled program is the program
+cache's entry for its key.
 
 The kernel-config-buffer test needs slow dispatch and the HYBRID allocator, both set before pytest
 starts: TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_ALLOCATOR_MODE_HYBRID=1.
@@ -121,6 +122,77 @@ def test_run_compiled_program(device):
         compiled, [other_input, other_output], copy_descriptor(other_input, other_output, plain_cb())
     )
     assert torch.equal(output_of(device, other_output), other_data)
+
+
+def test_compile_shares_the_program_cache(device):
+    """compile_generic_op takes the program cache's program for its key, and caches the one it builds."""
+    device.clear_program_cache()
+    data, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    compiled = ttnn.experimental.compile_generic_op(
+        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    assert device.num_program_cache_entries() == 1
+
+    # Same key, other tensors: the cached program, not a new entry.
+    other_data, other_input, other_output = make_io(device)
+    other_io = [other_input, other_output]
+    other = ttnn.experimental.compile_generic_op(other_io, copy_descriptor(other_input, other_output, plain_cb()))
+    assert device.num_program_cache_entries() == 1
+
+    # generic_op of that key is a cache hit on the compiled program.
+    generic_data, generic_input, generic_output = make_io(device)
+    ttnn.generic_op([generic_input, generic_output], copy_descriptor(generic_input, generic_output, plain_cb()))
+    assert device.num_program_cache_entries() == 1
+    assert torch.equal(output_of(device, generic_output), generic_data)
+
+    # Each compiled program runs with its own tensors.
+    ttnn.experimental.run_compiled_program(
+        compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    assert torch.equal(output_of(device, output_tensor), data)
+    ttnn.experimental.run_compiled_program(other, other_io, copy_descriptor(other_input, other_output, plain_cb()))
+    assert torch.equal(output_of(device, other_output), other_data)
+
+    # A different key is a new entry.
+    ttnn.experimental.compile_generic_op(
+        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb(), compile_time_arg=1)
+    )
+    assert device.num_program_cache_entries() == 2
+
+
+def test_compiled_program_outlives_the_cache_entry(device):
+    device.clear_program_cache()
+    data, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    compiled = ttnn.experimental.compile_generic_op(
+        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    device.clear_program_cache()
+    assert device.num_program_cache_entries() == 0
+
+    ttnn.experimental.run_compiled_program(
+        compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    assert torch.equal(output_of(device, output_tensor), data)
+
+
+def test_compile_with_the_program_cache_disabled(device):
+    device.disable_and_clear_program_cache()
+    try:
+        data, input_tensor, output_tensor = make_io(device)
+        io_tensors = [input_tensor, output_tensor]
+        compiled = ttnn.experimental.compile_generic_op(
+            io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+        )
+        assert device.num_program_cache_entries() == 0
+
+        ttnn.experimental.run_compiled_program(
+            compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+        )
+        assert torch.equal(output_of(device, output_tensor), data)
+    finally:
+        device.enable_program_cache()
 
 
 def test_run_rejects_a_different_program(device, expect_error):

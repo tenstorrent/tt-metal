@@ -25,8 +25,9 @@ tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
 
 void py_module(nb::module_& mod) {
     nb::class_<ttnn::device_operation::CompiledProgram>(mod, "CompiledProgram", R"doc(
-            An operation's program, compiled and laid out for one set of arguments, outside the program cache.
-            Run it with arguments that have the same program cache key, optionally from a kernel config buffer.
+            An operation's program, compiled and laid out for one set of arguments, shared with the program cache
+            entry of its key. Run it with arguments that have the same program cache key, optionally from a kernel
+            config buffer.
             Made by an op's compile function, such as ttnn.experimental.compile_generic_op, and run by its run
             function, such as ttnn.experimental.run_compiled_program. Experimental API; may change.
         )doc")
