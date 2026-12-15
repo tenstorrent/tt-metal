@@ -382,6 +382,7 @@ def _run_transpose_dest(
             test_name="sources/transpose_dest_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(loop_factor),
                 DEST_SYNC(dest_sync),
                 MATH_TRANSPOSE_FACES(math_transpose_faces),
             ],
@@ -391,7 +392,6 @@ def _run_transpose_dest(
                 NUM_FACES(),
                 NUM_BLOCKS(num_blocks),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
-                LOOP_FACTOR(loop_factor),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,
