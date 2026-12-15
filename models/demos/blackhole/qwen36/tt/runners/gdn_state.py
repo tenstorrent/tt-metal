@@ -16,9 +16,9 @@ What is Qwen-specific is only the native convolution: chip c holds the last K-1 
 :func:`export_layer` repeats q / k per value head on device, relays the rows into the slab's 384 B pages and copies
 both states into slab batch ``slot * L + layer_position``.
 
-Fold rule: the state is a fold over the prefix. Decode must resume at exactly the prefilled length; per the d-gen
-multimodal design (recurrent models), decode computes the last prompt token, so the engine prefills ``L - 1`` tokens and
-the published state is the state after position ``L - 2``.
+Fold rule: the state is a fold over the prefix. Decode must resume at exactly the prefilled length: the engine cuts a
+recurrent model's prompt of ``L`` tokens at the block boundary ``cut = floor((L - 1) / 32) * 32``, prefills
+``[0, cut)`` and the published state is the state after position ``cut - 1``; decode runs ``[cut, L)``.
 """
 
 from __future__ import annotations

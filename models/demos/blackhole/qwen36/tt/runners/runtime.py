@@ -31,8 +31,9 @@ a prefix state (``gdn_resume``), full attention as a paged prefill chunk at the 
    ``P - 1`` reads ``prompt[P]``).
 
 Image rows come from the encoder service's embedding store (``media.py``) and are spliced over the token embeddings.
-No LM head runs: decode computes the last prompt token (the engine prefills L - 1 tokens of a recurrent model, so the
-published GDN state is the one after position L - 2).
+No LM head runs: decode computes the prompt's last tokens (the engine prefills a recurrent model's prompt of L tokens
+up to the block cut ``cut = floor((L - 1) / 32) * 32``, so the published GDN state is the one after position
+``cut - 1``; decode runs ``[cut, L)``).
 
 Refused with a clear error: a chunk with ``actual_start > 0`` (a multi-chunk prompt or an engine prefix-reuse resume:
 the engine must not resume a recurrent model at a boundary it has no snapshot for), a tail with no bucket.
