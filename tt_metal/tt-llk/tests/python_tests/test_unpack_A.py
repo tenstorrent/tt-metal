@@ -547,6 +547,7 @@ def test_unpack_comprehensive(
                     partial_face_math=partial_face,
                 ),
                 DISABLE_SRC_ZERO_FLAG(disable_src_zero),
+                LOOP_FACTOR(1),
             ],
             runtimes=[
                 UNPACK_TRANS_FACES(transpose_of_faces),
@@ -558,7 +559,6 @@ def test_unpack_comprehensive(
                 TEST_FACE_DIMS(face_r_dim=face_r_dim),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_BLOCKS(num_blocks),
-                LOOP_FACTOR(1),
                 INPUT_DIMENSIONS(
                     raw_dimensions[0] // TILE_DIMENSIONS[0],
                     raw_dimensions[1] // TILE_DIMENSIONS[1],
@@ -707,6 +707,7 @@ def test_unpack_A_targeted_tensor_shape_coverage(
                     partial_face_math=face_r_dim < 16,
                 ),
                 DISABLE_SRC_ZERO_FLAG(False),
+                LOOP_FACTOR(1),
             ],
             runtimes=[
                 UNPACK_TRANS_FACES(Transpose.No),
@@ -718,7 +719,6 @@ def test_unpack_A_targeted_tensor_shape_coverage(
                 TEST_FACE_DIMS(face_r_dim=face_r_dim),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_BLOCKS(num_blocks),
-                LOOP_FACTOR(1),
                 INPUT_DIMENSIONS(
                     raw_dimensions[0] // TILE_DIMENSIONS[0],
                     raw_dimensions[1] // TILE_DIMENSIONS[1],
@@ -814,6 +814,7 @@ def _run_unpack_A_transpose_of_faces_unpack_to_dest(
                     partial_face_math=False,
                 ),
                 DISABLE_SRC_ZERO_FLAG(False),
+                LOOP_FACTOR(loop_factor),
             ],
             "runtimes": [
                 UNPACK_TRANS_FACES(Transpose.Yes),
@@ -826,7 +827,6 @@ def _run_unpack_A_transpose_of_faces_unpack_to_dest(
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_BLOCKS(num_blocks),
                 INPUT_DIMENSIONS(1, 1),
-                LOOP_FACTOR(loop_factor),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,

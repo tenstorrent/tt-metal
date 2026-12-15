@@ -191,6 +191,7 @@ def test_eltwise_unary_datacopy_tensor_shape(
                 ACC_TO_DEST(False),
                 REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
                 DISABLE_SRC_ZERO_FLAG(False),
+                LOOP_FACTOR(1),
             ],
             runtimes=[
                 UNPACK_TRANS_FACES(Transpose.No),
@@ -202,7 +203,6 @@ def test_eltwise_unary_datacopy_tensor_shape(
                 TEST_FACE_DIMS(face_r_dim=face_r_dim),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
                 NUM_BLOCKS(num_blocks),
-                LOOP_FACTOR(1),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,
