@@ -190,8 +190,8 @@ inline void routed_expert_glu_init() {
 // The C4 wait orders the pack thread's SETC16 of the dest offset before the first SFPLOAD; without it the first loads
 // can read the other half of dest.
 template <typename Face>
-inline void routed_expert_glu_faces(Face&& face) {
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+inline void routed_expert_glu_faces(Face&& face, uint32_t base_tile = 0) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(base_tile);
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 #pragma GCC unroll 0
     for (int f = 0; f < 4; f++) {
@@ -222,6 +222,18 @@ inline void routed_expert_glu_tile(uint32_t gate, uint32_t up, uint32_t out) {
             out,
             ckernel::VectorMode::RC);
     }
+}
+
+// The default SwiGLU-OAI on pairs of tiles: out tile 2 p = act(gate 2 p, up 2 p + 1) for p < pairs (dest holds
+// [gate, up, gate, up, ...]). The constants are loaded and the slice recorded once for all pairs (addresses relative to
+// the pair's base tile); the same instructions per slice as routed_expert_glu_tile, so the same bits.
+inline void routed_expert_glu_pairs(uint32_t pairs) {
+    sfpu::routed_expert_glu_load_constants();
+    sfpu::routed_expert_glu_record_slice(0, 1, 0);
+    for (uint32_t p = 0; p < pairs; ++p) {
+        routed_expert_glu_faces([] { sfpu::calculate_routed_expert_glu_replayed<8>(); }, 2 * p);
+    }
+    sfpu::routed_expert_glu_restore_constants();
 }
 
 }  // namespace ckernel

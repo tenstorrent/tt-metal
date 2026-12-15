@@ -23,6 +23,27 @@ ROUTE_SCALE = 4.9
 ops = ttnn.experimental.moe_block
 
 
+def with_env(env, fn):
+    """fn with the environment variables `env` set (the MoE ops read their switches per call), then restored."""
+
+    def run(*args, **kwargs):
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    return run
+
+
+FUSED_TOPK = {"MOE_ROUTER_FUSED_TOPK": "1"}
+
+
 def traced_ms(mesh_device, fn, reps=3, runs=5):
     """Mean time of fn per call: reps calls captured in a trace, replayed runs times."""
     fn()
@@ -99,9 +120,14 @@ class Layer:
         self.w_gate = weight([g, HIDDEN // BLOCK, D, BLOCK], D, 1)
         self.w_up = weight([g, HIDDEN // BLOCK, D, BLOCK], D, 2)
         self.w_down = weight([g, HIDDEN, D], HIDDEN, 3)
+        lp = os.environ.get("MOE_LAYER_LP") == "1"  # the low-precision path: bf8 expert weights, LoFi
+        if lp:
+            self.w_gate, self.w_up, self.w_down = (
+                ttnn.typecast(w, ttnn.bfloat8_b) for w in (self.w_gate, self.w_up, self.w_down)
+            )
         self.compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=ttnn.MathFidelity.LoFi if lp else ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
@@ -160,10 +186,18 @@ class Layer:
             **kwargs,
         )
 
-    def router_gather_rows(self, x, rows, num_workers_per_link=None):
+    def router_gather_rows(
+        self, x, rows, num_workers_per_link=None, gather_routing=False, pack_rest_from=0, index_ranks=False
+    ):
         hyper = self.ccl.get_ag_hyperparams(rows.shape)
         if num_workers_per_link is not None:
             hyper["num_workers_per_link"] = num_workers_per_link
+        if gather_routing:
+            hyper["gather_routing"] = True
+        if index_ranks:
+            hyper["index_ranks"] = True
+        if pack_rest_from:
+            hyper["pack_rest_from"] = pack_rest_from
         return ops.moe_router_packed_all_gather(
             ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]),
             self.gate,
@@ -226,7 +260,12 @@ class Layer:
         )
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
-    def index_gather_rows(self, ids_all, x):
+    def index_gather_rows(self, ids_all, x, num_workers_per_link=None, counts_all=None):
+        hyper = self.ccl.get_ag_hyperparams(x.shape)
+        if num_workers_per_link is not None:
+            hyper["num_workers_per_link"] = num_workers_per_link
+        if counts_all is not None:
+            hyper["counts_all"] = counts_all
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
             self.table,
@@ -240,7 +279,7 @@ class Layer:
             topology=self.ccl.topology,
             ring_size=self.ring,
             experts_per_device=EXPERTS // self.ring,
-            **self.ccl.get_ag_hyperparams(x.shape),
+            **hyper,
         )
         return index, x_all
 
@@ -269,15 +308,44 @@ class Layer:
             return self.combine_reduce_scatter(y, index, w_all)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
-    def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False, experts_back=None):
+    def layer_split_front(
+        self,
+        x,
+        split=1,
+        num_workers_per_link=2,
+        fuse_back=False,
+        gather_routing=False,
+        pack_rest=False,
+        index_workers=None,
+        merge_index=False,
+        experts_back=None,
+    ):
         """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index.
-        experts_back (dict of moe_experts_combine_reduce_scatter keywords): the experts and the back in one program."""
+        gather_routing: the routing's all-gather in the router's program (fused top-k); pack_rest (with it): the
+        rest of x packed by the router's reader (only the first part by moe_pack_rows); merge_index (with it): the
+        routing index merged from the senders' ranks and counts. experts_back (dict of
+        moe_experts_combine_reduce_scatter keywords): the experts and the back in one program."""
         if split in (0, HEADS_PER_DEVICE):
             return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
-        x_first, x_rest = ops.moe_pack_rows_split(x, split)
-        routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
-        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
-        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        counts_all = None
+        if gather_routing or pack_rest or merge_index:
+            if pack_rest:
+                x_first = ops.moe_pack_rows(x, first_heads=split)
+            else:
+                x_first, x_rest = ops.moe_pack_rows_split(x, split)
+            out = self.router_gather_rows(
+                x, x_first, num_workers_per_link, True, split if pack_rest else 0, merge_index
+            )
+            _, x_first_all, routing_all, *more = out
+            if merge_index:
+                counts_all = more.pop(0)
+            if pack_rest:
+                x_rest = more.pop(0)
+        else:
+            x_first, x_rest = ops.moe_pack_rows_split(x, split)
+            routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
+            routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest, index_workers, counts_all)
         if experts_back is not None:
             return self.experts_back(x_first_all, index, routing_all, x_tail=x_rest_all, **experts_back)
         y = self.experts(x_first_all, index, x_tail=x_rest_all)
@@ -378,6 +446,44 @@ class Layer:
             },
         }
 
+    def front_stage_times(self, gather_routing=False):
+        """The front's stages, base and with the fused top-k (same job, interleaved)."""
+        x = self.x
+        x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        x_packed = ops.moe_pack_rows(x)
+        routing, _ = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        router = lambda: ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)  # noqa: E731
+        router_ag = lambda: self.router_gather_rows(x, x_first, 2)  # noqa: E731
+        times = {}
+        for r in range(2):
+            times[f"packed router (round {r})"] = t(router)
+            times[f"packed router, fused top-k (round {r})"] = t(with_env(FUSED_TOPK, router))
+            times[f"packed router + x[:1] all-gather (round {r})"] = t(router_ag)
+            times[f"packed router + x[:1] all-gather, fused top-k (round {r})"] = t(with_env(FUSED_TOPK, router_ag))
+            if gather_routing:
+                times[f"packed router + x[:1] all-gather + routing all-gather, one program (round {r})"] = t(
+                    lambda: self.router_gather_rows(x, x_first, 2, True)
+                )
+                times[f"... + x[1:] packed by the router's reader (round {r})"] = t(
+                    lambda: self.router_gather_rows(x, x_first, 2, True, 1)
+                )
+                times[f"pack x[:1] only (round {r})"] = t(lambda: ops.moe_pack_rows(x, first_heads=1))
+        times["pack x split (1)"] = t(lambda: ops.moe_pack_rows_split(x, 1))
+        times["x[:1] all-gather alone, 2 workers a link"] = t(
+            lambda: self.ccl.all_gather(x_first, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=2)
+        )
+        times["packed routing all-gather"] = t(
+            lambda: self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        )
+        times["index + x[1:] all-gather"] = t(lambda: self.index_gather_rows(routing_all, x_rest))
+        times["x[1:] all-gather alone"] = t(lambda: self.gather_rows(x_rest))
+        times["index alone"] = t(lambda: self.index(routing_all))
+        times["packed x all-gather (all of x)"] = t(lambda: self.gather_rows(x_packed))
+        return times
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -402,6 +508,63 @@ VARIANTS = {
     "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
     # the split front, then the experts, the combine and the reduce-scatter in one program
     "split_experts_back": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
+    # split_fuse with the router's top-k fused into the router scores' program (MOE_ROUTER_FUSED_TOPK=1)
+    "split_fuse_ft": with_env(
+        FUSED_TOPK, lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True)
+    ),
+    # split_fuse_ft with the selection on both data-movement RISCs
+    "split_fuse_ss": with_env(
+        {**FUSED_TOPK, "MOE_ROUTER_SPLIT_SELECT": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # the kept switches together: fused top-k with split selection, NoC packing
+    "split_fuse_sspn": with_env(
+        {**FUSED_TOPK, "MOE_ROUTER_SPLIT_SELECT": "1", "MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # split selection, the routing's all-gather and x[1:]'s packing in the router's program, NoC packing of x[:1]
+    "split_fuse_ss_pr": with_env(
+        {"MOE_ROUTER_SPLIT_SELECT": "1", "MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(
+            x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True
+        ),
+    ),
+    # split_fuse_ft with the routing's all-gather in the router's program (gather_routing)
+    "split_fuse_rg":lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True
+    ),
+    # split_fuse_rg with x's rest packed by the router's reader
+    "split_fuse_pr": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True
+    ),
+    # split_fuse with 6 all-gather workers a link for x[1:] (with the index)
+    "split_fuse_w6": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, index_workers=6
+    ),
+    # split_fuse with moe_pack_rows' reorder as NoC writes (MOE_PACK_NOC=1)
+    "split_fuse_pn": with_env(
+        {"MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # split_fuse_pr with the routing index merged from the senders' ranks and counts
+    "split_fuse_ix": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True, merge_index=True
+    ),
+    # all of the front's switches: fused top-k, routing and x[1:]'s packing in the router's program, merged index,
+    # NoC packing, 6 workers a link for x[1:]
+    "split_fuse_best": with_env(
+        {"MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(
+            x,
+            split=1,
+            num_workers_per_link=2,
+            fuse_back=True,
+            gather_routing=True,
+            pack_rest=True,
+            index_workers=6,
+            merge_index=True,
+        ),
+    ),
 }
 # expert grid rows timed for the one-program experts + back (MOE_EXPERT_ROWS, e.g. "8_7")
 EXPERT_ROWS = [int(r) for r in os.environ.get("MOE_EXPERT_ROWS", "8").split("_")]
@@ -429,9 +592,27 @@ def pcc_rmse(got, want):
         "base,pack_x,overlap,pack_routing,all",
         "base,all,split_front,fuse_back,split_fuse",
         "all,split_front,split_front_w3,split_front2,split_front2_w2",
+        "split_fuse,split_fuse_ft",
+        "split_fuse,split_fuse_ft,split_fuse_rg",
+        "split_fuse,split_fuse_ft,split_fuse_rg,split_fuse_pr",
+        "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_ix,split_fuse_w6,split_fuse_pn,split_fuse_best",
+        "split_fuse,split_fuse_pn,split_fuse_ft,split_fuse_ss,split_fuse_ss_pr,split_fuse_best",
+        "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep", "back_opt"],
+    ids=[
+        "baseline_stages",
+        "variants",
+        "opt",
+        "split_sweep",
+        "front",
+        "front_rg",
+        "front_pr",
+        "frontab",
+        "frontss",
+        "frontkeep",
+        "back_opt",
+    ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -467,13 +648,130 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         outs[name] = out
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    stages = layer.stage_times() if variants == "base" else layer.opt_stage_times()
+    if variants == "base":
+        stages = layer.stage_times()
+    elif "split_fuse_best" in names or "split_fuse_sspn" in names:  # layer times only (rounds interleaved by the job)
+        stages = {}
+    elif "split_fuse_ft" in names:
+        stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)
+    else:
+        stages = layer.opt_stage_times()
     for name in names:
         if name in SPLIT_STAGES:
             stages.update(layer.split_stage_times(*SPLIT_STAGES[name]))
     if stages:
         for k, v in stages.items():
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")
+
+
+def set_expert_opts(value):
+    """per_core_routed_expert_moe's experimental kernel options (env MOE_EXPERT_OPTS, read at program creation)."""
+    os.environ["MOE_EXPERT_OPTS"] = str(value)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("precision", ["lossless", "lp"])
+@pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_experts_opts(mesh_device, device_params, rows, precision):
+    """The experts on the layer's inputs (split front, as MAGI-2 runs them) under each MOE_EXPERT_OPTS value of
+    MOE_EXPERT_AB (comma- or colon-separated, default "0"): output bit-identical to the first value's, and the traced time of
+    each value, the values interleaved over MOE_EXPERT_ROUNDS rounds (default 3). lp: bf8 expert weights and LoFi.
+    MOE_EXPERTS_PROFILE=1: only a few eager calls per value (for the device profiler), no timing; values with bit 0
+    are repeated with bit 2 (per-acquire counters)."""
+    layer = Layer(mesh_device, rows)
+    if precision == "lp":
+        layer.w_gate, layer.w_up, layer.w_down = (
+            ttnn.typecast(w, ttnn.bfloat8_b) for w in (layer.w_gate, layer.w_up, layer.w_down)
+        )
+        layer.compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+    x = layer.x
+    x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+    routing, x_first_all = layer.router_gather_rows(x, x_first, 2)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
+    index, x_rest_all = layer.index_gather_rows(routing_all, x_rest)
+    run = lambda: layer.experts(x_first_all, index, x_tail=x_rest_all)  # noqa: E731
+
+    def per_device(t):
+        return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    values = [int(v, 0) for v in os.environ.get("MOE_EXPERT_AB", "0").replace(":", ",").split(",")]
+    saved = os.environ.get("MOE_EXPERT_OPTS")
+    try:
+        if os.environ.get("MOE_EXPERTS_PROFILE"):
+            # each value with the counters (bit 0) is run again with the per-acquire counters (bit 2) as well
+            values += [v | 4 for v in values if v & 1 and not v & 4]
+            for v in values:
+                set_expert_opts(v)
+                for _ in range(3):
+                    run()
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"MOE EXPERTS PROFILE {precision} rows {rows} opts {v}: 3 calls")
+            return
+        if os.environ.get("MOE_EXPERTS_SUSTAIN"):
+            # sustained load: 20 calls per trace, the trace replayed back to back for ~MOE_EXPERTS_SUSTAIN seconds;
+            # per-replay times show whether the chip slows down (AICLK / throttling) over a sustained run
+            for v in values:
+                set_expert_opts(v)
+                run()
+                ttnn.synchronize_device(mesh_device)
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                outs = [run() for _ in range(20)]
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                per = []
+                t_end = time.time() + float(os.environ["MOE_EXPERTS_SUSTAIN"])
+                while time.time() < t_end:
+                    t0 = time.time()
+                    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                    per.append((time.time() - t0) * 1000 / 20)
+                ttnn.release_trace(mesh_device, tid)
+                del outs
+                n = len(per)
+                q = max(1, n // 10)
+                logger.info(
+                    f"MOE EXPERTS SUSTAIN {precision} rows {rows} opts {v}: {n} replays x 20 calls; ms per call "
+                    f"first {per[0]:.3f}, first 10 % {sum(per[:q]) / q:.3f}, last 10 % {sum(per[-q:]) / q:.3f}, "
+                    f"min {min(per):.3f}, max {max(per):.3f}"
+                )
+            return
+        ref = None
+        for v in values:
+            set_expert_opts(v)
+            # compared after the combine: it reads only the routed rows (the experts write no others)
+            out = per_device(layer.combine(run(), index, routing_all))
+            if ref is None:
+                ref = out
+                logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: reference")
+            else:
+                same = torch.equal(out, ref)
+                diff = (out.float() - ref.float()).abs().max().item()
+                logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: bit-identical {same} (max |diff| {diff})")
+        times = {v: [] for v in values}
+        for _ in range(int(os.environ.get("MOE_EXPERT_ROUNDS", "3"))):
+            for v in values:
+                set_expert_opts(v)
+                times[v].append(traced_ms(mesh_device, run))
+        for v in values:
+            ts = " ".join(f"{t:.3f}" for t in times[v])
+            logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: {min(times[v]):.3f} ms min ({ts})")
+    finally:
+        if saved is None:
+            os.environ.pop("MOE_EXPERT_OPTS", None)
+        else:
+            os.environ["MOE_EXPERT_OPTS"] = saved
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
@@ -503,11 +801,136 @@ def test_moe_split_front(mesh_device, device_params):
             routing, first_all = layer.router_gather_rows(x, first, workers)
             assert torch.equal(per_device(routing), want_routing), f"routing, split {split}"
             assert torch.equal(per_device(first_all), want_all[:, :split]), f"gathered rows, split {split}"
+    routing_tt = ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+    want_routing_all = per_device(
+        layer.gather_rows(ttnn.reshape(routing_tt, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
+    )
+    for split in range(1, HEADS_PER_DEVICE):
+        first, _ = ops.moe_pack_rows_split(x, split)
+        for workers in (None, 2):
+            for call in range(2):  # a cache hit as well
+                routing, first_all, routing_all = layer.router_gather_rows(x, first, workers, True)
+                assert torch.equal(per_device(routing), want_routing), f"gather_routing: routing, split {split}"
+                assert torch.equal(per_device(first_all), want_all[:, :split]), f"gather_routing: rows, split {split}"
+                assert torch.equal(per_device(routing_all), want_routing_all), f"gather_routing: routing all-gather"
+            first_only = ops.moe_pack_rows(x, first_heads=split)
+            assert torch.equal(per_device(first_only), want_packed[:, :split]), f"pack first heads, split {split}"
+            routing, first_all, routing_all, rest = layer.router_gather_rows(x, first_only, workers, True, split)
+            assert torch.equal(per_device(rest), want_packed[:, split:]), f"pack_rest_from, split {split}"
+            assert torch.equal(per_device(routing_all), want_routing_all), f"pack_rest_from: routing all-gather"
+            assert torch.equal(per_device(first_all), want_all[:, :split]), f"pack_rest_from: rows, split {split}"
+    # the routing index merged from the senders' ranks and counts: the scan's outputs, bit for bit
+    def u32(t):
+        return per_device(t).to(torch.int64) & 0xFFFFFFFF
+
+    first, rest = ops.moe_pack_rows_split(x, 1)
+    for call in range(2):
+        _, _, routing_all, counts_all = layer.router_gather_rows(x, first, 2, True, 0, True)
+        scan, _ = layer.index_gather_rows(routing_all, rest)
+        merged, _ = layer.index_gather_rows(routing_all, rest, None, counts_all)
+        counts, offsets = u32(scan[0]), u32(scan[1])
+        for name, a, b in zip(("counts", "offsets", "combine_row_index"), (scan[0], scan[1], scan[3]), (merged[0], merged[1], merged[3])):
+            assert torch.equal(u32(a), u32(b)), f"merged index, call {call}: {name}"
+        xs, xm = u32(scan[2]), u32(merged[2])
+        for dev in range(xs.shape[0]):
+            for o, c in zip(offsets[dev].flatten().tolist(), counts[dev].flatten().tolist()):
+                assert torch.equal(xs[dev].flatten()[o : o + c], xm[dev].flatten()[o : o + c]), "merged x_row_index"
     ref = layer.to_host(VARIANTS["all"](layer, x)).float()
     for split in range(HEADS_PER_DEVICE + 1):
         for workers in (None, 2):
             out = layer.to_host(layer.layer_split_front(x, split, workers)).float()
             assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"
+            if 0 < split < HEADS_PER_DEVICE:
+                out = layer.to_host(layer.layer_split_front(x, split, workers, gather_routing=True)).float()
+                assert torch.equal(out, ref), f"layer with gather_routing, split {split}, {workers} workers a link"
+                out = layer.to_host(layer.layer_split_front(x, split, workers, pack_rest=True)).float()
+                assert torch.equal(out, ref), f"layer with pack_rest, split {split}, {workers} workers a link"
+                out = layer.to_host(layer.layer_split_front(x, split, workers, pack_rest=True, merge_index=True)).float()
+                assert torch.equal(out, ref), f"layer with the merged index, split {split}, {workers} workers a link"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_front_profile(mesh_device, device_params, rows):
+    """Untraced calls for a device profile: the split_fuse layer, then the front's ops alone (packed router, the whole
+    packed x all-gather)."""
+    layer = Layer(mesh_device, rows)
+    x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
+    x_packed = ops.moe_pack_rows(layer.x)
+    for name in ("split_fuse", "split_fuse_ft", "split_fuse_ss", "split_fuse_best"):
+        for _ in range(3):
+            VARIANTS[name](layer, layer.x)
+            ttnn.synchronize_device(mesh_device)
+    for _ in range(2):
+        ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+        layer.gather_rows(x_packed)
+        ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_x_all_gather_links(mesh_device, device_params, rows):
+    """Fabric links per neighbour pair on each mesh axis, and the packed x all-gather's time and rate per
+    link-direction for 1-4 links and 2-8 workers a link."""
+    shape = tuple(mesh_device.shape)
+    for axis in (0, 1):
+        counts = []
+        for row in range(shape[0]):
+            for col in range(shape[1]):
+                src = [row, col]
+                dst = list(src)
+                dst[axis] = (dst[axis] + 1) % shape[axis]
+                try:
+                    a = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(src))
+                    b = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(dst))
+                    counts.append(len(ttnn.get_forwarding_link_indices(mesh_device, a, b)))
+                except RuntimeError as e:
+                    counts.append(f"err {str(e).splitlines()[0][:60]}")
+        logger.info(f"MOE LINKS axis {axis}: forwarding links to the next device, per device: {counts}")
+    try:
+        logger.info(f"MOE LINKS max fabric payload {ttnn.get_tt_fabric_max_payload_size_bytes()} B")
+    except Exception as e:  # noqa: BLE001
+        logger.info(f"MOE LINKS payload query failed: {e}")
+    layer = Layer(mesh_device, rows)
+    x_packed = ops.moe_pack_rows(layer.x)
+    ring = shape[RING_AXIS]
+    per_dev = HEADS_PER_DEVICE * rows * D * 2
+    for links in (1, 2, 3, 4):
+        try:
+            ccl = CCLManager(mesh_device=mesh_device, num_links=links, topology=ttnn.Topology.Ring)
+        except RuntimeError as e:
+            logger.info(f"MOE AG links {links}: no manager ({str(e).splitlines()[0][:100]})")
+            continue
+        for w in (2, 3, 4, 6, 8):
+            try:
+                ms = traced_ms(
+                    mesh_device,
+                    lambda: ccl.all_gather(
+                        x_packed, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=w
+                    ),
+                )
+            except RuntimeError as e:
+                logger.info(f"MOE AG links {links} workers {w}: not run ({str(e).splitlines()[0][:120]})")
+                continue
+            per_link_dir = per_dev * (ring - 1) / (2 * links)
+            logger.info(
+                f"MOE AG links {links} workers {w}: {ms:.3f} ms, {per_link_dir / 1e6:.1f} MB per link-direction, "
+                f"{per_link_dir / ms / 1e6:.1f} GB/s per link-direction"
+            )
 
 
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")

@@ -29,6 +29,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "moe_ring_balance.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -153,6 +154,8 @@ void kernel_main() {
     for (uint32_t w = 0; w < W; ++w) {
         counts[w] = 0;
     }
+    {
+    DeviceZoneScopedN("IDX-SCAN");
     for (uint32_t r = row0; r < row1; r += IB) {
         const uint32_t n = row1 - r < IB ? row1 - r : IB;
         if constexpr (IDS_FACES) {
@@ -211,6 +214,7 @@ void kernel_main() {
             }
         }
     }
+    }
     // the lists: slot after slot, each slot's rows in order
     for (uint32_t s = 0, p = 0; s < L; ++s) {
         starts[s] = p;
@@ -244,9 +248,14 @@ void kernel_main() {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(go_l1), round);
         asm volatile("fence" ::: "memory");
     };
-    barrier(1);
+    {
+        DeviceZoneScopedN("IDX-BARRIER1");
+        barrier(1);
+    }
 
     // ---- 2. column sums: words [4 g, 4 g + 4) of the chunks' count rows
+    {
+    DeviceZoneScopedN("IDX-SUMS");
     for (uint32_t g = me; g < W / 4; g += NV) {
         for (uint32_t c = 0; c < P; ++c) {
             noc_async_read(worker_noc(c, O_COUNTS + g * 16), base + O_COLUMN + c * 16, 16);
@@ -274,6 +283,7 @@ void kernel_main() {
         noc_async_write_barrier();
     }
     barrier(2);
+    }
 
     // ---- 3. plan
     for (uint32_t s = 0; s < L; ++s) {
@@ -344,6 +354,8 @@ void kernel_main() {
     }
 
     // ---- x_row_index: slot s's rows, chunk by chunk
+    {
+    DeviceZoneScopedN("IDX-XRI");
     for (uint32_t s = me; s < L; s += NV) {
         if (here[s] == 0) {
             continue;
@@ -411,7 +423,9 @@ void kernel_main() {
         }
     }
 
+    }
     // ---- combine_row_index: this chunk's pairs, in the same order as the lists
+    DeviceZoneScopedN("IDX-CRI");
     for (uint32_t s = 0; s < L; ++s) {
         run[s] = offset[s] + before[s];
     }

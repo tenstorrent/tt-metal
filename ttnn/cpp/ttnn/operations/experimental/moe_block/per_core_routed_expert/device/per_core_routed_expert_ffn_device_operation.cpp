@@ -167,7 +167,10 @@ void PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
 ttsl::hash::hash_t PerCoreRoutedExpertFfnDeviceOperation::compute_program_hash(
     const operation_attributes_t& op, const tensor_args_t& t) {
     return tt::tt_metal::operation::hash_operation<PerCoreRoutedExpertFfnDeviceOperation>(
-        op, t, PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t));
+        op,
+        t,
+        PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t),
+        PerCoreRoutedExpertFfnProgramFactory::experimental_options());
 }
 
 PerCoreRoutedExpertFfnDeviceOperation::spec_return_value_t PerCoreRoutedExpertFfnDeviceOperation::compute_output_specs(

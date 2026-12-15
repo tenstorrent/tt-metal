@@ -6,6 +6,9 @@
 // computes none. A request is a 16-byte record [seq, NoC x | y << 16] in the core's slot on the dealer; the reply is
 // [seq, unit index] in the core's box. Plain NoC writes only: on Blackhole a NoC fetch-and-add's returned value was
 // sometimes never written to L1, which hung the reader.
+// With batches (experts grouped, e.g. by head), the units are dealt batch by batch (largest first within a batch), and
+// the writers count each finished unit on the dealer (one word per batch), so the dealer knows when a batch's rows
+// are all written.
 
 #pragma once
 
@@ -16,10 +19,12 @@
 namespace work_queue {
 
 // The units in queue order. at() walks forward only (each core's taken indices increase).
+// batch: per expert its batch (nullptr: one batch).
 template <uint32_t unit_tiles>
 class Units {
 public:
-    Units(const uint32_t* tiles, uint32_t count) : tiles_(tiles), count_(count) {}
+    Units(const uint32_t* tiles, uint32_t count, const uint32_t* batch = nullptr, uint32_t batches = 1) :
+        tiles_(tiles), count_(count), batch_(batch), batches_(batch == nullptr ? 1 : batches) {}
 
     // Unit idx (>= every earlier idx): local expert e, its first row tile off, mt row tiles. False past the last unit.
     bool at(uint32_t idx, uint32_t& e, uint32_t& off, uint32_t& mt) {
@@ -31,49 +36,60 @@ public:
     }
 
 private:
+    bool in_batch(uint32_t e) const { return batch_ == nullptr || batch_[e] == b_; }
+
     bool next(uint32_t& e_out, uint32_t& off, uint32_t& mt) {
-        while (size_ > 0) {
-            while (e_ < count_) {
-                const uint32_t t = tiles_[e_];
-                if (size_ == unit_tiles) {
-                    if (k_ < t / unit_tiles) {
+        while (b_ < batches_) {
+            while (size_ > 0) {
+                while (e_ < count_) {
+                    const uint32_t t = in_batch(e_) ? tiles_[e_] : 0;
+                    if (size_ == unit_tiles) {
+                        if (k_ < t / unit_tiles) {
+                            e_out = e_;
+                            off = k_ * unit_tiles;
+                            mt = unit_tiles;
+                            ++k_;
+                            return true;
+                        }
+                    } else if (k_ == 0 && t % unit_tiles == size_) {
                         e_out = e_;
-                        off = k_ * unit_tiles;
-                        mt = unit_tiles;
-                        ++k_;
+                        off = t - size_;
+                        mt = size_;
+                        k_ = 1;
                         return true;
                     }
-                } else if (k_ == 0 && t % unit_tiles == size_) {
-                    e_out = e_;
-                    off = t - size_;
-                    mt = size_;
-                    k_ = 1;
-                    return true;
+                    ++e_;
+                    k_ = 0;
                 }
-                ++e_;
+                --size_;
+                e_ = 0;
                 k_ = 0;
             }
-            --size_;
-            e_ = 0;
-            k_ = 0;
+            ++b_;
+            size_ = unit_tiles;
         }
         return false;
     }
 
     const uint32_t* tiles_;
     uint32_t count_;
+    const uint32_t* batch_;
+    uint32_t batches_;
     uint32_t pos_ = 0;            // units walked
-    uint32_t size_ = unit_tiles;  // the walk: unit size, expert, unit of that expert
+    uint32_t b_ = 0;              // the walk: batch, unit size, expert, unit of that expert
+    uint32_t size_ = unit_tiles;
     uint32_t e_ = 0;
     uint32_t k_ = 0;
 };
 
-// The number of units (the dealer's).
+// The number of units (the dealer's), of batch b only when batch is given.
 template <uint32_t unit_tiles>
-uint32_t count_units(const uint32_t* tiles, uint32_t count) {
+uint32_t count_units(const uint32_t* tiles, uint32_t count, const uint32_t* batch = nullptr, uint32_t b = 0) {
     uint32_t n = 0;
     for (uint32_t e = 0; e < count; ++e) {
-        n += tiles[e] / unit_tiles + (tiles[e] % unit_tiles != 0 ? 1 : 0);
+        if (batch == nullptr || batch[e] == b) {
+            n += tiles[e] / unit_tiles + (tiles[e] % unit_tiles != 0 ? 1 : 0);
+        }
     }
     return n;
 }
@@ -82,6 +98,10 @@ constexpr uint32_t kRecordBytes = 16;
 // Polls of the box before a request is sent again: the dealer clears its request slots at its start, which may wipe a
 // request that arrived earlier; a request sent again carries the same seq (the dealer serves each seq once).
 constexpr uint32_t kResendPolls = 1u << 12;
+
+// The dealer's L1 region (cb_queue): num_cores request records, num_cores reply records, then one record per batch
+// whose first word counts the batch's finished units (incremented by the writers).
+FORCE_INLINE uint32_t done_offset(uint32_t num_cores) { return 2 * num_cores * kRecordBytes; }
 
 // A core's side. box_l1: 2 records of this core's L1 at the same address on every core: the dealer's reply, then this
 // core's request (the source of its writes). requests: the dealer's request slots (NoC address); slot: this core's.
@@ -94,7 +114,10 @@ public:
     }
 
     // The next unit's index (past the last unit: the end).
-    uint32_t take() {
+    uint32_t take() { return take_reply()[1]; }
+
+    // The next reply record (valid until the next take).
+    volatile tt_l1_ptr uint32_t* take_reply() {
         noc_async_writes_flushed();  // the request record is not read by a write in flight when changed
         ++seq_;
         volatile tt_l1_ptr uint32_t* req = request();
@@ -106,7 +129,7 @@ public:
         while (true) {
             invalidate_l1_cache();
             if (reply()[0] == seq_) {
-                return reply()[1];
+                return reply();
             }
             if (++polls == kResendPolls) {
                 polls = 0;
@@ -130,11 +153,10 @@ private:
     uint32_t seq_ = 0;
 };
 
-// The dealer's slots: num_cores request records (slot w: core w's), then num_cores reply records (the replies' sources;
-// reply w's seq is the last seq served to core w). Cleared first thing in the kernel.
-FORCE_INLINE void clear_slots(uint32_t slots_l1, uint32_t num_cores) {
+// The dealer's slots and batch counters, cleared first thing in the kernel.
+FORCE_INLINE void clear_slots(uint32_t slots_l1, uint32_t num_cores, uint32_t batches = 0) {
     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots_l1);
-    for (uint32_t i = 0; i < 2 * num_cores * (kRecordBytes / 4); ++i) {
+    for (uint32_t i = 0; i < (2 * num_cores + batches) * (kRecordBytes / 4); ++i) {
         p[i] = 0;
     }
     asm volatile("fence" ::: "memory");
@@ -168,6 +190,22 @@ FORCE_INLINE void deal(uint32_t slots_l1, uint32_t num_cores, uint32_t box_l1, u
         }
     }
     noc_async_write_barrier();
+}
+
+// The dealer, after deal(): waits until batch b's finished-unit count reaches units[b], batch by batch in order, and
+// calls on_done(b) as each completes (in order: batch b is reported once it and every earlier batch are done).
+template <typename OnDone>
+FORCE_INLINE void wait_batches(
+    uint32_t slots_l1, uint32_t num_cores, const uint32_t* units, uint32_t batches, OnDone&& on_done) {
+    const uint32_t done_l1 = slots_l1 + done_offset(num_cores);
+    for (uint32_t b = 0; b < batches; ++b) {
+        volatile tt_l1_ptr uint32_t* count =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_l1 + b * kRecordBytes);
+        do {
+            invalidate_l1_cache();
+        } while (count[0] < units[b]);
+        on_done(b);
+    }
 }
 
 }  // namespace work_queue

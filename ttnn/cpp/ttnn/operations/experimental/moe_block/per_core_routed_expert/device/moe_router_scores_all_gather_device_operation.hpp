@@ -24,9 +24,20 @@ struct MoeRouterScoresAllGatherParams {
     MoeRouterScoresDeviceOperation::operation_attributes_t scores;
     ttnn::experimental::prim::AllGatherAsyncParams all_gather;
     ttnn::experimental::prim::AllGatherAsyncInputs all_gather_inputs;
+    // with the fused top-k: the all-gather's workers also gather the routing once the router cores have written it
+    // (a second phase on the same fabric connections; output 3: [1, H, ring_size * T, 3 top_k], the routing
+    // all-gathered on dim 2)
+    bool gather_routing = false;
+    // with the fused top-k, > 0: the router's reader also packs x's heads [pack_rest_from, H) (moe_pack_rows'
+    // layout; the last output, [1, H - pack_rest_from, T * d / 32, 32])
+    uint32_t pack_rest_from = 0;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
-    auto attribute_values() const { return std::forward_as_tuple(scores.apply_sigmoid); }
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "gather_routing", "pack_rest_from");
+    auto attribute_values() const {
+        return std::forward_as_tuple(
+            scores.apply_sigmoid, scores.top_k, scores.route_scale, gather_routing, pack_rest_from);
+    }
 };
 
 struct MoeRouterScoresAllGatherInputs {
@@ -36,7 +47,7 @@ struct MoeRouterScoresAllGatherInputs {
     Tensor rows;  // the tensor to all-gather
 };
 
-// (scores, biased scores, gathered rows)
+// (scores, biased scores, gathered rows); with the fused top-k (scores.top_k > 0): (routing, routing, gathered rows)
 using MoeRouterScoresAllGatherResult = std::vector<Tensor>;
 using MoeRouterScoresAllGatherResultSpec = std::vector<tt::tt_metal::TensorSpec>;
 
@@ -113,6 +124,11 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel);
+    std::optional<uint32_t> num_buffers_per_channel,
+    uint32_t top_k = 0,
+    float route_scale = 1.0f,
+    bool gather_routing = false,
+    uint32_t pack_rest_from = 0,
+    bool index_ranks = false);
 
 }  // namespace ttnn::prim
