@@ -48,6 +48,7 @@ constexpr uint32_t dim = get_named_compile_time_arg_val("dim");
 constexpr bool contiguous_interm = get_named_compile_time_arg_val("contiguous_interm") != 0;
 // Chunk-paged layout only: chunks per (slice, channel) in the staging buffers.
 constexpr uint32_t chunks_per_channel = get_named_compile_time_arg_val("chunks_per_channel");
+constexpr bool step_signals = get_named_compile_time_arg_val("step_signals") != 0;
 
 // Tile id of the first tile of `slice_idx` in a tensor laid out like the input tensor.
 FORCE_INLINE uint32_t slice_base_tile_id(uint32_t slice_idx) {
@@ -342,7 +343,8 @@ void kernel_main() {
     // Fused with a batched producer (fuse_op, B > 1): one ring traversal per batch, so the reduce-scatter
     // of batch b overlaps the matmul producing batch b+1, which is what the fused op batches for. In every
     // other case a single traversal carries all of the worker's units, one ring step at a time.
-    constexpr uint32_t num_traversals = (fuse_op && input_tensor_B > 1) ? input_tensor_B : 1;
+    // step_signals: the producer signals each (ring step, batch) instead (one traversal, a wait per step).
+    constexpr uint32_t num_traversals = (fuse_op && input_tensor_B > 1 && !step_signals) ? input_tensor_B : 1;
     for (uint32_t t = 0; t < num_traversals; ++t) {
         // Units of this traversal: the worker's whole range, or its intersection with batch t.
         const uint32_t t_unit_start =
@@ -412,7 +414,9 @@ void kernel_main() {
                 if constexpr (fuse_op) {
                     // The fused producer releases batches in order and every unit is first touched in step
                     // 0. The wait is a wait_min, so repeating it for each unit of a batch costs nothing.
-                    if (i == 0) {
+                    if constexpr (step_signals) {
+                        matmul_receiver.wait_for_matmul_batch(i * input_tensor_B + b);
+                    } else if (i == 0) {
                         matmul_receiver.wait_for_matmul_batch(b);
                     }
                 }

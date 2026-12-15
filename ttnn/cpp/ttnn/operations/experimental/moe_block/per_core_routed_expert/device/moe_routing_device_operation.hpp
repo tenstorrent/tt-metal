@@ -167,9 +167,16 @@ struct MoePackRowsDeviceOperation {
 // A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each batch of rows is written
 // (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
 // coordinates) is incremented once.
+// step_order: instead, the rows are written in the order a ring reduce-scatter of ring_size positions on ring position
+// ring_index consumes them (per ring step, per batch: kernels/combine_order.hpp), and the semaphore is incremented
+// once per (step, batch) group, as each lands.
 struct CombineSignal {
     std::vector<CoreCoord> cores;
     uint32_t semaphore = 0;
+    bool step_order = false;
+    uint32_t ring_size = 0;
+    uint32_t ring_index = 0;
+    bool skip_combine = false;  // diagnostic (wrong output): step order with no rows combined
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
