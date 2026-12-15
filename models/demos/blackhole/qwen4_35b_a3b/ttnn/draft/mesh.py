@@ -53,13 +53,16 @@ def _ident(x):
 
 class TraceStage:
     """``fn(*args)`` run eagerly ``warm`` times, then captured ONCE and replayed (the captured call also executes); ``args`` must be the same persistent tensors every call. A failing capture (the ttsim has no trace) is
-    recorded in ``error`` and the stage stays eager. The returned tensors are the capture's (persistent: written in place by every replay).
+    recorded in ``error`` and the stage stays eager. The returned tensors are the capture's (written in place by every replay) and MUST be persistent ones, allocated BEFORE any capture (``fn`` copies / writes its
+    results into them): a tensor ``fn`` allocates and returns is allocated while the OTHER stages' traces exist, its address may be one of their (freed) intermediates, and their replay overwrites it (tt-metal's
+    "unsafe allocation": G-E4 traced smoke, D-730 follow-up). Same for any tensor the caller holds across a replay: allocate it before the first capture.
     """
 
     def __init__(self, dev, fn, *, trace: bool = True, warm: int = 2):
         self.dev, self.fn, self.trace, self.warm = dev, fn, trace, warm
         self.tid = self.out = self.key = self.error = None
         self.calls = 0
+        self.unsafe, self.unsafe_n = [], 0  # the allocation tracker's reports (first two) / the replays it refused
 
     def __call__(self, *args):
         self.calls += 1
@@ -85,7 +88,16 @@ class TraceStage:
             self.tid, self.out, self.key = tid, out, key
         elif key != self.key:
             raise RuntimeError("TraceStage: the argument tensors changed since the capture (persistent buffers only)")
-        ttnn.execute_trace(self.dev, self.tid, cq_id=0, blocking=False)
+        try:
+            ttnn.execute_trace(self.dev, self.tid, cq_id=0, blocking=False)
+        except RuntimeError as e:
+            # TT_METAL_TRACE_ALLOC_TRACKING=1: the tracker refuses a replay while a buffer allocated after a capture is alive. Diagnostic here: keep its report (op, allocation stack, referrers) and replay anyway.
+            if "still alive before trace replay" not in str(e):
+                raise
+            self.unsafe_n += 1
+            if len(self.unsafe) < 2:
+                self.unsafe.append(str(e))
+            getattr(ttnn, "_ttnn_execute_trace", ttnn.execute_trace)(self.dev, self.tid, cq_id=0, blocking=False)
         return self.out
 
     def release(self):
@@ -96,10 +108,20 @@ class TraceStage:
 
 class MeshDrafter(LockstepDrafter):
     def __init__(
-        self, ranks, *, tp: int | None = None, reduce=None, ks=iface.K_SET, trace=False, warm=2, W=iface.MAX_W
+        self,
+        ranks,
+        *,
+        tp: int | None = None,
+        reduce=None,
+        ks=iface.K_SET,
+        trace=False,
+        warm=2,
+        W=iface.MAX_W,
+        keep_hidden: bool | None = None,
     ):
         """``ranks``: ONE ``DraftFused`` on a ``Mesh`` placement (SPMD; ``tp`` = the mesh's devices), or ``tp`` ``DraftFused`` on ``ViewRank`` placements of one device. ``reduce(parts)``: the all-reduce of the ranks'
         partials (default: ``ccl_reduce`` for the SPMD rank, the lockstep sum for the views). ``ks``: the K values served (their persistent tensors are allocated here, before any capture).
+        ``keep_hidden``: expose the block's hidden as ``last_hid`` (default: when not tracing; a traced A would have to return a capture-time tensor, see ``TraceStage``: the traced drafter's hidden is ``rows[k]``).
         """
         super().__init__(ranks, W=W)
         r0 = ranks[0]
@@ -111,9 +133,18 @@ class MeshDrafter(LockstepDrafter):
             raise ValueError(f"{len(ranks)} view ranks for tp {self.tp}")
         self.reduce = reduce or (ccl_reduce(self.tp) if self.spmd else sum_parts)
         self.trace, self.warm, self.ks = trace, warm, tuple(ks)
+        self.keep_hidden = (not trace) if keep_hidden is None else keep_hidden
+        if trace and self.keep_hidden:
+            raise ValueError(
+                "keep_hidden with trace: the hidden would be a tensor allocated during a capture (see TraceStage)"
+            )
         cfg, B = self.cfg, self.B
         self.per = cfg.vocab // self.tp
         self.rows, self.cand, self.vals, self.pidx, self.sidx = {}, {}, {}, {}, {}
+        self.tkv, self.tki = (
+            {},
+            {},
+        )  # traced: per rank the persistent per-chip top-16 (values bf16, local ids uint16) trace A copies into
         for k in self.ks:  # persistent per-K tensors (written in place by the host merge, read by trace B)
             n = B * k
             for r in ranks:
@@ -126,6 +157,10 @@ class MeshDrafter(LockstepDrafter):
             self.vals[k] = r0.up(torch.zeros(1, 1, n, cfg.topk))
             self.pidx[k] = [r.place.put(zeros, U32, RM) for r in ranks]
             self.sidx[k] = [r.place.put(zeros, U32, RM) for r in ranks]
+            if trace:
+                z16 = torch.zeros(1, 1, n, cfg.topk, dtype=torch.int32)
+                self.tkv[k] = [r.up(z16.to(torch.bfloat16)) for r in ranks]
+                self.tki[k] = [r.place.put(z16, ttnn.uint16, TILE) for r in ranks]
         self._a, self._b = {}, {}
         self.prof = []  # per round: host split in ms (enqueue of A, read + merge + stage, enqueue of B)
         self.profile = False
@@ -147,6 +182,12 @@ class MeshDrafter(LockstepDrafter):
         """The failed captures joined into one string (the ``g2_run`` record field), None when every stage that was asked to trace did."""
         return "; ".join(self.trace_errors) or None
 
+    @property
+    def trace_unsafe(self):
+        """(replays the allocation tracker (TT_METAL_TRACE_ALLOC_TRACKING=1) flagged, its first reports): a live buffer allocated after a capture is overwritten by the replay. Empty without the tracker."""
+        st = list(self._a.values()) + list(self._b.values())
+        return sum(s.unsafe_n for s in st), [r for s in st for r in s.unsafe][:3]
+
     def prof_summary(self, skip: int = 5):
         """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage, enqueue of B."""
         rows = self.prof[skip:] or self.prof
@@ -167,14 +208,17 @@ class MeshDrafter(LockstepDrafter):
         return run_lockstep(self.ranks, None, None, self.reduce)
 
     def _stage_a(self, taps, k):
-        """The device part up to the per-chip top-16: block (with the all-reduces), select rows, lm_head shard, top-16."""
+        """The device part up to the per-chip top-16: block (with the all-reduces), select rows, lm_head shard, top-16. Traced: the top-16 is copied into the persistent ``tkv`` / ``tki`` (the only tensors that leave
+        the capture), the block's hidden is not returned (``keep_hidden``)."""
         cfg = self.cfg
         hid = self._block(taps)
         rows = self.ranks[0].select_rows(hid, k, out=self.rows[k])
         outs = [
             ttnn.topk(r.mm(rows, r.head), k=cfg.topk, dim=-1, largest=True, sorted=True) for r in self.ranks
         ]  # (vals bf16 [1, 1, B k, 16], local ids uint16) per rank / per chip
-        return hid, outs
+        if self.trace:
+            outs = [(ttnn.copy(v, self.tkv[k][i]), ttnn.copy(ix, self.tki[k][i])) for i, (v, ix) in enumerate(outs)]
+        return (hid if self.keep_hidden else None), outs
 
     def _stage_b(self, k):
         """The codebook rows of each chip's vocab shard (index = the merged candidate's local row, or the zero row), all-reduced, then the edge scores and the walk -> the device words."""
