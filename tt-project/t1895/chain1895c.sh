@@ -10,7 +10,7 @@
 # remake/STOPPED (ltx-rt-mac decides; the clips are not used). Same kit, tree, build, env file, cases and pictures
 # as the frozen clips; box/r1895c.sh differs from r1895.sh in the lane folder only.
 # Before each send it waits while another FastH3 job is running or queued at the broker (they go first).
-# Run under `ttp detach chain1895c --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1895/chain1895c.sh`.
+# Run under `ttp detach chain1895d --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1895/chain1895c.sh`.
 D=/home/smarton/fasth3/tt-metal/tt-project; H=$D/harness; S=$H/templates/broker-box/send.sh
 A=/home/smarton/fasth3/data/flash-sol/a-fl-acceptance; M=$A/remake
 export BROKER_BOX_STATE=/home/smarton/fasth3/data/t1895/broker-c21u08
@@ -36,7 +36,7 @@ others_first() { # waits while another FastH3 job runs or is queued at the broke
 job() { # job <scene>: 0 the scene's job ended 0, else its code
   local sc=$1 label=t1895$1-served p s n rc=1 name
   p="w${sc}s-n243-f6-e-s45-d0"; for s in 45 46; do p="$p,${sc}s-n243-f6-e-s$s-d5,${sc}s-n243-f6-e-s$s-d0"; done
-  for n in ${SFX:-"m n o"}; do # names apart from the first jobs' (ex4, ex4b, ex4r, ...); SFX: a later round
+  for n in ${SFX:-m n o}; do # names apart from the first jobs' (ex4, ex4b, ex4r, ...); SFX: a later round
     name=$sc$n
     others_first || { echo "== $name not sent: other FastH3 jobs held the queue for 90 min ($(now) PST)"; return 1; }
     echo "== $name sent $(now) PST"
