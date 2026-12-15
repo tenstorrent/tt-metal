@@ -1,0 +1,6 @@
+/mnt/raid/smarton/fasth3-c21u08/t1686/out/fl1686a-stock/fl1686a-stock-mos-n243-f6-t-s43.mp4
+/mnt/raid/smarton/fasth3-c21u08/t1686/out/fl1686a-stock/fl1686a-stock-mos-n243-f6-t-s43.rows.npy
+/mnt/raid/smarton/fasth3-c21u08/in/SHA256SUMS.minimax-h3
+/mnt/raid/smarton/fasth3-t1936/KEEP.txt
+/mnt/raid/smarton/ttp-bench-optb/x
+/mnt/raid/smarton/fasth3-c21u08/t1686

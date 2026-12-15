@@ -51,3 +51,19 @@ T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1
 - Then, until df shows 204,800 MiB: uv-caches, fasth3-t1735 (venv, dl-whisper), t1758/vbcache, turbo v1.2 adapter,
   t924/weights, cpu1917/dl-lx, each with its proof; else class D list with remake cost.
 - Then TABLE.md, final ROWS note, obligation o950 receipt, result.json (no_push).
+
+## State of 14:32 PST (after the 5th compaction): classes A, B and C done, goal met
+- Free on /mnt/raid (MiB, df): 84,823 before my first removal (14:10 PST; 33 G at the order of 13:31 PST) ->
+  96,448 after class A -> 193,009 after class B (14:24:50 PST) -> 248,577 (242.8 G) after class C (14:27:11 PST).
+  Others freed about 71-73 G between 14:10 and 14:22 PST (not mine, who is not established); a writer takes about
+  3 G a minute since 14:25 PST (probably task 1936's 40 G download, not verified).
+- Class A: 11,625 MiB, removed-A.log. Class B: 754 files, 26,278 MiB, removed-B.log, proof sizing/B/proven.tsv
+  (size and sha256 equal on blx04). Class C: models/minimax-h3/transformer_ref, 62,687 MiB by df, removed-C.log,
+  proof sizing/C/ref-box.txt against ref-hf.txt (public MiniMaxAI/MiniMax-H3 at 12253298adb8), copy on blx04 too.
+  Class D: not needed.
+- Ledger: 8828 closed (undo not run). Texts of 9660, 8515, 8827, 8987, 9086, 9699, 9777 rewritten in full
+  (ledger-edit2.py; the ledger keeps 300 characters of a text, so ledger-edit.py's appended text was cut).
+  The texts before the edits: sizing/ledger-list-1355.txt.
+- Notes sent: class A, class B. Left: class C note, final df, TABLE.md, commit, `tp-commit --check`,
+  `ttp obligation receipt o950`, result.json (status done, no_push, cells sizing class-a class-b class-c free-200,
+  cells_unrunnable class-d).

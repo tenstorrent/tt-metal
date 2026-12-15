@@ -1,0 +1,11 @@
+== 2026-12-15 14:23:52 PST file batch B-test: 6 paths of /home/smarton/fasth3/tt-metal/tt-project/t1937/sizing/B/test-list.txt
+PSNAMES 0
+RMF START 2026-12-15T22:24:09Z list=/mnt/raid/smarton/fasth3-c21u08/tmp/rmlist1937-B-test lines=6 keep-paths=47 open-names=221 free=168626MiB
+RMF GO /mnt/raid/smarton/fasth3-c21u08/t1686/out/fl1686a-stock/fl1686a-stock-mos-n243-f6-t-s43.mp4 11219200
+RMF GO /mnt/raid/smarton/fasth3-c21u08/t1686/out/fl1686a-stock/fl1686a-stock-mos-n243-f6-t-s43.rows.npy 27869312
+RMF REFUSE /mnt/raid/smarton/fasth3-c21u08/in/SHA256SUMS.minimax-h3 keep: /mnt/raid/smarton/fasth3-c21u08/in
+RMF REFUSE /mnt/raid/smarton/fasth3-t1936/KEEP.txt keep: /mnt/raid/smarton/fasth3-t1936
+RMF REFUSE /mnt/raid/smarton/ttp-bench-optb/x not-a-fasth3-path
+RMF REFUSE /mnt/raid/smarton/fasth3-c21u08/t1686 not-a-file-or-missing
+RMF_END removed=2 refused=4 bytes=39088512 mib=37 free-before=168626MiB free-after=168662MiB freed=36MiB at 22:24:09Z
+== rc=0 14:24:12 PST

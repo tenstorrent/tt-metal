@@ -1,0 +1,6 @@
+== 2026-12-15 14:26:43 PST batch C: /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/transformer_ref
+PSNAMES 0
+RM GO /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/transformer_ref (2026-12-15T22:27:02Z, free before 185891 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/transformer_ref rc=0 still-there=no free-after=248578MiB freed=62687MiB at 22:27:11Z
+RM_END free=248577MiB
+== rc=0 14:27:13 PST
