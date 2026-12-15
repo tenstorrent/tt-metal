@@ -291,8 +291,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
     constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
     // Row w % engine_rows owns weight block w. The column consumes gate/up steps
-    // in the chip's processing order, followed by down steps. Each receiver pushes
-    // the current round before it credits the next owner.
+    // in the chip's processing order, followed by down steps. Receivers may
+    // reserve the following slot while the current multicast is in flight.
     auto w_block_tiles = [&](uint32_t w_block) {  // (tiles)
         return w_block < gate_up_passes * gate_up_k_steps
                    ? k_step_tiles * args.gate_up_pass_width(w_block / gate_up_k_steps)
@@ -679,18 +679,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     static_assert(64 + NUM_DRAM_BANKS * 16 <= 256, "y's fence words: the words region (head_sizing.cpp)");
     const uint32_t y_fence_words = args.w_valid_word + 64;
     uint32_t prep_units_written = 0;
-    while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
-           forward_slots_done < live_chunks * forward_arrival_slots ||
-           backward_slots_done < live_chunks * backward_arrival_slots ||
-           final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
-           latent_chunks_ready < latent_chunks || prep_units_written < prep_units) {
-        invalidate_l1_cache();
-        if (router_out_pending && *args.phase_word(router_go_flag_id) >= router_iterations - 1) {
-            DeviceZoneScopedN("SE-RTROUT");
-            send_router_out(router_iterations - 1);
-            finish_router_phase();
-            router_out_pending = false;
-        }
+    constexpr uint32_t first_down_round = gate_up_passes * gate_up_k_steps;
+    auto service_outputs = [&]() {
         if (latent_chunks_ready < latent_chunks && *latent_counter >= (latent_chunks_ready + 1) * args.latent_sources) {
             cb_reserve_back(latent_ready_cb, 1);  // (the compute's prep may untilize the arrivals)
             cb_push_back(latent_ready_cb, 1);
@@ -862,11 +852,28 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             cb_push_back(reduce_scatter_final_free_cb, 1);
             ++final_free_pushed;
         }
+    };
+
+    // There are no outputs to service before the first down projection.
+    // Keep polling during later gate/up projections because the previous
+    // chunk can still have a relay waiting for its input.
+    while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
+           forward_slots_done < live_chunks * forward_arrival_slots ||
+           backward_slots_done < live_chunks * backward_arrival_slots ||
+           final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
+           latent_chunks_ready < latent_chunks || prep_units_written < prep_units) {
+        invalidate_l1_cache();
+        if (router_out_pending && *args.phase_word(router_go_flag_id) >= router_iterations - 1) {
+            DeviceZoneScopedN("SE-RTROUT");
+            send_router_out(router_iterations - 1);
+            finish_router_phase();
+            router_out_pending = false;
+        }
         if (prefetch_round < prefetch_rounds) {
             prefetch_w_blocks(0);  // (keep the window full)
         }
-        // Every receiver credits only the next round. Each sender counts one full column of
-        // credits per block it owns, even when consecutive rounds have the same sender.
+        // A round needs one credit from every receiver, including the previous sender.
+        // That sender advances only after the whole column has acknowledged its multicast.
         if (send_round < w_rounds && *semaphore_word(w_free_semaphore_id) >= weights.next_credits) {
             const uint32_t w_block = owned[send_index].block, w_tiles = w_block_tiles(w_block);
             if (send_round < prefetch_rounds) {
@@ -883,28 +890,34 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
                 w_tiles * w_tile_bytes,
                 get_semaphore(w_valid_semaphore_id),
                 weights.rounds + send_round);
-            noc_async_writes_flushed();  // A prefetch can now reuse the source slot.
+            noc_async_write_barrier();  // Keep path reservations on the same column disjoint.
             send_round = advance_round(send_index, send_round);
             ++w_blocks_sent;
             weights.next_credits += engine_rows;
         }
         // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
         // regions the down pass writes)
-        if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
+        if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= first_down_round) &&
             *semaphore_word(w_valid_semaphore_id) >= weights.rounds + pushed_rounds + 1) {
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
             ++pushed_rounds;
         }
-        // The first credit protects retained router weights. Later credits also acknowledge
-        // the previous multicast, so two senders never reserve the column simultaneously.
-        if (credited_rounds < w_rounds && credited_rounds == pushed_rounds &&
-            cb_pages_reservable_at_back(cb_w, w_slot_tiles)) {
-            noc_semaphore_inc(
-                get_noc_addr(
-                    args.column_noc_x, credit_y[credited_rounds % credit_period], get_semaphore(w_free_semaphore_id)),
-                1);
-            ++credited_rounds;
+        // Never credit past our own next multicast. Other receivers can credit one
+        // round ahead when the two owners differ. A repeated owner shares a credit
+        // counter, so a later credit could otherwise stand in for a missing receiver.
+        if (credited_rounds < w_rounds && credited_rounds <= send_round) {
+            const uint32_t owner_y = credit_y[credited_rounds % credit_period];
+            const uint32_t outstanding = credited_rounds - pushed_rounds;
+            const bool can_credit_ahead = outstanding == 1 && owner_y != credit_y[pushed_rounds % credit_period];
+            if ((outstanding == 0 || can_credit_ahead) &&
+                cb_pages_reservable_at_back(cb_w, (outstanding + 1) * w_slot_tiles)) {
+                noc_semaphore_inc(get_noc_addr(args.column_noc_x, owner_y, get_semaphore(w_free_semaphore_id)), 1);
+                ++credited_rounds;
+            }
+        }
+        if (pushed_rounds >= first_down_round) {
+            service_outputs();
         }
     }
     if constexpr (latent_enabled && row_block::BLOCKS > 1) {
