@@ -67,3 +67,16 @@ T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1
 - Notes sent: class A, class B. Left: class C note, final df, TABLE.md, commit, `tp-commit --check`,
   `ttp obligation receipt o950`, result.json (status done, no_push, cells sizing class-a class-b class-c free-200,
   cells_unrunnable class-d).
+
+## State of 14:45 PST (run 7696)
+- Mistake found and repaired: class A had removed L/t1758/build and L/t1758/cache, which harness bin/fasth3-score-device
+  (task 1855's device route of the scorer) reads through t1758/drv/box1758.sh. restore1758.sh (detached job t1937-asm2)
+  ran box1758.sh asm: `ASM_OK build files=28352 ... sha256 all equal`, `RESTORE_END rc=0 build=yes marker=yes` at
+  14:41:42 PST (restore1758.log). The kernel cache t1758/cache/jit is made again by the next device scoring job.
+- Coordinator's update of 14:36 PST: target is 200 G free with task 1936's files on the disk; no class D; if under
+  200 G after the leaf, send the class D list and wait. Sent as a ROWS note at 14:41 PST (options in TABLE.md, last
+  section). df 14:42 PST: 241,819 MiB free; less the 41 G leaf: 195-198 G.
+- Ledger: 8507, 9949, 10678, 10727 edited (ledger-edit3.py); with 9660, 8515, 8827, 8987, 9086, 9699, 9777 and the
+  ended 8828 that is all of them.
+- Order o948 (ErosMax fast teeth and lips) is task 1936's: nothing in this task changes for it.
+- Left: the coordinator's word on the options; end note; `ttp obligation receipt o950`; result.json.

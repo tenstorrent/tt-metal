@@ -1,0 +1,7 @@
+RESTORE marker out: /mnt/raid/smarton/fasth3-c21u08/t1758/DONE-build
+RESTORE asm start 22:41:14Z free=242893M
+made L 19467
+made D 3390
+made S 17
+ASM_OK build files=28352 + 119 left-out run-time files, sha256 all equal; weights 6 files sha256 equal
+RESTORE_END rc=0 build=yes marker=yes free=241819M at 22:41:42Z
