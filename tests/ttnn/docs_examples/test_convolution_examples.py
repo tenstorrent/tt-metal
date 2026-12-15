@@ -144,7 +144,7 @@ def test_prepare_conv_transpose2d_weights(device):
     logger.debug(f"Output shape: {output.shape}")
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
 def test_prepare_conv_transpose2d_bias(device):
     # Prepare the weights and the bias once for this input and these arguments, then pass them to each
     # ttnn.conv_transpose2d call with them. conv_config.weights_dtype sets the data type of both.
