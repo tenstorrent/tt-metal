@@ -63,7 +63,9 @@ uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * T
 
 // MOE_EXPERT_OPTS bits (experimental_options)
 constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hpp)
-constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
+// The reader takes the next unit early and gathers its x rows meanwhile (default; bit 1, the former switch, is the
+// default now): bit 6 turns it off (A/B).
+constexpr uint32_t OPT_NO_PREFETCH = 64;
 constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul / activation / pack times (pipe drains)
 constexpr uint32_t OPT_GLU_PAIRS = 8;  // SwiGLU constants loaded and slice recorded once per dest acquire
 constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
@@ -257,7 +259,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"routing_stride", routing_stride},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
         {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
-        {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
+        {"prefetch", (options & OPT_NO_PREFETCH) == 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
         {"glu_pairs", (options & OPT_GLU_PAIRS) != 0 ? 1u : 0u},
         {"batches", batches},
