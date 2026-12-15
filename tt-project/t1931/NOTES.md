@@ -82,11 +82,38 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
 - Not sent: the encoder-only poison step in parity1931.py (builds offp, onp; fills the kept halo buffers with 512.0
   and encodes again). Written and compiled, never run.
 
+## Job two (broker job 494, yyz2-d30u08, tag two; sent 00:54 PST 12-15; detached as t1931-two of run 7622)
+
+- Files (commit 3bd571536ad1; on the box in `$T/t1931/bin`): `two1931.py` (kit/drive1926.py + host-tensor rows at
+  the stage borders), `job1931b.sh` (kit/job1926.sh + the 2+2 keys, the upscaler file, finished arms kept on a
+  resend, code 7 when an arm did not start or stopped itself), `cmp1931.py` (compare two arms).
+- Arms off, on, off2 (off again; skipped by the script when the off and on clips are byte-equal), each its own python
+  process. Steps: `T1908_STEPS=3` (2 forwards, both small with LOWRES_STEPS=2, then 2 refine steps = the serving
+  shape; Turbo's `_build_schedulers` takes any count for the plain LightX2V LoRA file). If 3 fails: `T1931_STEPS=5`
+  (line `STEPS=` in job1931b.sh reads it; pass it through `$T/t1931/job.env` or edit the default) and say so.
+- Send line (same tag again on code 7; finished arms are kept):
+  `ttp detach --step none t1931-two --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1931 two 570 "<what>" -- bash $T/t1931/bin/job1931b.sh $T/t1925/tree-c43101b15110 c43101b15110 $T/build-91b739f8f40b off,on,off2 voice serving lx 0 0 $T/build-a29b7b89691c`
+  (T=/mnt/raid/smarton/fasth3-d30u08). Broker state: `broker/two.*` (`two.rec`: `RC <code> SECONDS <s>`).
+- Read: `ssh yyz2-d30u08 "nice -n 19 $T/venv/bin/python $T/t1931/bin/cmp1931.py $T/t1931/out/two off on"`, then
+  `off off2`; job log `$T/t1931/out/two/job.log`; copy `out/two/rows.jsonl` to `tt-project/t1931/rows-two.jsonl`.
+  Row names: `enc.audio.in`, `enc.audio.out` (the one voice encode), `enc.out.*` (rows of `encode_references`, the
+  low-res copies included), `lowres.in.*`/`lowres.out.*` (small stage), `handoff.in.*` (latent after the small
+  stage), `upscale.*`, `handoff.out.*` (after the upscale), `refine.out.*`, `decv`/`deca`, clip rows (frames, sound).
+  Check that `handoff.*` and `upscale.*` rows exist: if not, the stage was skipped (the log names the reason) and the
+  job did not hit the 2+2 case.
+- Risks: cold kernels at 896x512 and for the upscaler (an arm stops itself, code 7: send again); an arm over 430 s.
+
 ## State
 
-- 00:27 PST: job 485 read, rows and broker state committed (57069037a147). 00:36 PST: ROWS notes sent.
-- 00:44 PST: read for the re-aim done (above). Next: write `two1931.py` + `job1931b.sh` from the kit, copy to the box,
-  send with send.sh (tag two), read rows, reply `ttp note --reply 2e9756c7506b4bea`, result.json (cells control-10s,
-  short-windows, uneven-length, repeated-encode, answer-sent; `message` = the chat answer; no_push).
-- /dev/shm temp files of the read (.t1931-pipe.py, -aops.py, -mgr.py, -npf.cpp, -refs.py): delete before the hand-off.
+- 00:27 PST: job 485 read, rows and broker state committed (57069037a147). 00:36 PST: ROWS notes sent (encoder rows).
+- 00:44 PST: read for the re-aim done. 00:54 PST: job two sent (broker job 494). /dev/shm temp files deleted.
+- Next (the wake): read job 494 as above; on code 7 send the same line again; then (a) are `enc.*` rows equal off
+  against on, (b) if so the first name that differs, and whether off2 equals off. Note `ROWS voice split parity: ...`
+  (under 900 characters; past 02:30 PST first `ROWS voice split parity, times: ...`). One reply to the serving
+  project: `ttp note --to <serving project> --reply 2e9756c7506b4bea "..."` (check `ttp note --help` for the reply
+  option), under 900 characters, ends `[Authored by AI]`: encoder rows bit-equal at 1.9-15.1 s windows incl. the
+  10.12 s / 405-row case, on repeats and rebuilds; nothing on the low-res, upscale or refine path reads the split;
+  the base LightX2V 2+2 result; the earlier "second encode" candidate withdrawn (one encode a job); the ErosMax
+  path not run. Then result.json (cells control-10s, short-windows, uneven-length, repeated-encode, answer-sent;
+  `message` = the chat answer with the table; no_push). If a fault shows: rows and cause only, the fix is a follow-up.
 - Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).
