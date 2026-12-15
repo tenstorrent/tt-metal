@@ -83,7 +83,7 @@ class Flux3KleinSequenceLayout:
     attended_text_length: int
     attended_reference_length: int | None = None
     padded: dict[str, int] = field(init=False)
-    rows: dict[str, int] = field(init=False)
+    local_rows: dict[str, int] = field(init=False)
 
     def __post_init__(self) -> None:
         if self.attended_reference_length is None:
@@ -91,7 +91,7 @@ class Flux3KleinSequenceLayout:
         assert 0 <= self.attended_reference_length <= self.lengths["image_cond"]
         padded = {m: ttnn.core.roundup(self.lengths[m], self.sp_factor * TILE) for m in TOKEN_MODES}
         object.__setattr__(self, "padded", padded)
-        object.__setattr__(self, "rows", {m: padded[m] // self.sp_factor for m in TOKEN_MODES})
+        object.__setattr__(self, "local_rows", {m: padded[m] // self.sp_factor for m in TOKEN_MODES})
 
     @property
     def modes(self) -> tuple[str, ...]:
@@ -103,7 +103,7 @@ class Flux3KleinSequenceLayout:
 
     @property
     def total_padded(self) -> int:
-        return sum(self.rows.values()) * self.sp_factor
+        return sum(self.local_rows.values()) * self.sp_factor
 
     def attended(self, mode: str | None = None) -> int:
         masked = {
@@ -124,9 +124,9 @@ class Flux3KleinSequenceLayout:
         return rows + [("image_cond", i) for i in range(self.attended_reference_length, self.lengths["image_cond"])]
 
     def _source_row(self, mode: str, i: int) -> int:
-        device, local = divmod(i, self.rows[mode])
-        offset = sum(self.rows[m] for m in TOKEN_MODES[: TOKEN_MODES.index(mode)])
-        return device * sum(self.rows.values()) + offset + local
+        device, local = divmod(i, self.local_rows[mode])
+        offset = sum(self.local_rows[m] for m in TOKEN_MODES[: TOKEN_MODES.index(mode)])
+        return device * sum(self.local_rows.values()) + offset + local
 
     def single_stage_gather_indices(self) -> torch.Tensor:
         indices = [self._source_row(m, i) for m, i in self.single_rows()]

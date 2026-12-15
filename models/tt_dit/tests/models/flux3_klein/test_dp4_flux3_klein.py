@@ -158,7 +158,7 @@ def test_dp4_mlp_rows_are_the_served_layouts() -> None:
                 layout = Flux3KleinSequenceLayout(
                     SP, {"image": (size // 16) ** 2, "image_cond": ref, "text": text}, 1, ref
                 )
-                rows |= {sum(layout.rows.values()), layout.rows["image"]}
+                rows |= {sum(layout.local_rows.values()), layout.local_rows["image"]}
     assert tuple(sorted(m for m in rows if m >= 2048)) == SP4_TP2_LOCAL_ROWS
 
 

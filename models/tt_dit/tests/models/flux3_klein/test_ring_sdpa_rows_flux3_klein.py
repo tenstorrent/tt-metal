@@ -97,5 +97,5 @@ def test_dp4_4096_image_and_single_stage_rows_are_listed():
     for ref in (0, *REFERENCE_TOKEN_BUCKETS):
         for text in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((4096, ref), TEXT_BUCKETS):
             layout = Flux3KleinSequenceLayout(4, {"image": 256 * 256, "image_cond": ref, "text": text}, 1, ref)
-            rows |= {layout.rows["image"], layout.total_padded // 4}
+            rows |= {layout.local_rows["image"], layout.total_padded // 4}
     assert rows == set(SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS)
