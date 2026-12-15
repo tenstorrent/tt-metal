@@ -32,6 +32,19 @@ def check_config(B: int, K: int) -> None:
         raise ValueError(f"QWEN4_DFL_K={K}: the drafter serves K in {iface.K_SET} (one W = 8 draft, truncated)")
 
 
+def check_boot(B: int, K: int, env=None) -> None:
+    """Everything the drafter needs that can be refused BEFORE the model is built (a missing checkpoint dir after a 60-minute cold boot is the expensive way to learn it): B / K, the checkpoint dir, the tap slots."""
+    env = os.environ if env is None else env
+    check_config(B, K)
+    root = sd.draft_root(env)
+    if not (os.path.isfile(f"{root}/config.json") and os.path.isfile(f"{root}/model.safetensors")):
+        raise ValueError(f"{sd.ENV_ROOT}={root}: config.json / model.safetensors not found")
+    if env.get("QWEN4_DFL_TAPS") != "1":
+        raise ValueError(
+            "QWEN4_DFL_TAPS=1 is required with QWEN4_DFL_K (the drafter reads the verify's persistent tap slots; they are allocated at model build)"
+        )
+
+
 def load_head(snapshot: str | None = None):
     """The target's lm_head rows [vocab, hidden] bf16, streamed out of the safetensors shard (anonymous memory: an mmap'd view hangs ttnn.from_torch)."""
     from safetensors import safe_open

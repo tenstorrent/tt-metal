@@ -25,6 +25,7 @@ import numpy as np
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import admission as adm
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import boot_facts
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import dram_budget as dram
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import wide
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
@@ -401,6 +402,13 @@ class Qwen4MTPForCausalLM:
             dram.check(
                 cls.model_options(max_batch_size, max_seq_len)
             )  # pool + slab + arena + the rest fit the catalog's free DRAM per chip, before anything is loaded
+        if wide.dfl_k() not in (
+            None,
+            1,
+        ):  # K-S: the drafter's own refusals (B, K, checkpoint dir, taps) before the multi-minute build, not after it
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import spec_build
+
+            spec_build.check_boot(max_batch_size, wide.dfl_k())
         return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
 
     @staticmethod
@@ -493,6 +501,15 @@ class Qwen4MTPForCausalLM:
             os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
         )
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096, max_ctx=context)
+        if boot_facts.on():
+            paged = getattr(model, "paged", None)
+            boot_facts.note(
+                logger,
+                mesh,
+                "model_built",
+                pool_layers=boot_facts.pool_layers(model),
+                pages=getattr(paged, "n_pages", None),
+            )
         drafter = carry = None
         if (
             wide_on
@@ -500,7 +517,12 @@ class Qwen4MTPForCausalLM:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import spec_build
 
             drafter, carry = spec_build.attach(model, mesh, driver, B, wide.dfl_k())
+        boot_facts.note(logger, mesh, "drafter_built")
         prefix = cls._make_prefix(model, driver, context, draft=carry) if prefix_enabled() else None
+        if boot_facts.on():
+            boot_facts.note(
+                logger, mesh, "prefix_ready", budget=boot_facts.budget_terms(dram, cls.model_options(B, context))
+            )
         return cls(
             model,
             driver,
@@ -1064,6 +1086,7 @@ class Qwen4MTPForCausalLM:
                 "[qwen4] L1 %s: allocated %d B/bank, free %d B, largest free block %d B; l1_small allocated %d B",
                 what, l1.total_bytes_allocated_per_bank, l1.total_bytes_free_per_bank, l1.largest_contiguous_bytes_free_per_bank, sm.total_bytes_allocated_per_bank,
             )  # fmt: skip
+            boot_facts.note(logger, self.io.mesh, what, bind=True)
             if dump:
                 d = os.environ.get("QWEN4_L1_DUMP_DIR", "/tmp")
                 ttnn.dump_device_memory_state(self.io.mesh, f"{d}/l1dump_{int(time.time())}_")
@@ -1648,9 +1671,13 @@ class Qwen4MTPForCausalLM:
                 )
                 self._commit_wide(np.ones(self.B, dtype=np.int64))
         self._apply_carry()
+        if boot_facts.on():
+            boot_facts.note(logger, self.io.mesh, "model_traces")
         self._drafter(
             "warmup", self.model
         )  # K-S: the drafter's eager steps + trace captures AFTER the model's (D-738); it releases every lane when done
+        if boot_facts.on():
+            boot_facts.note(logger, self.io.mesh, "drafter_traces")
         if enable_trace:
             self.model.reset_state()
             self._sync()
