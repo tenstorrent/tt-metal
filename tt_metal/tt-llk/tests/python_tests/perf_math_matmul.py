@@ -290,10 +290,8 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
-            # 128 is 8× faster than the original 1024 and within 0.2% of its
-            # TILE_LOOP mean/median/max on a WH card (counters off).  Every
-            # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()
-            # factoring path remains exercised.
+            # Every variant exceeds MOP_LOOP_MAX (127), so the mop_loops()
+            # factoring path stays exercised.
             LOOP_FACTOR(128),
             DEST_INDEX(matmul_config.dst_index),
             UNPACK_TRANS_FACES(transpose),
