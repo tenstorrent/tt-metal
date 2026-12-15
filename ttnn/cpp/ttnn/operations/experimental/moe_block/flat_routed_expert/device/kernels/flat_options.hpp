@@ -36,6 +36,10 @@ constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weig
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
+// (LAB) one leader core reads the schedule's DRAM rows, every other RISC pulls its compact table (load_schedule)
+constexpr bool schedule_pull = get_named_compile_time_arg_val("schedule_pull") != 0;
+constexpr uint32_t schedule_leader_xy = get_named_compile_time_arg_val("schedule_leader_xy");
+constexpr uint32_t schedule_ready_sem = get_named_compile_time_arg_val("schedule_ready_sem");
 
 // ---- the problem's shape, the same in every kernel ----
 // local experts of a chip (the schedule's max_experts is the capacity above it)

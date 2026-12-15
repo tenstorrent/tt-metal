@@ -30,10 +30,12 @@
 //     gate_up_weight_read.hpp args
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
+#include <type_traits>
 #include "api/dataflow/dataflow_api.h"
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
 #include "gate_up_weight_read.hpp"
+#include "gate_up_svc_read.hpp"
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -71,7 +73,9 @@ void kernel_main() {
     uint32_t iss = 0, fwd = 0, rep = 0;  // pieces issued / acknowledged (+ XARR'd), blocks reported
     // gate/up weights read from here (gate_up_weight_read.hpp, RT 6..), into the landing slots the receiver (BRISC)
     // grants; the loads list comes from the receiver (its mailbox word, then the list in this RISC's half of CB 7)
-    GateUpWeightReads gr;
+    constexpr uint32_t svc_mode = get_named_compile_time_arg_val("gate_up_svc");
+    using Reads = std::conditional_t<svc_mode == 0, GateUpWeightReads, GateUpSvcReads>;
+    Reads gr;
     bool g_done = true;
     volatile tt_l1_ptr uint32_t* mailbox =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(schedule_scratch(ScratchOwner::Ncrisc));
@@ -80,15 +84,27 @@ void kernel_main() {
         while (*mailbox_set == 0) {
             invalidate_l1_cache();
         }
-        gr.init(
-            6,
-            flat_options::gate_up_block_bytes,
-            flat_options::gate_up_blocks_per_expert,
-            flat_options::gate_up_reads_in_flight,
-            mailbox[0],
-            mailbox + 1,
-            sem(flat_options::gate_up_grant_sem),
-            sem(flat_options::gate_up_data_sem));
+        if constexpr (svc_mode == 0) {
+            gr.init(
+                6,
+                flat_options::gate_up_block_bytes,
+                flat_options::gate_up_blocks_per_expert,
+                flat_options::gate_up_reads_in_flight,
+                mailbox[0],
+                mailbox + 1,
+                sem(flat_options::gate_up_grant_sem),
+                sem(flat_options::gate_up_data_sem));
+        } else {
+            gr.init(
+                6,
+                get_named_compile_time_arg_val("gate_up_svc_args_at"),
+                flat_options::gate_up_block_bytes,
+                flat_options::gate_up_blocks_per_expert,
+                mailbox[0],
+                mailbox,
+                sem(flat_options::gate_up_grant_sem),
+                sem(flat_options::gate_up_data_sem));
+        }
         g_done = gr.total == 0;
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not

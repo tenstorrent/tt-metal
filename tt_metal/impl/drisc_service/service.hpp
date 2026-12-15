@@ -89,7 +89,8 @@ public:
         const Seat& seat,
         const ll_api::ElfFile& image,
         IssuePath issue_path = IssuePath::Window,
-        MpfeWeights mpfe_weights = {});
+        MpfeWeights mpfe_weights = {},
+        std::optional<DeviceControlPage> device_page = std::nullopt);
 
     ~SeatClientImpl();
 
@@ -155,6 +156,8 @@ public:
     // True when this client booted the kernel rather than joining it.
     bool launched() const { return launched_; }
 
+    DeviceSeat device_seat() const;
+
 private:
     friend class Client;
     enum class Kernel { Stopped, Running, Hung };
@@ -196,6 +199,7 @@ private:
     uint64_t issued_ = 0;
     IssuePath issue_path_;
     MpfeWeights mpfe_weights_{};
+    std::optional<DeviceControlPage> device_page_;
     bool window_tried_ = false;
     // IssuePath::Window's mapping, made on the first post(); null on Shared, past the cap, or when no TLB was free.
     std::unique_ptr<tt::umd::IoWindow> window_;

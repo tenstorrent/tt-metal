@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -19,6 +21,7 @@
 #include <tuple>
 
 #include <fmt/format.h>
+#include <internal/drisc_service/client.hpp>
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
@@ -828,6 +831,131 @@ FlatRoutedExpertPlan make_plan(
             std::swap(per_slot[worst][swap_i], per_slot[swap_slot][swap_j]);
         }
     }
+    // When DRISC service gate/up weight streaming (svc_gu) is eligible, assign each bank's NoC0/NoC1 DRISC seats
+    // to the nearest Tensix cells on their respective NoC torus, then refine with min-max swaps.
+    if (can_use_svc_gu(mesh_device, p)) {
+        namespace ds = tt::tt_metal::internal::drisc_service;
+        const uint32_t RG = p.gate_up_cores_per_weight_slot;
+        const uint32_t half = (RG + 1) / 2;
+        std::vector<uint32_t> active_cis;
+        active_cis.reserve(n_slots * RG);
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            for (uint32_t ci : per_slot[r]) {
+                active_cis.push_back(ci);
+            }
+        }
+        const uint32_t n_active = active_cis.size();
+        const uint32_t n_seats = 2 * n_slots;
+        // Single local chip (guaranteed by can_use_svc_gu): compute torus hop table directly (1D/2D safe, no collective).
+        const auto* ref_dev = mesh_device.get_devices().front();
+        const auto chip = ref_dev->id();
+        const auto torus = ref_dev->grid_size();
+        const int nx = static_cast<int>(torus.x), ny = static_cast<int>(torus.y);
+        auto hop = [&](std::pair<uint32_t, uint32_t> src, std::pair<uint32_t, uint32_t> dst, uint32_t noc) {
+            if (noc == 0) {
+                return static_cast<uint32_t>(
+                    pmod(static_cast<int>(dst.first) - static_cast<int>(src.first), nx) +
+                    pmod(static_cast<int>(dst.second) - static_cast<int>(src.second), ny));
+            }
+            return static_cast<uint32_t>(
+                pmod(static_cast<int>(src.first) - static_cast<int>(dst.first), nx) +
+                pmod(static_cast<int>(src.second) - static_cast<int>(dst.second), ny));
+        };
+        std::vector<std::array<std::pair<uint32_t, uint32_t>, 2>> seats(n_slots);
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            seats[r] = ds::bank_seat_noc0_xy(chip, r);
+        }
+        std::vector<std::pair<uint32_t, uint32_t>> cells(n_active);
+        for (uint32_t k = 0; k < n_active; ++k) {
+            const uint32_t ci = active_cis[k];
+            cells[k] = ds::worker_noc0_xy(chip, gu_all[ci].x, gu_all[ci].y);
+        }
+        std::vector<uint32_t> seat_hops(n_seats * n_active);
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                const uint32_t s = 2 * r + h;
+                for (uint32_t k = 0; k < n_active; ++k) {
+                    seat_hops[s * n_active + k] = hop(seats[r][h], cells[k], h);
+                }
+            }
+        }
+        auto sh = [&](uint32_t s, uint32_t k) { return seat_hops[s * n_active + k]; };
+        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
+        pairs.reserve(n_seats * n_active);
+        for (uint32_t k = 0; k < n_active; ++k) {
+            for (uint32_t s = 0; s < n_seats; ++s) {
+                pairs.emplace_back(sh(s, k), s, k);
+            }
+        }
+        std::sort(pairs.begin(), pairs.end());
+        std::vector<std::vector<uint32_t>> seat_cells(n_seats);
+        std::vector<bool> taken(n_active, false);
+        for (const auto& [d, s, k] : pairs) {
+            const uint32_t cap = (s & 1) ? (RG - half) : half;
+            if (!taken[k] && seat_cells[s].size() < cap) {
+                seat_cells[s].push_back(k);
+                taken[k] = true;
+            }
+        }
+        auto seat_total_hops = [&](uint32_t s) {
+            uint32_t tot = 0;
+            for (uint32_t k : seat_cells[s]) {
+                tot += sh(s, k);
+            }
+            return tot;
+        };
+        for (uint32_t it = 0; it < kMaxSlotSwaps; ++it) {
+            uint32_t worst = 0;
+            double worst_mean = -1.0;
+            for (uint32_t s = 0; s < n_seats; ++s) {
+                if (seat_cells[s].empty()) {
+                    continue;
+                }
+                const double m = double(seat_total_hops(s)) / seat_cells[s].size();
+                if (m > worst_mean) {
+                    worst_mean = m;
+                    worst = s;
+                }
+            }
+            double best = worst_mean;
+            int swap_i = -1, swap_s = -1, swap_j = -1;
+            const uint32_t wt = seat_total_hops(worst);
+            for (uint32_t i = 0; i < seat_cells[worst].size(); ++i) {
+                const uint32_t a = seat_cells[worst][i];
+                for (uint32_t s = 0; s < n_seats; ++s) {
+                    if (s == worst || seat_cells[s].empty()) {
+                        continue;
+                    }
+                    const uint32_t ot = seat_total_hops(s);
+                    for (uint32_t j = 0; j < seat_cells[s].size(); ++j) {
+                        const uint32_t b = seat_cells[s][j];
+                        const double mw = double(wt - sh(worst, a) + sh(worst, b)) / seat_cells[worst].size();
+                        const double mo = double(ot - sh(s, b) + sh(s, a)) / seat_cells[s].size();
+                        if (std::max(mw, mo) + kMeanTolerance < best) {
+                            best = std::max(mw, mo);
+                            swap_i = i;
+                            swap_s = s;
+                            swap_j = j;
+                        }
+                    }
+                }
+            }
+            if (swap_i < 0) {
+                break;
+            }
+            std::swap(seat_cells[worst][swap_i], seat_cells[swap_s][swap_j]);
+        }
+        for (uint32_t r = 0; r < n_slots; ++r) {
+            per_slot[r].clear();
+            for (uint32_t k : seat_cells[2 * r]) {
+                per_slot[r].push_back(active_cis[k]);
+            }
+            for (uint32_t k : seat_cells[2 * r + 1]) {
+                per_slot[r].push_back(active_cis[k]);
+            }
+            TT_FATAL(per_slot[r].size() == RG, "flat svc_gu placement: slot {} got {} cells", r, per_slot[r].size());
+        }
+    }
     for (uint32_t r = 0; r < n_slots; ++r) {
         for (uint32_t ci : per_slot[r]) {
             p.gate_up_cores.push_back(gu_all[ci]);
@@ -879,12 +1007,14 @@ FlatRoutedExpertPlan make_plan(
     p.pack_cb_offset =
         p.h_local_offset + al(p.down_h_buffers * p.row_tiles_per_sub_block * p.h_tiles_per_core * p.h_tile_bytes);
     const uint32_t gu_bytes = p.pack_cb_offset + al(kBf16TileBytes);
-    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
+    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 (or 5 with FLAT_SCHED_PULL) x schedule_scratch_bytes)
     p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
-    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
-                                     p.global_experts,
-                                     p.experts_per_chip,
-                                     tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
+    const char* sched_pull_env = std::getenv("FLAT_SCHED_PULL");
+    const uint32_t dyn_bufs = (sched_pull_env != nullptr && std::atoi(sched_pull_env) != 0) ? 5u : 4u;
+    p.dynamic_counts_bytes = dyn_bufs * flat_schedule_scratch_bytes(
+                                            p.global_experts,
+                                            p.experts_per_chip,
+                                            tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
     p.static_l1_bytes = 0;  // (every CB is in the arena)
     TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
     for (uint32_t t : kSuperBlockTiles) {
@@ -1048,6 +1178,35 @@ FlatRoutedExpertPlan make_plan(
     return p;
 }
 }  // namespace plan_detail
+
+bool can_use_svc_gu(tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertPlan& plan) {
+    namespace ds = tt::tt_metal::internal::drisc_service;
+    if (mesh_device.arch() != tt::ARCH::BLACKHOLE) {
+        return false;
+    }
+    // Single local chip only (DeviceSeat runtime args are per-chip; avoids multi-chip broadcast & collective hazards).
+    if (mesh_device.num_devices() != 1 || mesh_device.get_devices().size() != 1) {
+        return false;
+    }
+    if (plan.experts_per_chip == 0 || plan.experts_per_chip > ds::stream_max_loads) {
+        return false;
+    }
+    // Each bank splits its RG gate/up cores across 2 DRISC seats: ceil(RG / 2) <= stream_max_recv (8), i.e. RG <= 16.
+    if (plan.gate_up_cores_per_weight_slot == 0 || plan.gate_up_cores_per_weight_slot > 2u * ds::stream_max_recv) {
+        return false;
+    }
+    if (plan.gate_up_weight_slots == 0) {
+        return false;
+    }
+    // BounceArena wrap safety: a single DMA transaction must not exceed BOUNCE_BUFFER_SIZE / 2 (48 KB) and must be
+    // DRAM_ALIGNMENT (64 B) aligned.
+    const uint32_t block_bytes = plan.weight_block_tiles * plan.weight_tile_bytes;
+    if (block_bytes == 0 || (block_bytes % ds::stream_dram_alignment) != 0 ||
+        block_bytes > ds::stream_max_txn_bytes) {
+        return false;
+    }
+    return ds::seats_acquirable(mesh_device, plan.gate_up_weight_slots);
+}
 
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& cfg) {

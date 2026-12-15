@@ -206,4 +206,10 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
 // Greedy maximal rectangles over a core list (one range per core makes every dispatch write a unicast).
 tt::tt_metal::CoreRangeSet rect_ranges(const std::vector<tt::tt_metal::CoreCoord>& cores);
 
+// Single-owner eligibility check for DRISC service gate/up weight streaming (svc_gu).
+// Enforces single local Blackhole MMIO chip, Watcher off, BounceArena-safe block_bytes (<= 48 KB, 64 B aligned),
+// local-expert count (STREAM_MAX_LOADS), receivers-per-seat (STREAM_MAX_RECV), and free DRISC seats.
+// Used by both the planner (DRISC-seat min-max placement) and the program factory (CMD_STREAM kernels & w_start).
+bool can_use_svc_gu(tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertPlan& plan);
+
 }  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert
