@@ -19,31 +19,46 @@ rows=$(v a); rc=$(v uprc)
 [ -z "$rc" ] && [ "$(v up)" = 0 ] && { echo "t1841 pass: the arm A job is gone with no result (a reboot?), $rows forwards saved: restart it with upd26-1841.sh from the last saved forward"; exit 5; }
 now=$(TZ=America/Los_Angeles date +"%H:%M PST %m-%d")
 prog() { [ -n "${DRY:-}" ] && { echo "DRY progress: $1"; return; }
-  for ob in o893 o900; do $ttp obligation progress --task 1841 $ob "$1" > /dev/null 2>&1 || echo "t1841 pass: no progress line on $ob"; done; }
-new=""; for k in $(seq ${FROM:-4} 6); do [ "$k" -le "${rows:-0}" ] 2> /dev/null && [ ! -e $W/pass-$k.noted ] && new="$new $k"; done
+  for ob in o893 o900; do $ttp obligation --task 1841 progress $ob "$1" > /dev/null 2>&1 || echo "t1841 pass: no progress line on $ob"; done; }
+new=""; for k in $(seq ${FROM:-4} 6); do [ "$k" -le "${rows:-0}" ] 2> /dev/null && { [ -n "${DRY:-}" ] || [ ! -e $W/pass-$k.noted ]; } && new="$new $k"; done
 if [ -z "$new" ]; then
   prog "$now: arm A alive on $A, $rows forwards saved, now at $(v last), host load $(v load)"
   echo "t1841 pass: nothing new saved ($rows forwards): progress recorded"; exit 0
 fi
 timeout 520 bash $P/t1841/early1841.sh > $W/pass.log 2>&1; erc=$?
 [ $erc = 0 ] || { echo "t1841 pass: early1841.sh rc=$erc"; tail -n 6 $W/pass.log | cut -c1-300; exit 6; }
+# the same seconds on both tracks (span1841.py): without its rows the note says the windows differ
+timeout 420 bash $P/t1841/span1841.sh >> $W/pass.log 2>&1 || echo "t1841 pass: span1841.sh failed: the row is on each track's own window"
 judge=0
 for k in $new; do
-  out=$(python3 -I - $W/measures.jsonl $k << 'PY'
-import json, sys
-rows = {}
-for l in open(sys.argv[1]):
-    r = json.loads(l)
-    rows[r["name"]] = r
+  out=$(python3 -I - $W/measures.jsonl $k $W/span.jsonl << 'PY'
+import json, os, sys
+def load(p):
+    rows = {}
+    if os.path.exists(p):
+        for l in open(p):
+            if l.strip():
+                r = json.loads(l); rows[r["name"]] = r
+    return rows
+rows, span = load(sys.argv[1]), load(sys.argv[3])
 k = sys.argv[2]
 a, o = rows.get(f"authors-s42-est{k}"), rows.get(f"ours-a2-s42-est{k}")
 if not a or not o or a.get("sA") is None:
     sys.exit(3)
-odd = a["sA"] >= 0.60 or abs(a["sA"] - o["sA"]) > 0.08 or (a.get("wer_line") or 0) > 0.3
+sa, so, se = span.get(f"authors-s42-est{k}"), span.get(f"ours-a2-s42-est{k}"), span.get("ours-a2-s42-dec")
+if sa and so and se:
+    x, y, end = sa["sA_line"], so["sA_line"], se["sA_line"]
+    win = "both tracks read on the line's seconds, 5.08-9.96 s"
+    more = f" | whole clip: authors {sa['sA_whole']:.3f}, ours {so['sA_whole']:.3f}, ours at the end {se['sA_whole']:.3f}"
+else:
+    x, y, end = a["sA"], o["sA"], 0.516
+    win = f"NOT the same seconds: authors read on {a.get('span')}, ours on {o.get('span')}"
+    more = f" | whole clip: authors {a['sA_whole']:.3f}, ours {o['sA_whole']:.3f}"
+odd = x >= 0.60 or abs(x - y) > 0.08 or (a.get("wer_line") or 0) > 0.3 or not (sa and so and se)
 print("JUDGE" if odd else "OK")
 print(f"ROWS flash voice vs authors, early read, forward {k} (the model's clean-sound estimate at that forward, decoded "
-      f"with the authors' audio decoder; plain picture + voice route, seed 42): authors {a['sA']:.3f} | ours at the same "
-      f"forward {o['sA']:.3f} | ours at the end 0.516 (served clip 0.518) | line 0.68 | authors' words wrong "
+      f"with the authors' audio decoder; plain picture + voice route, seed 42; {win}): authors {x:.3f} | ours at the same "
+      f"forward {y:.3f} | ours at the end {end:.3f} (served clip 0.518) | line 0.68{more} | authors' words wrong "
       f"{a.get('wer_line')}. On our port the estimate is within 0.01 of the end from forward 4 on. An early read: the "
       f"row of the authors' finished clip follows.")
 PY
@@ -51,8 +66,8 @@ PY
   note=$(echo "$out" | sed -n 2p)
   [ "$(echo "$out" | sed -n 1p)" = JUDGE ] && judge=1
   if [ -n "${DRY:-}" ]; then echo "DRY note: $note"; else $ttp note "$note" || { echo "t1841 pass: the note of forward $k was not sent"; exit 8; }; touch $W/pass-$k.noted; fi
-  prog "$now: $(echo "$note" | sed -e 's/ (the model.*seed 42)//' -e 's/ On our port.*//' | cut -c1-300)"
-  echo "t1841 pass: forward $k noted: $(echo "$note" | sed -e 's/.*seed 42): //' | cut -c1-160)"
+  prog "$now: $(echo "$note" | sed -e 's/ (the model.*9.96 s)//' -e 's/ (the model.*seed 42[^)]*)//' -e 's/ On our port.*//' | cut -c1-300)"
+  echo "t1841 pass: forward $k noted: $(echo "$note" | sed -e 's/.*s): authors/authors/' -e 's/.*seed 42): //' | cut -c1-160)"
 done
 [ $judge = 1 ] && { echo "t1841 pass: a row needs judging (the authors' likeness near the line, far from ours, or words wrong)"; exit 9; }
 exit 0

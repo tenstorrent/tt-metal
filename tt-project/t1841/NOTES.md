@@ -504,3 +504,79 @@ the saved forwards in `.../full`.
 - If yyz2-d26u08 restarted (Quad's kill repro from about 17:20 PST): restart arm A from its last saved forward
   (`upd26-1841.sh` on the box; forwards 1-3 are also in `/home/smarton/fasth3/data/flash-voice-authors/full`), and a
   new `ROWS voice full run, times:` note under 900 characters.
+
+## State at 17:50 PST 12-14 (run 7571)
+
+- Arm A (authors' full run, yyz2-d26u08, pid 2620952) saved forward 4 at 17:32 PST (13,025.7 s, 3.62 h); alive at
+  17:45 PST, forward 5 began 17:32 PST. `forward03.pt` is on the project host (`$D/full/`, sha256
+  e2d8acb4d521eac130aab899deca0a4fd8c1ad8028a183882021953acaf94d4c, equal to the box).
+- Early read of forward 4 (early1841.sh, detached, rc 0 at 17:41 PST), likeness against the line 0.68, seed 42,
+  plain picture + voice route: authors 0.557 (whole clip 0.558, other voice 0.001, words wrong 0.0) | ours at the same
+  forward 0.525 | ours at forwards 5, 6 and the end 0.520, 0.517, 0.516 (served clip 0.518). pass1841.sh sent the row
+  (`pass-4.noted`); by its rule the row needs no judging (under 0.60, apart by 0.03, words right).
+- Sound rows, authors against ours at forward 4 (traj1841.py): xa cosine 0.9449, va 0.8640, estimate 0.8615.
+- Not like for like yet: measure1735.py takes the window from the first to the last word it hears. On our tracks that
+  is 5.08-9.96 s; on the authors' forward-4 track the word times put "the quick delivery arrives" at 0-1.4 s, so its
+  window is the whole clip (the last six words sit at the same times as ours, 7.6-9.8 s). Level per half second
+  (`$D/scratch/env1841.py`): both tracks are loud in 0-5 s, dip at 5-6 s, loud again 6-9.5 s. Whole clip against whole
+  clip: authors 0.558, ours 0.509 at forward 4 and 0.524 at the end.
+  `span1841.sh` (new, with span1841.py) reads fixed windows on yyz2-c21u08: the line 5.08-9.96 s, the first 5 s, the
+  whole clip, and the words heard in the first 5 s alone. Rows: `$D/snd-early/span.jsonl`. Started detached 17:50 PST
+  (run 7571, span1841.log / .rc).
+- pass1841.sh fix: `ttp obligation --task 1841 progress <id> "<text>"` (the option goes before the action; the old
+  order failed with "unrecognized arguments", so the 17:42 PST progress lines were sent by hand).
+- Notes sent: update ack (17:40 PST); Quad 53fc9963706aaffd (17:40 PST, delivered: how long the kill window lasts;
+  we leave the render running and restart from forward03.pt after the free note); `ROWS voice full run, times:`
+  (17:46 PST).
+- Boxes at 17:37-17:40 PST: none has 24 whole free cores (yyz2-d30u08: two renders of task 1895 on CPUs 4-31 and a
+  broker job; yyz2-c21u08 load 54; yyz2-c31u02 load 34, Quad smoke 17:30-19:30 PST; yyz2-d35u02 the serving worker).
+  On yyz2-d26u08 the render of task 1870 (pid 2991730, CPUs 40-63) sits on the sibling threads of our cores 8-31:
+  a forward takes 3.6-4.8 h.
+- Times if the host stays up: forward 5 about 21:10-22:20 PST, forward 6 about 00:45-03:10 PST 12-15, final row
+  about 01:30-03:45 PST 12-15 (o900 due 04:00 PST 12-15). The forward-6 estimate is the final sound (the last step
+  goes to sigma 0): the likeness row can go out about 10 min after forward 6 is saved, before the picture decode.
+- If Quad's kill repro (from 17:45 PST) takes yyz2-d26u08 down: after Quad's free note (an update whose first line
+  starts `urgent:`), `bash ~/fasth3-t1841/bin/upd26-1841.sh` on the box, as the 00:30 and 03:20 PST sections say; it
+  goes on after the last saved forwardNN.pt. Never from the beginning, never a second copy beside a live one.
+
+### Next steps (wake after forward 5, or when the job is gone)
+
+1. `bash tt-project/t1841/pass1841.sh` has already sent the forward-5 row if the wait's on_pass_cmd ran; read
+   `$D/snd-early/pass.log` and `measures.jsonl`. Then `bash tt-project/t1841/span1841.sh` for the fixed-window rows
+   of the new track.
+2. Job gone (pass exit 5): host up and Quad's free note in? Restart as above; note `ROWS voice full run, times:`.
+3. After forward 6 / DONE: steps 1-6 of "Next steps" above (finish1841.sh, look and read, final ROWS note, reply to
+   the serving project `ttp note --reply 102e5405c42edd61`, receipts, clean-up).
+
+## Added 17:58 PST 12-14 (run 7571): both tracks read on the same seconds; the wait does it by itself
+
+- Finding: measure1735.py takes its likeness window from the first to the last word whisper hears. On the authors'
+  estimates whisper hears words from 0.0 s, on ours from 5.08 s, so the 17:42 PST row (authors 0.557 | ours 0.525)
+  set the authors' whole clip beside our line. Corrected in a ROWS note at 17:50 PST and in progress lines on o893
+  and o900 at 17:55 PST.
+- `span1841.py` / `span1841.sh` (yyz2-c21u08, task 1735's venv, under the measure lock) read every track on three
+  fixed windows: `line` 5.08-9.96 s, `first` 0-5.0 s, `whole`. Rows: `$D/snd-early/span.jsonl`
+  (D=/home/smarton/fasth3/data/flash-voice-authors). `span1841.sh` with no names reads every track of wav16 that
+  has no row yet (about 1 min a track).
+
+| track (seed 42) | line 5.08-9.96 s | first 0-5 s | whole |
+|---|---|---|---|
+| authors est1 / est2 / est3 / est4 | 0.187 / 0.316 / 0.398 / **0.544** | 0.107 / 0.167 / 0.241 / 0.479 | 0.141 / 0.217 / 0.362 / 0.558 |
+| ours est1 / est2 / est3 / est4 | 0.119 / 0.271 / 0.366 / **0.528** | 0.113 / 0.115 / 0.167 / 0.379 | 0.095 / 0.153 / 0.288 / 0.509 |
+| ours est5 / est6 / decoded clip | 0.523 / 0.520 / **0.519** | 0.415 / 0.413 / 0.414 | 0.521 / 0.524 / 0.524 |
+
+- Reading (early, one seed, plain picture + voice route): on the line the authors' code is 0.016 above our port at
+  forward 4 and 0.14 under the line 0.68. Our port moves by under 0.01 from forward 4 to the end. This points to
+  the model's own limit. The verdict waits for the authors' forward-6 row.
+- Both tracks carry speech-like sound in the first 5 s, before the line: as loud as the line, whisper on those
+  seconds alone writes nonsense words on both (no_speech 0.04-0.13), likeness to the voice 0.48 (authors) and
+  0.38-0.41 (ours). The line itself sits at 5.3-9.76 s in both. Nobody has listened yet: the final hand-off says so
+  or a person listens. Nothing after the line at seed 42.
+- `pass1841.sh` now runs `span1841.sh` after `early1841.sh` and writes the row from `span.jsonl` (both tracks on
+  the line's seconds, whole clip beside it); without span rows it falls back to each track's own window, says so in
+  the note and exits 9 (judge). `DRY=1 FROM=4 bash tt-project/t1841/pass1841.sh` prints the forward-4 note without
+  sending (checked 17:54 PST: authors 0.544 | ours 0.528 | end 0.519).
+- `ttp obligation --task 1841 progress <id> "<text>"`: the `--task` option goes before the action; the other
+  order fails with "unrecognized arguments" (pass1841.sh had it wrong until this run).
+- 17:55 PST: arm A alive (pid 2620952, state R, 1573 % of 24 cores, forward 5 since 17:32 PST); host up 19 h 40 min,
+  so Quad's 17:45 PST test had not taken it down.
