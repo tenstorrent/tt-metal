@@ -114,7 +114,11 @@ class DraftTT:
         self.fc = self._t(rank.fc)
         self.g_hidden_norm, self.g_norm = self._gamma(rank.hidden_norm), self._gamma(rank.norm)
         self.sel_proj = self._t(rank.sel_proj)
-        self.embed = ttnn.from_torch(embed.to(torch.bfloat16), dtype=BF16, layout=RM, device=dev, memory_config=DRAM)
+        self.embed = (
+            embed
+            if isinstance(embed, ttnn.Tensor)
+            else ttnn.from_torch(embed.to(torch.bfloat16), dtype=BF16, layout=RM, device=dev, memory_config=DRAM)
+        )  # ranks of one chip share it
         self.head = self._t(lm_head_shard.t().contiguous())  # [hidden, vocab_per]
         zero = torch.zeros(1, cfg.rank, dtype=torch.bfloat16)  # row vocab_per = zero row (ids of other ranks' shards)
         self.pred_cb = ttnn.from_torch(
@@ -289,6 +293,13 @@ class DraftTT:
             for t in (kv, k, v):
                 ttnn.deallocate(t)
         ttnn.deallocate(ctxh)
+
+    def load_ring(self, hr: "R.HostRing"):
+        """Bulk-load the context window from a host ring (``mirror.fill`` / a prefill hook computed it): K, V [layers, lanes, RS, 1, hd] -> the device rings. The chip-side bulk
+        write of the same thing (prefill tap hook, plan 2.4) is phase 2; D5 appends stay on the device path."""
+        for l in range(self.cfg.layers):
+            self.ringK[l] = self._t(hr.K[l].permute(0, 2, 1, 3).contiguous())
+            self.ringV[l] = self._t(hr.V[l].permute(0, 2, 1, 3).contiguous())
 
     def upload_ctx(self, T):
         return dict(cos=self.up(T.ctx_cos), sin=self.up(T.ctx_sin), hit=self.up(T.ctx_hit), keep=self.up(T.ctx_keep))

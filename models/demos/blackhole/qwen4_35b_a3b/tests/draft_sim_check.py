@@ -79,6 +79,11 @@ def main(argv=None):
     ap.add_argument("--no-selector", action="store_true")
     ap.add_argument("--k", type=int, default=7)
     ap.add_argument(
+        "--bench-path",
+        action="store_true",
+        help="the G-E1 bench's setup: ONE shared device embed table, rings bulk-loaded from the host mirror after the warm-up (DraftTT.load_ring)",
+    )
+    ap.add_argument(
         "--tp",
         type=int,
         default=1,
@@ -114,6 +119,10 @@ def main(argv=None):
     mir32.new_rings(B)
     dev = ttnn.open_device(device_id=0)
     per = CFG.vocab // a.tp
+    if a.bench_path:
+        embed = ttnn.from_torch(
+            embed, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
     ranks = [
         DraftTT(
             dev,
@@ -152,6 +161,11 @@ def main(argv=None):
         d5(p, adv)
         p = [p[u] + adv[u] for u in range(B)]
     print(f"warm done p={p} {time.time() - t0:.0f}s", flush=True)
+    if (
+        a.bench_path
+    ):  # overwrite the device rings with the mirror's (what the bench does at p0): later rounds + the PCC below read the loaded rings
+        for r, rk in enumerate(ranks):
+            rk.load_ring(mir.rings[r])
     for l in range(CFG.layers):  # the D5 ring write: bit-for-bit up to the matmul rounding of K / V
         for name, ring_tt, ring_m in (
             ("K", tt.ringK[l], mir.rings[0].K[l]),
