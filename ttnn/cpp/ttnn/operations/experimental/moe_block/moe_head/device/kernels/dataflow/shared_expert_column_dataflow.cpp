@@ -63,10 +63,9 @@ constexpr bool router_done_credit = get_named_compile_time_arg_val(names::kRoute
 constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits);
 constexpr bool router_out_deferred =
     iterating && !buffered_logits && get_named_compile_time_arg_val(names::kRouterOutDeferred) != 0;
-// the W ring (one chunk: my W-own a ring of W block slots; 0: no ring)
+// A zero slot count means all local weights fit in L1.
 constexpr uint32_t shared_expert_w_ring_slots = get_named_compile_time_arg_val(names::kSharedExpertWRingSlots);
 constexpr bool w_ring = shared_expert_w_ring_slots > 0;
-constexpr uint32_t w_ring_slots_divisor = w_ring ? shared_expert_w_ring_slots : 1;  // (never divided by 0)
 // the reduce-scatter (the zones, the final rows' form, pass-major scatter passes; 0: none)
 constexpr bool reduce_scatter_final_rows = get_named_compile_time_arg_val(names::kReduceScatterFinalRows) != 0;
 constexpr uint32_t shared_expert_reduce_scatter_passes =
@@ -353,11 +352,19 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     constexpr uint32_t w_lookahead_rounds =
         6;  // (the window in rounds: K3 head traced 440 -> 397 us at 6, flat over 5-8)
     const uint32_t first_round = owned_count ? owned[0].round : row_chunks * w_blocks_per_chunk;
-    // Reads and sends traverse the same list in order. Their ordinal
-    // identifies both the NoC read transaction and the optional L1 ring slot.
-    // Preserve the W stream's rotation through tagged reads 1..14.
+    // With several chunks, keep the first local blocks and double buffer the rest.
+    // The router borrows this storage between row blocks, so each block starts cold.
+    constexpr uint32_t double_buffer = 2;
+    constexpr uint32_t resident =
+        row_chunks > 1 && shared_expert_w_ring_slots > double_buffer ? shared_expert_w_ring_slots - double_buffer : 0;
+    constexpr uint32_t stream_slots = w_ring ? shared_expert_w_ring_slots - resident : 1;
+    auto needs_read = [](uint32_t round, uint32_t index) { return round < w_blocks_per_chunk || index >= resident; };
+    // Both cursors advance on a cache hit. The local index selects a resident block,
+    // while the absolute ordinal rotates through the streaming slots and read IDs.
     auto read_id = [](uint32_t ordinal) { return ordinal % 14 + 1; };
-    auto ring_offset = [](uint32_t ordinal) { return (ordinal % w_ring_slots_divisor) * w_slot_tiles; };
+    auto ring_offset = [](uint32_t ordinal, uint32_t index) {
+        return (index < resident ? index : resident + ordinal % stream_slots) * w_slot_tiles;
+    };
     uint32_t read_index = 0, prefetch_round = first_round, w_blocks_issued = 0, w_blocks_sent = 0;
     // The first chunk is always live. Extend the ring's read window once
     // the row processor has reported any trailing padding. Without a ring
@@ -375,12 +382,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         while (prefetch_round < prefetch_rounds &&
                (prefetch_round < until_round || (w_blocks_issued < w_blocks_sent + w_reads_in_flight_max &&
                                                  prefetch_round < pushed_rounds + w_lookahead_rounds))) {
-            if (w_ring && w_blocks_issued >= w_blocks_sent + shared_expert_w_ring_slots) {
+            if (w_ring && w_blocks_issued >= w_blocks_sent + stream_slots) {
                 break;  // The next ring slot is still in use by a multicast.
             }
             const uint32_t w_block = owned[read_index].block;
             const uint32_t offset = w_own_offset_of(w_block);
-            const uint32_t w_own_tile_offset = w_ring ? ring_offset(w_blocks_issued) : offset;
+            const uint32_t w_own_tile_offset = w_ring ? ring_offset(w_blocks_issued, read_index) : offset;
             const uint32_t bytes = w_block_tiles(w_block) * w_tile_bytes;
             if (retain_router_weights && reclaim_router) {
                 // The final router traversal frees the W storage in increasing page order.
@@ -391,13 +398,15 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 const uint32_t end = w_own_tile_offset * w_tile_bytes + bytes;
                 cb_reserve_back(router_w_cb, std::min(pages, (end + tile_bytes - 1) / tile_bytes));
             }
-            noc_async_read_set_trid(read_id(w_blocks_issued), w_read_noc);
-            noc_async_read(
-                get_noc_addr_from_bank_id<true>(
-                    args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
-                args.w_own_address + w_own_tile_offset * w_tile_bytes,
-                bytes,
-                w_read_noc);
+            if (needs_read(prefetch_round, read_index)) {
+                noc_async_read_set_trid(read_id(w_blocks_issued), w_read_noc);
+                noc_async_read(
+                    get_noc_addr_from_bank_id<true>(
+                        args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
+                    args.w_own_address + w_own_tile_offset * w_tile_bytes,
+                    bytes,
+                    w_read_noc);
+            }
             ++w_blocks_issued;
             prefetch_round = advance_round(read_index, prefetch_round);
         }
@@ -853,9 +862,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             const uint32_t w_block = owned[send_index].block, w_tiles = w_block_tiles(w_block);
             if (send_round < prefetch_rounds) {
                 prefetch_w_blocks(send_round + 1);
-                noc_async_read_barrier_with_trid(read_id(w_blocks_sent), w_read_noc);
+                if (needs_read(send_round, send_index)) {
+                    noc_async_read_barrier_with_trid(read_id(w_blocks_sent), w_read_noc);
+                }
             }
-            const uint32_t send_offset = w_ring ? ring_offset(w_blocks_sent) : w_own_offset_of(w_block);
+            const uint32_t send_offset = w_ring ? ring_offset(w_blocks_sent, send_index) : w_own_offset_of(w_block);
             const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes;
             multicast_weights(
                 args.w_own_address + send_offset * w_tile_bytes,
