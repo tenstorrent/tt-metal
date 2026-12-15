@@ -70,6 +70,9 @@ inline constexpr i64 kWmcMaxRects = 3;
 // built with it (CONV2D_WMC_HEAD_MAX_SHARES) and checks it against the words it declares.
 inline constexpr i64 kHeadMaxShares = 9;
 inline constexpr i64 kWmcDramReaders = 6;
+// PADGRID's STAIR: the most passes a NEO runs. The compute kernel keeps a table of them (it is built with the cap,
+// stair_max_passes, and checks that the table fits its stack).
+inline constexpr i64 kPadgridStairMaxPasses = 8;
 inline constexpr i64 kMinWindowDepthBlocks = 1;
 inline constexpr i64 kWmcSelfMax = 1;
 

@@ -2178,9 +2178,10 @@ std::optional<Plan> choose_padgrid_plan(const Geometry& geo, i64 num_clusters, i
     if (!best) {
         return std::nullopt;
     }
-    // STAIR is layered on the plan the rule chose by the slots' terms, where it gives the busiest NEO fewer tiles.
+    // STAIR is layered on the plan the rule chose by the slots' terms, where it gives the busiest NEO fewer tiles in
+    // passes the compute kernel's table holds.
     Plan chosen = best->second;
-    if (chosen.stair_better()) {
+    if (chosen.stair_better() && chosen.stair_passes() <= kPadgridStairMaxPasses) {
         chosen.stair = true;
     }
     return chosen;

@@ -29,7 +29,8 @@
 // the matmul's in0 straight from the band at any row (every unit addresses its own rows of the one resident band, nine
 // taps at nine offsets), and each product releases only the source register the next one reloads.
 // Regime STAIR (CONV2D_PADGRID_STAIR): a NEO's tiles are a run of the group's staircase path instead of the slots of
-// its rounds (see stair_tile); the snake becomes the stair's walk (stair::math_alt / stair::unpack_alt). The head-first
+// its rounds (see stair_tile); the snake becomes the stair's walk (stair::math_alt / stair::unpack_alt). The walk of
+// every pass is worked out once, into a table (stair::Pass), while the band is still on its way. The head-first
 // wave's plans (CONV2D_PADGRID_ROWWAIT): unit 0's first pass waits for the weight slice K tile-row by K tile-row with
 // unpack_wait_front_stream, which holds the unpacker's next instructions until the ring holds the row.
 // DataflowBuffer::wait_front also blocks the thread until every unpack queued before it has run, which would empty the
@@ -131,6 +132,29 @@ ALWI void stair_tile(uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint3
 }
 
 namespace stair {
+// How a pass walks its tiles at every K tile: by its tables (math_k, unpack_k), or a pure pass's compile-time walk
+// (math_alt, unpack_alt) started on a fresh weight, started on a fresh window, or reversed.
+enum class Walk : uint32_t { Table, WeightFirst, WindowFirst, Reversed };
+
+// A pass of at most L tiles as its loop reads it. col: accumulator j's channel tile (its bias). By the tables: win[j]
+// and wt[j] are tile j's tile-row and channel tile, and bit j of the masks is product j (fresh_*: the operand it loads
+// afresh; clr_*: the source registers it releases). A pure pass: win holds its window loads in the walk's order, wt[0]
+// and wt[1] the two channel tiles its weight loads alternate between. Tile-rows are the first stick's offset in the
+// band, in L1 rows one tile wide; the weight's channel tiles are scaled by its ring's stride.
+template <uint32_t L>
+struct Pass {
+    uint32_t win[L];
+    uint32_t wt[L];
+    uint8_t col[L];
+    uint8_t count;
+    uint8_t fresh_wt, fresh_win, clr_ab, clr_b;
+    Walk walk;
+};
+
+// The bytes the passes' table may take on a thread's stack: a budget of this kernel's. The table cannot be a global,
+// which the cluster's NEOs would share.
+constexpr uint32_t kPassTableBytes = 1024;
+
 // A pure pass (see the kernel): L products whose fresh operand alternates, the weight first where start_wt, product j
 // into DEST tile j (L - 1 - j for a pass walked from its end).
 template <uint32_t L, bool start_wt, bool rev>
@@ -258,27 +282,33 @@ void kernel_main() {
         pack_relu_config(ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
     }
 
-    band.wait_front(band_entries);  // the whole band, once (every NEO: ALL)
-#ifndef CONV2D_PADGRID_ROWWAIT
-    uint32_t q = 0, landed = 0;
-#endif
 #ifdef CONV2D_PADGRID_STAIR
     // Regime STAIR (stair_tile): NEO `neo` takes positions [neo * per_neo, + mine) of the group's path, in passes of at
     // most L tiles (num_rounds passes, the same on every NEO: a pass without a tile recomputes the path's last one and
     // the writer stores nothing of it).
     constexpr uint32_t L = get_arg(args::stair_len);
     static_assert(L >= 1 && L <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's accumulators must fit DEST");
+    static_assert(L <= 8, "a pass's products are the bits of its eight-bit masks");
+    static_assert(N_b <= UINT8_MAX, "a channel tile must fit the pass table's eight-bit column");
+    // The most passes a NEO of this plan runs (the host gives no cluster more: num_rounds <= stair_passes), and of
+    // any plan (the host's kPadgridStairMaxPasses): the passes' table below is sized by the first and fits the
+    // thread's stack up to the second.
+    constexpr uint32_t max_passes = get_arg(args::stair_passes);
+    constexpr uint32_t pass_cap = get_arg(args::stair_max_passes);
+    static_assert(max_passes >= 1 && max_passes <= pass_cap, "the plan's passes must be within the host's cap");
+    static_assert(
+        pass_cap * sizeof(stair::Pass<L>) <= stair::kPassTableBytes,
+        "the passes' table must stay within its budget of the thread's stack");
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
     const uint32_t per_neo = (tiles + C - 1) / C;
     const uint32_t mine0 = neo * per_neo;
     const uint32_t mine = tiles > mine0 ? (tiles - mine0 < per_neo ? tiles - mine0 : per_neo) : 0;
+    // Every pass's walk, worked out here, before the band is waited for: between two passes a thread then only reads
+    // its table (working a pass's walk out takes a thread longer than the hand-over between two passes).
+    stair::Pass<L> passes[max_passes];
     for (uint32_t u = 0; u < num_rounds; ++u) {
-#ifdef CONV2D_HAS_BIAS
-        if (u == 0) {
-            bias.wait_front(N_b);
-        }
-#endif
+        stair::Pass<L>& pass = passes[u];
         uint32_t count = mine > u * L ? (mine - u * L < L ? mine - u * L : L) : 0;
         uint32_t q0 = mine0 + u * L;
         if (count == 0) {  // nothing of the path left: recompute its last tile (never stored)
@@ -319,20 +349,19 @@ void kernel_main() {
         bool pure = count == L && L > 1 &&
                     ((fresh_wt == (1u | alt_odd) && fresh_win == (1u | alt_even)) ||
                      (fresh_wt == (1u | alt_even) && fresh_win == (1u | alt_odd)));
-        uint32_t n_win = 0, win_tab[L] = {}, wt_col0 = col[0], wt_col1 = col[0];
+        uint32_t n_win = 0, n_wt = 0, win_tab[L] = {}, wt_col0 = col[0], wt_col1 = col[0];
         if (pure) {  // the window loads in order; the two channel tiles the weight loads alternate between
-            uint32_t nv = 0;
             for (uint32_t j = 0; j < count; ++j) {
                 if ((fresh_win >> j) & 1) {
                     win_tab[n_win++] = row_off[j];
                 }
                 if ((fresh_wt >> j) & 1) {
-                    if (nv == 1) {
+                    if (n_wt == 1) {
                         wt_col1 = col[j];
-                    } else if (col[j] != ((nv & 1) ? wt_col1 : wt_col0)) {
+                    } else if (col[j] != ((n_wt & 1) ? wt_col1 : wt_col0)) {
                         pure = false;  // a third channel tile (where two strips meet)
                     }
-                    ++nv;
+                    ++n_wt;
                 }
             }
         }
@@ -343,6 +372,59 @@ void kernel_main() {
         // NEO: walked in reverse on alternate K tiles, both ends meet on one kind (three loads in a row on one
         // unpacker), the slowest order. An even pass starts and ends on one kind.
         const bool rev = pure && (L & 1) && !start_wt;
+        if (rev) {  // the tables in the reversed walk's order: its windows last first, its weights from the last one
+            for (uint32_t i = 0; i < n_win / 2; ++i) {
+                const uint32_t t = win_tab[i];
+                win_tab[i] = win_tab[n_win - 1 - i];
+                win_tab[n_win - 1 - i] = t;
+            }
+            if (((n_wt - 1) & 1) != 0) {
+                const uint32_t t = wt_col0;
+                wt_col0 = wt_col1;
+                wt_col1 = t;
+            }
+        }
+        // The pass as its loop reads it: the weight's channel tiles scaled by its ring's stride (the bias takes them
+        // unscaled).
+        pass.count = count;
+        pass.walk = !pure      ? stair::Walk::Table
+                    : rev      ? stair::Walk::Reversed
+                    : start_wt ? stair::Walk::WeightFirst
+                               : stair::Walk::WindowFirst;
+        pass.fresh_wt = fresh_wt;
+        pass.fresh_win = fresh_win;
+        pass.clr_ab = clr_ab;
+        pass.clr_b = clr_b;
+        for (uint32_t j = 0; j < L; ++j) {
+            pass.col[j] = j < count ? col[j] : 0;
+            pass.win[j] = pure ? win_tab[j] : (j < count ? row_off[j] : 0);
+            pass.wt[j] = j < count ? col[j] * s_wt : 0;
+        }
+        if constexpr (L > 1) {
+            if (pure) {
+                pass.wt[0] = wt_col0 * s_wt;
+                pass.wt[1] = wt_col1 * s_wt;
+            }
+        }
+    }
+#endif
+
+    band.wait_front(band_entries);  // the whole band, once (every NEO: ALL)
+#ifndef CONV2D_PADGRID_ROWWAIT
+    uint32_t q = 0, landed = 0;
+#endif
+#ifdef CONV2D_PADGRID_STAIR
+    // The band and the weight slice are popped once, at the kernel's end: their fronts are the same for every pass.
+    const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);  // the band's stick 0
+    const uint32_t weight_front = mm_tilize_in0_in1_front(dfb::cb_weight);
+    for (uint32_t u = 0; u < num_rounds; ++u) {
+#ifdef CONV2D_HAS_BIAS
+        if (u == 0) {
+            bias.wait_front(N_b);
+        }
+#endif
+        const stair::Pass<L>& pass = passes[u];
+        const uint32_t count = pass.count;
         pack_reconfig_data_format(dfb::cb_out_tiles);
         pack_init(dfb::cb_out_tiles);
         out.reserve_back(L);  // the pass's block of cb_out_tiles
@@ -350,40 +432,11 @@ void kernel_main() {
 #if defined(CONV2D_HAS_BIAS)
         unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
         for (uint32_t j = 0; j < count; ++j) {
-            unary_bcast<BroadcastType::ROW>(dfb::cb_bias, col[j], j);  // accumulator j: its own channel tile's bias
+            unary_bcast<BroadcastType::ROW>(dfb::cb_bias, pass.col[j], j);  // accumulator j: its channel tile's bias
         }
 #endif
         reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
         mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);  // pitch: one stick
-        // The tables in L1 terms: the band's stick 0 added to the window offsets, the weight's channel tiles scaled by
-        // its stride (the bias above took them unscaled).
-        const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);
-        const uint32_t pass_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
-        for (uint32_t j = 0; j < count; ++j) {
-            row_off[j] += front;
-            col[j] *= s_wt;
-        }
-        for (uint32_t i = 0; i < n_win; ++i) {
-            win_tab[i] += front;
-        }
-        wt_col0 *= s_wt;
-        wt_col1 *= s_wt;
-        if (rev) {  // the tables in the reversed walk's order: its windows last first, its weights from the last one
-            uint32_t nv = 0;
-            for (uint32_t j = 0; j < count; ++j) {
-                nv += (fresh_wt >> j) & 1;
-            }
-            for (uint32_t i = 0; i < n_win / 2; ++i) {
-                const uint32_t t = win_tab[i];
-                win_tab[i] = win_tab[n_win - 1 - i];
-                win_tab[n_win - 1 - i] = t;
-            }
-            if (((nv - 1) & 1) != 0) {
-                const uint32_t t = wt_col0;
-                wt_col0 = wt_col1;
-                wt_col1 = t;
-            }
-        }
         uint32_t k = 0;
         for (uint32_t a = 0; a < kernel_h; ++a) {
             for (uint32_t b = 0; b < kernel_w; ++b) {
@@ -405,25 +458,26 @@ void kernel_main() {
                     // The unpack thread's loads, then the math thread's products: each thread runs its own loop (the
                     // other's compiles to nothing).
                     for (uint32_t rp = 0; rp < reps; ++rp) {
-                        const uint32_t wt_k = pass_w0 + k * N_b * s_wt;
+                        const uint32_t wt_k = weight_front + k * N_b * s_wt;
+                        const uint32_t win_k = front + tap_rows + c;
                         if constexpr (L > 1) {
-                            if (pure) {
-                                if (start_wt || rev) {
-                                    stair::unpack_alt<L, true>(wt_k + wt_col0, wt_k + wt_col1, win_tab, tap_rows + c);
+                            if (pass.walk != stair::Walk::Table) {
+                                if (pass.walk == stair::Walk::WindowFirst) {
+                                    stair::unpack_alt<L, false>(wt_k + pass.wt[0], wt_k + pass.wt[1], pass.win, win_k);
                                 } else {
-                                    stair::unpack_alt<L, false>(wt_k + wt_col0, wt_k + wt_col1, win_tab, tap_rows + c);
+                                    stair::unpack_alt<L, true>(wt_k + pass.wt[0], wt_k + pass.wt[1], pass.win, win_k);
                                 }
                                 continue;
                             }
                         }
-                        stair::unpack_k<L>(count, fresh_wt, fresh_win, col, wt_k, row_off, tap_rows + c);
+                        stair::unpack_k<L>(count, pass.fresh_wt, pass.fresh_win, pass.wt, wt_k, pass.win, win_k);
                     }
                     for (uint32_t rp = 0; rp < reps; ++rp) {
                         if constexpr (L > 1) {
-                            if (pure) {
-                                if (rev) {
+                            if (pass.walk != stair::Walk::Table) {
+                                if (pass.walk == stair::Walk::Reversed) {
                                     stair::math_alt<L, true, true>();
-                                } else if (start_wt) {
+                                } else if (pass.walk == stair::Walk::WeightFirst) {
                                     stair::math_alt<L, true, false>();
                                 } else {
                                     stair::math_alt<L, false, false>();
@@ -431,7 +485,7 @@ void kernel_main() {
                                 continue;
                             }
                         }
-                        stair::math_k<L>(count, clr_ab, clr_b);
+                        stair::math_k<L>(count, pass.clr_ab, pass.clr_b);
                     }
                 }
             }
