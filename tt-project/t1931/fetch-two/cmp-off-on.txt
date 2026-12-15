@@ -1,0 +1,40 @@
+enc.audio.in | [2, 1, 483200] | equal 88f5e98b2c6c2b51
+enc.audio.out | [2, 32, 604] | equal 378f240390b45ff2
+enc.out.0 | [2912, 96] | equal 3ca2aed96f2f5178
+enc.out.1 | [510, 32] | equal 3ecedce776b457fc
+lowres.in.3 | [74592, 96] | equal 30635cbfc6451915
+lowres.in.4 | [1320, 32] | equal 711dc9e00baae553
+lowres.in.14 | [896, 96] | equal 9569e62e10d5c1d9
+main.in.3 | [33152, 96] | equal 95209a07df2669ba
+main.in.4 | [1320, 32] | equal 711dc9e00baae553
+main.out.0 | [33152, 96] | equal 4bd1912a4ce04198
+main.out.1 | [1320, 32] | equal ae5a99b050821b58
+handoff.in.0 | [32256, 96] | equal 433901276f4d02ab
+handoff.in.1 | [72576, 96] | equal 86f4a49fd5b0211e
+upscale.in.0 | [1, 24, 72, 32, 56] | equal 293a3b2ff47c5ca4
+upscale.out.0 | [1, 24, 72, 48, 84] | equal 21f0cf9238441543
+handoff.out.0 | [72576, 96] | equal 9cb67100947dd265
+lowres.out.0 | [74592, 96] | equal 21a252449112469a
+lowres.out.1 | [1320, 32] | equal ae5a99b050821b58
+main.in.3#2 | [74592, 96] | equal 21a252449112469a
+main.in.4#2 | [1320, 32] | equal ae5a99b050821b58
+main.out.0#2 | [74592, 96] | equal 21a252449112469a
+main.out.1#2 | [1320, 32] | equal ae5a99b050821b58
+refine.in.3 | [74592, 96] | equal 21a252449112469a
+refine.in.4 | [1320, 32] | equal ae5a99b050821b58
+refine.in.9.0 | [72576, 96] | equal edc20f665521b218
+refine.in.9.1 | [810, 32] | equal e154bee79a84b138
+main.in.3#3 | [74592, 96] | equal 3be1d75b498d732d
+main.in.4#3 | [1320, 32] | equal f6435369c78ceb9e
+main.out.0#3 | [74592, 96] | equal 038d48ae53882597
+main.out.1#3 | [1320, 32] | equal b1231492966d6cca
+refine.out.0 | [74592, 96] | equal 038d48ae53882597
+refine.out.1 | [1320, 32] | equal b1231492966d6cca
+deca.in.1 | [1320, 32] | equal b1231492966d6cca
+deca.out.0 | [1, 2, 324000] | equal 946adf7a6c3596c9
+decv.in.1 | [74592, 96] | equal 038d48ae53882597
+decv.out.0 | [243, 1152, 1344] | equal f30c742283d6fa10
+off against on: 36 of 36 equal; first that differs: None; only in on: []
+clip off: frames bbea6cafdb1121f8 sound 946adf7a6c3596c9 wall 44.8 steps 3 split False
+clip on: frames bbea6cafdb1121f8 sound 946adf7a6c3596c9 wall 54.0 steps 3 split True
+cmp rc 0

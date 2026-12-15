@@ -1,0 +1,108 @@
+MANIFEST-BEGIN 2026-12-15T12:19:01Z
+RCFILE 0 206 
+STATUS-BEGIN
+Job:     494
+Owner:   smarton
+Status:  completed
+Command: bash /mnt/raid/smarton/fasth3-d30u08/t1931/job.sh run two 570 /mnt/raid/smarton/fasth3-d30u08/t1931 -- bash /mnt/raid/smarton/fasth3-d30u08/t1931/bin/job1931b.sh /mnt/raid/smarton/fasth3-d30u08/t1925/tree-c43101b15110 c43101b15110 /mnt/raid/smarton/fasth3-d30u08/build-91b739f8f40b off,on,of
+Exit:    0
+Runtime: 206.7s
+Idle:    8.0s with the device held and no device work
+Log:     /var/log/tt-device-broker/2026-12-15_085358_494.log
+STATUS-END
+LS-BEGIN
+total 1579404
+-rw-rw-rw- 1 smarton smarton         0 Dec 15 08:59 done-off
+-rw-rw-rw- 1 smarton smarton         0 Dec 15 09:01 done-on
+-rw-rw-rw- 1 smarton smarton 376234112 Dec 15 08:59 frames-off.npy
+-rw-rw-rw- 1 smarton smarton 376234112 Dec 15 09:01 frames-on.npy
+-rw-r--r-- 1 smarton smarton     11802 Dec 15 09:01 job.log
+drwxrwxrwx 2 smarton smarton      4096 Dec 15 08:59 off
+drwxrwxrwx 2 smarton smarton      4096 Dec 15 09:00 on
+-rw-rw-rw- 1 smarton smarton     21580 Dec 15 09:01 rows.jsonl
+-rw-r--r-- 1 smarton smarton     81318 Dec 15 08:59 run-off-1215-005808.log
+-rw-r--r-- 1 smarton smarton     80898 Dec 15 09:01 run-on-1215-005944.log
+-rw-rw-rw- 1 smarton smarton   2592128 Dec 15 08:59 sound-off.npy
+-rw-rw-rw- 1 smarton smarton   2592128 Dec 15 09:01 sound-on.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-deca.in.1.npy
+-rw-rw-rw- 1 smarton smarton   2592128 Dec 15 08:59 t-off-deca.out.0.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-decv.in.1.npy
+-rw-rw-rw- 1 smarton smarton   3865728 Dec 15 08:58 t-off-enc.audio.in.npy
+-rw-rw-rw- 1 smarton smarton    154752 Dec 15 08:58 t-off-enc.audio.out.npy
+-rw-rw-rw- 1 smarton smarton   1118336 Dec 15 08:58 t-off-enc.out.0.npy
+-rw-rw-rw- 1 smarton smarton     65408 Dec 15 08:58 t-off-enc.out.1.npy
+-rw-rw-rw- 1 smarton smarton  12386432 Dec 15 08:59 t-off-handoff.in.0.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 08:59 t-off-handoff.in.1.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 08:59 t-off-handoff.out.0.npy
+-rw-rw-rw- 1 smarton smarton    344192 Dec 15 08:58 t-off-lowres.in.14.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:58 t-off-lowres.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:58 t-off-lowres.in.4.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-lowres.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-lowres.out.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-main.in.3#2.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-main.in.3#3.npy
+-rw-rw-rw- 1 smarton smarton  12730496 Dec 15 08:58 t-off-main.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-main.in.4#2.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-main.in.4#3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:58 t-off-main.in.4.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-main.out.0#2.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-main.out.0#3.npy
+-rw-rw-rw- 1 smarton smarton  12730496 Dec 15 08:59 t-off-main.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-main.out.1#2.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-main.out.1#3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-main.out.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-refine.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-refine.in.4.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 08:59 t-off-refine.in.9.0.npy
+-rw-rw-rw- 1 smarton smarton    103808 Dec 15 08:59 t-off-refine.in.9.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 08:59 t-off-refine.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 08:59 t-off-refine.out.1.npy
+-rw-rw-rw- 1 smarton smarton  12386432 Dec 15 08:59 t-off-upscale.in.0.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 08:59 t-off-upscale.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:01 t-on-deca.in.1.npy
+-rw-rw-rw- 1 smarton smarton   2592128 Dec 15 09:01 t-on-deca.out.0.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:01 t-on-decv.in.1.npy
+-rw-rw-rw- 1 smarton smarton   3865728 Dec 15 09:00 t-on-enc.audio.in.npy
+-rw-rw-rw- 1 smarton smarton    154752 Dec 15 09:00 t-on-enc.audio.out.npy
+-rw-rw-rw- 1 smarton smarton   1118336 Dec 15 09:00 t-on-enc.out.0.npy
+-rw-rw-rw- 1 smarton smarton     65408 Dec 15 09:00 t-on-enc.out.1.npy
+-rw-rw-rw- 1 smarton smarton  12386432 Dec 15 09:00 t-on-handoff.in.0.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 09:00 t-on-handoff.in.1.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 09:00 t-on-handoff.out.0.npy
+-rw-rw-rw- 1 smarton smarton    344192 Dec 15 09:00 t-on-lowres.in.14.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-lowres.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-lowres.in.4.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-lowres.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-lowres.out.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-main.in.3#2.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-main.in.3#3.npy
+-rw-rw-rw- 1 smarton smarton  12730496 Dec 15 09:00 t-on-main.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-main.in.4#2.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-main.in.4#3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-main.in.4.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-main.out.0#2.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:01 t-on-main.out.0#3.npy
+-rw-rw-rw- 1 smarton smarton  12730496 Dec 15 09:00 t-on-main.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-main.out.1#2.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:01 t-on-main.out.1#3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-main.out.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:00 t-on-refine.in.3.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:00 t-on-refine.in.4.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 09:00 t-on-refine.in.9.0.npy
+-rw-rw-rw- 1 smarton smarton    103808 Dec 15 09:00 t-on-refine.in.9.1.npy
+-rw-rw-rw- 1 smarton smarton  28643456 Dec 15 09:01 t-on-refine.out.0.npy
+-rw-rw-rw- 1 smarton smarton    169088 Dec 15 09:01 t-on-refine.out.1.npy
+-rw-rw-rw- 1 smarton smarton  12386432 Dec 15 09:00 t-on-upscale.in.0.npy
+-rw-rw-rw- 1 smarton smarton  27869312 Dec 15 09:00 t-on-upscale.out.0.npy
+LS-END
+FILE 56b9816547846d2acf834746841f1fd5565db0b695ab4253542e841fa7126f24 6 rc-two.txt /mnt/raid/smarton/fasth3-d30u08/t1931/rc/two
+FILE d130202529034823cd07d74f6f6ef47704ffe37f42173030c1dcaa84679272fd 11802 job.log /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/job.log
+FILE ca9b6c4621e2965b475a4fe04cbd0192bda0305a8eb495e4313e08962f83803d 21580 rows.jsonl /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/rows.jsonl
+FILE e81d2eb6a5cb6fb84792fca56b4f02873473a23ba354f2bee5432180e69c5a4f 1696 cmp-off-off2.txt /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/cmp-off-off2.txt
+FILE d5311095c6552d3b0ae21482d64e2da7376c34219f95f6f859751c6eba7c8152 2108 cmp-off-on.txt /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/cmp-off-on.txt
+FILE d3cb5958451071a9c85cfe17dd63dcdfe4a7dc29df1968e9bb2d7e3ee74cd479 1657 cmp-on-off2.txt /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/cmp-on-off2.txt
+FILE 8fdeaff0edc09699e0b88da52593782d6f2da25aabedc44d72b2aa1803957bd5 59616 excerpt-run-off-1215-005808.txt /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/excerpt-run-off-1215-005808.txt
+FILE 4abe94656c2308d770dfcd2b6a6d4d598ef1ff73c2171b4e33ff57b0841148bc 59616 excerpt-run-on-1215-005944.txt /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/excerpt-run-on-1215-005944.txt
+FILE 73dcf65f3fdcb613e0dfe6ed6128f43b1d4857a91e728e74f8d03f15b4157c4b 59922 points-off.jsonl /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/off/points.jsonl
+FILE 894f7cbaf793f3b1dca714cf67855b77300b6dba1dc1f1c91935e9dba78817c2 59910 points-on.jsonl /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/on/points.jsonl
+MANIFEST-END

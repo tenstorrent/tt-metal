@@ -1,0 +1,40 @@
+enc.audio.in | [2, 1, 483200] | only in on
+enc.audio.out | [2, 32, 604] | only in on
+enc.out.0 | [2912, 96] | only in on
+enc.out.1 | [510, 32] | only in on
+lowres.in.3 | [74592, 96] | only in on
+lowres.in.4 | [1320, 32] | only in on
+lowres.in.14 | [896, 96] | only in on
+main.in.3 | [33152, 96] | only in on
+main.in.4 | [1320, 32] | only in on
+main.out.0 | [33152, 96] | only in on
+main.out.1 | [1320, 32] | only in on
+handoff.in.0 | [32256, 96] | only in on
+handoff.in.1 | [72576, 96] | only in on
+upscale.in.0 | [1, 24, 72, 32, 56] | only in on
+upscale.out.0 | [1, 24, 72, 48, 84] | only in on
+handoff.out.0 | [72576, 96] | only in on
+lowres.out.0 | [74592, 96] | only in on
+lowres.out.1 | [1320, 32] | only in on
+main.in.3#2 | [74592, 96] | only in on
+main.in.4#2 | [1320, 32] | only in on
+main.out.0#2 | [74592, 96] | only in on
+main.out.1#2 | [1320, 32] | only in on
+refine.in.3 | [74592, 96] | only in on
+refine.in.4 | [1320, 32] | only in on
+refine.in.9.0 | [72576, 96] | only in on
+refine.in.9.1 | [810, 32] | only in on
+main.in.3#3 | [74592, 96] | only in on
+main.in.4#3 | [1320, 32] | only in on
+main.out.0#3 | [74592, 96] | only in on
+main.out.1#3 | [1320, 32] | only in on
+refine.out.0 | [74592, 96] | only in on
+refine.out.1 | [1320, 32] | only in on
+deca.in.1 | [1320, 32] | only in on
+deca.out.0 | [1, 2, 324000] | only in on
+decv.in.1 | [74592, 96] | only in on
+decv.out.0 | [243, 1152, 1344] | only in on
+on against off2: 0 of 36 equal; first that differs: None; only in off2: []
+clip on: frames bbea6cafdb1121f8 sound 946adf7a6c3596c9 wall 54.0 steps 3 split True
+clip off2: frames None sound None wall None steps None split None
+cmp rc 0
