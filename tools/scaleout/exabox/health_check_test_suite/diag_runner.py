@@ -202,10 +202,7 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--no-telemetry-record",
         action="store_true",
-        help=(
-            "Do not record tt-telemetry. By default each source's /metrics is recorded for the length of the run, "
-            "with phase, reset and test markers, into <output dir>/telemetry/. The recording never gates the run."
-        ),
+        help="Do not record tt-telemetry into <output dir>/telemetry/. Recording is on by default and never gates.",
     )
     ap.add_argument(
         "--telemetry-source",
@@ -220,9 +217,8 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         default=telemetry_lease.DEFAULT_MS,
         metavar="MS",
         help=(
-            "Collection interval leased from each source for the length of the run (tt-telemetry 0.9.0 and later; "
-            "the collector goes back to its own interval at most 60 s after a run that dies). 0 records at the "
-            f"collector's own interval. Default: %(default)s; at least {telemetry_lease.MIN_MS}."
+            "Collection interval to lease from each source for the run (tt-telemetry 0.9.0 and later); 0 for none. "
+            f"Default: %(default)s; at least {telemetry_lease.MIN_MS}."
         ),
     )
     return ap
@@ -244,7 +240,6 @@ def _guarded(phase: Phase, error_check: str, error_status: str, body: Callable[[
 
 
 def _begin(name: str) -> float:
-    """Start timing a phase, and mark its start in the telemetry recording."""
     telemetry_record.mark("phase", name, edge="start")
     return time.time()
 
@@ -377,8 +372,7 @@ def run_diag(
         "phases": {},
     }
 
-    # Started ahead of the first phase so that every phase is recorded. Never
-    # gates: the recording is evidence about the run, not a finding of it.
+    # Started before the first phase so that every phase is recorded.
     recording_phase = None
     if record_telemetry:
         recording_phase = Phase(name="telemetry_recording", gates=False)

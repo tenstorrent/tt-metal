@@ -25,9 +25,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
 
+from .telemetry_record import STALL_INTERVALS
+
 SCHEMA_VERSION = 1
-# A gap between messages longer than this many collection intervals is a stall.
-STALL_INTERVALS = 3
 _TRAY_RE = re.compile(r"^tray(\d+)$")
 _CHIP_RE = re.compile(r"^chip(\d+)$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -113,11 +113,7 @@ def _value_text(value) -> str:
 
 
 def _numeric(value) -> float | None:
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, (int, float)):
-        return float(value)
-    return None
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 @dataclass
@@ -200,24 +196,16 @@ def read_source(name: str, raw_path: Path, track: SourceTrack) -> Iterator[Row]:
 
 def _rows_of(name: str, kind: str, data, recv: float, track: SourceTrack) -> Iterator[Row]:
     if kind == "removals":
-        data = data if isinstance(data, dict) else {}
-        gone = set(data.get("paths") or [])
-        for host in data.get("hostnames") or []:
-            gone.update(p for p in track.state if p.split("/", 1)[0] == host)
-        for path in sorted(gone):
+        for path in data["paths"]:
             leaf = track.state.pop(path, None)
             if leaf is not None:
                 yield _row(name, "removed", {**leaf, "value": None}, recv, t_ms=recv)
-        return
-    if not isinstance(data, list):
         return
     resync = kind == "initial" and track.first_dump_ms is not None
     if kind == "initial" and not resync:
         track.first_dump_ms = recv
     seen = set()
     for leaf in data:
-        if not isinstance(leaf, dict) or "path" not in leaf:
-            continue
         path = leaf["path"]
         seen.add(path)
         before = track.state.get(path)
@@ -467,6 +455,11 @@ def _stalls(track: SourceTrack) -> list[dict]:
     ]
 
 
+def _restarts(track: SourceTrack) -> list[dict]:
+    changes = track.counter_changes.get(_RESTARTS, [])
+    return [{"recv_ms": b[0], "from": a[1], "to": b[1]} for a, b in zip(changes, changes[1:])]
+
+
 def _write_json_gz(path: Path, data) -> None:
     with gzip.open(path, "wt", compresslevel=6) as f:
         json.dump(data, f, separators=(",", ":"))
@@ -493,10 +486,10 @@ def build(out_dir: Path) -> dict:
     markers = read_markers(out_dir / "markers.jsonl")
     spans = phase_spans(markers)
     raw_files = sorted((out_dir / "raw").glob("*.prom.jsonl.gz"))
-    tracks = {re.sub(r"\.prom\.jsonl\.gz$", "", f.name): None for f in raw_files}
-    for name in tracks:
-        tracks[name] = SourceTrack(name, interval_ms=(recording.get("sources", {}).get(name) or {}).get("interval_ms"))
-    streams = [read_source(name, f, tracks[name]) for name, f in zip(tracks, raw_files)]
+    names = [f.name.removesuffix(".prom.jsonl.gz") for f in raw_files]
+    recorded = recording.get("sources", {})
+    tracks = {n: SourceTrack(n, interval_ms=recorded.get(n, {}).get("interval_ms")) for n in names}
+    streams = [read_source(n, f, tracks[n]) for n, f in zip(names, raw_files)]
 
     changes = _CsvSet(out_dir, CHANGE_COLUMNS)
     by_metric = _CsvSet(out_dir / "by_metric", BY_METRIC_COLUMNS)
@@ -575,10 +568,7 @@ def build(out_dir: Path) -> dict:
                 "messages": len(t.message_times),
                 "disconnects": t.disconnects,
                 "stalls": _stalls(t),
-                "collector_restarts": [
-                    {"recv_ms": b[0], "from": a[1], "to": b[1]}
-                    for a, b in zip(t.counter_changes.get(_RESTARTS, []), t.counter_changes.get(_RESTARTS, [])[1:])
-                ],
+                "collector_restarts": _restarts(t),
                 "unparsed_lines": t.unparsed,
             }
             for n, t in tracks.items()
@@ -588,17 +578,18 @@ def build(out_dir: Path) -> dict:
     (out_dir / "gaps.json").write_text(json.dumps(gaps, indent=1))
     (out_dir / "README.md").write_text(README_TEXT.format(stall=STALL_INTERVALS))
 
+    rows = {
+        str((group.root / f"{name}.csv.gz").relative_to(out_dir)): n
+        for group in (changes, by_metric, by_chip)
+        for name, n in group.rows.items()
+    }
     files = []
     for p in sorted(out_dir.rglob("*")):
         if p.is_file() and p.name != "MANIFEST.json":
             rel = str(p.relative_to(out_dir))
             entry = {"path": rel, "bytes": p.stat().st_size}
-            for group, prefix in ((changes, ""), (by_metric, "by_metric/"), (by_chip, "by_chip/")):
-                stem = (
-                    rel[len(prefix) : -len(".csv.gz")] if rel.startswith(prefix) and rel.endswith(".csv.gz") else None
-                )
-                if stem is not None and stem in group.rows:
-                    entry["rows"] = group.rows[stem]
+            if rel in rows:
+                entry["rows"] = rows[rel]
             files.append(entry)
     times = [t for tr in tracks.values() for t in tr.message_times]
     manifest = {
@@ -610,7 +601,7 @@ def build(out_dir: Path) -> dict:
         "last_message_ms": max(times) if times else None,
         "sources": {
             n: {
-                "address": (recording.get("sources", {}).get(n) or {}).get("address"),
+                "address": recorded.get(n, {}).get("address"),
                 "interval_ms": t.interval_ms,
                 "messages": len(t.message_times),
                 "series_at_start": len(t.initial),

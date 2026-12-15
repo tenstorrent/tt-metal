@@ -75,10 +75,10 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   names the ELF each chip needs and reads nothing.
 - Tokens and credentials reach the container through a 0600 `--env-file`, never
   a command line.
-- While [recording telemetry](#telemetry-recording) (the default), the host's
-  `/tmp/tt_umd_listeners` and `/dev/shm` are mounted, so that the host's
-  collector hears of the suite's resets and sees it holding a chip. An image
-  whose suite predates the recording gets none of its flags and records nothing.
+- While [recording telemetry](#telemetry-recording), the host's
+  `/tmp/tt_umd_listeners` and `/dev/shm` are mounted so the host's collector
+  hears of the suite's resets and sees it holding a chip. An image whose suite
+  predates the recording runs without its flags.
 - `--output` is not forwardable — the wrapper owns the bind mount. Use
   `--output-dir`. Most flags in [Flags](#flags) are forwarded directly; pass
   `--tt-metal-path` after a `--` separator, using an in-container repo path.
@@ -762,50 +762,43 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 
 ## Telemetry recording
 
-Unless `--no-telemetry-record` is given, every run records tt-telemetry from just
-before the first phase to just after the last, into `<output_dir>/telemetry/`
-(`diag/telemetry_record.py`). A source is a tt-telemetry collector: by default
-the deployed one, `deployed=localhost:18080`; `run_health_check.py` passes its
-deployment's port with `--telemetry-source`.
+Unless `--no-telemetry-record` is given, every run records tt-telemetry into
+`<output_dir>/telemetry/` from just before the first phase to just after the last
+(`diag/telemetry_record.py`). The source is the deployed collector,
+`deployed=localhost:18080`, unless `--telemetry-source` names others;
+`run_health_check.py` passes its deployment's port.
 
 - **Lease.** Each source is leased a 100 ms collection interval
-  (`--telemetry-lease`) through `/api/collection-rate`, which tt-telemetry 0.9.0
-  and later serve. The lease is renewed every 20 s for 60 s at a time and ended
-  when the run stops recording, so a run that dies leaves the collector at the
-  shorter interval for at most a minute.
-- **Polling.** The recorder polls `/metrics` once per collection cycle, half a
-  cycle after the collector says the last one ended, and keeps only what
-  changed, stamped with the end of the collector's cycle.
+  (`--telemetry-lease`) through tt-telemetry 0.9.0's `/api/collection-rate`,
+  renewed every 20 s for 60 s at a time, so a run that dies leaves the collector
+  at 100 ms for at most a minute.
+- **Polling.** `/metrics` is polled once per collection cycle, half a cycle after
+  the collector says the last one ended, and only what changed is kept.
 - **Markers.** Phase, reset, snapshot and test boundaries go to `markers.jsonl`.
-- **Reset notices.** Around each `tt-smi -glx_reset`, which unlike `tt-smi -r`
-  does not announce itself, the suite tells the processes listening in
-  `/tmp/tt_umd_listeners` before and after, as UMD's warm reset does
-  (`diag/reset_notify.py`). The suite does not announce the resets the DIDT
-  runner does itself (`tt-smi -glx_reset_auto`).
+- **Reset notices.** Unlike `tt-smi -r`, `tt-smi -glx_reset` does not tell UMD's
+  warm-reset listeners in `/tmp/tt_umd_listeners`, so the suite does
+  (`diag/reset_notify.py`). The DIDT runner's own `tt-smi -glx_reset_auto`
+  resets go unannounced.
 
-Only the raw recording is kept: `raw/<source>.prom.jsonl.gz`, `markers.jsonl`,
-`lease.jsonl` and `recording.json`, about 85 MB for an hour-long run.
-`run_health_check.py` keeps it off the JIRA ticket, and with `--cleanup` (its
-default) deletes it with the rest of the results. The files to read are built on
-demand: `changes.csv.gz`, a CSV per metric and per chip, a summary per phase, and
-the gaps around each reset. The `README.md` written with them describes each.
+Only the raw recording is kept, about 85 MB for an hour-long run.
+`run_health_check.py` keeps it off the JIRA ticket and, with `--cleanup` (its
+default), deletes it with the rest of the results. The CSVs, per-phase summaries
+and reset gaps are built on demand, with a `README.md` describing each file:
 
 ```bash
 cd tools/scaleout/exabox/health_check_test_suite
 python3 -m diag.telemetry_files <output_dir>/telemetry
 ```
 
-The `telemetry_recording` phase never gates the run. It has two checks per
-source:
+The `telemetry_recording` phase never gates the run:
 
 | Check | PASS | WARN | SKIP |
 |---|---|---|---|
 | `telemetry_<source>` | Polled for the whole run | Polls failed, or the recording stopped | The collector never answered |
 | `telemetry_lease_<source>` | Held from start to end, then ended | Refused, lost, failing, or left to run out | No collector answered, or it predates 0.9.0 |
 
-Stalls, gaps of more than 3 intervals between collector cycles, are counted in
-`details` but never WARN: at a 100 ms lease the collector's own CPU limit causes
-dozens in a run.
+Stalls (more than 3 intervals between collector cycles) are counted in `details`
+but never WARN: at 100 ms the collector's own CPU limit causes dozens a run.
 
 ## Flags
 

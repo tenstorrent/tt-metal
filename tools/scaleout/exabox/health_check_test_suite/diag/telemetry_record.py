@@ -214,9 +214,6 @@ class _Poller(threading.Thread):
             except OSError:
                 pass
 
-    def summary(self) -> dict:
-        return self.stats.summary()
-
     def _next_poll_s(self) -> float:
         period_s = (self.stats.interval_ms or DEFAULT_POLL_MS) / 1000.0
         if self._cycle_ms is None:
@@ -228,7 +225,7 @@ class _Poller(threading.Thread):
         return period_s / 2 if self._idle_polls == 1 else period_s
 
     def _get(self) -> bytes:
-        for attempt in range(2):
+        while True:
             with self._lock:
                 if self._conn is None:
                     self._conn = http.client.HTTPConnection(self.source.host, self.source.port, timeout=POLL_TIMEOUT_S)
@@ -242,13 +239,12 @@ class _Poller(threading.Thread):
             except (OSError, http.client.HTTPException):
                 self._close()
                 # A kept-alive connection the collector had closed gets one more try on a new one.
-                if fresh or attempt or self._halt.is_set():
+                if fresh or self._halt.is_set():
                     raise
                 continue
             if resp.status != 200:
                 raise http.client.HTTPException(f"HTTP {resp.status}: {body[:300].decode(errors='replace').strip()}")
             return body
-        raise AssertionError("unreachable")
 
     def _close(self) -> None:
         with self._lock:
@@ -320,7 +316,7 @@ class _Poller(threading.Thread):
             if diff.changed:
                 self._write_data(recv, "update", leaves(diff.changed))
             if diff.removed:
-                self._write_data(recv, "removals", {"hostnames": [], "paths": diff.removed})
+                self._write_data(recv, "removals", {"paths": diff.removed})
         self._write(
             {
                 "recv_ms": recv,
@@ -467,7 +463,7 @@ class Recorder:
                     "raw_file": str(p.raw_path.relative_to(self.out_dir)),
                     "raw_bytes": p.raw_path.stat().st_size if p.raw_path.exists() else 0,
                     "still_running": p.is_alive(),
-                    **p.summary(),
+                    **p.stats.summary(),
                 }
                 for p in self._pollers
             },
