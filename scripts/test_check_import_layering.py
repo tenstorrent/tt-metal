@@ -91,9 +91,14 @@ def test_relative_tests_import_under_models_is_allowed():
 
 
 def test_models_may_import_ttnn():
-    assert statements("import ttnn", _MODELS) == []
-    assert statements("from ttnn.device import Device", _MODELS) == []
-    assert statements("import models", _MODELS) == []
+    allowed_imports = (
+        "import ttnn",
+        "from ttnn.device import Device",
+        "import models",
+    )
+
+    for source in allowed_imports:
+        assert statements(source, _MODELS) == []
 
 
 def test_literal_dynamic_imports_are_rejected():
@@ -104,104 +109,89 @@ def test_literal_dynamic_imports_are_rejected():
 
 
 def test_literal_name_keyword_is_rejected():
-    assert statements('importlib.import_module(name="models")', _TTNN) == ["importlib.import_module('models')"]
-    assert statements('__import__(name="tests.foo")', _TTNN) == ["__import__('tests.foo')"]
-    assert statements('importlib.import_module(package="pkg", name="models.foo")', _TTNN) == [
-        "importlib.import_module('models.foo')"
-    ]
-    assert statements("importlib.import_module(name=module_name)", _TTNN) == []
+    name_keyword_calls = (
+        ('importlib.import_module(name="models")', ["importlib.import_module('models')"]),
+        ('__import__(name="tests.foo")', ["__import__('tests.foo')"]),
+        ('importlib.import_module(package="pkg", name="models.foo")', ["importlib.import_module('models.foo')"]),
+        ("importlib.import_module(name=module_name)", []),
+    )
+
+    for source, expected in name_keyword_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_direct_and_aliased_import_module_are_rejected():
-    assert (
-        statements(
+    aliased_loader_calls = (
+        (
             """
         from importlib import import_module
         import_module("tests.foo")
         """,
-            _TTNN,
-        )
-        == ["import_module('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["import_module('tests.foo')"],
+        ),
+        (
             """
         from importlib import import_module as load
         load(name="models.foo")
         """,
-            _TTNN,
-        )
-        == ["load('models.foo')"]
-    )
-    assert (
-        statements(
+            ["load('models.foo')"],
+        ),
+        (
             """
         import importlib as il
         il.import_module("tests.foo")
         """,
-            _TTNN,
-        )
-        == ["il.import_module('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["il.import_module('tests.foo')"],
+        ),
+        (
             """
         from importlib import import_module
         load = import_module
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = __import__
         load("models.foo")
         """,
-            _TTNN,
-        )
-        == ["load('models.foo')"]
-    )
-    assert (
-        statements(
+            ["load('models.foo')"],
+        ),
+        (
             """
         import importlib
         load = importlib.import_module
         load("tests.foo")
         """,
-            _TTNN,
-        )
-        == ["load('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["load('tests.foo')"],
+        ),
+        (
             """
         import importlib
         importlib = local_loader
         importlib.import_module("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in aliased_loader_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_import_module_binding_follows_the_calling_scope():
-    assert (
-        statements(
+    scoped_loader_calls = (
+        (
             """
         def load():
             from importlib import import_module
             return import_module("tests.foo")
         """,
             _MODELS,
-        )
-        == ["import_module('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["import_module('tests.foo')"],
+        ),
+        (
             """
         from importlib import import_module
 
@@ -209,11 +199,9 @@ def test_import_module_binding_follows_the_calling_scope():
             return import_module("tests.foo")
         """,
             _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         def import_module(name):
             return name
@@ -221,21 +209,17 @@ def test_import_module_binding_follows_the_calling_scope():
         import_module("models")
         """,
             _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         def load(importlib):
             return importlib.import_module("models")
         """,
             _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module
 
@@ -244,11 +228,9 @@ def test_import_module_binding_follows_the_calling_scope():
                 import_module("models")
         """,
             _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         class Loader:
             from importlib import import_module
@@ -259,38 +241,35 @@ def test_import_module_binding_follows_the_calling_scope():
                 return import_module("tests.bar")
         """,
             _MODELS,
-        )
-        == ["import_module('tests.foo')"]
+            ["import_module('tests.foo')"],
+        ),
     )
+
+    for source, forbidden, expected in scoped_loader_calls:
+        assert statements(source, forbidden) == expected
 
 
 def test_class_body_keeps_the_previous_loader_binding():
-    assert (
-        statements(
+    class_body_rebinds = (
+        (
             """
         from importlib import import_module as load
         class load:
             load("tests")
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         class Box:
             load("tests")
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('tests')", "load('models')"]
-    )
-    assert (
-        statements(
+            ["load('tests')", "load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         class load:
@@ -298,30 +277,34 @@ def test_class_body_keeps_the_previous_loader_binding():
             load("tests")
         load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in class_body_rebinds:
+        assert statements(source, _TTNN) == expected
 
 
 def test_nonliteral_dynamic_import_is_ignored():
-    assert statements("importlib.import_module(name)", _TTNN) == []
-    assert statements("__import__(name)", _TTNN) == []
-    assert (
-        statements(
+    nonliteral_calls = (
+        ("importlib.import_module(name)", _TTNN),
+        ("__import__(name)", _TTNN),
+        (
             """
         from importlib import import_module
         import_module(module_name, __name__)
         """,
             _MODELS,
-        )
-        == []
+        ),
     )
+
+    for source, forbidden in nonliteral_calls:
+        assert statements(source, forbidden) == []
 
 
 def test_loader_alias_below_the_definition_is_visible_in_the_body():
-    assert (
-        statements(
+    deferred_loader_calls = (
+        (
             """
         def load_models():
             return load("models")
@@ -329,11 +312,9 @@ def test_loader_alias_below_the_definition_is_visible_in_the_body():
         from importlib import import_module as load
         """,
             _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         def outer():
             def inner():
@@ -343,11 +324,9 @@ def test_loader_alias_below_the_definition_is_visible_in_the_body():
             return inner()
         """,
             _MODELS,
-        )
-        == ["load('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["load('tests.foo')"],
+        ),
+        (
             """
         class Box:
             def fetch(self):
@@ -356,25 +335,26 @@ def test_loader_alias_below_the_definition_is_visible_in_the_body():
         from importlib import import_module as load
         """,
             _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load_models = lambda: load("models")
 
         from importlib import import_module as load
         """,
             _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, forbidden, expected in deferred_loader_calls:
+        assert statements(source, forbidden) == expected
 
 
 def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
-    assert (
-        statements(
+    global_rebinds = (
+        (
             """
         from importlib import import_module as load
 
@@ -385,12 +365,9 @@ def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
         def fetch():
             return load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
 
@@ -402,12 +379,9 @@ def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
         def fetch():
             return load("tests.foo")
         """,
-            _TTNN,
-        )
-        == ["load('tests.foo')"]
-    )
-    assert (
-        statements(
+            ["load('tests.foo')"],
+        ),
+        (
             """
         def outer(fake):
             from importlib import import_module as load
@@ -419,15 +393,17 @@ def test_global_rebind_in_an_uncalled_function_does_not_hide_the_loader():
             def fetch():
                 return load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in global_rebinds:
+        assert statements(source, _TTNN) == expected
 
 
 def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
-    assert (
-        statements(
+    later_rebinds = (
+        (
             """
         from importlib import import_module as load
 
@@ -437,12 +413,9 @@ def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
         fetch()
         load = other
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         load = other
@@ -450,12 +423,9 @@ def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
         def fetch():
             return load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         def outer():
             from importlib import import_module as load
@@ -466,15 +436,17 @@ def test_later_rebind_does_not_erase_a_loader_a_deferred_call_could_use():
             inner()
             load = other
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in later_rebinds:
+        assert statements(source, _TTNN) == expected
 
 
 def test_restored_loader_after_a_fallback_stays_visible_to_a_deferred_call():
-    assert (
-        statements(
+    restored_loader_calls = (
+        (
             """
         from importlib import import_module
 
@@ -491,12 +463,9 @@ def test_restored_loader_after_a_fallback_stays_visible_to_a_deferred_call():
         def later():
             return load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module
 
@@ -508,12 +477,9 @@ def test_restored_loader_after_a_fallback_stays_visible_to_a_deferred_call():
         def fetch():
             return load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         def outer():
             from importlib import import_module
@@ -527,27 +493,26 @@ def test_restored_loader_after_a_fallback_stays_visible_to_a_deferred_call():
             load = import_module
             load = other
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in restored_loader_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_conditional_override_keeps_a_reachable_loader():
-    assert (
-        statements(
+    conditional_overrides = (
+        (
             """
         from importlib import import_module as load
         if disabled:
             load = local_loader
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         if disabled:
@@ -556,24 +521,18 @@ def test_conditional_override_keeps_a_reachable_loader():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         import importlib
         if disabled:
             importlib = other
         importlib.import_module("models")
         """,
-            _TTNN,
-        )
-        == ["importlib.import_module('models')"]
-    )
-    assert (
-        statements(
+            ["importlib.import_module('models')"],
+        ),
+        (
             """
         import importlib
         if disabled:
@@ -581,46 +540,44 @@ def test_conditional_override_keeps_a_reachable_loader():
         importlib.import_module("tests")
         importlib("models")
         """,
-            _TTNN,
-        )
-        == ["importlib.import_module('tests')", "importlib('models')"]
+            ["importlib.import_module('tests')", "importlib('models')"],
+        ),
     )
+
+    for source, expected in conditional_overrides:
+        assert statements(source, _TTNN) == expected
 
 
 def test_conditional_expression_keeps_a_loader_from_either_arm():
-    assert (
-        statements(
+    conditional_expressions = (
+        (
             """
         from importlib import import_module
         load = import_module if enabled else fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         load = other if enabled else load
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module
         load = fallback if enabled else other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in conditional_expressions:
+        assert statements(source, _TTNN) == expected
 
 
 def test_branch_join_keeps_every_loader_kind():
@@ -656,77 +613,69 @@ def test_branch_join_keeps_every_loader_kind():
 
 
 def test_builtin_dunder_import_stays_a_loader():
-    assert (
-        statements(
+    builtin_import_calls = (
+        (
             """
         from builtins import __import__
         __import__("tests")
         """,
-            _TTNN,
-        )
-        == ["__import__('tests')"]
-    )
-    assert (
-        statements(
+            ["__import__('tests')"],
+        ),
+        (
             """
         from builtins import __import__ as load
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from builtins import __import__ as load
         load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in builtin_import_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_qualified_builtins_import_is_rejected():
-    assert (
-        statements(
+    qualified_builtin_calls = (
+        (
             """
         import builtins
         builtins.__import__("tests")
         """,
-            _TTNN,
-        )
-        == ["builtins.__import__('tests')"]
-    )
-    assert (
-        statements(
+            ["builtins.__import__('tests')"],
+        ),
+        (
             """
         import builtins as blt
         load = blt.__import__
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         import builtins
         real_import = builtins.__import__
         real_import(name)
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in qualified_builtin_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_match_cases_keep_a_loader_from_any_arm():
-    assert (
-        statements(
+    match_arms = (
+        (
             """
         from importlib import import_module as load
         match value:
@@ -736,12 +685,9 @@ def test_match_cases_keep_a_loader_from_any_arm():
                 pass
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         match value:
@@ -751,12 +697,9 @@ def test_match_cases_keep_a_loader_from_any_arm():
                 pass
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         match value:
@@ -766,54 +709,52 @@ def test_match_cases_keep_a_loader_from_any_arm():
                 load = fallback
         load("tests")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in match_arms:
+        assert statements(source, _TTNN) == expected
 
 
 def test_match_capture_replaces_a_loader_before_the_arm():
-    assert (
-        statements(
+    match_captures = (
+        (
             """
         from importlib import import_module as load
         match {"callback": str}:
             case {"callback": load}:
                 load("tests")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         match load:
             case callback:
                 callback("tests")
         """,
-            _TTNN,
-        )
-        == ["callback('tests')"]
-    )
-    assert (
-        statements(
+            ["callback('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         match value:
             case {"callback": load} if ready:
                 load("tests")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in match_captures:
+        assert statements(source, _TTNN) == expected
 
 
 def test_failed_match_guard_keeps_a_loader_for_the_next_arm():
-    assert (
-        statements(
+    failed_match_guards = (
+        (
             """
         from importlib import import_module
         load = other
@@ -823,12 +764,9 @@ def test_failed_match_guard_keeps_a_loader_for_the_next_arm():
             case _:
                 load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         match value:
@@ -837,12 +775,9 @@ def test_failed_match_guard_keeps_a_loader_for_the_next_arm():
             case _:
                 load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         match value:
@@ -851,10 +786,12 @@ def test_failed_match_guard_keeps_a_loader_for_the_next_arm():
             case 1:
                 load("tests")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in failed_match_guards:
+        assert statements(source, _TTNN) == expected
 
 
 def test_decorators_and_defaults_keep_definition_order():
@@ -886,62 +823,47 @@ def test_decorators_and_defaults_keep_definition_order():
 
 
 def test_parameter_default_keeps_a_loader():
-    assert (
-        statements(
+    parameter_defaults = (
+        (
             """
         from importlib import import_module
         def fetch(loader=import_module):
             return loader("models")
         """,
-            _TTNN,
-        )
-        == ["loader('models')"]
-    )
-    assert (
-        statements(
+            ["loader('models')"],
+        ),
+        (
             """
         from importlib import import_module
         def fetch(loader=import_module, /):
             return loader("models")
         """,
-            _TTNN,
-        )
-        == ["loader('models')"]
-    )
-    assert (
-        statements(
+            ["loader('models')"],
+        ),
+        (
             """
         from importlib import import_module
         def fetch(*, loader=import_module):
             return loader("models")
         """,
-            _TTNN,
-        )
-        == ["loader('models')"]
-    )
-    assert (
-        statements(
+            ["loader('models')"],
+        ),
+        (
             """
         from importlib import import_module
         fetch = lambda loader=import_module: loader("models")
         """,
-            _TTNN,
-        )
-        == ["loader('models')"]
-    )
-    assert (
-        statements(
+            ["loader('models')"],
+        ),
+        (
             """
         from importlib import import_module
         def fetch(loader=import_module if flag else fallback):
             return loader("models")
         """,
-            _TTNN,
-        )
-        == ["loader('models')"]
-    )
-    assert (
-        statements(
+            ["loader('models')"],
+        ),
+        (
             """
         load = str
         def fetch(loader=load):
@@ -949,49 +871,56 @@ def test_parameter_default_keeps_a_loader():
 
         from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         def fetch(load=other):
             return load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module
         def fetch(loader=import_module):
             loader = fallback
             return loader("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in parameter_defaults:
+        assert statements(source, _TTNN) == expected
 
 
 def test_relative_dynamic_imports_use_loader_arguments():
-    assert statements('__import__("tests", globals(), level=1)', _MODELS, package="models.sub") == []
-    assert statements('__import__("tests", level=2)', _MODELS, package="models") == []
-    assert statements('__import__("tests", globals(), level=0)', _MODELS) == ["__import__('tests')"]
-    assert statements('__import__("foo", level=1)', ("tests",), package="tests.sub") == ["__import__('tests.sub.foo')"]
-    assert statements('__import__("tests", level=level)', _MODELS) == []
-    assert statements('importlib.import_module(".sweep_framework", package="tests")', _MODELS) == [
-        "importlib.import_module('tests.sweep_framework')"
-    ]
-    assert statements('importlib.import_module(package="tests.bar", name="..foo")', _TTNN) == [
-        "importlib.import_module('tests.foo')"
-    ]
-    assert statements('importlib.import_module(".foo", package=anchor)', _MODELS) == []
-    assert statements('importlib.import_module("...tests", package="models")', _MODELS) == []
+    relative_loader_calls = (
+        ('__import__("tests", globals(), level=1)', _MODELS, "models.sub", []),
+        ('__import__("tests", level=2)', _MODELS, "models", []),
+        ('__import__("tests", globals(), level=0)', _MODELS, None, ["__import__('tests')"]),
+        ('__import__("foo", level=1)', ("tests",), "tests.sub", ["__import__('tests.sub.foo')"]),
+        ('__import__("tests", level=level)', _MODELS, None, []),
+        (
+            'importlib.import_module(".sweep_framework", package="tests")',
+            _MODELS,
+            None,
+            ["importlib.import_module('tests.sweep_framework')"],
+        ),
+        (
+            'importlib.import_module(package="tests.bar", name="..foo")',
+            _TTNN,
+            None,
+            ["importlib.import_module('tests.foo')"],
+        ),
+        ('importlib.import_module(".foo", package=anchor)', _MODELS, None, []),
+        ('importlib.import_module("...tests", package="models")', _MODELS, None, []),
+    )
+
+    for source, forbidden, package, expected in relative_loader_calls:
+        assert statements(source, forbidden, package=package) == expected
 
 
 def test_pins_are_empty():
@@ -1051,20 +980,17 @@ def test_notebook_line_magic_keeps_a_following_import():
 
 
 def test_empty_for_keeps_a_loader_the_body_would_rebind():
-    assert (
-        statements(
+    empty_for_loops = (
+        (
             """
         from importlib import import_module as load
         for load in []:
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         for load in []:
@@ -1073,12 +999,9 @@ def test_empty_for_keeps_a_loader_the_body_would_rebind():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in overrides:
@@ -1087,27 +1010,26 @@ def test_empty_for_keeps_a_loader_the_body_would_rebind():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = other
         for item in overrides:
             from importlib import import_module as load
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in empty_for_loops:
+        assert statements(source, _TTNN) == expected
 
 
 def test_break_keeps_the_loader_from_before_a_later_rebind():
-    assert (
-        statements(
+    breaks_before_rebind = (
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1118,12 +1040,9 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1133,12 +1052,9 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1149,12 +1065,9 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1166,15 +1079,17 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in breaks_before_rebind:
+        assert statements(source, _TTNN) == expected
 
 
 def test_loop_else_ignores_a_loader_bound_only_on_break():
-    assert (
-        statements(
+    loop_else_bindings = (
+        (
             """
         load = other
         for item in items:
@@ -1184,12 +1099,9 @@ def test_loop_else_ignores_a_loader_bound_only_on_break():
         else:
             load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1198,12 +1110,9 @@ def test_loop_else_ignores_a_loader_bound_only_on_break():
                 break
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = other
         while enabled:
@@ -1213,15 +1122,17 @@ def test_loop_else_ignores_a_loader_bound_only_on_break():
         else:
             load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in loop_else_bindings:
+        assert statements(source, _TTNN) == expected
 
 
 def test_inner_break_reaches_code_after_a_continuing_else():
-    assert (
-        statements(
+    inner_break_paths = (
+        (
             """
         while True:
             while True:
@@ -1231,12 +1142,9 @@ def test_inner_break_reaches_code_after_a_continuing_else():
                 continue
             import models
         """,
-            _TTNN,
-        )
-        == ["import tests", "import models"]
-    )
-    assert (
-        statements(
+            ["import tests", "import models"],
+        ),
+        (
             """
         from importlib import import_module as load
         for outer in items:
@@ -1246,12 +1154,9 @@ def test_inner_break_reaches_code_after_a_continuing_else():
                 continue
             load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         load = other
         while True:
@@ -1262,12 +1167,9 @@ def test_inner_break_reaches_code_after_a_continuing_else():
                 continue
             load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         while True:
@@ -1279,12 +1181,9 @@ def test_inner_break_reaches_code_after_a_continuing_else():
             import tests
             load("models")
         """,
-            _TTNN,
-        )
-        == ["import tests"]
-    )
-    assert (
-        statements(
+            ["import tests"],
+        ),
+        (
             """
         from importlib import import_module as load
         for outer in items:
@@ -1297,15 +1196,17 @@ def test_inner_break_reaches_code_after_a_continuing_else():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["import tests", "load('models')"]
+            ["import tests", "load('models')"],
+        ),
     )
+
+    for source, expected in inner_break_paths:
+        assert statements(source, _TTNN) == expected
 
 
 def test_break_runs_finally_before_the_loop_exits():
-    assert (
-        statements(
+    breaks_with_finally = (
+        (
             """
         load = other
         for item in items:
@@ -1317,12 +1218,9 @@ def test_break_runs_finally_before_the_loop_exits():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = other
         while items:
@@ -1334,12 +1232,9 @@ def test_break_runs_finally_before_the_loop_exits():
             load = other
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1352,12 +1247,9 @@ def test_break_runs_finally_before_the_loop_exits():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1372,15 +1264,17 @@ def test_break_runs_finally_before_the_loop_exits():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in breaks_with_finally:
+        assert statements(source, _TTNN) == expected
 
 
 def test_handler_runs_when_the_try_body_breaks():
-    assert (
-        statements(
+    handlers_after_break = (
+        (
             """
         for item in items:
             try:
@@ -1390,12 +1284,9 @@ def test_handler_runs_when_the_try_body_breaks():
                 import tests
             import models
         """,
-            _TTNN,
-        )
-        == ["import tests", "import models"]
-    )
-    assert (
-        statements(
+            ["import tests", "import models"],
+        ),
+        (
             """
         for item in items:
             try:
@@ -1404,12 +1295,9 @@ def test_handler_runs_when_the_try_body_breaks():
                 break
             import models
         """,
-            _TTNN,
-        )
-        == ["import models"]
-    )
-    assert (
-        statements(
+            ["import models"],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1421,12 +1309,9 @@ def test_handler_runs_when_the_try_body_breaks():
             load("models")
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1438,27 +1323,26 @@ def test_handler_runs_when_the_try_body_breaks():
                 from importlib import import_module as load
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in handlers_after_break:
+        assert statements(source, _TTNN) == expected
 
 
 def test_while_keeps_a_loader_when_the_body_may_not_run():
-    assert (
-        statements(
+    while_loops = (
+        (
             """
         from importlib import import_module as load
         while enabled:
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         while enabled:
@@ -1469,12 +1353,9 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         while enabled:
@@ -1484,12 +1365,9 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         while enabled:
@@ -1497,12 +1375,9 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
             break
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         while enabled:
@@ -1511,12 +1386,9 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1526,87 +1398,76 @@ def test_while_keeps_a_loader_when_the_body_may_not_run():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in while_loops:
+        assert statements(source, _TTNN) == expected
 
 
 def test_short_circuit_keeps_a_loader_a_walrus_would_replace():
-    assert (
-        statements(
+    short_circuit_walrus_calls = (
+        (
             """
         from importlib import import_module as load
         if enabled and (load := fallback):
             pass
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         if enabled and (load := fallback):
             load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         if enabled or (load := fallback):
             pass
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         result = enabled and (load := fallback)
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in short_circuit_walrus_calls:
+        assert statements(source, _TTNN) == expected
 
 
 def test_assert_message_does_not_bind_on_success():
-    assert (
-        statements(
+    assert_message_bindings = (
+        (
             """
         from importlib import import_module as load
         assert ready, (load := fallback)
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module
         load = fallback
         assert ready, (load := import_module)
         load("tests")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module
         load = fallback
@@ -1615,168 +1476,139 @@ def test_assert_message_does_not_bind_on_success():
         except AssertionError:
             load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
+            ["load('tests')"],
+        ),
+        ('assert ready, importlib.import_module("models")', ["importlib.import_module('models')"]),
     )
-    assert statements('assert ready, importlib.import_module("models")', _TTNN) == ["importlib.import_module('models')"]
+
+    for source, expected in assert_message_bindings:
+        assert statements(source, _TTNN) == expected
 
 
 def test_empty_comprehension_keeps_a_loader():
-    assert (
-        statements(
+    empty_comprehensions = (
+        (
             """
         from importlib import import_module as load
         [(load := fallback) for item in items]
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         [(load := fallback) for item in items if keep]
         load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         {(load := fallback) for item in items}
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         {item: (load := fallback) for item in items}
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         [item for item in (load := fallback)]
         load("tests")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
+        ('[importlib.import_module("models") for item in items]', ["importlib.import_module('models')"]),
     )
-    assert statements('[importlib.import_module("models") for item in items]', _TTNN) == [
-        "importlib.import_module('models')"
-    ]
+
+    for source, expected in empty_comprehensions:
+        assert statements(source, _TTNN) == expected
 
 
 def test_generator_body_sees_a_later_loader():
-    assert (
-        statements(
+    generator_bodies = (
+        (
             """
         load = str
         pending = (load("models") for _ in (0,))
         from importlib import import_module as load
         next(pending)
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = str
         pending = (item for item in load("models"))
         from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = str
         pending = (item for _ in (0,) for item in load("models"))
         from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         pending = (load("models") for load in items)
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = str
         values = [load("models") for _ in (0,)]
         from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         pending = (lambda: load("models") for _ in (0,))
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in generator_bodies:
+        assert statements(source, _TTNN) == expected
 
 
 def test_next_iteration_sees_a_loader_bound_in_the_loop():
-    assert (
-        statements(
+    next_iteration_bindings = (
+        (
             """
         load = other
         while cond:
             load("models")
             from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = other
         while load("tests"):
             from importlib import import_module as load
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1786,12 +1618,9 @@ def test_next_iteration_sees_a_loader_bound_in_the_loop():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         for item in items:
@@ -1802,12 +1631,9 @@ def test_next_iteration_sees_a_loader_bound_in_the_loop():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = other
         for item in items:
@@ -1818,15 +1644,17 @@ def test_next_iteration_sees_a_loader_bound_in_the_loop():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in next_iteration_bindings:
+        assert statements(source, _TTNN) == expected
 
 
 def test_try_success_keeps_a_loader_the_handler_replaces():
-    assert (
-        statements(
+    try_success_paths = (
+        (
             """
         from importlib import import_module as load
         try:
@@ -1835,12 +1663,9 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -1849,12 +1674,9 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             load = other
         load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         try:
             risky()
@@ -1862,12 +1684,9 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             from importlib import import_module as load
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -1876,10 +1695,12 @@ def test_try_success_keeps_a_loader_the_handler_replaces():
             load = fallback
         load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in try_success_paths:
+        assert statements(source, _TTNN) == expected
 
 
 def test_handler_sees_a_loader_bound_before_a_nested_raise():
@@ -1900,8 +1721,8 @@ def test_handler_sees_a_loader_bound_before_a_nested_raise():
 
 
 def test_uncaught_inner_try_reaches_the_enclosing_handler():
-    assert (
-        statements(
+    uncaught_inner_tries = (
+        (
             """
         try:
             try:
@@ -1912,12 +1733,9 @@ def test_uncaught_inner_try_reaches_the_enclosing_handler():
         except ValueError:
             load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         try:
             try:
@@ -1928,12 +1746,9 @@ def test_uncaught_inner_try_reaches_the_enclosing_handler():
         except ValueError:
             load("tests")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         try:
             try:
@@ -1944,12 +1759,9 @@ def test_uncaught_inner_try_reaches_the_enclosing_handler():
         except ValueError:
             load("tests")
         """,
-            _TTNN,
-        )
-        == ["load('tests')"]
-    )
-    assert (
-        statements(
+            ["load('tests')"],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -1962,15 +1774,17 @@ def test_uncaught_inner_try_reaches_the_enclosing_handler():
             load = other
         load("tests")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in uncaught_inner_tries:
+        assert statements(source, _TTNN) == expected
 
 
 def test_finally_sees_the_loader_when_an_earlier_statement_raises():
-    assert (
-        statements(
+    finally_after_raise = (
+        (
             """
         from importlib import import_module as load
         try:
@@ -1980,12 +1794,9 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
             load("models")
         load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -1993,12 +1804,9 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
         finally:
             load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -2008,12 +1816,9 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
             load = other
             load("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -2023,12 +1828,9 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
             alias = load
         alias("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         from importlib import import_module as load
         try:
@@ -2038,15 +1840,17 @@ def test_finally_sees_the_loader_when_an_earlier_statement_raises():
             def fetch():
                 return load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
+            ["load('models')"],
+        ),
     )
+
+    for source, expected in finally_after_raise:
+        assert statements(source, _TTNN) == expected
 
 
 def test_finally_sees_a_loader_bound_before_a_handler_raises():
-    assert (
-        statements(
+    finally_after_handler = (
+        (
             """
         load = fallback
         try:
@@ -2058,12 +1862,9 @@ def test_finally_sees_a_loader_bound_before_a_handler_raises():
         finally:
             load("models")
         """,
-            _TTNN,
-        )
-        == ["load('models')"]
-    )
-    assert (
-        statements(
+            ["load('models')"],
+        ),
+        (
             """
         load = fallback
         try:
@@ -2076,12 +1877,9 @@ def test_finally_sees_a_loader_bound_before_a_handler_raises():
             sent = load
         sent("models")
         """,
-            _TTNN,
-        )
-        == []
-    )
-    assert (
-        statements(
+            [],
+        ),
+        (
             """
         load = fallback
         try:
@@ -2091,10 +1889,12 @@ def test_finally_sees_a_loader_bound_before_a_handler_raises():
         finally:
             load("models")
         """,
-            _TTNN,
-        )
-        == []
+            [],
+        ),
     )
+
+    for source, expected in finally_after_handler:
+        assert statements(source, _TTNN) == expected
 
 
 def _differing_finally_nest(depth, tail, distinct=False):
@@ -2219,9 +2019,9 @@ def test_subprocess_python_cell_is_checked_without_kernel_bindings():
     hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
     assert errors == []
     found = [statement for _lineno, _package, statement in hits]
-    assert "import models" in found
-    assert "import tests" in found
-    assert "load('tests.foo')" in found
+    visible_statements = ("import models", "import tests", "load('tests.foo')")
+    for statement in visible_statements:
+        assert statement in found
     assert "load('models')" not in found
 
 
@@ -2239,10 +2039,9 @@ def test_script_python_cell_is_checked_in_a_fresh_collector():
     hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
     assert errors == []
     found = [statement for _lineno, _package, statement in hits]
-    assert "import models" in found
-    assert "import tests" in found
-    assert "import models.foo" in found
-    assert "load('tests.foo')" in found
+    visible_statements = ("import models", "import tests", "import models.foo", "load('tests.foo')")
+    for statement in visible_statements:
+        assert statement in found
     assert "load('models')" not in found
     assert "import tests.hidden" not in found
 
@@ -2432,10 +2231,14 @@ def test_tracer_tutorial_notebook_has_no_layering_violation():
         markdown.append("".join(source) if isinstance(source, list) else source)
     text = "\n".join(markdown)
     assert "TTNN_TUTORIALS_MODELS_CLIP_PATH" not in text
-    assert "TTNN_TUTORIALS_MODELS_TRACER_PATH" in text
-    assert "config_google_bert.json" in text
-    assert "BertConfig" in text
-    assert "BertSelfOutput" in text
+    required_markers = (
+        "TTNN_TUTORIALS_MODELS_TRACER_PATH",
+        "config_google_bert.json",
+        "BertConfig",
+        "BertSelfOutput",
+    )
+    for marker in required_markers:
+        assert marker in text
     grouped, errors = chk.scan([str(path)])
     assert errors == []
     assert chk.messages_over_pin(grouped, chk.PINS) == []
@@ -2467,16 +2270,20 @@ def test_hook_scans_changed_files_and_symlinks():
 
 def test_hook_filter_covers_notebooks_and_symlink_targets():
     pattern = hook_config._files_regex("check-import-layering")
-    assert pattern.search("ttnn/tutorials/ttnn_tracer_model.ipynb")
-    assert pattern.search("models/demos/example.py")
-    assert pattern.search("scripts/check_import_layering.py")
-    assert pattern.search("scripts/python_imports.py")
-    assert pattern.search("tests/didt/test_deepseek_v3_128k_matmul.py")
-    assert pattern.search("tests/other/target_only.py")
-    assert pattern.search("tests/tt_metal/tt_metal/test_example.py")
-    assert pattern.search("tests/other/notes.txt")
-    assert pattern.search("shared/adapter.inc")
-    assert pattern.search("shared/adapter")
+    covered_paths = (
+        "ttnn/tutorials/ttnn_tracer_model.ipynb",
+        "models/demos/example.py",
+        "scripts/check_import_layering.py",
+        "scripts/python_imports.py",
+        "tests/didt/test_deepseek_v3_128k_matmul.py",
+        "tests/other/target_only.py",
+        "tests/tt_metal/tt_metal/test_example.py",
+        "tests/other/notes.txt",
+        "shared/adapter.inc",
+        "shared/adapter",
+    )
+    for path in covered_paths:
+        assert pattern.search(path)
     external = False
     for path in chk._tracked_scan_paths():
         if not path.is_symlink():
@@ -2544,14 +2351,22 @@ def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monke
         return [chk._rel(path) for path in paths]
 
     full = listed([])
-    assert "ttnn/tracked.py" in full
-    assert "ttnn/other.py" in full
-    assert "models/tracked.ipynb" in full
-    assert "models/link.py" in full
-    assert "ttnn/note.txt" not in full
-    assert "ttnn/_import_layering_untracked.py" not in full
-    assert "ttnn/build/_import_layering_ignored.py" not in full
-    assert "tests/target.py" not in full
+    tracked_paths = (
+        "ttnn/tracked.py",
+        "ttnn/other.py",
+        "models/tracked.ipynb",
+        "models/link.py",
+    )
+    for path in tracked_paths:
+        assert path in full
+    omitted_paths = (
+        "ttnn/note.txt",
+        "ttnn/_import_layering_untracked.py",
+        "ttnn/build/_import_layering_ignored.py",
+        "tests/target.py",
+    )
+    for path in omitted_paths:
+        assert path not in full
 
     staged = repo / "models" / "staged.py"
     staged.write_text("x = 1\n", encoding="utf-8")
@@ -2559,9 +2374,13 @@ def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monke
     _git(repo, "add", "--", "models/staged.py")
     assert "models/staged.py" in listed([])
 
-    assert listed([str(tracked)]) == ["ttnn/tracked.py"]
-    assert listed([str(link)]) == ["models/link.py"]
-    assert listed([str(target)]) == ["models/link.py"]
+    selected_paths = (
+        (tracked, ["ttnn/tracked.py"]),
+        (link, ["models/link.py"]),
+        (target, ["models/link.py"]),
+    )
+    for path, expected in selected_paths:
+        assert listed([str(path)]) == expected
     unrelated = repo / "tests" / "unrelated.py"
     unrelated.write_text("import tests\n", encoding="utf-8")
     assert listed([str(unrelated)]) == []
@@ -2609,9 +2428,13 @@ def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkey
     grouped, errors = chk.scan([str(target)])
     assert errors == []
     messages = chk.messages_over_pin(grouped, {})
-    assert "ttnn/shared.py:1: import models" in messages
-    assert "models/shared.py:2: import tests" in messages
-    assert "ttnn/shared.py:2: import tests" in messages
+    reported_imports = (
+        "ttnn/shared.py:1: import models",
+        "models/shared.py:2: import tests",
+        "ttnn/shared.py:2: import tests",
+    )
+    for message in reported_imports:
+        assert message in messages
     assert not any(message.startswith("models/shared.py") and "import models" in message for message in messages)
 
 
@@ -2692,9 +2515,9 @@ def test_symlink_outside_the_checkout_or_not_a_regular_file_is_not_read(tmp_path
     assert errors == []
     messages = chk.messages_over_pin(grouped, {})
     assert any(message.startswith("models/internal.py") for message in messages)
-    assert not any("external.py" in message for message in messages)
-    assert not any("piped.py" in message for message in messages)
-    assert not any("nested.py" in message for message in messages)
+    unread_links = ("external.py", "piped.py", "nested.py")
+    for name in unread_links:
+        assert not any(name in message for message in messages)
 
 
 def test_symlink_cycle_is_skipped_instead_of_raising(tmp_path, monkeypatch, isolated_git_env):
