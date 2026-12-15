@@ -103,7 +103,7 @@ template <
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default,
     // Row-loop unroll factor. Unrolled, the loop rolls into the replay buffer instead of a RISC
     // bnez loop. POW and NEXTAFTER stay rolled: their bodies are SFPU-bound already and unrolling
-    // gains nothing. A template parameter because `#pragma GCC unroll` only
+    // showed no gain. A template parameter because `#pragma GCC unroll` only
     // accepts a literal or a bare template parameter.
     int UNROLL = (BINOP == BinaryOp::POW || BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) ? 1 : 8>
 inline void calculate_sfpu_binary(
