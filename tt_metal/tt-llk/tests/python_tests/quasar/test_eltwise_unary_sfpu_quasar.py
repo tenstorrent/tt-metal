@@ -2652,6 +2652,8 @@ def run_eltwise_unary_sfpu_quasar(
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
         got = res_tensor.flatten()[: len(values)].to(torch.float32)
+        if sfpu_iterations is not None:
+            got = got[~untouched[: len(values)]]
         assert bool(
             (got == 0).all()
         ), f"mish of large negative inputs {list(values)} is {got.tolist()}, not 0"
@@ -2680,6 +2682,8 @@ def run_eltwise_unary_sfpu_quasar(
         if formats.output_format == DataFormat.Float32:
             n = len(SOFTPLUS_FP32_FTZ_INPUTS)
             got = res_tensor.flatten()[:n].to(torch.float32)
+            if sfpu_iterations is not None:
+                got = got[~untouched[:n]]
             assert bool(
                 (got == 0).all()
             ), f"softplus of {list(SOFTPLUS_FP32_FTZ_INPUTS)} is {got.tolist()}, not 0"
@@ -2782,13 +2786,20 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group and the one-row tail of the two-row mish, softplus and tanhshrink
+# kernels, alone (1) and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    mathop=[
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.Mish,
+        MathOperation.Softplus,
+        MathOperation.Tanhshrink,
+    ],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
