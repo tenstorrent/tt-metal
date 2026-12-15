@@ -9,7 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
-#include "ckernel_sfpu_exp.h"  // _float_to_int32_for_exp_21f_ (BF16 CDF path)
+#include "ckernel_sfpu_exp.h"  // _float_to_int32_for_exp_21f_ (calculate_gelu_tanh_fast)
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_tanh.h"  // _sfpu_tanh_fp32_accurate_ for gelu_tanh
@@ -92,7 +92,7 @@ inline void calculate_gelu_appx() {
 // v_if/v_and narrowing: widest region first, each v_and overwrites for narrower set.
 // =============================================================================
 
-// Every constant is reloaded each pass: one SFPLOADI if it is exact in bf16 or fp16a, two otherwise.
+// Every coefficient is reloaded each pass: one SFPLOADI if it is exact in bf16 or fp16a, two otherwise.
 // So all coefficients are fitted on those grids, except the four marked Prgm, which gelu_init puts in
 // the programmable constant registers. Fitted on all bf16 inputs for the fewest results that differ
 // from torch: 37 of 58298 normal inputs, each by 1 ULP.
@@ -109,7 +109,7 @@ constexpr float GELU_CDF_CORE_C11 = -3.2186508179e-06f;  // bf16
 constexpr float GELU_CDF_CORE_C13 = 6.3329935074e-08f;   // bf16
 
 // Exp region: H(x) = ½·erfc(|x|/√2) = 2^(Q(x) - 127), Q quadratic in x (log2 error 1.7e-3).
-constexpr float GELU_EXP_Q0 = 1.2540007019e+02f;   // Prgm3
+constexpr float GELU_EXP_Q0 = 1.2540007019e+02f;   // Prgm3, as Q0 · 2²³
 constexpr float GELU_EXP_Q1 = 5.7226562500e-01f;   // bf16
 constexpr float GELU_EXP_Q2 = -6.9091796875e-01f;  // fp16a
 // 2^frac ≈ 1 + C1·m + C2·m², m the 23-bit mantissa as an integer.
@@ -118,34 +118,40 @@ constexpr float GELU_EXP_C2 = 4.7739590059e-15f;  // bf16
 
 // Same bf16 inputs as -5.54259443 (the first x where libm erff = -1), but fp16a-exact.
 constexpr float GELU_SAT_BF16 = -5.546875f;
+// Above it every bf16 GELU(x) rounds to x.
+constexpr float GELU_IDENTITY_BF16 = 2.78125f;
 
 // Forward GELU Evaluation with CDF Polynomial Approximation
 // GELU(x) = x * Phi(x) where Phi is approximated piecewise
-sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
+sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x, sfpi::vFloat identity_threshold) {
     sfpi::vFloat result = 0.0f;  // Default: 0 for x <= -5.54259443 (torch saturation)
     sfpi::vFloat x2 = x * x;
 
     v_if(x > GELU_SAT_BF16) {
-        // Core polynomial first, as an interleaved even/odd split in x⁴, so its MADs overlap the exp
-        // chain below. PolynomialEvaluator's split of 7 coefficients would add a C11 + x⁴·0 MAD.
+        // The exp chain below is the longest serial chain, so its steps are interleaved with the core
+        // polynomial's MADs (an even/odd split in x⁴): only frac = frac · f1 + 1 waits on the MAD right before it.
+        //
+        // H = 2^(Q(x) - 127) via Moroz exp_21f, with Q(x)·2²³ evaluated directly: x·2²³ is exact and Prgm3
+        // holds Q0·2²³. On the exp-region lanes Q ∈ [100.97, 116.87], so Q·2²³ is a multiple of 2⁶ below 2³¹ and the
+        // RNE cast to an integer is exact: the same bits _float_to_int32_for_exp_21f_ builds with exexp,
+        // exman and a shift, in one instruction instead of three.
+        sfpi::vFloat q = x * GELU_EXP_Q2 + GELU_EXP_Q1;
+        sfpi::vFloat x23 = sfpi::addexp(x, 23);
         sfpi::vFloat x4 = x2 * x2;
+        q = x23 * q + sfpi::vConstFloatPrgm3;
         sfpi::vFloat even = GELU_CDF_CORE_C9 + x4 * GELU_CDF_CORE_C13;
         sfpi::vFloat odd = GELU_CDF_CORE_C7 + x4 * GELU_CDF_CORE_C11;
+        sfpi::vInt z = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(q, sfpi::RoundMode::NearestEven));
         even = sfpi::vConstFloatPrgm2 + x4 * even;
-        odd = sfpi::vConstFloatPrgm1 + x4 * odd;
-        even = sfpi::vConstFloatPrgm0 + x4 * even;
-        sfpi::vFloat odd_poly = even + x2 * odd;
-        sfpi::vFloat phi = GELU_CDF_CORE_C0 + x * odd_poly;
-
-        // H = 2^(Q(x) - 127) via Moroz exp_21f.
-        sfpi::vFloat xlog2 = PolynomialEvaluator::eval(x, sfpi::vConstFloatPrgm3, GELU_EXP_Q1, GELU_EXP_Q2);
-
-        sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
         sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
+        odd = sfpi::vConstFloatPrgm1 + x4 * odd;
         sfpi::vMag fractional_part = sfpi::exman(sfpi::as<sfpi::vFloat>(z));
-
+        even = sfpi::vConstFloatPrgm0 + x4 * even;
         sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(fractional_part, sfpi::RoundMode::Nearest);
-        frac = PolynomialEvaluator::eval(frac, 1.0f, GELU_EXP_C1, GELU_EXP_C2);
+        sfpi::vFloat odd_poly = even + x2 * odd;
+        sfpi::vFloat f1 = frac * GELU_EXP_C2 + GELU_EXP_C1;
+        frac = frac * f1 + 1.0f;
+        sfpi::vFloat phi = GELU_CDF_CORE_C0 + x * odd_poly;
         sfpi::vFloat H = sfpi::setexp(frac, exponential_part);
 
         // Exp region (-5.54259443, -3.125]: GELU = x · round_to_grid(H).
@@ -155,8 +161,11 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
         // this reproduces torch's exact float32 erfc staircase (0 BF16 ULP); above -4.828 the
         // 2⁻²⁵ grid is far finer than BF16 so rounding is lossless. One constant serves the
         // whole exp region — no separate branch or multiply.
+        // x · phi is computed for every lane between the two adds, so the second add does not wait.
         constexpr float ROUND_TO_GRID = 0.375f;
-        sfpi::vFloat Hs = (H + ROUND_TO_GRID) - ROUND_TO_GRID;
+        sfpi::vFloat Hs = H + ROUND_TO_GRID;
+        sfpi::vFloat x_phi = x * phi;
+        Hs = Hs - ROUND_TO_GRID;
         result = x * Hs;
 
         // Core CDF region (-3.125, 2.78125]: GELU = x · Phi_core(x).
@@ -164,10 +173,10 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
         // itself on Quasar (issue #50208), and each fit is closed at its own end anyway: the H-form
         // covers (-5.54259443, -3.125] and the core polynomial [-3.125, 2.78125].
         v_and(x > -3.125f);
-        result = x * phi;
+        result = x_phi;
 
         // Identity region x > 2.78125.
-        v_and(x > 2.78125f);
+        v_and(x > identity_threshold);
         result = x;
     }
     v_endif;
@@ -306,7 +315,7 @@ inline void gelu_init() {
         sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;
         sfpi::vConstFloatPrgm1 = GELU_CDF_CORE_C3;
         sfpi::vConstFloatPrgm2 = GELU_CDF_CORE_C5;
-        sfpi::vConstFloatPrgm3 = GELU_EXP_Q0;
+        sfpi::vConstFloatPrgm3 = GELU_EXP_Q0 * 8388608.0f;  // Q0 · 2²³, exact
     }
 }
 
@@ -370,11 +379,12 @@ inline void calculate_gelu() {
         }
     } else {
         // BF16 accurate mode: piecewise CDF with Max ULP=1 vs true GELU.
-        // unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
+        // The identity threshold stays in the one LReg the body leaves free, instead of an SFPLOADI a pass.
+        const sfpi::vFloat identity_threshold = GELU_IDENTITY_BF16;
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vFloat in = sfpi::dst_reg[0];
-            sfpi::vFloat result = calculate_gelu_piecewise(in);
+            sfpi::vFloat result = calculate_gelu_piecewise(in, identity_threshold);
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
             sfpi::dst_reg[0] = result;
             sfpi::dst_reg++;
