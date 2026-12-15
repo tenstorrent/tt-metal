@@ -40,7 +40,6 @@
 
 #include <cstdint>
 
-#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -282,6 +281,12 @@ void kernel_main() {
     if constexpr (activation == ACT_RELU) {
         pack_relu_config(ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
     }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
+    // passes changes it (the bias broadcast runs under it). The row pitch is one stick of the band (C_in_t tiles wide).
+    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#endif
 
 #ifdef CONV2D_PADGRID_STAIR
     // Regime STAIR (stair_tile): the group's path in passes of L tiles, NEO `neo`'s pass u the path's pass u * C + neo
@@ -428,13 +433,21 @@ void kernel_main() {
         out.reserve_back(L);  // the pass's block of cb_out_tiles
         tile_regs_acquire();
 #if defined(CONV2D_HAS_BIAS)
-        unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-        for (uint32_t j = 0; j < count; ++j) {
-            unary_bcast<BroadcastType::ROW>(dfb::cb_bias, pass.col[j], j);  // accumulator j: its channel tile's bias
+        // The bias row broadcast down the 32 rows of every accumulator, its own channel tile's: an exact copy, onto
+        // which the product adds. The accumulators that follow one another on a channel tile (up to where the path
+        // takes a fresh weight) share one load of its bias, and the product's set-up stays as it is: the window's
+        // unpacker reads the bias in between.
+        mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+        for (uint32_t j = 0; j < count;) {
+            uint32_t run = 1;
+            while (j + run < count && ((pass.fresh_wt >> (j + run)) & 1) == 0) {
+                ++run;
+            }
+            mm_tilize_in0_bcast_row(dfb::cb_bias, pass.col[j], j, 1, run);
+            j += run;
         }
+        mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
-        reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-        mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);  // pitch: one stick
         uint32_t k = 0;
         for (uint32_t a = 0; a < kernel_h; ++a) {
             for (uint32_t b = 0; b < kernel_w; ++b) {
@@ -533,15 +546,15 @@ void kernel_main() {
             const uint32_t col0 = s * N_sub;
             tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
-            unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-            for (uint32_t i = 0; i < M_b; ++i) {
-                for (uint32_t d = 0; d < N_sub; ++d) {
-                    unary_bcast<BroadcastType::ROW>(dfb::cb_bias, col0 + d, i * N_sub + d);
-                }
+            // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
+            // A channel tile's bias is loaded once for the accumulators of both tile-rows, and the product's set-up
+            // stays as it is: the window's unpacker reads the bias in between.
+            mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+            for (uint32_t d = 0; d < N_sub; ++d) {
+                mm_tilize_in0_bcast_row(dfb::cb_bias, col0 + d, d, N_sub, M_b);
             }
+            mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
-            reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-            mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);  // pitch: one stick
             // Where the pass's operands lie, taken once a pass: the unit's two tile-rows in the band (in L1 rows one
             // tile wide) and the weight at the pass's first channel tile.
             const uint32_t front = mm_tilize_in0_front_row(dfb::cb_band);  // the band's stick 0
