@@ -15,22 +15,26 @@
 - Name the lxvs cell's `first` order row in the first `ROWS tabfirst:` note.
 - Told times: rows about 20:30 PST, on ltx-rt about 21:30 PST, latest 23:30 PST. A slip: `ROWS tabfirst, times:` note.
 
-## Next steps (state at 17:46 PST 12-14)
+## Next steps (state at 17:53 PST 12-14)
 Done since: self-stop in drive1908.py + job1925.sh (staged on the box), judge.py (zero-miss rule), chain.sh pass loop,
-all.sh, ledger entry #10704.
-RUNNING: `ttp detach t1925-all` = tt-project/t1925/all.sh (chain.sh cells -> time.sh if time.ready -> chain.sh mem15).
+all.sh, ledger entry #10704; timing rig (jobt1925.sh, time1925.py staged in $Q/bin; time.sh, tread.py here), armed
+with tt-project/t1925/time.ready (commit 18a95d921198). origin/ltx-rt still 5b8e5dee0004 at 17:48 PST. Added lines 44.
+RUNNING: `ttp detach t1925-all` = tt-project/t1925/all.sh (chain.sh cells -> time.sh (sec, secf) -> chain.sh mem15).
   log /home/smarton/fasth3/tt-metal/tt-project/state/runs/7563/t1925-all.log, rc file .../7563/t1925-all.rc
   check: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check <rc file>
-  results: tt-project/t1925/proof.log (CLIP/WARM/LEFT/VERDICT/CELL lines), tt-project/t1925/rows/<tag>-p<n>.txt|.judge, rows/<tag>.ok
-  rc 0 all proven; 8 no verdict; 9 unequal hash (stops the landing); 10 a cell not proven after 7 passes; a relaunch resumes.
-  First job: 431 (lxvs pass 1) sent 17:43 PST. Never edit chain.sh / all.sh in place while it runs.
-1. Notes as cells finish: `FIRST:` (first equal-hash cell), `ROWS tabfirst:` (name the lxvs `first` order row: sha, kernels
-   compiled, the `adaLN tables: wrote ... resident` line), memory-10s (lxvs first arm ran to its end), memory-15s (mem15).
-2. Timing rig jobt1925.sh / time1925.py / time.sh: tip 5b8e5dee0004 against 1f1a3ed0714e in one job, both capture-first
-   (T1908_SETUP=first), LightX2V fl, first + drop + 3 timed, BROKER_BOX_QUIET=1, self-stop, kernel root build-a29b;
-   then the same pair with T1916_FSDP=1 (say: LightX2V with DiT weights sharded, not h3-hyperflow-r2v). Stage to
-   $Q/bin, then `touch tt-project/t1925/time.ready` (all.sh picks it up), or launch time.sh detached after all.sh ends.
-3. Landing run: ponytail review -> $TTP_RUN_DIR/ponytail.json, `ttp checks --target origin/ltx-rt`, note to ltx-rt-mac
+  results: tt-project/t1925/proof.log (CLIP/WARM/LEFT/VERDICT/CELL lines), tt-project/t1925/rows/<tag>-p<n>.txt|.judge,
+  rows/<tag>.ok; timing: tt-project/t1925/time.log (TIMED/ARM/PAIR/Q/VERDICT/SECONDS lines), rows/sec-p<n>.read
+  rc 0 all proven; 8 no verdict; 9 unequal hash (stops the landing); 10 a cell not proven after its passes; a relaunch
+  resumes (cells with .ok are skipped). Never edit chain.sh / all.sh / time.sh in place while it runs.
+Results so far:
+  job 431 lxvs p1: lazy cb3e5994dbb07653 / 6de36759eb4e705f EQUAL (42 kernels compiled, 'adaLN tables: wrote 48 rows,
+  1 schedule(s) resident'); first arm stopped itself after 314.8 s, 395 kernels compiled, job rc 0 (self-stop works
+  on the device). `FIRST:` note sent 17:52 PST. Job 432 = lxvs p2 sent about 17:50 PST.
+1. Notes as cells finish: `ROWS tabfirst:` (first one names the lxvs `first` order row: sha, kernels compiled, the
+   `adaLN tables: wrote ... resident` line), memory-10s (lxvs first arm ran to its end), memory-15s (mem15), seconds
+   (time.log: medians, PAIR line, load1, AICLK, clean flag, stage split; secf = LightX2V with the DiT weights sharded,
+   not h3-hyperflow-r2v itself).
+2. Landing run: ponytail review -> $TTP_RUN_DIR/ponytail.json, `ttp checks --target origin/ltx-rt`, note to ltx-rt-mac
    (`ttp note --reply e507442db34a726d`), `ttp push --detach` of 1f1a3ed0714e (rebase + rerun lxvs if the tip moved),
    `landed:` note, serving note (`ttp note --reply 2b6c5549fcdfea25`), serve line, fasth3-gap-row.
 Told times: rows 20:30 PST, on ltx-rt 21:30 PST, latest 23:30 PST; a slip -> `ROWS tabfirst, times:` note at once.
