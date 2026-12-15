@@ -117,7 +117,9 @@ class DraftTT:
         self.embed = (
             embed
             if isinstance(embed, ttnn.Tensor)
-            else ttnn.from_torch(embed.to(torch.bfloat16), dtype=BF16, layout=RM, device=dev, memory_config=DRAM)
+            else ttnn.from_torch(
+                embed.to(torch.bfloat16).clone(), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
+            )
         )  # ranks of one chip share it
         self.head = self._t(lm_head_shard.t().contiguous())  # [hidden, vocab_per]
         zero = torch.zeros(1, cfg.rank, dtype=torch.bfloat16)  # row vocab_per = zero row (ids of other ranks' shards)

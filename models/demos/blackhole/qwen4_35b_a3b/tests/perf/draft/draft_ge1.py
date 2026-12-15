@@ -61,7 +61,9 @@ def say(*a):
 
 cfg = DraftConfig.from_json(f"{G0}/draft")
 recs = {r["user"]: r for r in json.load(open(f"{G0}/al_{args.set}_tap{args.tap}.json"))["records"]}
-emb, head = E.load_target_tables()
+emb, head = (
+    t.clone() for t in E.load_target_tables()
+)  # anonymous memory: ttnn.from_torch on the mmap'd safetensors view pins file pages for minutes (window 1 hung 30 min on it)
 raw = load_raw(f"{G0}/draft")
 DT = torch.float32 if args.fp32 else torch.bfloat16
 mir = DraftMirror(raw, cfg, TP, emb, head, dt=DT, ar_mode="seq", conv_exact=True, score_fp32=True)
@@ -75,6 +77,7 @@ if not args.cpu:
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
 
     dev = open_dev()
+    say("device open")
     emb_t = ttnn.from_torch(
         emb.to(torch.bfloat16),
         dtype=ttnn.bfloat16,
@@ -82,12 +85,20 @@ if not args.cpu:
         device=dev,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    ranks = [
-        DraftTT(
-            dev, shard_weights(raw, cfg, TP, r), cfg, lanes=B, embed=emb_t, lm_head_shard=head[r * per : (r + 1) * per]
+    say("embed table uploaded")
+    ranks = []
+    for r in range(TP):
+        ranks.append(
+            DraftTT(
+                dev,
+                shard_weights(raw, cfg, TP, r),
+                cfg,
+                lanes=B,
+                embed=emb_t,
+                lm_head_shard=head[r * per : (r + 1) * per],
+            )
         )
-        for r in range(TP)
-    ]
+        say(f"rank {r} uploaded")
     say("device ranks up")
 
 res, rng = [], torch.Generator().manual_seed(11)
