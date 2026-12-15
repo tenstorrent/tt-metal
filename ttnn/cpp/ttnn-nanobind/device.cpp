@@ -76,7 +76,7 @@ void ttnn_device(nb::module_& mod) {
         nb::sig("def open_device(\\*, device_id: int, l1_small_size: int = ttnn.device.DEFAULT_L1_SMALL_SIZE, "
                 "trace_region_size: int = ttnn.device.DEFAULT_TRACE_REGION_SIZE, num_command_queues: int = 1, "
                 "dispatch_core_config: Optional[ttnn.device.DispatchCoreConfig] = None, "
-                "worker_l1_size: int = ttnn.device.DEFAULT_WORKER_L1_SIZE)"),
+                "worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE)"),
         nb::kw_only(),
         nb::arg("device_id"),
         nb::arg("l1_small_size") = DEFAULT_L1_SMALL_SIZE,
