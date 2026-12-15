@@ -51,6 +51,7 @@ import torch
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 
 USERS = 32  # one tile row of decode users
@@ -149,7 +150,10 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
     """
     env = os.environ
     live = int(env.get("QWEN4_B", USERS)) if live is None else int(live)
-    k1 = env.get("QWEN4_MTP_K", "1") == "1"
+    wide_plan.apply_env(
+        env
+    )  # K-H: QWEN4_WIDE / QWEN4_DFL_K -> QWEN4_WIDE + QWEN4_QSA_INDEX_K2=1 (K-D audit F1); {} and no change without the flag
+    k1 = env.get("QWEN4_MTP_K", "1") == "1" and not wide_plan.active(env)
     for name, value in LEVER_DEFAULTS:
         if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):
             continue
@@ -253,7 +257,9 @@ class ModelOptions:
     # ---- WP5: the dead rows 2B..31 of the V2 round route like a live row (default moe for B < 16, no-op at B = 16; env QWEN4_V2_DEAD_ROWS = off | ple | moe, ``mtp_v2.DEAD_ROW_MODES``; QWEN4_HC_GATE_ROWS=1 needs ``moe``: ``ple`` raises)
     v2_dead_rows: str = field(default_factory=lambda: os.environ.get("QWEN4_V2_DEAD_ROWS", "moe"))
     # ---- WP6: drafts per round (env QWEN4_MTP_K = 1 | 2 | 3; 1 = the V2 round, bit-identical; >= 2 = ``mtp_vk.MtpVkModel``: k + 1 rows per user, B <= 16 | 10 | 8)
-    mtp_k: int = field(default_factory=lambda: int(os.environ.get("QWEN4_MTP_K", "1")))
+    mtp_k: int = field(
+        default_factory=wide_plan.default_mtp_k
+    )  # K-H: QWEN4_WIDE / QWEN4_DFL_K = W gives W - 1 (``dfl/wide_plan.py``); unset = the line above, byte for byte
     # ---- F-HC: the HC write of sub-block n is absorbed into the HC read of sub-block n + 1 (one program instead of two; bit-identical; default OFF,
     # env QWEN4_HC_ABSORB=1). The write stays a program at the stage / PLE / head boundaries. Needs a layer with ``hc_read_absorbed``.
     hc_absorb: bool = field(default_factory=lambda: os.environ.get("QWEN4_HC_ABSORB", "0") == "1")
@@ -266,8 +272,14 @@ class ModelOptions:
     pidx: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
-        if self.mtp_k not in (1, 2, 3):
-            raise ValueError(f"mtp_k (QWEN4_MTP_K) must be 1, 2 or 3, got {self.mtp_k!r}")
+        wide_plan.check_mtp_k(
+            self.mtp_k
+        )  # 1 | 2 | 3, or W - 1 of the wide flag (K-H; the production message otherwise)
+        w = wide_plan.width_from_env()
+        if w is not None and self.mtp_lanes and self.mtp_k == w - 1:
+            wide_plan.check_served(
+                self.live, w
+            )  # (B, W) is a compile target of the frozen contract (iface.SERVED), at option time
         if not 1 <= self.live <= self.users:
             raise ValueError(f"live users B must be in 1..{self.users}, got {self.live}")
         if self.mtp_lanes:

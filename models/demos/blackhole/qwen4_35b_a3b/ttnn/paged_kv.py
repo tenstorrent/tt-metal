@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.kv_rows import PagedRows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PairPool, fold_pages, reserved_pages
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.shared_pool import SharedPairPool
@@ -35,7 +36,9 @@ PAGES_ENV = "QWEN4_PAGED_KV_PAGES"  # pages per DP pair (default = the static sl
 SHUFFLE_ENV = "QWEN4_PAGED_KV_SHUFFLE"  # "s0,s1": a seeded random free-list order per DP pair (gates: the pairs then hold DIFFERENT permutations); unset = pages in allocation order
 MASK_ENV = "QWEN4_PF_QSA_MASK"  # the prefill owner-flag blend (prefill/sp4_dev.py): 0 = every device writes, which a paged pool of ONE pair cannot take
 TILE = 32
-EXTRA = 2  # rows past a request's last token the decode may write (MTP row 1 at position + 1)
+EXTRA = wide_plan.paged_extra(
+    2
+)  # rows past a request's last token the decode may write: MTP row 1 at position + 1 = 2; the W rows of the wide round (K-F need 1: the flag is read at import, like every pool size)
 
 
 def enabled() -> bool:
@@ -54,7 +57,7 @@ def from_options(o) -> "PagedKV":
     """The pool of a ``ModelOptions`` (MTP k = 1 lanes on a mesh that spans both QSA pairs, the serving layout): every refusal of what paging does not cover is here, at option time, before anything is built."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 
-    if not o.mtp_lanes or o.mtp_k != 1:
+    if not o.mtp_lanes or (o.mtp_k != 1 and not (wide_plan.active() and o.mtp_k == wide_plan.width_from_env() - 1)):
         raise ValueError(
             f"{ENV}=1 needs the MTP k=1 lanes layout (mtp_lanes=True, mtp_k=1), got mtp_lanes={o.mtp_lanes} mtp_k={o.mtp_k}"
         )

@@ -20,6 +20,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import idx_pool
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import BLOCKS, PAGE, SCRATCH
 
 ENV = "QWEN4_PAGED_IDX"  # 1: the index cache is the paged pool (needs QWEN4_PAGED_KV=1); default 0 = the static per-lane slab, bit for bit as before
@@ -91,7 +92,7 @@ def check_options(o) -> None:
         raise ValueError(
             f"{ENV}=1: {qsa_flag.ENV_TAILFUSE} / {qsa_flag.ENV_ONE_INDEX} are not wired to the paged index writer (tile_ids) yet: run with QWEN4_QSA_TAILFUSE=0 (apply_lever_defaults skips that default under the flag; an explicit =1 is refused)"
         )
-    if o.mtp_k != 1:
+    if o.mtp_k != 1 and not (wide_plan.active() and o.mtp_k == wide_plan.width_from_env() - 1):
         raise ValueError(f"{ENV}=1 needs MTP k = 1, got {o.mtp_k}")
 
 

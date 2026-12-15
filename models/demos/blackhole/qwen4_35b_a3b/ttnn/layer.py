@@ -514,18 +514,20 @@ class GdnShard:
             for _ in range(vk.k - 1)
         ]  # S1 .. Sk
 
-    def _seq(self):
+    def _seq(self, k=None):
+        """The role pages of a round of ``k + 1`` rows: ``[A, B, C, W1 .. W(k+1)]``; ``k`` < the built ``self.k`` = a narrower round of the K-H wide model (a prefix of the same pages)."""
         a, b, c, w1 = self.ring
-        return [a, b, c, w1] + self.wk
+        return [a, b, c, w1] + (self.wk if k is None else self.wk[:k])
 
-    def mixer_vk(self, block):
+    def mixer_vk(self, block, k=None):
         """k + 1 rows per user (row j of user u in lane j B + u): step j reads ``seq[j .. j+2]``, writes ``seq[j+3]``; the state after row j is copied to S_{j+1} (j < k); the d rows
         of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
         """
+        k = self.k if k is None else k
         if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for all k + 1 rows
-            return self.mixer_wy(block, self.k + 1)
-        seq = self._seq()
-        k, rs = self.k, self.vk.rs
+            return self.mixer_wy(block, k + 1)
+        seq = self._seq(k)
+        rs = self.vk.rs
         proj = self.project(block)
         projs = [rs.up(j, proj) for j in range(1, k + 1)]  # rows of group j -> lanes 0..B-1
         self._run(proj, seq[0:3], seq[3])
@@ -544,11 +546,12 @@ class GdnShard:
             ttnn.deallocate(both)
         return res
 
-    def commit_vk(self):
+    def commit_vk(self, k=None):
         """Interim where-chain (``mtp_k.chain_ring`` / ``chain_state`` are its host model): ring A' B' C' in place, in this order, then the state.  Masks: ``vk.ge[m]`` = (adv >= m) [1,1,B,1],
         ``vk.eq[m]`` = (adv == m) [1,B,1,1] (derived on device from the per-lane advance index before the layers, ``VkCtx.derive_masks``).
         """
-        seq, k, vk = self._seq(), self.k, self.vk
+        k = self.k if k is None else k
+        seq, vk = self._seq(k), self.vk
         for dst, base in (
             (seq[0], 1),
             (seq[1], 2),

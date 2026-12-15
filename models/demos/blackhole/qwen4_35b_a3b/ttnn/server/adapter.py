@@ -464,11 +464,21 @@ class Qwen4MTPForCausalLM:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
 
+        wide_on = wide.dfl_k() not in (
+            None,
+            1,
+        )  # K-H: K >= 2 = the W-row model (no in-model MTP head: the drafts come from the drafter), K = 1 / unset = today's V2 round
+        if wide_on:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
+
+            wide_plan.apply_env()  # QWEN4_WIDE = K + 1 and QWEN4_QSA_INDEX_K2=1 (K-D audit F1) BEFORE the layers are built; the server path does not go through apply_lever_defaults
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_wide import MtpWideModel as MtpV2Model  # noqa: F811
+
         gdn_p3.configure()  # before the layer modules import gdn_step
         opts = cls.model_options(B, context)
         ms = msl.MeshSlices(mesh, RING_CHIPS)
         hooks = M.RingHooks(cluster_axis=1, topology=ttnn.Topology.Ring, reduce_memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        fkw, holder = entry.sp4_build_kw(ms, RING_CHIPS, draft=True)
+        fkw, holder = entry.sp4_build_kw(ms, RING_CHIPS, draft=not wide_on)
         ms.install()
         try:
             model = MtpV2Model(

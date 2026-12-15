@@ -1,0 +1,681 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""K-H (D-720): the W-row verify round of Dflash2 (W = K + 1 rows per user, B = 4: W in {4, 5, 6, 8}, B = 8: W = 4), behind ``QWEN4_WIDE=<W>`` (or K-F's ``QWEN4_DFL_K=<K>``), default OFF.
+
+``QWEN4_WIDE`` unset never reaches this file: ``mtp_v2.MtpV2Model`` and the k = 2 / 3 ``mtp_vk.MtpVkModel`` are untouched (the shared files changed by K-H are byte-identical on that path, tests).  The model is the parked
+``MtpVkModel`` generalised to W <= 8 through the frozen contract (``dfl/iface.py``, ``INTERFACE.md``) and the merged tracks, with ONE draft-free target: the drafts come from outside (K-E's drafter through K-F's adapter, or a
+``draft_hook``), there is no MTP head in the model (``NoDraft``).
+
+What each merged track contributes, and what is a stand-in (the stand-ins are the G2 list in the K-H status section of DFLASH2_PLAN.md):
+
+* trunk rows      compact row ``j B + u`` (iface I1); the 32-row carrier holds B W live rows, the padded rows replicate compact row 0 in the host-built ids (``iface.pack_ids``).
+* GDN             STAND-IN: today's SERIAL ``gdn_step`` (``GdnShard.mixer_vk``: W calls per layer on the row groups moved to lanes 0..B-1) + dense snapshots (W - 1 per lane) + the interim where-chain commit
+                  (``GdnShard.commit_vk``, advance index 1..W).  The seam for K-A's V2 chunked kernel + K-B1's one-program ``GdnCommitWide`` is ``MtpWideModel._make_committer`` (K-B1: needs ``ring_stack`` / the dense ``snaps`` slab,
+                  which today's per-tensor allocations do not provide) and ``WideMixers.gdn`` (K-A: replaces ``mixer_vk``); both refuse their flags loudly until they exist.
+* QSA             K-D: ``rows_per_user`` = W lanes per user, lane row ``16 pair + W i + j`` (canonical ``W i + j`` on the 1x4 mesh), the K2 position-keyed index program (``QWEN4_QSA_INDEX_K2=1``, set together with the width flag and
+                  REQUIRED at build: K-D audit F1), ``enable_lanes`` / ``mixer_lanes`` of the layer.
+* MoE             K-C: B W rows through the stock ``moe_compute`` block (``QWEN4_MOE_STREAM`` forced off: ``stream_rows`` refuses 20 / 24 rows), padded rows routed like compact row 0 (``fold_dead``: ``set_dead_live(B W)`` per width,
+                  or the 0/1 fill matmul), no padding at B W = 32.
+* taps            K-G: ``hc_taps.install_from_env`` in the constructor, BEFORE any capture; ``HcChain.read`` fills the five slots (``WideOut.taps``).
+* PLE             the ``PleDevice`` runs W calls per round (``ple_vk``), taps by one-hot slot masks or the same-round stash (``wide_plan.ple_tap_kinds``: rows 3..7 tap one stash, rows 6 and 7 two at W = 8).
+* widths          ONE process compiles the widths of ``QWEN4_WIDE_WIDTHS`` (default only W): a narrower round runs a PREFIX of the W-width buffers (roles ``A B C W1 .. Ww``, snapshots S1 .. S(w-1), PLE calls 0 .. w-1); the stage /
+                  commit traces are keyed by the width (``StepCtx(0, w, w)``).  QSA lanes and the lane permutations are those of the compile width W (the lanes of the rows >= w run junk rows at positions p + j, as the rejected
+                  rows of any round do: finite, overwritten before a lane at that position reads them).
+
+K-F adapter interface (``server/wide.py``): ``wide_widths``, ``round_wide`` / ``launch_wide`` + ``read_wide`` (``split_round``), ``commit_wide`` callable between rounds (and folded into the next round through ``commit=(pos, adv)``,
+``commit_folds``), ``paged_kv.EXTRA`` >= W (``wide_plan.paged_extra``).  ``takes_feed`` is False (no feed prefetch).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import hc_taps, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import DRAM, SLOTS, ChipMismatch, _dev, _upload
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_vk import MtpVkModel, PleLaneRingK, RowShiftK, VkCtx, ple_vk
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
+
+logger = logging.getLogger(__name__)
+ENV_ABSORB = "QWEN4_WIDE_ABSORB"  # 1: the HC write rides on the next read (``HcChain(True)``); default off, not measured at W rows
+ENV_ABLATE = "QWEN4_WIDE_ABLATE"  # timing only (G1 per-term split): "gdn" runs the serial GDN at ONE row, "ple" the PLE at ONE call; tokens are garbage
+ENV_TIMING_ONLY = "QWEN4_WIDE_TIMING_ONLY"  # 1 acknowledges the ablation (the model refuses ENV_ABLATE without it)
+ABLATIONS = ("gdn", "ple")
+
+
+def ablations(env=None) -> frozenset:
+    env = os.environ if env is None else env
+    names = frozenset(t.strip() for t in str(env.get(ENV_ABLATE, "")).split(",") if t.strip())
+    bad = names - set(ABLATIONS)
+    if bad:
+        raise ValueError(f"{ENV_ABLATE}: {sorted(ABLATIONS)} only, got {sorted(bad)}")
+    if names and env.get(ENV_TIMING_ONLY) != "1":
+        raise ValueError(
+            f"{ENV_ABLATE}={sorted(names)} makes the tokens garbage: set {ENV_TIMING_ONLY}=1 (timing cells only)"
+        )
+    return names
+
+
+# ---- row shifts, the round context ---------------------------------------------------------------------------------------------------------------------
+class RowShiftW(RowShiftK):
+    """``RowShiftK`` for W row groups (``wide_plan.shift_matrices``: bit-equal to ``mtp_k.shift_matrices`` at W <= 4): ``up(j, x)`` moves rows ``j B .. j B + B - 1`` to lanes ``0 .. B - 1``, ``down(j, x)`` the reverse."""
+
+    def __init__(self, mesh, cfg: I.Cfg):
+        self.mesh, self.live, self.k = mesh, cfg.B, cfg.K
+        ups, downs, keep = WP.shift_matrices(cfg)
+        mk = lambda t: ttnn.from_torch(  # noqa: E731
+            t.reshape(1, 1, *t.shape[-2:]).bfloat16().contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+            device=mesh, memory_config=DRAM,
+        )  # fmt: skip
+        self.ups, self.downs, self.keep = [mk(t) for t in ups], [mk(t) for t in downs], mk(keep)
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False,
+        )  # fmt: skip
+
+
+class WideCtx(VkCtx):
+    """Resources shared by every layer of the W-row model (``VkCtx`` generalised; its ``set_adv`` / ``derive_masks`` are reused).  ``select(w)`` makes width ``w`` current (the dead-row fill / fold of B w rows):
+    call it before an eager or captured stage of that width.  ``live_rows`` = B W (the HC gate rows, ``LayerBuild.enable_vk``); ``lane_perms`` = the QSA compact <-> lane rows of the COMPILE width (the 1x4 mesh's
+    canonical composites per device when ``pairs`` is given)."""
+
+    def __init__(self, mesh, cfg: I.Cfg, shared: dict, *, widths=None, dead_rows: str = "moe", pairs=None):
+        self.mesh, self.cfg, self.k, self.B, self.W = mesh, cfg, cfg.K, cfg.B, cfg.W
+        self.live_rows = cfg.rows
+        self.widths = tuple(widths) if widths else (cfg.W,)
+        if dead_rows == "ple":
+            raise ValueError("v2_dead_rows = ple is a k = 1 mode; use moe or off on the wide path")
+        self.cfgs = {w: WP.cfg_of(cfg.B, w) for w in self.widths}
+        self.dead_rows = dead_rows if any(c.pad_rows for c in self.cfgs.values()) else "off"
+        self.pairs = None if pairs is None else [int(p) for p in pairs]
+        self.pd = None
+        if self.pairs is not None:
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.mesh_slices import PerDevice
+
+            self.pd = PerDevice(mesh)
+        self.mutate_ring = False
+        self.rs = RowShiftW(mesh, cfg)
+        self.p_fills = {}
+        if self.dead_rows != "off":
+            self.p_fills = {
+                w: _dev(mesh, WP.dead_fill_matrix(c).reshape(1, 1, ROWS, ROWS))
+                for w, c in self.cfgs.items()
+                if c.pad_rows
+            }
+        self.fold, self._fold_layers, self.w = False, [], cfg.W
+        from models.demos.blackhole.qwen4_35b_a3b import gdn_dims as D
+
+        out2 = shared.get("gdn_out2")
+        if out2 is None:
+            out2 = shared["gdn_out2"] = ttnn.from_torch(
+                torch.zeros(1, 1, 32, D.VALUE_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )  # fmt: skip
+        self.out2 = out2
+        self.adv_ring = _dev(mesh, torch.ones(1, 1, cfg.B, 1))
+        self.adv_state = _dev(mesh, torch.ones(1, cfg.B, 1, 1))
+        z = lambda s: _dev(mesh, torch.zeros(s))  # noqa: E731
+        self.ge = {m: z((1, 1, cfg.B, 1)) for m in range(2, cfg.W + 1)}  # adv >= m (ring roles)
+        self.eq = {m: z((1, cfg.B, 1, 1)) for m in range(1, cfg.W)}  # adv == m (state snapshots)
+        self.host_masks = os.environ.get("QWEN4_VK_HOST_MASKS", "0") == "1"
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False,
+        )  # fmt: skip
+        self._perms: dict = {}
+
+    # ---- the QSA lanes -----------------------------------------------------------------------------------------------------------------------------------
+    def lane_perms(self, pair: int, canonical: bool = False):
+        key = "canonical" if canonical else pair
+        if key not in self._perms:
+            if canonical:
+                if self.pd is None:
+                    raise ValueError("canonical lane permutations need the per-device pairs (WideCtx(pairs=...))")
+                Ps = [torch.from_numpy(WP.lane_perm(self.cfg, p, True)).reshape(1, 1, ROWS, ROWS) for p in self.pairs]
+                up = lambda ts: self.pd.upload(  # noqa: E731
+                    [t.bfloat16().contiguous() for t in ts], ttnn.bfloat16, ttnn.TILE_LAYOUT, DRAM
+                )
+                self._perms[key] = (up(Ps), up([P.transpose(-1, -2) for P in Ps]), self.ckc)
+            else:
+                P = torch.from_numpy(WP.lane_perm(self.cfg, pair)).reshape(1, 1, ROWS, ROWS)
+                self._perms[key] = (_dev(self.mesh, P), _dev(self.mesh, P.transpose(-1, -2)), self.ckc)
+        return self._perms[key]
+
+    # ---- width / dead rows ---------------------------------------------------------------------------------------------------------------------------------
+    def fold_dead(self, layers) -> bool:
+        """``QWEN4_MF_DEAD_FOLD=1`` (default off) and the ``moe`` mode: every layer's fused moe_front routes the rows >= B w like row 0 (``set_dead_live``), the 0/1 fill matmul is skipped.  All or nothing."""
+        self.fold, self._fold_layers = False, list(layers)
+        if self.dead_rows != "moe" or not moe_front_flag.dead_fold_enabled():
+            return False
+        if all(getattr(layer, "set_dead_live", lambda n: False)(self.cfgs[self.w].rows) for layer in self._fold_layers):
+            self.fold = True
+        else:
+            for layer in self._fold_layers:
+                getattr(layer, "set_dead_live", lambda n: False)(ROWS)
+        return self.fold
+
+    def select(self, w: int) -> None:
+        """Width ``w`` is current: the fold of B w live rows (its programs are baked at the next eager run / capture), the fill matrix of ``fill_dead``."""
+        if w not in self.cfgs:
+            raise ValueError(f"width {w} is not compiled (widths {self.widths})")
+        self.w = w
+        if self.fold:
+            for layer in self._fold_layers:
+                layer.set_dead_live(self.cfgs[w].rows)
+
+    def fill_dead(self, block):
+        """The MoE input with the padded rows replaced by live row 0 (a NEW tensor, the caller frees it unless it IS ``block``: the fold, no padded row at B w = 32, or the ``off`` mode)."""
+        p = None if self.fold else self.p_fills.get(self.w)
+        return block if p is None else self.rs._mm(p, block)
+
+    def fills(self) -> bool:
+        return self.dead_rows == "moe" and not self.fold and self.w in self.p_fills
+
+
+class PleLaneRingW(PleLaneRingK):
+    """``PleLaneRingK`` at W calls per round: the tap plan / write slots of ``iface`` (any W <= 8), the same-round stash taps by the static ``wide_plan.ple_tap_kinds`` (``PleLaneRingK.tap`` knows only k = 3), the commit
+    over the calls of the round's width."""
+
+    def __init__(self, mesh, B: int, W: int):
+        super().__init__(mesh, B, W - 1)
+        self.W = W
+        self.kinds = WP.ple_tap_kinds(W)
+
+    def set_taps(self, pos, w=None):
+        for c, taps in enumerate(I.ple_tap_plan(self.W if w is None else w, pos)):
+            for j, (kind, src) in enumerate(taps):
+                if kind == "ring":
+                    _upload(self._onehot((src + self.slot_offset) % SLOTS), self.tap_masks[c][j])
+
+    def set_write(self, c: int, pos, adv):
+        slots = I.ple_write_slots(self.W, pos, adv)[c]
+        _upload(self._onehot([None if x < 0 else int(x) for x in slots]), self.write_masks[c])
+
+    def set_writes(self, pos, adv, w=None):
+        for c in range(self.W if w is None else w):
+            self.set_write(c, pos, adv)
+
+    def tap(self, j: int):
+        kind, src = self.kinds[self.call][j]
+        if kind == "stash":  # x_{t-back} of this row is row ``src`` of THIS round: not in the ring yet
+            return self.stash_buf[src]
+        return super(PleLaneRingK, self).tap(j)
+
+    def commit(self, w=None):
+        for c in range(self.W if w is None else w):
+            ttnn.where(self.write_masks[c], self.stash_buf[c], self.ring, output_tensor=self.ring)
+
+
+class NoDraft:
+    """The ``draft`` slot of a model without the in-model MTP head (``MtpV2Model``'s ``_wire_paged`` / ``set_rope_shifts`` / ``reset_state`` read ``draft.layer`` / ``draft.reset``)."""
+
+    def __init__(self):
+        self.layer = SimpleNamespace(kind="none", set_lane_pos=lambda *a, **k: None, set_rope_shift=lambda s: None)
+        self.moe_hook = None
+
+    def reset(self):
+        pass
+
+
+class WideMixers:
+    """The GDN seam: ``gdn(layer, block, k)`` is the serial ``gdn_step`` stand-in (``k + 1`` calls on the row groups); K-A's V2 chunked kernel replaces this one function.  ``QWEN4_GDN_CHUNK`` is K-A's flag:
+    set before the kernel is wired here, the build refuses (a silent serial fallback would hide a missing kernel in a timing window).
+    """
+
+    ENV_CHUNK = "QWEN4_GDN_CHUNK"
+    chunked = None  # K-A: ``callable(layer, block, k) -> partial`` once its kernel is integrated
+
+    @classmethod
+    def check(cls, env=None):
+        env = os.environ if env is None else env
+        if env.get(cls.ENV_CHUNK, "0") == "1" and cls.chunked is None:
+            raise NotImplementedError(
+                f"{cls.ENV_CHUNK}=1: K-A's chunked GDN kernel is not wired into the wide round yet (K-H ships the serial gdn_step stand-in; WideMixers.chunked is the seam)"
+            )
+
+    @classmethod
+    def gdn(cls, layer, block, lc, k):
+        if cls.chunked is not None and os.environ.get(cls.ENV_CHUNK, "0") == "1":
+            return cls.chunked(layer, block, k)
+        return layer.mixer_vk(block, lc, k=k)
+
+
+# ---- results -------------------------------------------------------------------------------------------------------------------------------------------------
+@dataclass
+class WideRound:
+    y: np.ndarray  # [B, w] main tokens after every row
+    wall_s: float
+    traced: bool
+    width: int
+
+
+@dataclass
+class WideLaunch:
+    """A round whose stages are launched and whose D2H is queued (``launch_wide``); ``read_wide`` finishes it."""
+
+    w: int
+    pos: np.ndarray
+    ctx_after: object
+    flags: list
+    pending: object
+    t0: float
+
+
+@dataclass
+class WideResult:
+    tokens: list
+    rounds: list  # per round: dict(pos [B], acc [B] accepted drafts, adv [B], width)
+    prefill_s: float
+    rounds_s: float
+
+
+class MtpWideModel(MtpVkModel):
+    """``Qwen4Model`` whose step is the W-row verify round (needs ``opts.mtp_lanes``, ``opts.mtp_k`` = W - 1, B = 4 | 8).  See the module docstring."""
+
+    wide = True
+    split_round = True  # K-F: ``launch_wide`` + ``read_wide`` (the adapter runs host work between them)
+    commit_folds = True  # K-F: ``round_wide(commit=(pos, adv))`` issues the previous round's commit first
+    takes_feed = False  # K-F: no feed prefetch (``prefetch_candidates`` absent)
+
+    def __init__(self, *a, draft_factory=None, **kw):
+        w = WP.width_from_env()
+        if w is None:
+            raise ValueError(
+                f"MtpWideModel needs {WP.ENV_WIDE} / {WP.ENV_DFL_K} (the production path is mtp_v2.MtpV2Model)"
+            )
+        o0 = kw.get("options")
+        if o0 is not None:  # before the multi-minute build
+            if o0.mtp_k != w - 1:
+                raise ValueError(
+                    f"MtpWideModel: opts.mtp_k = {o0.mtp_k} but the width flag asks W = {w} (mtp_k = {w - 1})"
+                )
+            WP.check_served(o0.live, w)
+        WP.check_k2(w)  # K-D audit F1: no wide round without the K2 index program
+        WideMixers.check()
+        self._ablate = ablations()
+        Qwen4Model.__init__(self, *a, **kw)  # not MtpV2Model.__init__: its k = 1 structures are not built
+        o = self.opts
+        if not o.mtp_lanes:
+            raise ValueError("MtpWideModel needs ModelOptions(mtp_lanes=True)")
+        if o.device_feed or o.early_positions:
+            raise ValueError("the wide round feeds its ids from the host (device_feed / early_positions off)")
+        if o.mtp_k != w - 1:
+            raise ValueError(f"MtpWideModel: opts.mtp_k = {o.mtp_k} but the width flag asks W = {w}")
+        B = o.live
+        self.wcfg = WP.check_served(B, w)
+        self.W, self.K, self.B, self.h = w, w - 1, B, pair_users(B, o.mtp_pair_users)
+        if self.h != self.wcfg.h:
+            raise ValueError(
+                f"pair users {self.h} (ModelOptions.mtp_pair_users) != the contract's h = {self.wcfg.h} (iface.Cfg: pair 0 = users 0..h-1)"
+            )
+        pairs = None
+        if getattr(
+            self.parts, "multi", False
+        ):  # the 1x4 ring: device d = converter chip mesh_chips[d]; both QSA pairs = canonical rows, per-device pair data
+            if o.mesh_chips is None or len(o.mesh_chips) != int(self.mesh.get_num_devices()):
+                raise ValueError("a multi-device mesh needs ModelOptions(mesh_chips=<converter chip of every device>)")
+            pairs = [int(c) // 2 for c in o.mesh_chips]
+            pairs = pairs if len(set(pairs)) > 1 else None
+        self.pairs = pairs
+        self.feed_pairs, self.lane_mutation = None, 0
+        self.check_chips = bool(
+            getattr(self.parts, "multi", False)
+        )  # every round: the verdict row must be identical on all devices
+        self.async_read = os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
+        self.widths = WP.widths_from_env(w)
+        self.v2 = self.vk = WideCtx(
+            self.mesh, self.wcfg, self.build.shared, widths=self.widths, dead_rows=o.v2_dead_rows, pairs=pairs
+        )
+        for layer in self.layers:
+            layer.enable_vk(self.vk)
+        phase(
+            "wide_enabled",
+            W=w,
+            B=B,
+            widths=list(self.widths),
+            dead_rows=self.vk.dead_rows,
+            snapshots_mb=round(WP.rounds_snapshots_bytes(self.wcfg) / 2**20, 1),
+        )
+        self.committer = self._make_committer()
+        self.no_draft = True
+        self.draft = NoDraft()
+        self.paged = getattr(o, "paged", None)
+        self.pidx = getattr(o, "pidx", None)
+        if self.paged is not None:
+            self._wire_paged()
+        self.vk.fold_dead(self.layers)
+        self.taps = hc_taps.install_from_env(
+            self.mesh
+        )  # K-G: the five tap slots, allocated BEFORE any capture (D-177 / D-315); None unless QWEN4_DFL_TAPS=1
+        self.expert_log = None
+        self.ple_rows2 = self.ple_lane = None
+        self.ple_rows_k = []
+        if self.uses_ple:
+            self.ple_rows_k = [self.ple_rows] + [self.parts.alloc_ple_rows() for _ in range(w - 1)]
+            self.ple_lane = PleLaneRingW(self.mesh, B, w)
+            self.parts.ple.lane_hook = self.ple_lane
+        self._absorb = bool(
+            os.environ.get(ENV_ABSORB, "0") == "1"
+            and o.hc_absorb
+            and all(hasattr(layer, "hc_read_absorbed") for layer in self.layers)
+        )
+        self._cm = {}  # width -> the commit trace
+        self._override = None
+        self._forced = self._bypass = False  # ``MtpV2Model._run_stage`` reads them
+        self._write0_pos = None
+        self._pending_w = None
+        self.phase_s = None
+
+    # ---- seams ------------------------------------------------------------------------------------------------------------------------------------------
+    def _make_committer(self):
+        """K-B1's one-program ``GdnCommitWide`` (``QWEN4_GDN_COMMIT_WIDE=1``) needs the per-layer ``ring_stack`` (one [1, 1, 32 (W + 3), 2048] tensor) and the dense ``snaps`` slab K-A's row kernel will provide; today's
+        ``GdnShard.enable_vk`` allocates separate per-page tensors, so the flag is refused until then.  ``None`` = the interim where-chain commit (``commit_vk``, per layer).
+        """
+        if os.environ.get("QWEN4_GDN_COMMIT_WIDE", "0") != "1":
+            if gdn_commit.enabled():  # the server catalog lists the k = 1 levers: not an error, not this round's commit
+                logger.info(
+                    "QWEN4_GDN_COMMIT=1 is the k = 1 / 2 one-program commit: ignored by the wide round (QWEN4_GDN_COMMIT_WIDE=1 = K-B1, else the where-chain)"
+                )
+            return None
+        gdn = [layer.mix for layer in self.layers if layer.kind == "gdn"]
+        if not all(hasattr(s, "ring_stack") for s in gdn):
+            raise NotImplementedError(
+                "QWEN4_GDN_COMMIT_WIDE=1: GdnCommitWide needs shards with ring_stack + a dense snaps slab (K-A's row kernel layout); GdnShard.enable_vk allocates per-page tensors"
+            )
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit.wide import GdnCommitWide
+
+        return GdnCommitWide(gdn, self.mesh, self.W)
+
+    @property
+    def wide_widths(self) -> tuple:
+        return self.widths
+
+    def _ple(self, R):
+        n = 1 if "ple" in self._ablate else self.vk.w
+        return ple_vk(self.parts.ple, self.ple_lane, self.ple_rows_k[:n], R, self.vk.rs)
+
+    # ---- the round body ----------------------------------------------------------------------------------------------------------------------------------
+    def _stage_body(self, st, ctx):
+        p, vk = self.parts, self.vk
+        k = 0 if "gdn" in self._ablate else vk.w - 1
+        R = p.residual(self.ids4) if st.embed else self.R_buf
+        if st.name == "P":
+            R = self._ple(R)
+        chain = HcChain(self._absorb)  # K-G: ``HcChain.read`` copies the five tap blocks (hc_taps.active())
+        for i in st.layers:
+            if st.name == "ALL" and st.ple and i in self.cfg.ple_layers:
+                R = self._ple(chain.flush(R))
+            layer = self.layers[self.layer_ids.index(i)]
+            lc = StepCtx(0, 0, 0, i)
+            block, coef, R = chain.read(layer, "attn", R)
+            partial = WideMixers.gdn(layer, block, lc, k) if layer.kind == "gdn" else layer.mixer_vk(block, lc)
+            reduced = yield Seam("allreduce", i, "attn", partial)
+            R = chain.write(layer, "attn", reduced, R, coef)
+            block, coef, R = chain.read(layer, "mlp", R)
+            moe_in = vk.fill_dead(block) if vk.dead_rows == "moe" else block
+            partial = layer.moe(moe_in, lc)
+            if moe_in is not block:
+                ttnn.deallocate(moe_in)
+            if self.expert_log is not None:
+                self.expert_log.record(i, layer)
+            reduced = yield Seam("allreduce", i, "mlp", partial)
+            R = chain.write(layer, "mlp", reduced, R, coef)
+        R = chain.flush(R)
+        if st.head:
+            self.R_head = R
+            logits = p.head_logits(R)
+            cand = p.tail(logits)
+            gathered = yield Seam("candidate_gather", -1, "", cand)
+            self._cand = gathered
+            if not p.can_resolve(gathered):
+                raise RuntimeError("the wide round needs the resolved token row")
+            p.resolve(gathered, into=self.token_row)
+            return
+        p.copy_into(R, self.R_buf)
+
+    # ---- host feeds ----------------------------------------------------------------------------------------------------------------------------------------
+    def _feed_positions(self, pos):
+        lp = I.lane_positions(
+            self.wcfg, pos
+        )  # the compile width's lanes: lane j of a user at p + j whatever the round's width
+        pd, pairs = self.vk.pd, self.feed_pairs or self.pairs
+        for layer in self.layers:
+            layer.set_lane_pos(lp, pd, pairs)
+
+    def _feed_ple_round(self, rows_tok: np.ndarray, w: int) -> np.ndarray:
+        """``rows_tok`` [B, w]: uploads the w PLE row buffers (lane u of call c = row c of user u); returns the host contexts after 0 .. w tokens [B, w + 1, C]."""
+        host, n = self.parts.ple_host, rows_tok.shape[0]
+        rows, ctx_after = host.table.lookup_tokens_lanes(rows_tok.astype(np.int64), host.contexts[:n])
+        for c in range(w):
+            st = torch.zeros(self.opts.users, rows.shape[2], dtype=torch.int16)
+            st[:n] = torch.from_numpy(np.ascontiguousarray(rows[:, c]))
+            self.parts.upload_ple_rows(st.view(torch.bfloat16), self.ple_rows_k[c])
+        return ctx_after
+
+    # ---- one round -----------------------------------------------------------------------------------------------------------------------------------------
+    def launch_wide(self, x, d, pos, width=None, commit=None, feed=None) -> WideLaunch:
+        """Feed + launch the stages of one verify round of ``width`` rows per user (x [B], d [B, width - 1], pos [B]) and queue the D2H of the verdict row; nothing is read.  ``commit`` = (pos, adv) of the previous round,
+        issued first (K-F ``commit_folds``)."""
+        w = self.W if width is None else int(width)
+        if w not in self.widths:
+            raise ValueError(f"width {w} is not compiled (wide_widths {self.widths})")
+        if feed is not None:
+            raise ValueError("MtpWideModel does not take a feed stage (takes_feed is False)")
+        if commit is not None:
+            self.commit_wide(*commit)
+        t0 = time.perf_counter()
+        if self._pending:
+            raise RuntimeError(
+                "MtpWideModel.round: the previous round was not committed (one commit per round, in order)"
+            )
+        B = self.B
+        x = torch.as_tensor(x, dtype=torch.int64).reshape(-1)
+        d = torch.as_tensor(d, dtype=torch.int64).reshape(B, w - 1)
+        pos = np.asarray(pos, dtype=np.int64)
+        if x.numel() != B or pos.shape != (B,):
+            raise ValueError(f"rounds need all {B} users (x {tuple(x.shape)}, pos {pos.shape})")
+        if int(pos.max()) + w > self.opts.context:
+            raise ValueError(f"position {int(pos.max())} + {w} exceeds the context {self.opts.context}")
+        if self.paged is not None:
+            self._paged_round_start(None)  # freeze the wiring (first call), refresh the device block table
+        self.vk.select(w)
+        ids = torch.from_numpy(
+            I.pack_ids(WP.cfg_of(B, w), x.numpy(), d.numpy()).astype(np.int64)
+        )  # compact rows, padded rows = row 0's token
+        self.parts.upload_ids(ids, self.ids4)
+        tp = self._ph("ids", t0)
+        self._feed_positions(pos)
+        tp = self._ph("lane_pos", tp)
+        ctx_after = None
+        if self.uses_ple:
+            ctx_after = self._feed_ple_round(torch.cat([x.reshape(B, 1), d], dim=1).numpy(), w)
+            tp = self._ph("ple_rows", tp)
+            self.ple_lane.set_taps(pos, w)
+            self.ple_lane.set_write0(pos)
+            self._write0_pos = pos.copy()
+            tp = self._ph("ple_taps", tp)
+        ctx = StepCtx(
+            0, w, w
+        )  # the trace key carries the width (stages with a GDN layer: gdn_phase, the PLE stage: ple_phase)
+        flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+        tp = self._ph("stages_launch", tp)
+        pending = None
+        if self.check_chips and self.async_read:  # the D2H queues behind the stage launches: one wake-up
+            try:
+                pending = self.parts.read_all_async((self.token_row,))
+            except Exception as e:  # noqa: BLE001 - an API problem must not cost the round: blocking reads for good
+                self.async_read = False
+                logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
+        self.stats["steps"] += 1
+        self._pending, self._pending_w = True, w
+        return WideLaunch(w, pos, ctx_after, flags, pending, t0)
+
+    def read_wide(self, h: WideLaunch):
+        """Finish a launched round: ``WideOut`` (K-F)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.wide import WideOut
+
+        tp = time.perf_counter()
+        y = self._read_verdict(h)
+        self._ph("read_wait", tp)
+        return WideOut(y=y, width=h.w, ctx_after=h.ctx_after, taps=self.taps, drafts_by_adv=None, device_adv=None)
+
+    def _read_verdict(self, h: WideLaunch) -> np.ndarray:
+        B, w = self.B, h.w
+        if self.check_chips:
+            a = (
+                self.parts.read_all_finish(h.pending)[0]
+                if h.pending is not None
+                else self.parts.read_tokens_all(self.token_row)
+            )
+            bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
+            if bad:
+                raise ChipMismatch(
+                    f"verdict row differs on device(s) {bad} vs device 0 (round {self.stats['steps']}): d0 {a[0][: B * w].tolist()} vs {[a[d][: B * w].tolist() for d in bad]}"
+                )
+            row = a[0]
+        else:
+            row = self.parts.read_tokens(self.token_row, self._cand, self.chip)
+        return np.stack([row[j * B : (j + 1) * B].numpy() for j in range(w)], axis=1)
+
+    def round_wide(self, x, d, pos, width=None, commit=None, feed=None):
+        return self.read_wide(self.launch_wide(x, d, pos, width=width, commit=commit, feed=feed))
+
+    def round(self, x, d, pos, width=None):
+        """``MtpVkModel.round`` shape: ``(WideRound, ctx_after)`` (the demo / tests)."""
+        h = self.launch_wide(x, d, pos, width=width)
+        out = self.read_wide(h)
+        return WideRound(np.asarray(out.y), time.perf_counter() - h.t0, all(h.flags), h.w), out.ctx_after
+
+    # ---- commit --------------------------------------------------------------------------------------------------------------------------------------------
+    def _commit_body(self, w: int):
+        self.vk.derive_masks()
+        if (
+            self.committer is not None
+        ):  # K-B1: ONE program for every GDN layer (ring roles + state by the per-lane advance)
+            self.committer.run()
+        else:
+            for layer in self.layers:
+                layer.commit_vk(k=w - 1)
+        if self.ple_lane is not None:
+            self.ple_lane.commit(w)
+
+    def commit_wide(self, pos, adv):
+        """Per lane commit of the pending round: ``adv`` [B] in 1 .. w (an idle lane 1).  Callable between rounds (K-F folds it into the next ``launch_wide``)."""
+        tp = time.perf_counter()
+        if not self._pending:
+            raise RuntimeError("MtpWideModel.commit: no uncommitted round (a commit is not idempotent)")
+        w = self._pending_w
+        adv = np.asarray(adv, dtype=np.int64).reshape(-1)
+        if adv.shape != (self.B,) or int(adv.min()) < 1 or int(adv.max()) > w:
+            raise ValueError(f"advance index must be {self.B} values in 1..{w}, got {adv.tolist()}")
+        pos = np.asarray(pos, dtype=np.int64)
+        self._pending = False
+        self.vk.set_adv(adv)
+        if self.committer is not None:
+            self.committer.set_adv(adv)
+        if self.ple_lane is not None:
+            if self._write0_pos is None or not np.array_equal(self._write0_pos, pos):
+                self.ple_lane.set_write0(pos)
+            for c in range(1, w):
+                self.ple_lane.set_write(c, pos, adv)
+            self._write0_pos = None
+        tp = self._ph("accept_masks", tp)
+        if self.opts.use_trace and self.driver is not None:
+            cm = self._cm.get(w)
+            if cm is None:
+                self._commit_body(w)
+                self.driver.sync()
+                self._cm[w], _ = self.driver.capture(lambda: self._commit_body(w))
+            else:
+                self.driver.replay(cm, blocking=False)
+                self._ph("commit_launch", tp)
+        else:
+            self._commit_body(w)
+
+    commit = commit_wide
+
+    def reset_state(self):
+        Qwen4Model.reset_state(self)
+        self._pending = False
+        if self.ple_lane is not None:
+            self.ple_lane.reset()
+
+    def close(self):
+        if self.driver is not None:
+            for handle in self._cm.values():
+                self.driver.release(handle)
+        self._cm.clear()
+        Qwen4Model.close(self)
+
+    # ---- prefill + rounds (the in-process demo) -------------------------------------------------------------------------------------------------------------
+    def generate_wide(self, prompts, new_tokens: int, *, width=None, draft_hook=None, on_round=None) -> WideResult:
+        """Greedy decode of B equal-length prompts, per-user advance 1 .. w.  ``draft_hook(round, emitted, d [B, w - 1]) -> d`` gives the drafts (zeros without a hook: every round advances 1, the plain greedy ids).
+        The emitted ids equal the plain greedy ids of the same build whatever the drafts are (the gate: tokens bit-equal to the production W = 2 path).
+        """
+        w = self.W if width is None else int(width)
+        B, host, k = self.B, (self.parts.ple_host if self.uses_ple else None), w - 1
+        if len(prompts) != B or len({len(p) for p in prompts}) != 1:
+            raise ValueError(f"{B} prompts of one length")
+        P = len(prompts[0])
+        if P + new_tokens + w > self.opts.context:
+            raise ValueError("context too small")
+        tp = time.perf_counter()
+        traced, self.opts.use_trace = self.opts.use_trace, False
+        self.reset_state()
+        pr = torch.as_tensor(prompts, dtype=torch.int64)
+        pos = np.zeros(B, dtype=np.int64)
+        t, full = 0, np.full(B, w, dtype=np.int64)
+        while P - t >= w:  # forced-accept rounds over the groups (t .. t + w - 1)
+            ro, ctx_after = self.round(pr[:, t].clone(), pr[:, t + 1 : t + w].clone(), pos, width=w)
+            self.commit_wide(pos, full)
+            if host is not None:
+                host.contexts[:B] = ctx_after[:, w]
+            pos += w
+            t += w
+        r = (
+            P - t
+        )  # 0 .. w - 1 prompt tokens left: one round, the tail rows true, the rest wrong drafts (never committed)
+        if r > 0:
+            d = torch.zeros(B, k, dtype=torch.int64)
+            d[:, : r - 1] = pr[:, t + 1 : t + r]
+            ro, ctx_after = self.round(pr[:, t].clone(), d, pos, width=w)
+            self.commit_wide(pos, np.full(B, r, dtype=np.int64))
+            if host is not None:
+                host.contexts[:B] = ctx_after[:, r]
+            pos += r
+            x = torch.as_tensor(ro.y[:, r - 1]).clone()
+        else:
+            x = torch.as_tensor(ro.y[:, k]).clone()
+        d = torch.zeros(B, k, dtype=torch.int64)
+        emitted = [[int(x[u])] for u in range(B)]
+        prefill_s, tr = time.perf_counter() - tp, time.perf_counter()
+        self.opts.use_trace = traced
+        rounds, cfg = [], WP.cfg_of(B, w)
+        while min(len(e) for e in emitted) < new_tokens:
+            if draft_hook is not None:
+                d = torch.as_tensor(draft_hook(len(rounds), emitted, d)).reshape(B, k)
+            ro, ctx_after = self.round(x, d, pos, width=w)
+            v = I.verdict(cfg, ro.y, d.numpy(), pos)
+            self.commit_wide(pos, v.adv)
+            for u in range(B):
+                emitted[u].extend(v.emitted[u])
+            x = torch.as_tensor(v.x_next).clone()
+            if host is not None:
+                host.contexts[:B] = ctx_after[np.arange(B), v.adv]
+            rounds.append(dict(pos=pos.tolist(), acc=v.a.tolist(), adv=v.adv.tolist(), width=w))
+            if on_round is not None:
+                on_round(rounds[-1], ro)
+            pos = v.p_next
+        return WideResult([e[:new_tokens] for e in emitted], rounds, prefill_s, time.perf_counter() - tr)

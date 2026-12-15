@@ -25,6 +25,7 @@ from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import embedding_head as eh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import gdn_direct, gdn_p3, kv_pool, moe_front_flag, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import HCStock
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import SNAPSHOT
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
@@ -54,7 +55,9 @@ STREAM_ROWS_OK = (
 
 def moe_stream_on() -> bool:
     """``QWEN4_MOE_STREAM=1`` (default OFF, except B = 4 in the V2 ring round: ``model.apply_lever_defaults``, D-274; b2-moeblock's K2 stream experts), read at layer build (never at import: see ``r_mem``)."""
-    return os.environ.get("QWEN4_MOE_STREAM") == "1"
+    return (
+        os.environ.get("QWEN4_MOE_STREAM") == "1" and not wide_plan.moe_stream_forced_off()
+    )  # K-H (K-C finding): never on the wide path, ``stream_rows`` refuses 20 / 24 rows
 
 
 def stream_rows(opts) -> int:
@@ -462,6 +465,10 @@ class ConverterLayer:
             pu = b.opts.mtp_pair_users
             if b.opts.mtp_lanes:
                 kk = b.opts.mtp_k
+                if kk >= 2 and wide_plan.active():
+                    wide_plan.check_k2(
+                        kk + 1
+                    )  # K-D audit F1: W >= 3 rows per user without the K2 index program corrupts the index ring, the build refuses
                 pair_h = pair_users(b.opts.live, pu)  # the one pair-split rule (bconfig.pair_users)
                 lanes = (
                     dict(users=b.opts.users // 4, rows_per_user=2, live_users=pair_h)
@@ -551,18 +558,29 @@ class ConverterLayer:
 
     # ---- WP6 (MTP k >= 2): k + 1 rows per user (``mtp_vk.VkCtx``) ----------------------------------------------------------------------------
     def enable_vk(self, vk):
+        if hasattr(
+            vk, "live_rows"
+        ):  # K-H (``WideCtx``): the round's B W rows (the k = 2 / 3 ``VkCtx`` leaves the build's B, byte for byte)
+            self.set_hc_live_rows(vk.live_rows)
         if self.kind == "gdn":
             self.mix.enable_vk(vk)
+        elif hasattr(
+            vk, "lane_perms"
+        ):  # K-H (``mtp_wide.WideCtx``): the QSA lanes chain at rows_per_user = W (K-D: K2 index program, ``qsa_wide``)
+            self.mix.enable_lanes(*vk.lane_perms(self.mix.pair, canonical=self.mix.perm_in is not None))
         else:
             raise NotImplementedError(
                 "MTP k >= 2 needs the QSA lanes chain with rows_per_user = k + 1 (qsa_stock.py supports 1 | 2): b2-qsa"
             )
 
-    def mixer_vk(self, block, ctx):
-        return self.mix.mixer_vk(block)
+    def mixer_vk(self, block, ctx, k=None):
+        if self.kind != "gdn":
+            return self.mix.mixer_lanes(block)
+        return self.mix.mixer_vk(block) if k is None else self.mix.mixer_vk(block, k=k)
 
-    def commit_vk(self):
-        self.mix.commit_vk()
+    def commit_vk(self, k=None):
+        if self.kind == "gdn":
+            self.mix.commit_vk() if k is None else self.mix.commit_vk(k=k)
 
     def commit_v2(self):
         if self.kind == "gdn":
