@@ -61,13 +61,14 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in (*ROLES, "full")}
-# Mean ms over two 14 kW runs, except three for shared_last L58 512k untraced.
-# Order: 64k untraced, 64k traced, 512k untraced, 512k traced.
-# Only some targets were measured after switching bank A to captured data.
+# Galaxy 14 kW times in ms, ordered 64k untraced/traced, then 512k untraced/traced.
+# L58 64k on c94b6d85a48 (2026-12-15, one Galaxy) uses the midpoint of each observed range.
+# first_full (3 readings): 7.061–7.146 / 3.351–3.365. full (4 readings): 4.573–4.602 / 2.963–3.076.
+# Other targets average two runs (three for shared_last L58 512k untraced). Some predate captured bank A.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (6.773, 3.485, 7.341, 3.928), "L42-max": (6.992, 3.441, 8.787, 5.365)},
+    CASE["first_full"]: {"L58-median": (7.104, 3.358, 7.341, 3.928), "L42-max": (6.992, 3.441, 8.787, 5.365)},
     CASE["shared_last"]: {"L58-median": (3.861, 2.755, 5.115, 3.83), "L42-max": (3.982, 2.851, 4.408, 3.268)},
-    CASE["full"]: {"L58-median": (4.37, 3.083, 4.946, 3.577), "L42-max": (4.505, 3.04, 6.37, 5.071)},
+    CASE["full"]: {"L58-median": (4.588, 3.020, 4.946, 3.577), "L42-max": (4.505, 3.04, 6.37, 5.071)},
 }
 PERF_TARGETS_MS = {
     (case, "Galaxy", f"real_{layer}_{data}", mode): ms
