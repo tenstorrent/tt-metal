@@ -404,6 +404,148 @@ void HorizonConnectionManagerCommon(
     EXPECT_EQ(r1[0], 1u) << "CM checker slot1 failed: 0x" << std::hex << r1[0];
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// HorizonFabricMcastCommon
+//
+// Mcast helper for unicast and scatter write tests.
+// Sets mcast_e=1 for D0->D1, mcast_w=1 for D1->D0.
+// noc_packet_type: 0 = NOC_UNICAST_WRITE, 4 = NOC_UNICAST_SCATTER_WRITE.
+// with_state: false = stateless API, true = set_state + with_state.
+// ─────────────────────────────────────────────────────────────────────────────
+void HorizonFabricMcastCommon(
+    distributed::MeshDevice& src_device,
+    distributed::MeshDevice& tgt_device,
+    ChipId src_chip,
+    ChipId tgt_chip,
+    uint32_t noc_packet_type,
+    bool with_state) {
+    auto& cluster = MetalContext::instance().get_cluster();
+    distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
+    distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
+
+    const CoreCoord logical_core{0, 0};
+    const CoreCoord tgt_virt =
+        cluster.get_virtual_coordinate_from_logical_coordinates(tgt_chip, logical_core, CoreType::WORKER);
+
+    auto src_buf = make_l1_buffer(src_device, logical_core);
+    auto recv_buf_a = make_l1_buffer(tgt_device, logical_core);
+    auto recv_buf_b = make_l1_buffer(tgt_device, logical_core);
+    auto result_buf = make_l1_buffer(tgt_device, logical_core);
+
+    const uint32_t base = 0xC0FE0200u | (src_chip << 8) | tgt_chip;
+    auto pattern = make_pattern(base);
+    distributed::EnqueueWriteMeshBuffer(src_cq, src_buf, pattern, true);
+    zero_l1(tgt_chip, tgt_virt, recv_buf_a->address());
+    zero_l1(tgt_chip, tgt_virt, recv_buf_b->address());
+    zero_l1(tgt_chip, tgt_virt, result_buf->address());
+
+    const uint32_t chunk_size_a = (noc_packet_type == NOC_UNICAST_SCATTER_WRITE) ? HALF_BYTES : TEST_BYTES;
+    const uint32_t chunk_words_a = (noc_packet_type == NOC_UNICAST_SCATTER_WRITE) ? HALF_WORDS : TEST_WORDS;
+
+    const uint32_t mcast_e = (tgt_chip > src_chip) ? 1u : 0u;
+    const uint32_t mcast_w = (tgt_chip < src_chip) ? 1u : 0u;
+
+    // ── Sender ───────────────────────────────────────────────────────────────
+    const KernelSpecName SENDER{"mesh_mcast_write_sender"};
+    ProgramSpec sender_spec{
+        .name = "horizon_mesh_mcast_write_sender",
+        .kernels = {KernelSpec{
+            .unique_id = SENDER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_mesh_mcast_write_sender.cpp",
+            .num_threads = 1,
+            .compiler_options = {.defines = {{"FABRIC_ALL_TO_ALL", ""}}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"src_l1_addr",
+                      "dst_noc_x",
+                      "dst_noc_y",
+                      "dst_dev_id",
+                      "dst_l1_addr_a",
+                      "dst_l1_addr_b",
+                      "chunk_size_a",
+                      "total_size",
+                      "noc_packet_type",
+                      "with_state",
+                      "mcast_e",
+                      "mcast_w",
+                      "mcast_n",
+                      "mcast_s"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {SENDER}, .target_nodes = logical_core}},
+    };
+    Program sender_prog(src_device, sender_spec);
+    ProgramRunArgs sender_run;
+    sender_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = SENDER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            logical_core,
+            {{"src_l1_addr", src_buf->address()},
+             {"dst_noc_x", static_cast<uint32_t>(tgt_virt.x)},
+             {"dst_noc_y", static_cast<uint32_t>(tgt_virt.y)},
+             {"dst_dev_id", static_cast<uint32_t>(tgt_chip)},
+             {"dst_l1_addr_a", recv_buf_a->address()},
+             {"dst_l1_addr_b", recv_buf_b->address()},
+             {"chunk_size_a", chunk_size_a},
+             {"total_size", TEST_BYTES},
+             {"noc_packet_type", noc_packet_type},
+             {"with_state", static_cast<uint32_t>(with_state)},
+             {"mcast_e", mcast_e},
+             {"mcast_w", mcast_w},
+             {"mcast_n", 0u},
+             {"mcast_s", 0u}}),
+    }};
+    sender_prog.set_program_run_args(sender_run);
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(distributed::MeshCoordinateRange(src_device.shape()), std::move(sender_prog));
+    distributed::EnqueueMeshWorkload(src_cq, sender_workload, true);
+
+    // ── Checker ──────────────────────────────────────────────────────────────
+    const KernelSpecName CHECKER{"mesh_mcast_write_checker"};
+    ProgramSpec checker_spec{
+        .name = "horizon_mesh_mcast_write_checker",
+        .kernels = {KernelSpec{
+            .unique_id = CHECKER,
+            .source = OVERRIDE_KERNEL_PREFIX
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/horizon_mesh_unicast_write_checker.cpp",
+            .num_threads = 1,
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"recv_l1_addr_a",
+                      "recv_l1_addr_b",
+                      "num_words",
+                      "base_value",
+                      "result_l1_addr",
+                      "chunk_words_a",
+                      "noc_packet_type"}},
+            .hw_config = DataMovementHardwareConfig{},
+        }},
+        .work_units = {WorkUnitSpec{.name = "main", .kernels = {CHECKER}, .target_nodes = logical_core}},
+    };
+    Program checker_prog(tgt_device, checker_spec);
+    ProgramRunArgs checker_run;
+    checker_run.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = CHECKER,
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+            logical_core,
+            {{"recv_l1_addr_a", recv_buf_a->address()},
+             {"recv_l1_addr_b", recv_buf_b->address()},
+             {"num_words", TEST_WORDS},
+             {"base_value", base},
+             {"result_l1_addr", result_buf->address()},
+             {"chunk_words_a", chunk_words_a},
+             {"noc_packet_type", noc_packet_type}}),
+    }};
+    checker_prog.set_program_run_args(checker_run);
+    distributed::MeshWorkload checker_workload;
+    checker_workload.add_program(distributed::MeshCoordinateRange(tgt_device.shape()), std::move(checker_prog));
+    distributed::EnqueueMeshWorkload(tgt_cq, checker_workload, true);
+
+    std::vector<uint32_t> result(1, 0);
+    cluster.read_core(result.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf->address());
+    EXPECT_EQ(result[0], 1u) << "mcast checker failed: 0x" << std::hex << result[0];
+}
 }  // namespace
 
 // ── Unicast write ─────────────────────────────────────────────────────────────
@@ -457,5 +599,31 @@ TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWrite
 TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshConnectionManagerScatterWriteStateful) {
     for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
         HorizonConnectionManagerCommon(*devices_[src], *devices_[dst], dst, NOC_UNICAST_SCATTER_WRITE, true);
+    }
+}
+
+// ── Multicast write ───────────────────────────────────────────────────────────
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshMcastUnicastWriteStateless) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricMcastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, false);
+    }
+}
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshMcastUnicastWriteStateful) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricMcastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE, true);
+    }
+}
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshMcastScatterWriteStateless) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricMcastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, false);
+    }
+}
+
+TEST_F(HorizonX2MeshFabricApiFixture, HorizonX2MeshMcastScatterWriteStateful) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonFabricMcastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE, true);
     }
 }
