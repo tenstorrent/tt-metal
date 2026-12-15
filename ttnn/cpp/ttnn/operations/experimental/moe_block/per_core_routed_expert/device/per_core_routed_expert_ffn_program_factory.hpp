@@ -4,24 +4,48 @@
 
 #pragma once
 
+#include <optional>
+#include <vector>
+
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "per_core_routed_expert_ffn_types.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
+// For a program that runs a consumer of the experts' rows beside them (e.g. a fused combine + ring reduce-scatter):
+// the experts run on the logical cores [(0, 0), grid - 1] (the work queue's dealer stays at (0, 0)), deal their units in
+// group order (expert_dealer.hpp: batches 0 .. batches - 2 one group each, the last batch by the ring reduce-scatter's
+// steps), and add 1 to the program semaphore semaphore_id on every consumer core per group whose rows have all landed,
+// strictly in group order.
+struct PerCoreRoutedExpertFfnGroupSignal {
+    tt::tt_metal::CoreCoord grid;
+    uint32_t semaphore_id = 0;
+    std::vector<tt::tt_metal::CoreCoord> consumer_cores;  // logical
+    uint32_t ring_index = 0;
+    uint32_t ring_size = 0;
+    uint32_t batches = 0;  // e.g. heads: the global experts split into equal ranges
+};
+
 struct PerCoreRoutedExpertFfnProgramFactory {
-    // One program on the whole compute grid; every buffer address is a common runtime arg bound to its buffer, so a
-    // cache hit only patches addresses.
+    // One program on the whole compute grid (or group_signal's grid); every buffer address is a common runtime arg
+    // bound to its buffer, so a cache hit only patches addresses.
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const PerCoreRoutedExpertFfnParams& operation_attributes,
         const PerCoreRoutedExpertFfnInputs& tensor_args,
-        ttnn::Tensor& tensor_return_value);
+        ttnn::Tensor& tensor_return_value,
+        const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal = std::nullopt);
 
     // L1 bytes free for the circular buffers: from the allocator's base up to the lowest L1 buffer alive now (the
     // model keeps L1 tensors across the call), or the whole L1. The unit size follows it, so it is part of the
     // program hash.
     static uint32_t l1_free_bytes(const PerCoreRoutedExpertFfnInputs& tensor_args);
+
+    // Experimental kernel options, env MOE_EXPERT_OPTS (a bit mask, 0 when unset), read at program creation and part of
+    // the program hash. Bit 0: per-core cycle counters (device profiler data, timing study only); the other bits are listed in
+    // the program factory.
+    static uint32_t experimental_options();
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

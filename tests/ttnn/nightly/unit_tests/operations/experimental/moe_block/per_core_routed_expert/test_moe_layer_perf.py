@@ -584,6 +584,116 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")
 
 
+def set_expert_opts(value):
+    """per_core_routed_expert_moe's experimental kernel options (env MOE_EXPERT_OPTS, read at program creation)."""
+    os.environ["MOE_EXPERT_OPTS"] = str(value)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("precision", ["lossless", "lp"])
+@pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_experts_opts(mesh_device, device_params, rows, precision):
+    """The experts on the layer's inputs (split front, as MAGI-2 runs them) under each MOE_EXPERT_OPTS value of
+    MOE_EXPERT_AB (comma- or colon-separated, default "0"): output bit-identical to the first value's, and the traced time of
+    each value, the values interleaved over MOE_EXPERT_ROUNDS rounds (default 3). lp: bf8 expert weights and LoFi.
+    MOE_EXPERTS_PROFILE=1: only a few eager calls per value (for the device profiler), no timing; values with bit 0
+    are repeated with bit 2 (per-acquire counters)."""
+    layer = Layer(mesh_device, rows)
+    if precision == "lp":
+        layer.w_gate, layer.w_up, layer.w_down = (
+            ttnn.typecast(w, ttnn.bfloat8_b) for w in (layer.w_gate, layer.w_up, layer.w_down)
+        )
+        layer.compute = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+    x = layer.x
+    x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+    routing, x_first_all = layer.router_gather_rows(x, x_first, 2)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
+    index, x_rest_all = layer.index_gather_rows(routing_all, x_rest)
+    run = lambda: layer.experts(x_first_all, index, x_tail=x_rest_all)  # noqa: E731
+
+    def per_device(t):
+        return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+
+    values = [int(v, 0) for v in os.environ.get("MOE_EXPERT_AB", "0").replace(":", ",").split(",")]
+    saved = os.environ.get("MOE_EXPERT_OPTS")
+    try:
+        if os.environ.get("MOE_EXPERTS_PROFILE"):
+            # each value with the counters (bit 0) is run again with the per-acquire counters (bit 2) as well
+            values += [v | 4 for v in values if v & 1 and not v & 4]
+            for v in values:
+                set_expert_opts(v)
+                for _ in range(3):
+                    run()
+                ttnn.synchronize_device(mesh_device)
+                logger.info(f"MOE EXPERTS PROFILE {precision} rows {rows} opts {v}: 3 calls")
+            return
+        if os.environ.get("MOE_EXPERTS_SUSTAIN"):
+            # sustained load: 20 calls per trace, the trace replayed back to back for ~MOE_EXPERTS_SUSTAIN seconds;
+            # per-replay times show whether the chip slows down (AICLK / throttling) over a sustained run
+            for v in values:
+                set_expert_opts(v)
+                run()
+                ttnn.synchronize_device(mesh_device)
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                outs = [run() for _ in range(20)]
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                per = []
+                t_end = time.time() + float(os.environ["MOE_EXPERTS_SUSTAIN"])
+                while time.time() < t_end:
+                    t0 = time.time()
+                    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                    per.append((time.time() - t0) * 1000 / 20)
+                ttnn.release_trace(mesh_device, tid)
+                del outs
+                n = len(per)
+                q = max(1, n // 10)
+                logger.info(
+                    f"MOE EXPERTS SUSTAIN {precision} rows {rows} opts {v}: {n} replays x 20 calls; ms per call "
+                    f"first {per[0]:.3f}, first 10 % {sum(per[:q]) / q:.3f}, last 10 % {sum(per[-q:]) / q:.3f}, "
+                    f"min {min(per):.3f}, max {max(per):.3f}"
+                )
+            return
+        ref = None
+        for v in values:
+            set_expert_opts(v)
+            # compared after the combine: it reads only the routed rows (the experts write no others)
+            out = per_device(layer.combine(run(), index, routing_all))
+            if ref is None:
+                ref = out
+                logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: reference")
+            else:
+                same = torch.equal(out, ref)
+                diff = (out.float() - ref.float()).abs().max().item()
+                logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: bit-identical {same} (max |diff| {diff})")
+        times = {v: [] for v in values}
+        for _ in range(int(os.environ.get("MOE_EXPERT_ROUNDS", "3"))):
+            for v in values:
+                set_expert_opts(v)
+                times[v].append(traced_ms(mesh_device, run))
+        for v in values:
+            ts = " ".join(f"{t:.3f}" for t in times[v])
+            logger.info(f"MOE EXPERTS {precision} rows {rows} opts {v}: {min(times[v]):.3f} ms min ({ts})")
+    finally:
+        if saved is None:
+            os.environ.pop("MOE_EXPERT_OPTS", None)
+        else:
+            os.environ["MOE_EXPERT_OPTS"] = saved
+
+
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
 @pytest.mark.parametrize(
     "mesh_device, device_params",
