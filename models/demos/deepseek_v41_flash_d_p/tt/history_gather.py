@@ -595,30 +595,6 @@ def prefetch_gather(plan, sub: dict | None = None) -> None:
     STATS["prefetch"] += 1
 
 
-def prefetch_mark(plan) -> None:
-    """PACKED_LONG_HIDE=on (PB.6L): the prefetch marker of a ``prefetch_prepare`` plan set at its pack (host only),
-    before its pieces are gathered: the tail (``tail_prepare`` / ``gather``) then moves only the chunk's own periods,
-    rows the pieces never write. Every piece is gathered before the source's reader (gather_hide.Hide.flush at the
-    table, after the regions' joins)."""
-    ckv_cache, buf, src, h, owners, axis, start = plan
-    buf.owner = None  # (rows [0, h) only until ``gather`` completes it)
-    buf.pre = (id(ckv_cache), start, ckv_cache.version, h)
-    STATS["prefetch"] += 1
-
-
-def prefetch_gather_range(plan, a: int, b: int, sub: dict | None = None) -> None:
-    """PACKED_LONG_HIDE=on (PB.6L): rows [a, b) of a ``prefetch_prepare`` plan's history into the source's buffer. Only
-    a non-owned item reaches this (an owned group takes ``owned_range``), i.e. HISTORY_FORMAT=bf16 (PB.HG: a bfp4
-    history of a chip-aligned chunk is always owned), and a bf16 plan has no records: it moves its whole history at
-    once. CU.2 removed the bfp4 records' range gather (the high_bw_all_gather_ttnn fork's gathered_dim_start, reached
-    only by PACKED_HIST_OWNED=off; bringup/REMOVED.md). ``sub``: the gather sub-device's arguments."""
-    ckv_cache, buf, src, h, owners, axis, start = plan
-    assert 0 <= a < b <= h, (a, b, h)
-    assert src is None, "CU.2: a bfp4 history's range gather (PACKED_HIST_OWNED=off) is removed: owned groups only"
-    assert (a, b) == (0, h), "PB.6L: pieces of a bf16 history (the slab is ND-sharded: no range gather)"
-    _gather_full(ckv_cache, buf, src, h, owners, axis, sub)
-
-
 def tail_prepare(ckv_cache, start: int, local_rows: int, loc: HistoryBuffer | None = None):
     """PB.3H: the tail of ``gather(ckv_cache, local_rows, start)`` ahead of its call, up to its gather (pack + slice).
     None when ``gather`` would not take the tail path (no matching prefetch: it then gathers in full itself)."""

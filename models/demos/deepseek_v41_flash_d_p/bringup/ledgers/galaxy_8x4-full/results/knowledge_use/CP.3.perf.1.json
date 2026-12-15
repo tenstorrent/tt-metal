@@ -1,0 +1,103 @@
+{
+ "used": [
+  {
+   "id": "DS41-580",
+   "how": "the packed rule implemented as CP.2 found it: engine iff longest >= 393216 or >= 4 segments >= 229376 (tt/gather_engine.pick)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-579",
+   "how": "the rule reads per-segment histories (owned sends: exposure per chip follows its own segment), not the sum",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-461",
+   "how": "PACKED_LONG_HIDE removed from settings but kept as a retired name in hooks.batch_call_settings so DS41_PACKED_LONG_HIDE=on in the gate lines does not split the gate's process (core/batch.model_key)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-427",
+   "how": "the engine runs the plain top-k in a ('topk', i) region on 110 cores: test_long_paths_consistency's fla side became fea (a + engine forced), ag explains its ties",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-576",
+   "how": "marked moot (PB.6L deleted); its mechanism carried over to the engine's topk region in the consistency test",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-484",
+   "how": "a lone packed segment has no Hide: no rule to apply there, left as is",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-577",
+   "how": "probe records untagged (the cutoff probe's _record), consistency metrics via _rec",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-336",
+   "evidence": "its Fix credited PACKED_LONG_HIDE's wide decodes; LF.1_report.md section 3 and tt/index_keys._decode: under POS_DYNAMIC=on every decode already runs on the whole grid (whole=dyn('decode')), the wide flag did nothing; Fix rewritten",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "an OwnedGroup's starts are per (source, segment): a rule that counts segments must dedupe by the entry's chunk-header lane (gather_hide.Hide.seg_histories)",
+  "the resident runner's --cmd passes env values verbatim (a quoted CP_CELLS with '|' reached the test with its quote)",
+  "tasks.yaml CP.3 gate: test_served_isolation's line lacks DS41_ENGRAM_TABLE=resident (all 17 other tasks have it; the test asserts it); one_load_errors refuses the whole gate before any device run, --unit included"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the change deletes a plan and picks between two existing ones by runtime data"
+  }
+ ],
+ "cited_only": [
+  "DS41-581"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "CP.3",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T19:15:53",
+  "head": "54b5b69e522",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/hooks.py",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/CP.3.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/CP.3.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_engine_ab.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gh1_gather_plan.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_cl1_layer_identity.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_stateless.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_engine.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/index_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/owned_keys.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_device.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/runners/adapter.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/single_gather.py"
+  ]
+ }
+}

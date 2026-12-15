@@ -1132,7 +1132,7 @@ def batch_call_settings(env=None) -> tuple:
     # INDEXER_BMAX_COMPUTE, MM_TUNED160, WOA_BANK, MHC_POST_V2; WQB_BANK is load-time since its A/B copies went):
     # PREFILL_END (cap only, still read per chunk); PACKED (PB.1, tt/packed.py) and its packed-path switches
     # PACKED_ATTN_ONECALL (PB.3A), PACKED_MOE (PB.4), PACKED_GATHER_HIDE (PB.3H), PACKED_HOST_FAST (PB.3K),
-    # PACKED_LANE_BALANCE (PB.3M), PACKED_LONG_HIDE (PB.6L), PACKED_GLUED (PB.7), PACKED_GLUED_ONECALL (PB.7B),
+    # PACKED_LANE_BALANCE (PB.3M), PACKED_GLUED (PB.7), PACKED_GLUED_ONECALL (PB.7B),
     # PACKED_GLUED_DYNAMIC (PB.7C); POS_DYNAMIC (MB.2: both paths exist in one load, page copies vs slices;
     # batch_call_apply refreshes it in a load-time snapshot);
     # PACKED_WARM_CONT1 (PB.FX: runtime.compile's packed warm-up set, read per compile call); INDEXER_BLOCK_SELECT /
@@ -1160,6 +1160,10 @@ def batch_call_settings(env=None) -> tuple:
     # INDEXER_QK_LOFI_ALL (IL.2: tt/indexer.qk_all_mode, read per candidate / re-index score call, refreshed likewise)
     # HOST_UCLAMP (UC.1: tt/host_clamp.ensure, read per chunk and in batch_call_apply, refreshed likewise)
     # HOST_WORKER_REPIN (WR.1: tt/worker_repin.ensure, read per chunk and in batch_call_apply, refreshed likewise)
+    # GATHER_ENGINE_RULE / _LONG_HIST / _LONG_COUNT (CP.3: tt/gather_engine.pick, read per chunk, refreshed likewise)
+    # PACKED_LONG_HIDE: RETIRED (CP.3 deleted PB.6L long hiding and its setting; nothing reads it). Listed only so that
+    # a run still setting DS41_PACKED_LONG_HIDE (tasks.yaml's gate lines until the overseer cleans them) is not taken
+    # for another model configuration (core/batch.model_key: one process, one load for the gate's units)
     return (
         "PREFILL_END",
         "PACKED",
@@ -1168,7 +1172,7 @@ def batch_call_settings(env=None) -> tuple:
         "PACKED_GATHER_HIDE",
         "PACKED_HOST_FAST",
         "PACKED_LANE_BALANCE",
-        "PACKED_LONG_HIDE",
+        "PACKED_LONG_HIDE",  # (retired, CP.3: see above)
         "PACKED_GLUED",
         "PACKED_GLUED_ONECALL",
         "PACKED_GLUED_DYNAMIC",
@@ -1199,6 +1203,9 @@ def batch_call_settings(env=None) -> tuple:
         "INDEXER_QK_LOFI_ALL",
         "HOST_UCLAMP",
         "HOST_WORKER_REPIN",
+        "GATHER_ENGINE_RULE",
+        "GATHER_ENGINE_LONG_HIST",
+        "GATHER_ENGINE_LONG_COUNT",
     ) + (() if skip == "replay128" else ("DECODER_SKIP",))
 
 
@@ -1235,6 +1242,8 @@ def batch_call_apply(model) -> None:
         _settings.snap["INDEXER_QK_LOFI_ALL"] = _settings._read("INDEXER_QK_LOFI_ALL")  # IL.2: likewise
         _settings.snap["HOST_UCLAMP"] = _settings._read("HOST_UCLAMP")  # UC.1: likewise
         _settings.snap["HOST_WORKER_REPIN"] = _settings._read("HOST_WORKER_REPIN")  # WR.1: likewise
+        for name in ("GATHER_ENGINE_RULE", "GATHER_ENGINE_LONG_HIST", "GATHER_ENGINE_LONG_COUNT"):  # CP.3: likewise
+            _settings.snap[name] = _settings._read(name)
     from models.demos.deepseek_v41_flash_d_p.tt import host_clamp
 
     host_clamp.ensure()  # UC.1: the run's HOST_UCLAMP on every thread of the process (a no-op when unchanged)

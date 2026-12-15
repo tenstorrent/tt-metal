@@ -4,18 +4,19 @@
 """CP.1 (OWNER 2026-12-15): the packed history-transfer plans' cutoffs, measured per packing against the SUM of the
 chunk's histories. Measurement only: no model code or default changes.
 
+CP.3 (OWNER 2026-12-15) deleted PB.6L long hiding (PACKED_LONG_HIDE, gather_hide.Hide._long_items / _long_plan):
+the plans ``long`` and ``wide`` and test_cutoff_bands (its estimate's CPU bands) below are gone; CP.1's / CP.2's
+records of them stay in results/CP.1_report.md / CP.2_report.md. The plans now: basic, engine (forced, as below) and
+CP.3's unforced rule sides ``rule`` (GATHER_ENGINE_RULE=count: the shipped tt/gather_engine.pick) and ``longest``
+(GATHER_ENGINE_RULE=longest: the longest history alone); a ``rule`` / ``longest`` chunk must take the plan
+gather_engine.pick gives on the cell's histories (CP3_CELLS / CP_PLANS=basic,rule,longest: CP.3's probe).
+
 A packed chunk's history transfers (tt/gather_hide.Hide) run one of three plans:
     basic   PB.3H / GH.1: whole items beside the attention phases (PACKED_LONG_HIDE=off, the engine off)
     long    PB.6L: pieces over every cover region (PACKED_LONG_HIDE=on and ``Hide._long_items``: an item's estimated
             gather outlasts one attention phase's cover), the engine off
     engine  GE.1 / GZ.1: the gather engine (PACKED_GATHER_ENGINE=on and the LONGEST segment history >=
             GATHER_ENGINE_MIN_HIST, 393216)
-
-test_cutoff_bands (CPU, no device): from gather_hide's own estimate (``_long_items``: GATHER_FIXED_MS + owners x rows
-an owner x REC / OWNED_BYTES_MS > COVER_ATTN_MS, every packing's items being owned groups) and gather_engine.use's
-threshold, the per-segment history (and its sum per packing, every segment at the same history as the ladder) at
-which long hiding engages and where the engine takes over, on every box of the spec. Records nothing gated; prints
-the bands and writes them into CP_OUT.
 
 test_gather_cutoff_probe (one model load, BATCH_SHARED: layers 0-20 under DECODER_SKIP=decode; the gate's packed env).
 Cells (CP_CELLS, ``<case>|<history>``; CP.1's: CP1_CELLS, 4x2k at 262144 / 524288 and 8x1k at 131072 / 262144):
@@ -117,9 +118,9 @@ CELLS_B = tuple(
     for x in (f"{c}_n1|1024000", f"{c}_o262144|1024000", f"{c}_agentx|{max(AGENTX)}", f"{c}_o65536|524288")
 )
 CELLS = CELLS_A + CELLS_C + CELLS_B
-LONG_CONTROL = (196608, 262144)  # long hiding as a control in these equal-history cells (OV-146 A's L)
-LONG_CONTROL_C = (262144,)  # and in the count cells at these (OV-146 C's L)
-PLANS = ("basic", "long", "engine")
+PLANS = ("basic", "engine")
+# CP.3's probe (CP_PLANS=basic,rule,longest; CP3_CELLS): the band CP.3 moves, on the chunk shapes of the gate's walls
+CP3_CELLS = ("4x2k|262144", "8x1k|262144", "4x2k_n1|262144")
 SHIFT = 4096  # (test_packed_walls.SHIFT: segment k reads the text from k x SHIFT)
 OFFS = (0, 512, 1024, 1536)  # fresh positions: the chunk's history moves by these, chunk by chunk
 SEGS = {"4x2k": (2048,) * 4, "4x1792s": (1792, 1792, 1792, 1792, 1024), "8x1k": (1024,) * 8}
@@ -171,95 +172,6 @@ def _out_path() -> str:
     return os.environ.get("CP_OUT", "").strip() or f"/scratch/{os.environ.get('USER', 'x')}/cp2/probe.json"
 
 
-# ------------------------------------------------------------------------------------------------ CPU: the bands
-def item_est_ms(h: int, sp: int, tp: int, chunk: int = CHUNK, ratio: int = SOURCE_RATIO) -> float:
-    """gather_hide.Hide._long_items' estimate of one owned item (a source's group; OwnedRun.start = the longest
-    segment history ``h``): GATHER_FIXED_MS + owners x (h // chunk) x (stripe // ratio) x REC / OWNED_BYTES_MS, with
-    the compressed cache's geometry (tt/attention.WindowGeometry, tt/compressor.TtServedRows: TP-dedup, owners =
-    every chip when tp > 1)."""
-    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide as GH
-    from models.demos.deepseek_v41_flash_d_p.tt import history_gather as HG
-
-    w = chunk // sp
-    stripe, owners = (w // tp, sp * tp) if tp > 1 else (w, sp)
-    rows = (int(h) // chunk) * (stripe // ratio)
-    return GH.GATHER_FIXED_MS + owners * rows * HG.REC / GH.OWNED_BYTES_MS
-
-
-def bands(chunk: int = CHUNK) -> dict:
-    """Per box: the first per-segment history (whole chunks of history, the estimate's own granularity) at which the
-    long plan engages, the engine's threshold, and per packing the sums of histories of each band."""
-    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide as GH
-    from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
-
-    eng = int(settings.get("GATHER_ENGINE_MIN_HIST"))
-    out = {
-        "constants": dict(
-            GATHER_FIXED_MS=GH.GATHER_FIXED_MS,
-            OWNED_BYTES_MS=GH.OWNED_BYTES_MS,
-            COVER_ATTN_MS=GH.COVER_ATTN_MS,
-            GATHER_ENGINE_MIN_HIST=eng,
-            ratio=SOURCE_RATIO,
-            chunk=chunk,
-        ),
-        "boxes": {},
-    }
-    for box, (sp, tp) in BOXES.items():
-        c = 0
-        while item_est_ms(c * chunk, sp, tp, chunk) <= GH.COVER_ATTN_MS:
-            c += 1
-        long_h = c * chunk
-        row = dict(
-            long_from=long_h,
-            est_ms_at_long_from=round(item_est_ms(long_h, sp, tp, chunk), 3),
-            est_ms_below=round(item_est_ms(long_h - chunk, sp, tp, chunk), 3),
-            engine_from=eng,
-            est_ms_at_engine=round(item_est_ms(eng, sp, tp, chunk), 3),
-            packings={},
-        )
-        for case, lens in SEGS.items():
-            n = len(lens)
-            row["packings"][case] = dict(
-                segments=n,
-                basic_sum_below=n * long_h,
-                long_sum=(n * long_h, n * eng - 1) if long_h < eng else None,
-                engine_sum_from=n * eng,
-            )
-        out["boxes"][box] = row
-    return out
-
-
-def test_cutoff_bands():
-    b = bands()
-    print(f"CP1 constants {b['constants']}", flush=True)
-    for box, r in b["boxes"].items():
-        print(
-            f"CP1 {box}: long from per-segment history {r['long_from']} (est {r['est_ms_below']} -> "
-            f"{r['est_ms_at_long_from']} ms vs cover {b['constants']['COVER_ATTN_MS']}), engine from {r['engine_from']} "
-            f"(est {r['est_ms_at_engine']} ms); "
-            + "; ".join(
-                f"{c}: basic sum < {p['basic_sum_below']}, long {p['long_sum']}, engine sum >= {p['engine_sum_from']}"
-                for c, p in r["packings"].items()
-            ),
-            flush=True,
-        )
-    # the estimate depends on one history's bytes only (owners x rows an owner = the history / ratio rows), so every box
-    # has the same band edges
-    assert len({r["long_from"] for r in b["boxes"].values()}) == 1, b["boxes"]
-    path = _out_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    old = {}
-    if os.path.exists(path):
-        try:
-            with open(path) as f:
-                old = json.load(f)
-        except (OSError, ValueError):
-            old = {}
-    old["bands"] = b
-    with open(path, "w") as f:
-        json.dump(old, f, default=str, indent=1)
-
-
 # ------------------------------------------------------------------------------------- CP.2: cells, plans, analysis
 def parse_cell(name: str) -> tuple[str, str, tuple[int, ...] | None, int]:
     """``name`` -> (tag, packing, per-segment histories or None (every segment at h), h = the longest)."""
@@ -294,28 +206,31 @@ def histories(name: str) -> tuple[int, ...]:
 
 
 def cell_plans(name: str) -> list[str]:
-    """The plans a cell runs (CP_PLANS overrides): basic and engine; long hiding as a control at LONG_CONTROL (equal
-    histories, the multi-segment packings) / LONG_CONTROL_C (the count cells)."""
+    """The plans a cell runs (CP_PLANS overrides): basic and engine."""
     if os.environ.get("CP_PLANS", "").strip():
         return _env_list("CP_PLANS", PLANS)
-    head = name.split("|")[0]
-    _, case, hs, h = parse_cell(name)
-    if case in ("1x8k", "single"):
-        return ["basic", "engine"]
-    if hs is None:
-        return ["basic", "engine"] + (["long"] if h in LONG_CONTROL else [])
-    count = "_n" in head and head.split("_", 1)[1][0] == "n"
-    return ["basic", "engine"] + (["long"] if count and h in LONG_CONTROL_C else [])
+    return list(PLANS)
 
 
-def want_plan(case: str, plan: str) -> str:
-    """The plan a timed chunk must report: packed multi-segment chunks: gather_hide.Hide's (basic / long / engine);
-    1x8k: none (a lone segment runs no Hide, DS41-484); single: serial (P.75's prefetch) / engine (single_gather)."""
+RULE_PLANS = {"rule": "count", "longest": "longest"}  # CP.3: GATHER_ENGINE_RULE of the unforced sides
+
+
+def want_plan(case: str, plan: str, hs=None) -> str:
+    """The plan a timed chunk must report: packed multi-segment chunks: gather_hide.Hide's (basic / engine; CP.3's
+    ``rule`` / ``longest``: what gather_engine.pick gives on the cell's histories ``hs`` under that GATHER_ENGINE_RULE,
+    read inside the plan's switch); 1x8k: none (a lone segment runs no Hide, DS41-484); single: serial (P.75's
+    prefetch) / engine (single_gather)."""
     if case == "1x8k":
         return "none"
+    if plan in RULE_PLANS:
+        from models.demos.deepseek_v41_flash_d_p.tt import gather_engine as GE
+
+        if case == "single":
+            return "engine" if GE.pick(hs, int(GE.settings.get("SINGLE_GATHER_ENGINE_MIN_HIST"))) else "serial"
+        return "engine" if GE.use(hs) else "basic"
     if case == "single":
         return {"basic": "serial", "engine": "engine"}[plan]
-    return {"basic": "basic", "long": "long", "engine": "engine", "wide": "basic"}[plan]
+    return {"basic": "basic", "engine": "engine"}[plan]
 
 
 def _iqr(xs) -> float:
@@ -348,7 +263,7 @@ def _cell_rows(report: dict) -> dict:
 
 def crossover(report: dict) -> dict:
     """Per packing (equal histories), the first h where the engine wins (``verdict``) and whether every larger h keeps
-    it; every cell's verdict (the long control's too)."""
+    it; every cell's verdict."""
     out, cells = {}, {}
     for name, (case, hs, rs, rr) in _cell_rows(report).items():
         if rs is None or rr is None or "engine" not in rs or "basic" not in rs:
@@ -360,8 +275,6 @@ def crossover(report: dict) -> dict:
             resumed=(rr["engine"]["diff_vs_basic"], rr["engine"]["slower_than_basic"], rr["engine"].get("rounds")),
             device=(rs["basic"].get("device"), rs["engine"].get("device")),
         )
-        if "long" in rs:
-            v["long"] = verdict(rs, rr, "long")
         cells[name] = v
         if len(set(hs)) == 1:
             out.setdefault(case, []).append(dict(v, h=hs[0]))
@@ -534,6 +447,8 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
     assert settings.get("PACKED_GATHER_ENGINE") == "on", "the engine plan needs PACKED_GATHER_ENGINE=on"
     assert settings.get("SINGLE_GATHER_ENGINE") == "on", "the single engine plan needs SINGLE_GATHER_ENGINE=on"
     cells = _env_list("CP_CELLS", CELLS)
+    if cells == ["cp3"]:  # (CP.3's probe cells by name: a runner command line carries no quoted "|")
+        cells = list(CP3_CELLS)
     cplans = {c: cell_plans(c) for c in cells}
     kinds = _env_list("CP_KINDS", ("steady", "resumed"))
     offs = [int(x) for x in _env_list("CP_OFFS", [str(o) for o in OFFS])]
@@ -561,12 +476,9 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
     text = PositionGolden(S, (nmax - 1) * SHIFT + hmax + 2048 + CHUNK, CHUNK).tokens()
     serial, tag = GEA.Serial(monkeypatch), GEA.Tag(monkeypatch)
 
-    # which plan each packed chunk's Hide took, and its items' estimate (gather_hide's own numbers)
-    ran, items_force = [], [None]
-    orig_init, orig_items = GH.Hide.__init__, GH.Hide._long_items
-
-    def _long_items(self):
-        return orig_items(self) if items_force[0] is None else bool(items_force[0])
+    # which plan each packed chunk's Hide took (CP.3: Hide.mode, basic / engine), and its items
+    ran = []
+    orig_init = GH.Hide.__init__
 
     def _init(self, oc, split):
         orig_init(self, oc, split)
@@ -582,28 +494,22 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                     type(ckv).__name__,
                 )
             )
-        ran.append(("engine" if self.eng is not None else "long" if self.long else "basic", info))
+        ran.append((self.mode, info))
 
-    monkeypatch.setattr(GH.Hide, "_long_items", _long_items)
     monkeypatch.setattr(GH.Hide, "__init__", _init)
 
     def plan_ctx(plan: str, case: str):
         st = ExitStack()
         if plan == "engine":
-            st.enter_context(_pc.switch("PACKED_LONG_HIDE", "on"))
             st.enter_context(_pc.switch("GATHER_ENGINE_ALWAYS", "on"))
             return st
         st.enter_context(_pc.switch("GATHER_ENGINE_ALWAYS", "off"))
+        if plan in RULE_PLANS:  # CP.3: the shipped choice, unforced, under this GATHER_ENGINE_RULE
+            st.enter_context(_pc.switch("GATHER_ENGINE_RULE", RULE_PLANS[plan]))
+            return st
         st.enter_context(GE.force(False))
         if case == "single":  # (the served request's basic: P.75's serial prefetch)
             st.enter_context(SG.force(False))
-        st.enter_context(_pc.switch("PACKED_LONG_HIDE", "off" if plan == "basic" else "on"))
-        items_force[0] = {"long": True, "wide": False}.get(plan)
-
-        def _undo():
-            items_force[0] = None
-
-        st.callback(_undo)
         return st
 
     report = {k: v for k, v in prior.items() if isinstance(k, str) and k.count("|") == 2}
@@ -621,10 +527,6 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
         prior_meta=prior.get("meta"),
         head=os.popen("git rev-parse --short=11 HEAD").read().strip(),
     )
-    try:
-        report["bands"] = bands()
-    except Exception as e:  # noqa: BLE001 (diagnostic only)
-        report["bands"] = f"{type(e).__name__}: {e}"
 
     def dump():
         tmp = path + ".tmp"
@@ -666,7 +568,10 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                 else:
                     got = [p for p, _ in ran] or ["none"]
                 r["plan"], r["items"] = got, ran[0][1] if ran else None
-                if got != [want_plan(case, plan)]:
+                with plan_ctx(plan, case):
+                    want_p = want_plan(case, plan, histories(name))
+                r["want"] = want_p
+                if got != [want_p]:
                     wrong.append((name, plan, mode, cell.h, got))
                 # the items' history is the chunk's LONGEST segment history (OwnedRun(max(starts)))
                 if ran and ran[0][1] and max(i[1] for i in ran[0][1]) != cell.h:

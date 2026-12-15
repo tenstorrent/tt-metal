@@ -518,10 +518,10 @@ class DS41PrefillRuntime:
             from .. import gather_engine
 
             if gather_engine.on():
-                # GE.1 (GATHER_ENGINE_MIN_HIST): the engine takes a chunk by its longest history (runtime data); the
-                # layouts it took above run again with it off, so GH.1's plan at those histories is built here too
+                # GE.1 / CP.3 (gather_engine.pick): the engine takes a chunk by its segment histories (runtime data);
+                # the layouts it took above run again with it off, so GH.1's basic plan at those histories is built too
                 for desc in descs:
-                    if not gather_engine.use(max(int(sg.start) for sg in desc.segments)):
+                    if not gather_engine.use([int(sg.start) for sg in desc.segments]):
                         continue
                     ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
                     inp = self.make_packed_input(desc, ids)

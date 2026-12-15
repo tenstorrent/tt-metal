@@ -450,7 +450,7 @@ def warm_glued_chunks(chunk: int, slots: list, max_seq: int, mesh=None, replay: 
     glued layout. What a layout's programs still depend on is bounded: the number of segments that write compressed
     rows (TtServedRows.write_lanes: one row gather of n W rows, per-segment slices j < n; n <= GLUED_MAX), a fresh
     request's window (cap < 128: the snapshot send's geometry), a continued one's history (prefetch + fixed-size tails;
-    PB.6L's range-gather pieces of the longest histories), an encoder replay (PB.9G: in the one call). So: for every
+    the gather engine at the longest histories, CP.3), an encoder replay (PB.9G: in the one call). So: for every
     segment count n, a chunk of fresh requests and one of continued requests (histories of 2 (k + 1) chunks), the last
     segment 17 rows short; continued chunks whose segments are all replays (write_start = start + 128); exact ones
     near the slot's end; a chunk with a 1-token and an idle segment. Every segment on whole chips
@@ -461,7 +461,7 @@ def warm_glued_chunks(chunk: int, slots: list, max_seq: int, mesh=None, replay: 
     out = []
     align = chip_rows(GluedChunk(chunk, (Segment(0, 0, 1),)), mesh)
     n_max = min(GLUED_MAX, len(slots), chunk // align)
-    far = (max_seq - 2 * chunk) // 64 * 64  # (the longest histories: PB.6L's range-gather pieces start there)
+    far = (max_seq - 2 * chunk) // 64 * 64  # (the longest histories: the gather engine's chunks, CP.3)
     hs = ("fresh", "cont", "replay") if replay else ("fresh", "cont")  # (replay: DECODER_SKIP=decode only)
     kinds = [(n, h, odd) for n in range(1, n_max + 1) for h in hs for odd in (True,)]
     kinds += [(n, h, False) for n in (2, 4) if n <= n_max for h in ("fresh", "cont", "far")]  # (exact shares)

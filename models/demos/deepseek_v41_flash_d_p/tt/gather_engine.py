@@ -65,7 +65,7 @@ W_LO, W_HI = W_SRC + NS, W_SRC + 2 * NS
 W_MAP = W_SRC + 3 * NS
 F_OOB = 1
 F_MCAST = 2  # GS.1: a whole-mesh piece, every chip the same entry: each port's runs as its 2D multicast branch (torus)
-# the planning rate a chip sends at (bytes a us), for the quantum's size (tt/gather_hide.OWNED_BYTES_MS)
+# the planning rate a chip sends at (bytes a us), for the quantum's size (PB.HG's owned send: ~24 MB/ms a chip received)
 SEND_BYTES_US = 24e3
 # GS.1: the multicast piece's planning rate (bytes a chip RECEIVES a us; the ring all-gather's link load, ~3x the
 # unicasts' on the 8x4 torus); a quantum's pages from it
@@ -94,12 +94,28 @@ def on() -> bool:
     return settings.get("PACKED_GATHER_ENGINE") == "on" and _FORCE[0] is not False
 
 
-def use(hist: int) -> bool:
-    """The engine for a packed chunk whose longest segment history is ``hist`` tokens (runtime data, the chunk
-    header's): PACKED_GATHER_ENGINE=on and ``hist`` >= GATHER_ENGINE_MIN_HIST (overseer 2026-12-01: short histories
-    keep GH.1's plan, where the engine's host calls cost more than its hiding gains); GATHER_ENGINE_ALWAYS=on (EA.1):
-    every history."""
-    return on() and (always() or int(hist) >= int(settings.get("GATHER_ENGINE_MIN_HIST")))
+def pick(hists, min_hist: int) -> bool:
+    """CP.3 (OWNER 2026-12-15: two modes, the basic plan or the engine): the history rule on a chunk's segment
+    histories ``hists`` (tokens; runtime data, the chunk header's starts): the longest >= ``min_hist``, or
+    (GATHER_ENGINE_RULE=count) at least GATHER_ENGINE_LONG_COUNT of them >= GATHER_ENGINE_LONG_HIST (results/
+    CP.2_report.md: the count of long requests decides between 229376 and 393216; the sum predicts worst). A host
+    decision on runtime data: both plans' programs are warmed at startup, none is built on the request path."""
+    hs = [int(h) for h in hists]
+    if not hs:
+        return False
+    if max(hs) >= int(min_hist):
+        return True
+    if settings.get("GATHER_ENGINE_RULE") != "count":
+        return False
+    long_h = int(settings.get("GATHER_ENGINE_LONG_HIST"))
+    return sum(h >= long_h for h in hs) >= int(settings.get("GATHER_ENGINE_LONG_COUNT"))
+
+
+def use(hists) -> bool:
+    """The engine for a packed chunk whose segment histories are ``hists`` (tokens, the chunk header's starts):
+    PACKED_GATHER_ENGINE=on and ``pick`` with GATHER_ENGINE_MIN_HIST (shorter chunks keep GH.1's basic plan, where the
+    engine's host calls cost more than its hiding gains); GATHER_ENGINE_ALWAYS=on (EA.1): every history."""
+    return on() and (always() or pick(hists, int(settings.get("GATHER_ENGINE_MIN_HIST"))))
 
 
 def always() -> bool:

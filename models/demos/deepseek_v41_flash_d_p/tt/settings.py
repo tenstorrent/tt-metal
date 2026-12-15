@@ -1106,21 +1106,6 @@ TABLE = {
         "own tail) falls back to source. source = the fork's source order (the rows scatter: a row's adds in its "
         "destination chip's ring order, 1 bf16 ulp across TP chips; the router: the owner's partial first)",
     ),
-    "PACKED_LONG_HIDE": Setting(
-        "off",
-        ("off", "on"),
-        "PB.6L (OWNER 2026-11-19 20:55, overseer 2026-11-20 08:25), read per chunk (CALL-TIME, listed in bringup/hooks.py "
-        "batch_call_settings). With PACKED_GATHER_HIDE=on: the per-segment history gathers hidden at ~1M histories too. "
-        "on = (a) a lane's index-key history decodes on the whole compute grid when it is long (>= "
-        "index_keys.DECODE_WIDE_ROWS rows a chip; shorter ones stay on PB.3K's 4 x 2 rectangle: their host cost); (b) "
-        "every history item gathered in pieces of <= gather_hide.PIECE_ROWS rows an owner (history_gather."
-        "owned_range: an owner's row range into its fixed slot), each item packed into a "
-        "record buffer of its own for the chunk; (c) the pieces planned over every cover region before their source's "
-        "reader by estimated ms (attention phases, the decodes one step a segment, and the index top-k of the "
-        "source layers, a region too), earliest source first; off = PB.3H's plan (whole items, the most urgent source's "
-        "items over the attention phases before its reader). The same bytes at the same rows (data moves, row-local "
-        "decodes, the top-k on its own 110 cores). Default off (the task's: on = the change; the gate sets it)",
-    ),
     "PACKED_GATHER_ENGINE": Setting(
         "on",
         ("on", "off"),
@@ -1165,16 +1150,42 @@ TABLE = {
     "GATHER_ENGINE_MIN_HIST": Setting(
         393216,
         None,
-        "GE.1 (overseer 2026-12-01: no rung may get worse), read per packed chunk from runtime data: with "
-        "PACKED_GATHER_ENGINE=on the engine runs a chunk only when its longest segment history (the largest segment "
-        "start, tokens; the chunk header's) is at least this; shorter chunks keep GH.1's plan (GATHER_PLAN). Both "
-        "paths are warmed at startup (runners/adapter.compile: the far glued kinds again with the engine forced off), "
-        "so the choice builds no program. 0 = the engine at every history. Measured (4x2k, engine at every history vs "
-        "off, wall gain): 131k -1.49, 262k -0.83, 524k +0.30 (noise), 786k +0.86, 1M +1.61 ms: 655360 (640k) kept "
-        "GH.1's plan up to 524k (results/GE.1_report.md). GZ.1 (with GATHER_ENGINE_ORDER / LOOKAHEAD / SCORE / "
-        "KEYS_EARLY on; engine vs GH.1's plan, wall gain, exposure gain): 262k -0.29 / -0.38 ms walls (4x2k / "
-        "4x1792s), 393k +0.45 / +1.61, 524k +0.22..+1.14 / +0.74..+1.80 (walls) / +0.8..+1.6 (exposure), host flat: "
-        "393216 (384k) (results/GZ.1_report.md)",
+        "GE.1 / CP.3 (OWNER 2026-12-15: two packed modes, the basic plan or the engine), read per packed chunk from "
+        "runtime data (the chunk header's segment starts; tt/gather_engine.pick): with PACKED_GATHER_ENGINE=on the "
+        "engine runs a chunk when its longest segment history (tokens) is at least this, or when GATHER_ENGINE_RULE="
+        "count and at least GATHER_ENGINE_LONG_COUNT segments have a history >= GATHER_ENGINE_LONG_HIST; every other "
+        "chunk takes GH.1's basic plan (GATHER_PLAN). Both plans are warmed at startup (runners/adapter.compile: the "
+        "layouts the engine takes again with it off), so the choice builds no program. 0 = the engine at every "
+        "history. CP.2 (results/CP.2_report.md, 54 packed cells, engine - basic paired walls): equal histories cross "
+        "at 262144 (4x2k / 8x1k, tie at 229376), but one long request among short ones needs a longer history "
+        "(4x2k_n1: 262144 +0.5 ms, 524288 -2.0; 8x1k_n1: 524288 tie, 1024000 -3.6): the longest history alone at "
+        "393216 loses 12.6 ms of regret over the cells, at 229376 3.4; with the count term (this rule) 0.61",
+    ),
+    "GATHER_ENGINE_RULE": Setting(
+        "count",
+        ("count", "longest"),
+        "CP.3 (OWNER 2026-12-15), read per packed chunk (CALL-TIME, hooks.batch_call_settings): which runtime "
+        "quantities of the chunk's segment histories pick the engine (tt/gather_engine.pick). count = the longest "
+        "history >= GATHER_ENGINE_MIN_HIST OR at least GATHER_ENGINE_LONG_COUNT segments with a history >= "
+        "GATHER_ENGINE_LONG_HIST (CP.2's recommendation: regret 0.61 ms over its 54 cells; the sum of the histories "
+        "predicts worst, 7.0-14.2); longest = the longest history alone (the rule before CP.3, without the long "
+        "hiding PB.6L that CP.3 deleted: CP.1 / CP.2 measured it winning nowhere). The single served request takes "
+        "the same rule with SINGLE_GATHER_ENGINE_MIN_HIST (one segment: the count term never fires)",
+    ),
+    "GATHER_ENGINE_LONG_HIST": Setting(
+        229376,
+        None,
+        "CP.3 (GATHER_ENGINE_RULE=count): a segment history (tokens) at least this long counts as long. CP.2: with "
+        "every request long the engine ties basic at 229376 (4x2k -1.67 / -0.34 ms, 8x1k -0.18 / -0.35) and wins from "
+        "262144 (-1.3 / -0.95); 196608 loses (+0.46 / +0.49). 28 whole 8192 chunks",
+    ),
+    "GATHER_ENGINE_LONG_COUNT": Setting(
+        4,
+        None,
+        "CP.3 (GATHER_ENGINE_RULE=count): the engine takes a packed chunk with at least this many long segments "
+        "(GATHER_ENGINE_LONG_HIST). CP.2 at a longest history of 262144: 8x1k with 4 long ties (-0.32 / +0.00 ms), "
+        "with 2 loses (+0.03 / +0.92), with 1 loses (+1.05 / +1.26); 4x2k with 2 ties (-0.80 / +0.46), with 4 wins "
+        "(-1.30 / -1.25). 3 and 4 fit CP.2's cells equally (none has exactly 3); 4 is the measured side",
     ),
     "SINGLE_GATHER_ENGINE": Setting(
         "on",
@@ -1318,7 +1329,9 @@ TABLE = {
         "choice builds no program. 0 = every chunk with a history. Measured (8192, engine at every rung vs off, one "
         "load, median of 12 walls / 5 profiled runs; results/GS.1_report.md): wall 139k -0.65, 524k -1.35, 786k -3.08, "
         "1M +2.00 ms; device +0.10 / +0.85 / +0.93 / +1.32 ms: the engine's ~3 ms of host work a chunk shows below 1M. "
-        "917504 (896k, between the 786k and 1M rungs) keeps the serial path up to 786k",
+        "917504 (896k, between the 786k and 1M rungs) keeps the serial path up to 786k. CP.2 / CP.3 (the same rule as "
+        "the packed chunk, tt/gather_engine.pick, with this cutoff): engine - serial paired walls within the noise from "
+        "131072 to 786432 (-0.57..+0.40 ms), -0.85 / -0.89 at 1024000, +0.50 / +0.56 at 65536: 917504 stays",
     ),
     "PREFILL_END": Setting(
         "cap",

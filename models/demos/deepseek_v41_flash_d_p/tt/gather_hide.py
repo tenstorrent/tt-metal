@@ -51,7 +51,6 @@ from __future__ import annotations
 
 import importlib as _importlib
 import time
-from collections import defaultdict
 
 import ttnn
 from models.demos.common.bringup.testing import profiler
@@ -85,7 +84,7 @@ def _rect(x0: int, y0: int, x1: int, y1: int) -> ttnn.CoreRangeSet:
 
 
 STATS = {"regions": 0, "prefetch": 0, "tails": 0, "flushed": 0}  # since load (diagnostic, tests)
-LAST_PLAN: dict = {}  # PB.6L (diagnostic): the last packed chunk's piece plan (regions, unplaced, cover)
+LAST_PLAN: dict = {}  # (diagnostic) the last engine chunk's plan (GE.1: its sources, deadlines, pieces)
 LOG: list = []  # (diagnostic, with history_gather.TRACE on) per region: (lanes of its gathers, [(kind, slot), ...])
 DRAIN_LOG: list = (
     []
@@ -184,35 +183,17 @@ class Split:
         self.mgr = mesh.create_sub_device_manager([ttnn.SubDevice([self.compute]), ttnn.SubDevice([self.gather])], 0)
         self.sub = dict(subdevice_id=ttnn.SubDeviceId(1), sub_core_grids=self.gather)
 
-    def region(self, gathers: list, steps: list, section: str, after_last: bool = False, cover=None, own=None):
+    def region(self, gathers: list, steps: list, section: str):
         """``gathers`` [(lane, fn(sub))] (each enqueues one gather on sub-device 1) beside the compute ``steps`` (each
         fn(previous result), sub-device 0); returns the last step's result. The first gather before the steps
         (its fence waits for the other chips, the compute needs no one: V3's order), gather j >= 1 before step
         min(n - 1, ceil(j n / k)). ``section``: the profile section the steps are charged to (the gathers: "history_gather").
-        PB.6L: ``after_last`` lets a gather go after the last step (n: a 1-step region); ``cover`` (the steps' estimated
-        ms, gathers given as (lane, fn, est ms)): gather j >= 1 before the step at which the gathers before it are
-        estimated done (the steps taken as equally long), so its launch does not hold the compute launches behind it.
         """
         mesh = self.mesh
         k, n = len(gathers), len(steps)
         at = {}
-        if cover is not None:  # PB.6L: by estimated time over the first ``own`` steps (the rest: packs, after them)
-            done, m = 0.0, n if own is None else own
-            for j, (lane, g, ms) in enumerate(gathers):
-                pos = (
-                    0 if j == 0 else max(j, min(m, -(-int(round(done * m * 1000)) // max(1, int(round(cover * 1000))))))
-                )
-                pos = min(pos, n)  # (one gather a step where the steps allow: its launch waits for the one before)
-                at.setdefault(pos, []).append((lane, g))
-                done += ms
-            gathers = [(lane, g) for lane, g, _ in gathers]
-        for j, g in enumerate(gathers if cover is None else ()):
-            if (
-                after_last
-            ):  # PB.6L: gather j >= 1 before step ceil(j n / k), or after the last step (n: a 1-step region)
-                at.setdefault(0 if j == 0 else max(1, min(n, -(-j * n // k))), []).append(g)
-            else:
-                at.setdefault(0 if j == 0 or n < 2 else max(1, min(n - 1, -(-j * n // k))), []).append(g)
+        for j, g in enumerate(gathers):
+            at.setdefault(0 if j == 0 or n < 2 else max(1, min(n - 1, -(-j * n // k))), []).append(g)
         st = stamps(mesh) if history_gather.TRACE is not None else None
         log = []
         mesh.load_sub_device_manager(self.mgr)
@@ -235,9 +216,7 @@ class Split:
                             log.append(("after", lane, st("compute")))
                     profiler.signpost(section)
                     out = step(out)
-                    if st is not None and own is not None and i == own - 1 and own < n:
-                        log.append(("end_own", None, st("compute")))  # (GE.1: the region's own steps, packs after)
-                for j, (lane, g) in enumerate(at.get(n, ())):  # (PB.6L: after the last step)
+                for j, (lane, g) in enumerate(at.get(n, ())):  # (a region without steps: its gathers alone)
                     if st is not None:
                         log.append(("before", lane, st("compute")))
                     profiler.signpost("history_gather")
@@ -258,39 +237,6 @@ class Split:
 
 DEC_WEIGHT = 0.5  # the index-key decodes' region against an attention phase (PB.3H walls: ~0.6-1 vs ~1.3-1.5 ms)
 
-# PACKED_LONG_HIDE=on (PB.6L): the planning estimates (ms; they place work, the bytes never depend on them). Measured
-# on the 8x4 at 1M (tests/packed/test_long_hide_probe.py: bench and region stamps): a history gather on the gather
-# column ~0.15 ms + its bytes at ~64 MB/ms alone, ~2x slower beside a DRAM-bound step (the decodes, the top-k), as
-# fast beside the attention phase (sparse_sdpa, matmuls); serially (every core, next to the links) ~2.4x faster.
-# A region's cover = the ms of gathering (at the alone rate) it hides: attention phase ~1.7-1.8 ms of compute -> 1.6
-# (1M stamps: a 1.5 ms piece beside it, 0.00 ms past on every one of 12; 1.8: 0.03-0.14 past, two pieces 0.4-0.6:
-# an overrun on the gather column costs ~2.4x the same rows gathered serially at the table, so the plan under-fills); the tails region at layers 8 / 14 is ~0.27 ms of compute, the
-# tail gather fills it -> 0; the index top-k ~3.1e-6 ms a position of the longest lane, half of it (one 9k-row piece
-# beside a 3.2 ms top-k: 0.00 past); the decodes (~200 rows/us on 11 x 10 cores, ~17.6 on 4 x 2; the region measured
-# 7.8 ms at 1M beside 1.75 ms of pieces, 0 past) at the alone rate.
-GATHER_FIXED_MS, GATHER_BYTES_MS = 0.15, 64e6
-# PB.HG (PACKED_HIST_OWNED=on): the owned send's rate in bytes a chip RECEIVES (one history, its own segment's): 4 x 8
-# chips at a 1M slot (80 MiB a chip) in 3.52 ms on the gather column (tests/packed/test_owned_send_ops.py; the four
-# whole-mesh gathers it replaces 5.57 ms): fabric unicasts, several hops each, link-bound
-OWNED_BYTES_MS = 24e6
-COVER_ATTN_MS, COVER_TAILS_MS = 1.6, 0.0
-DEC_COVER = 1.2  # the decodes' region measured 5.3-8.5 ms at 1M against ~3.9 ms of decodes
-# the items' packs (slice + tilize + ckv_bfp4 of a whole history: ~0.4 ms at 1M, DRAM-bound) as compute steps of an
-# earlier region: at most this many a region, each adding this much cover
-PACKS_A_REGION, PACK_COVER_MS = 2, 0.2
-TOPK_MS_A_POSITION, DEC_ROWS_US_WIDE, DEC_ROWS_US_NARROW = 3.1e-6, 200.0, 17.6
-DRAM_BOUND_SLOWDOWN = 2.0  # (the top-k's)
-BSEL_TOPK_COVER_MS = 0.5  # PB.BM: the block pre-selected top-k's region (probe: ~1 ms of steps at 1M, mostly not DRAM)
-MIN_PIECE_ROWS = 512  # a smaller remainder of a region's cover is left unused; of an item, goes with its last piece
-# at most a region: a later gather's launch waits for the one before it (and holds the compute launches behind it)
-REGION_GATHERS = {"attn": 2, "dec": 4, "topk": 2, "tails": 1}
-
-
-def long_on() -> bool:
-    """PACKED_LONG_HIDE=on (PB.6L; call-time, bringup/hooks.py batch_call_settings)."""
-    return settings.get("PACKED_LONG_HIDE") == "on"
-
-
 # GH.1 (GATHER_PLAN, OWNER 2026-12-01): the plan's fixes, letters (settings.py GATHER_PLAN). Measured (results/
 # GH.1_report.md, stamps per region at 4x2k 131k / 1M, 4x1792s 786k): the exposed regions were the ones the index-key
 # send pieces (PB.KR, tt/owned_keys.Keys.make_plan) were laid on top of a history plan that had already filled their
@@ -301,10 +247,10 @@ def long_on() -> bool:
 # 4x2k 1M -3.1 / -2.4, 4x1792s 786k -2.9 / -2.8; bc / abc / ab within 0.5 ms of b (c: an owned send serially costs
 # what its overrun did, the column's alone rate either way; a: 786k stamps -0.7 ms, walls flat)
 GATHER_PLAN_ON = "b"
-DEC_COVER_A = 1.0  # (a) the decodes' region: the owned sends there at the alone rate, cover = the decodes' estimate
-TOPK_COVER_A = 0.6  # (a) the block pre-selected top-k's region: 0.62-0.64 ms of steps at 786k-1M, 0 past beside 0.49
-# (b) at most this many gathers (history + key pieces) a region of the joint plan
-REGION_GATHERS_JOINT = {"attn": 3, "dec": 4, "topk": 2, "tails": 1}
+# CP.3 (long hiding PB.6L deleted): the gather engine's planning estimates of the index-key decodes (~200 rows/us on
+# the whole 11 x 10 grid: POS_DYNAMIC's decodes) and the packs it lays a region (at most this many, after its steps)
+DEC_ROWS_US_WIDE = 200.0
+PACKS_A_REGION = 2
 
 
 # GE.1 (GATHER_ENGINE_SKIP=est): when a region is worth an engine launch. The walk's estimate at the engine's rate
@@ -379,35 +325,42 @@ class Hide:
         self.dec_layer = min(engram) if engram else None  # (the index keys are decoded at this layer's engram wait)
         self.dec_done = False
         self.flags = plan_flags()  # GH.1 (GATHER_PLAN)
-        self.kplan = None  # GH.1 (b): the key send pieces of the joint plan {region key: [(source, a, b)]}
-        # PB.6L: the pieces' plan over every cover region (``_long_plan``) when an item is longer than one attention
-        # phase hides whole (a ~1M lane); shorter histories keep PB.3H's plan (whole items: no piece, pack or region
-        # beyond it; 4 x 2k at 139k A/B: the pieces' plan +1.0 ms wall, PB.3H's 0)
-        self.long = long_on() and self._long_items()
-        # GE.1 (PACKED_GATHER_ENGINE=on): an owned chunk's sends as ONE engine launch a region over a static table
-        # (``_e_init``); the plans below are not made then. Only when its longest segment history (the largest start,
-        # runtime data) reaches GATHER_ENGINE_MIN_HIST (gather_engine.use); shorter chunks keep GH.1's plan
+        # GE.1 / CP.3 (OWNER 2026-12-15: two modes): an owned chunk's sends as ONE engine launch a region over a static
+        # table (``_e_init``), or GH.1's basic plan (whole items over the attention phases before each reader). The
+        # engine when the segment histories (the chunk header's starts, runtime data) meet gather_engine.pick's rule
+        # (the longest >= GATHER_ENGINE_MIN_HIST, or >= GATHER_ENGINE_LONG_COUNT of them >= GATHER_ENGINE_LONG_HIST)
         self.eng = None
+        self.mode = "basic"
         if (
             self.groups
             and all(isinstance(it[2], history_gather.OwnedGroup) for it in self.items)
-            and gather_engine.use(max(int(st) for g in self.groups.values() for st in g.starts))
+            and gather_engine.use(self.seg_histories())
         ):
             t_init = time.perf_counter()
             self._e_init()
             gather_engine._host("init", t_init)  # (diagnostic: the table's build, its write included)
         if self.eng is not None:
-            self.long = False
-        elif self.long:
-            self._long_plan()
+            self.mode = "engine"
+        STATS["mode_" + self.mode] = STATS.get("mode_" + self.mode, 0) + 1
         # RS.1 (PACKED_REGION_PREP=ahead): the first region's plan and packs now (begin_packed, before layer 0 is queued)
         self.ahead = {}
-        if self.eng is None and not self.long and self.items and self.order:
+        if self.eng is None and self.items and self.order:
             from .owned_gather import prep_ahead
 
             if prep_ahead():
                 i0 = self.order[0]
                 self.ahead[("attn", i0)] = self._plans(self._take(i0))
+
+    def seg_histories(self) -> list:
+        """CP.3: one history a segment of the chunk (each owned group holds an entry a segment with a history of its
+        source, every source the same segments): the segments' starts (tokens, the chunk header's), for
+        gather_engine.pick's longest / count terms (a segment counted once, not once a source)."""
+        by = {}
+        for g in self.groups.values():
+            keys = g.lanes if g.lanes is not None else range(len(g.starts))
+            for k, st in zip(keys, g.starts):
+                by[k] = max(int(st), by.get(k, 0))
+        return list(by.values())
 
     # ------------------------------------------------------------------ buffers
     def _loc(self, ckv, k: int):
@@ -416,18 +369,6 @@ class Hide:
         R = int(ckv.slab.rows)
         return _held(
             _LOC, (id(self.mesh), R, k), self.mesh, lambda: history_gather.HistoryBuffer(self.mesh, R, None, True)
-        )
-
-    def _loc_item(self, ckv, j: int):
-        """PB.6L: item j's own record buffer for the chunk (its pieces may run regions after other items' packs)."""
-        if not history_gather.bfp4_on():
-            return None
-        R = int(ckv.slab.rows)
-        return _held(
-            _LOC,
-            (id(self.mesh), R, "item", j),
-            self.mesh,
-            lambda: history_gather.HistoryBuffer(self.mesh, R, None, True),
         )
 
     def _locs(self, group, key) -> list:
@@ -447,23 +388,7 @@ class Hide:
         """``prefetch_prepare`` of an item (an owned group: every entry packed into its own record buffer)."""
         if isinstance(ckv, history_gather.OwnedGroup):
             return history_gather.owned_prepare(ckv, self.chunk, self._locs(ckv, key))
-        loc = self._loc_item(ckv, key[1]) if key[0] == "item" else self._loc(ckv, key[1])
-        return history_gather.prefetch_prepare(ckv, start, self.chunk, loc=loc)
-
-    @staticmethod
-    def _range(plan, a: int, b: int, sub=None) -> None:
-        if isinstance(plan, history_gather.OwnedPlan):
-            history_gather.owned_range(plan, a, b, sub)
-        else:
-            history_gather.prefetch_gather_range(plan, a, b, sub)
-
-    def _bw(self, j: int) -> float:
-        """Item j's planning rate (bytes a chip receives a ms)."""
-        return OWNED_BYTES_MS if isinstance(self.items[j][2], history_gather.OwnedGroup) else GATHER_BYTES_MS
-
-    @staticmethod
-    def _owners(plan) -> int:
-        return plan.owners if isinstance(plan, history_gather.OwnedPlan) else plan[4]
+        return history_gather.prefetch_prepare(ckv, start, self.chunk, loc=self._loc(ckv, key[1]))
 
     def _small(self, plans: list):
         """The combined tail gather's output: [owners M, width] (M: every plan's rows together)."""
@@ -517,12 +442,7 @@ class Hide:
         self.attention(self.dec_layer, steps, key=("dec",))
         keys = getattr(self.oc, "keys", None)
         if keys is not None:  # PB.KR: the decoded histories' key sends, as pieces over the regions before each reader
-            if self.kplan is not None:  # GH.1 (b): the joint plan's pieces (made with the history pieces)
-                keys.use_plan(self.kplan, self.oc.model.index_sources())
-            else:
-                keys.make_plan(self.order, self.dec_layer, self.oc.model.index_sources(), spread="b" in self.flags)
-                if "c" in self.flags and self.long:
-                    self._trim_keys(keys)
+            keys.make_plan(self.order, self.dec_layer, self.oc.model.index_sources(), spread="b" in self.flags)
 
     def keys_early(self) -> bool:
         """GZ.1 (GATHER_ENGINE_KEYS_EARLY=on, the engine's chunk): the decodes source by source (``decodes_src``)."""
@@ -542,27 +462,6 @@ class Hide:
         self._e_region(("dec",), steps, "attention", dyn=True)
         self._e_keys_ready()
 
-    def _trim_keys(self, keys) -> None:
-        """GH.1 (c) without (b): each region's key pieces cut to the cover the history plan left there; the rest sent
-        serially at the source's indexer (Keys.finish), not past the region's compute."""
-        pos = {k: t for t, k in enumerate(self._order)}
-        left = dict(self.cover_left)
-        for key in sorted([k for k in keys.plan if k in pos], key=lambda k: pos[k]):
-            keep = []
-            for s, a, b in keys.plan[key]:
-                per = keys.ms_a_row(s)
-                room = left.get(key, 0.0) - GATHER_FIXED_MS
-                take = b - a if room >= (b - a) * per else max(0, int(room / per) // 32 * 32)
-                if take >= MIN_PIECE_ROWS or take == b - a:
-                    keep.append((s, a, a + take))
-                    left[key] = left.get(key, 0.0) - GATHER_FIXED_MS - take * per
-                else:
-                    take = 0
-                if a + take < b:
-                    keys.plan.setdefault(("serial", s), []).append((s, a + take, b))
-            keys.plan[key] = keep
-        LAST_PLAN["keys"] = {str(k): list(v) for k, v in keys.plan.items()}
-
     def _key_gathers(self, key) -> list:
         """PB.KR (PACKED_KEYS_OWNED=on): region ``key``'s index-key send pieces [(lane, fn(sub), est ms)]."""
         keys = getattr(self.oc, "keys", None)
@@ -573,8 +472,6 @@ class Hide:
         pending prefetch gathers; returns the last step's result."""
         if self.eng is not None:
             return self._e_region(("attn", i) if key is None else key, steps, "attention")
-        if self.long:
-            return self._long_region(("attn", i) if key is None else key, steps, "attention")
         hit = self.ahead.pop(("attn", i), None) if key is None else None
         plans = hit if hit is not None else self._plans(self._take(i) if key is None else self._slot(key, i))
         kg = [(lane, g) for lane, g, _ in self._key_gathers(("attn", i) if key is None else key)]
@@ -611,9 +508,6 @@ class Hide:
         if self.eng is not None:  # GE.1: the deadline's drain (what the regions left of it)
             self.drain_for(s)
             return
-        if self.long:
-            _as_sends(lambda: self._long_flush(s))  # (GE.1: booked to history_gather, as the region gathers)
-            return
         for key in list(self.ahead):  # RS.1: an ahead region that never ran (its layer had no phase): serially here
             for _, p in self.ahead.pop(key):
                 self._send_plan(None, p)
@@ -649,19 +543,14 @@ class Hide:
             return self._e_tails(s, i, steps)
         if s != i or s not in self.sources:
             return serial()
-        if self.long:  # PB.6L: the source's items packed (their markers set); their pieces may still run at the top-k
-            for j in [j for j, it in enumerate(self.items) if it is not None and it[0] == s]:
-                self._pack(j)
-        else:
-            self.flush(s)
+        self.flush(s)
         group = self.groups.get(s)
         if group is not None:  # PB.HG: every segment's tail to its own chips, in place (no tail buffer / slice_write)
             plan = history_gather.owned_tails_prepare(group, self.chunk, self._locs(group, ("tail",)))
-            pieces = [(lane, g) for lane, g, _ in self._long_gathers(("tails", i))] if self.long else []
-            pieces += [(lane, g) for lane, g, _ in self._key_gathers(("tails", i))]
+            pieces = [(lane, g) for lane, g, _ in self._key_gathers(("tails", i))]
             STATS["tails"] += len(group.ckvs)
             gathers = [(-1, lambda sub: history_gather.owned_tails_send(plan, sub))] + pieces
-            return self.split.region(gathers, steps, "indexer", after_last=self.long)
+            return self.split.region(gathers, steps, "indexer")
         plans = []
         for k, r in enumerate(self.oc.pk.segs):
             c = r.state.compress.get(s)
@@ -673,324 +562,39 @@ class Hide:
             p = history_gather.tail_prepare(ckv, r.start, local_rows, loc=self._loc(ckv, k))
             if p is not None:
                 plans.append(p)
-        pieces = [(lane, g) for lane, g, _ in self._long_gathers(("tails", i))] if self.long else []
         if not plans:
-            if pieces:
-                return self.split.region(pieces, steps, "indexer", after_last=True)
             return serial()
         STATS["tails"] += len(plans)
         # ONE gather for every segment's tail (each owner's rows of every segment, segment after segment): a tail is
         # latency-bound (~0.45 ms on the gather column for 1.3 MB, PB.3H stamps), four back to back stalled the steps
         small = self._small(plans)
         x = history_gather.tails_input(plans)
-        gathers = [(-1, lambda sub: history_gather.tails_gather(plans, x, small, sub))] + pieces
-        out = self.split.region(gathers, steps, "indexer", after_last=self.long)
+        gathers = [(-1, lambda sub: history_gather.tails_gather(plans, x, small, sub))]
+        out = self.split.region(gathers, steps, "indexer")
         history_gather.tails_finish(plans, small)
         return out
 
     def topk(self, i: int, steps: list):
-        """PB.6L: layer i's index top-k (local, its own 110 cores) as a region beside the pieces planned there."""
+        """Layer i's index top-k: an engine region (GE.1) beside the engine's walk; the basic plan runs it as is."""
         if self.eng is not None:
             return self._e_region(("topk", i), steps, "indexer")
-        if not self.long:
-            out = None
-            for step in steps:
-                out = step(out)
-            return out
-        return self._long_region(("topk", i), steps, "indexer")
-
-    # ------------------------------------------------------------------ PB.6L: pieces over every cover region
-    def _long_plan(self) -> None:
-        """Every item's history planned as pieces over the cover regions before its source's reader: regions in time
-        order (per layer: its tails region at a source layer, its index top-k, its attention phase; the decodes at the
-        first engram layer), each given rows worth its estimated cover (``cover``: ms of gathering it hides), the most
-        urgent source first, its items largest first, an item cut where a region's cover ends (a piece = an owner's
-        row range: history_gather.owned_range; CU.2 removed the non-owned bfp4 range gather). What no region before the reader takes is
-        gathered serially at the source's table (``_long_flush``: next to the links, ~2.4x faster than on the
-        gather column)."""
-        m = self.oc.model
-        segs = self.oc.pk.segs
-        self.packs = {}  # j -> prefetch_prepare plan (None: nothing to gather)
-        self.left = {}  # j -> pieces not gathered yet
-        rec = self._rec = history_gather.REC if history_gather.bfp4_on() else history_gather.WIDTH * 2
-        top = max((int(r.start) for r in segs), default=0)
-        cover, order = {}, []
-        for i in self.order:
-            blk = m.blocks.get(i)
-            if blk is not None and i in self.sources and getattr(blk, "kv_src", None) == i:
-                order.append(("tails", i))
-                cover[("tails", i)] = COVER_TAILS_MS
-            if blk is not None and getattr(blk, "indexer", None) is not None and m.cfg.is_index_source(i):
-                order.append(("topk", i))
-                cover[("topk", i)] = TOPK_MS_A_POSITION * top / DRAM_BOUND_SLOWDOWN
-                ix = blk.indexer
-                if ix.__dict__.get("_kbuf"):  # PB.BM: the block path's top-k is shorter (INDEXER_BLOCK_SELECT)
-                    from .indexer import use_block_select
-
-                    t = max(ix._kbuf)
-                    if use_block_select(ix, ix.kv_len_of(top, t), t, packed=True):
-                        bsel = TOPK_COVER_A if "a" in self.flags else BSEL_TOPK_COVER_MS
-                        cover[("topk", i)] = min(cover[("topk", i)], bsel)
-            if self.dec_layer == i:
-                order.append(("dec",))
-            order.append(("attn", i))
-            cover[("attn", i)] = COVER_ATTN_MS
-        if self.dec_layer is not None:
-            from . import index_keys
-
-            us = 0.0
-            for r in segs:
-                for i in m.index_sources():
-                    c = r.state.compress.get(i)
-                    if c is None or not getattr(c.index_k, "k_served", False):
-                        continue
-                    lo, _ = index_keys._span(c.index_k, r.start)
-                    wide = lo >= index_keys.DECODE_WIDE_ROWS
-                    us += lo / (DEC_ROWS_US_WIDE if wide else DEC_ROWS_US_NARROW)
-            cover[("dec",)] = (DEC_COVER_A if "a" in self.flags else DEC_COVER) * us / 1e3
-
-        def allowed(key, s: int) -> bool:
-            if key[0] == "attn":
-                return key[1] < s
-            if key[0] in ("topk", "tails"):
-                return key[1] <= s
-            return self.dec_layer < s
-
-        by_src = defaultdict(list)
-        for j, (s, r, ckv) in enumerate(self.items):
-            key = getattr(ckv, "history_key", None)
-            h = (int(r.start) // self.chunk) * (ckv.stripe // ckv.ratio) if isinstance(key, tuple) else 0
-            if h > 0:
-                by_src[s].append((h, j, int(ckv.owners)))
-
-        def place(cover: dict):
-            lplan, unplaced, left = defaultdict(list), [], dict(cover)
-            for s in sorted(by_src):
-                queue = [[j, 0, h, owners] for h, j, owners in sorted(by_src[s], reverse=True)]
-                for key in order:
-                    if not queue:
-                        break
-                    if not allowed(key, s):
-                        continue
-                    while queue and len(lplan[key]) < REGION_GATHERS[key[0]]:
-                        j, a, h, owners = queue[0]
-                        room = (left[key] - GATHER_FIXED_MS) * self._bw(j) / (owners * rec)
-                        if not history_gather.bfp4_on():  # (a bf16 history moves whole: the slab is ND-sharded)
-                            room = h - a if room >= (h - a) else 0
-                        take = h - a if room >= h - a else int(room) // 32 * 32
-                        if h - a - take < MIN_PIECE_ROWS:  # (no tiny last piece: its fixed cost and launch wait)
-                            take = h - a if room + MIN_PIECE_ROWS >= h - a else take - MIN_PIECE_ROWS
-                        if take < min(MIN_PIECE_ROWS, h - a):
-                            break
-                        lplan[key].append((j, a, a + take))
-                        left[key] -= GATHER_FIXED_MS + owners * take * rec / self._bw(j)
-                        if a + take >= h:
-                            queue.pop(0)
-                        else:
-                            queue[0][1] = a + take
-                for j, a, h, owners in queue:
-                    unplaced.append((j, a, h))
-            return lplan, unplaced, left
-
-        # GH.1 (b): the index-key sends (PB.KR) in the same budget: {source: (rows an owner, ms a row)}; a source's key
-        # pieces go after the decodes' region, up to its tails region (its indexer scores after it)
-        kdem = {}
-        keys = getattr(self.oc, "keys", None)
-        if "b" in self.flags and keys is not None and self.dec_layer is not None and ("dec",) in order:
-            kdem = keys.demand(m.index_sources())
-        tpos = {k: t for t, k in enumerate(order)}
-        tdec = tpos.get(("dec",), len(order))
-
-        def key_allowed(key, s: int) -> bool:
-            if tpos[key] <= tdec:
-                return False
-            return key[1] < s if key[0] in ("attn", "topk") else (key[0] == "tails" and key[1] <= s)
-
-        def place_joint(cover: dict):
-            """Earliest reader first; in each region a source's key pieces (the earlier deadline: its indexer) then
-            its history items (largest first), each cut where the region's cover ends. What no region takes: history
-            serially at the table (``unplaced``), keys serially at the indexer with (c), else in their last region."""
-            lplan, kplan, unplaced, left = defaultdict(list), defaultdict(list), [], dict(cover)
-            for s in sorted(set(by_src) | set(kdem)):
-                dem = []
-                if s in kdem:
-                    dem.append(["k", s, 0, kdem[s][0], kdem[s][1]])
-                for h, j, owners in sorted(by_src.get(s, ()), reverse=True):
-                    dem.append(["h", j, 0, h, owners * rec / self._bw(j)])
-                for key in order:
-                    for d in dem:
-                        if d[2] >= d[3] or not (key_allowed(key, s) if d[0] == "k" else allowed(key, s)):
-                            continue
-                        while d[2] < d[3] and len(lplan[key]) + len(kplan[key]) < REGION_GATHERS_JOINT[key[0]]:
-                            rem, per = d[3] - d[2], d[4]
-                            room = (left[key] - GATHER_FIXED_MS) / per
-                            take = rem if room >= rem else int(room) // 32 * 32
-                            if rem - take < MIN_PIECE_ROWS:
-                                take = rem if room + MIN_PIECE_ROWS >= rem else take - MIN_PIECE_ROWS
-                            if take < min(MIN_PIECE_ROWS, rem):
-                                break
-                            (kplan if d[0] == "k" else lplan)[key].append((d[1], d[2], d[2] + take))
-                            left[key] -= GATHER_FIXED_MS + take * per
-                            d[2] += take
-                for d in dem:
-                    if d[2] >= d[3]:
-                        continue
-                    if d[0] == "h":
-                        unplaced.append((d[1], d[2], d[3]))
-                    elif "c" in self.flags:
-                        kplan[("serial", s)].append((s, d[2], d[3]))
-                    else:  # (the plan before GH.1's (c): the rest in the last region it may use, past its cover)
-                        last = [k for k in order if key_allowed(k, s)]
-                        if last:
-                            kplan[last[-1]].append((s, d[2], d[3]))
-                            left[last[-1]] -= GATHER_FIXED_MS + (d[3] - d[2]) * d[4]
-                        else:
-                            kplan[("serial", s)].append((s, d[2], d[3]))
-            self.kplan = kplan
-            return lplan, unplaced, left
-
-        if kdem:
-            place = place_joint  # noqa: F811
-
-        def firsts(lplan) -> dict:
-            """item -> the time index of its first piece's region (its source's attention, the table, if none)"""
-            out = {}
-            for t, key in enumerate(order):
-                for j, _, _ in lplan.get(key, ()):
-                    out.setdefault(j, t)
-            for s_ in by_src:
-                for _, j, _ in by_src[s_]:
-                    out.setdefault(j, order.index(("attn", s_)) if ("attn", s_) in order else len(order))
-            return out
-
-        # the items' packs as leading compute steps of earlier regions (``pack_at``): each at least one region before
-        # its first piece (the region's join orders it before the gather), the earliest needed first; they add cover
-        lplan, unplaced, left = place(cover)
-        first = firsts(lplan)
-        self.pack_at = defaultdict(list)
-        if history_gather.bfp4_on():
-            todo = sorted(first, key=lambda j: (first[j], j))
-            for t, key in enumerate(order):
-                if key[0] == "tails":
-                    continue
-                for j in [j for j in todo if first[j] > t][:PACKS_A_REGION]:
-                    self.pack_at[key].append(j)
-                    todo.remove(j)
-            cover2 = {k: v + PACK_COVER_MS * len(self.pack_at.get(k, ())) for k, v in cover.items()}
-            lplan, unplaced, left = place(cover2)
-            first = firsts(lplan)
-            for t, key in enumerate(order):  # (an item whose first piece moved up to its pack's region: packed at use)
-                self.pack_at[key] = [j for j in self.pack_at.get(key, ()) if first[j] > t]
-            cover = cover2
-        self.lplan, self.unplaced = lplan, unplaced
-        for key, units in self.lplan.items():
-            for j, a, b in units:
-                self.left[j] = self.left.get(j, 0) + 1
-        for j, a, b in self.unplaced:
-            self.left[j] = self.left.get(j, 0) + 1
-        self.cover, self.cover_left, self._order = cover, left, order
-        LAST_PLAN.clear()  # (diagnostic: the last chunk's plan)
-        LAST_PLAN.update(
-            regions={str(k): [(j, a, b) for j, a, b in v] for k, v in self.lplan.items()},
-            unplaced=list(self.unplaced),
-            cover={str(k): round(v, 3) for k, v in cover.items()},
-            packs={str(k): list(v) for k, v in self.pack_at.items() if v},
-            flags=self.flags,
-        )
-        if self.kplan is not None:
-            LAST_PLAN["keys"] = {str(k): list(v) for k, v in self.kplan.items() if v}
-            LAST_PLAN["key_rows"] = {s: v[0] for s, v in kdem.items()}
-
-    def _long_items(self) -> bool:
-        """An item whose history (an owner's rows) is more than one attention phase's cover gathers (its gather on the
-        gather column would outlast the phase it sits beside)."""
-        if not history_gather.bfp4_on():
-            return False
-        for s, r, ckv in self.items:
-            if not isinstance(getattr(ckv, "history_key", None), tuple):
-                continue
-            h = (int(r.start) // self.chunk) * (ckv.stripe // ckv.ratio)
-            bw = OWNED_BYTES_MS if isinstance(ckv, history_gather.OwnedGroup) else GATHER_BYTES_MS
-            if GATHER_FIXED_MS + int(ckv.owners) * h * history_gather.REC / bw > COVER_ATTN_MS:
-                return True
-        return False
+        out = None
+        for step in steps:
+            out = step(out)
+        return out
 
     def _pack(self, j: int):
-        """Item j packed into its own record buffer (once a chunk) and its prefetch marker set; returns its plan."""
+        """GE.1: item j (an owned group) packed into its own record buffers (once a chunk) and its prefetch marker set
+        (the tail then moves only the chunk's own periods); returns its plan."""
         if j in self.packs:
             return self.packs[j]
         s, r, ckv = self.items[j]
+        assert isinstance(ckv, history_gather.OwnedGroup), "GE.1: the engine takes owned chunks only"
         plan = self._prep(ckv, r.start, ("item", j))
         if plan is not None:
-            if isinstance(plan, history_gather.OwnedPlan):
-                history_gather.owned_mark(plan)
-            else:
-                history_gather.prefetch_mark(plan)
+            history_gather.owned_mark(plan)
         self.packs[j] = plan
         return plan
-
-    def _long_gathers(self, key) -> list:
-        """The planned pieces of region ``key`` as region gathers [(lane, fn(sub))], their items packed now."""
-        gathers = []
-        for j, a, b in self.lplan.pop(key, []):
-            if not self.left.get(j):
-                continue
-            plan = self._pack(j)
-            if plan is None:
-                continue
-
-            def g(sub, plan=plan, j=j, a=a, b=b):
-                self._range(plan, a, b, sub)
-                self.left[j] -= 1
-
-            ms = GATHER_FIXED_MS + self._owners(plan) * (b - a) * self._rec / self._bw(j)
-            gathers.append((self.items[j][1].lane, g, ms))
-        STATS["prefetch"] += len(gathers)
-        return gathers
-
-    def _long_region(self, key, steps: list, section: str):
-        # (the packs after the region's own steps, passing its result through: the gathers are placed by the own
-        # steps' time, and the packs' DRAM-bound time covers the last of them)
-        packs = [lambda prev, j=j: (self._pack(j), prev)[1] for j in self.pack_at.pop(key, ())]
-        n = len(steps)
-        steps = list(steps) + packs
-        gathers = self._long_gathers(key) + self._key_gathers(key)
-        if not gathers:
-            out = None
-            for step in steps:
-                out = step(out)
-            return out
-        return self.split.region(
-            gathers, steps, section, after_last=True, cover=self.cover.get(key, 0.0) - PACK_COVER_MS * len(packs), own=n
-        )
-
-    def _long_flush(self, s: int) -> None:
-        """Source s's pieces not gathered yet (a region of the plan did not run): serially, before its reader."""
-        rest = 0
-        for key in list(self.lplan):
-            keep = []
-            for j, a, b in self.lplan[key]:
-                if self.items[j][0] != s:
-                    keep.append((j, a, b))
-                    continue
-                plan = self._pack(j)
-                if plan is not None and self.left.get(j):
-                    self._range(plan, a, b)
-                    self.left[j] -= 1
-                    rest += 1
-            self.lplan[key] = keep
-        keep = []
-        for j, a, b in self.unplaced:  # (pieces the plan did not place)
-            if self.items[j][0] != s:
-                keep.append((j, a, b))
-                continue
-            plan = self._pack(j)
-            if plan is not None and self.left.get(j):
-                self._range(plan, a, b)
-                self.left[j] -= 1
-                rest += 1
-        self.unplaced = keep
-        STATS["flushed"] += rest
 
     # ------------------------------------------------------------------ GE.1: the gather engine
     def _e_init(self) -> None:
@@ -1199,7 +803,7 @@ class Hide:
         hmax = max(int(st) for g in self.groups.values() for st in g.starts)
         self.e_cover["score"] = ENGINE_COVER_SCORE_MS_M * hmax / 1e6
         us = 0.0
-        if self.dec_layer is not None:  # (the decodes' cover, gather_hide._long_plan's estimate)
+        if self.dec_layer is not None:  # (the decodes' cover: their estimate on the whole grid)
             for r in self.oc.pk.segs:
                 for i in m.index_sources():
                     c = r.state.compress.get(i)
@@ -1488,5 +1092,3 @@ class Hide:
             for s in sorted(self.e_slot):
                 self.drain_for(s, "h")
         self.items = []
-        if self.long:
-            self.lplan, self.unplaced, self.pack_at = defaultdict(list), [], defaultdict(list)

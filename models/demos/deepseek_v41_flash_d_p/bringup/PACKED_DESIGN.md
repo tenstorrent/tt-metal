@@ -321,14 +321,17 @@ Design rules (from the start, not as a later optimization):
    not reached by its source's table is gathered there serially. Bit-identical (the oracle's packed3 case, histories
    of whole chunks). Measured (walls, device clock stamps: the real-time profiler cannot show two sub-devices at
    once): exposed / serial gather time 0.113 at 4 x 2k @ 139k, 0.177 mixed (BREADCRUMBS PPB.3H).
-   At ~1M histories (PB.6L, PACKED_LONG_HIDE=on): a 1M item takes ~2.8 ms on the gather column, longer than any
-   attention phase (~1.8 ms), so whole items were exposed (11.9 of 12.7 ms). Now, when an item is longer than one
-   attention phase hides: every item in pieces (ttnn.bringup.high_bw_all_gather gathered_dim_start: an owner's row
-   range into its fixed slot) sized to each region's cover (the attention phases, the index-key decodes, the index
-   top-k of the source layers), the rest gathered serially at the table (faster there than on the gather column); the
-   items' packs as compute steps of earlier regions. 2.4 of 12.8 ms exposed at 4 x 2k @ ~1M (BREADCRUMBS PPB.6L).
-   The index-key history decodes (12 a chunk) run on the whole compute grid when long (>= 16384 rows a chip): at 1M
-   they were 45 ms of the chunk on 4 x 2 cores (DS41-336).
+   **Two modes per chunk (CP.3):** GH.1's basic plan above, or the gather engine (GE.1, tt/gather_engine.py: one
+   launch a region walks a static, deadline-ordered piece table; what is left at a deadline is drained there).
+   `gather_engine.pick` chooses on the chunk header's segment histories (runtime data, both plans warmed at startup):
+   the engine when the longest history >= GATHER_ENGINE_MIN_HIST (393216) or at least GATHER_ENGINE_LONG_COUNT (4)
+   segments have a history >= GATHER_ENGINE_LONG_HIST (229376); the basic plan otherwise. A basic plan's exposure
+   follows each chip's own segment history and grows with the number of long segments, while the engine costs
+   ~0.5-1.5 ms of host a chunk: one long request among short ones pays from ~524k, all long from ~262k
+   (results/CP.2_report.md: regret 0.61 ms over 54 cells; the sum of the histories predicts worst). The single
+   served request takes the same rule with SINGLE_GATHER_ENGINE_MIN_HIST (917504). A lone packed segment runs the
+   single path's steps without gather_hide (DS41-484). The index-key history decodes run on the whole compute grid
+   (POS_DYNAMIC=on: one program for every range; at 1M they were 45 ms of the chunk on 4 x 2 cores, DS41-336).
 4. **Batch per-segment launches.** The 4 segments' served writes of a source (compressed KV + index keys) go in one
    prepared program (per-lane slot / start / valid runtime args); the 4 snapshot writes of a layer in one
    snapshot_send program (P.65's tree, 4 owners); the per-lane carry reads folded into window_send's program. Target:

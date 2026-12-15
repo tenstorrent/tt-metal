@@ -86,7 +86,8 @@ def on() -> bool:
 
 def use(start: int, chunk: int) -> bool:
     """The engine for a single chunk at ``start`` (its history; runtime data) of the load's ``chunk`` tokens: on,
-    chunk >= SINGLE_GATHER_MIN_CHUNK and (GATHER_ENGINE_ALWAYS=on or start >= SINGLE_GATHER_ENGINE_MIN_HIST)."""
+    chunk >= SINGLE_GATHER_MIN_CHUNK and (GATHER_ENGINE_ALWAYS=on or gather_engine.pick([start],
+    SINGLE_GATHER_ENGINE_MIN_HIST), CP.3: start >= SINGLE_GATHER_ENGINE_MIN_HIST)."""
     if not on():
         return False
     if _FORCE[0] == "all":
@@ -95,9 +96,9 @@ def use(start: int, chunk: int) -> bool:
         return False
     if gather_engine.always():  # EA.1 (GATHER_ENGINE_ALWAYS=on): every history (begin skips a chunk without one)
         return True
-    return int(start) >= int(settings.get("SINGLE_GATHER_ENGINE_MIN_HIST")) and int(chunk) >= int(
-        settings.get("SINGLE_GATHER_MIN_CHUNK")
-    )
+    # CP.3: the packed chunk's rule (gather_engine.pick) on the one history, with this path's cutoff (one segment: the
+    # count term fires only with GATHER_ENGINE_LONG_COUNT <= 1; CP.2 measured the single engine within the noise below 1M)
+    return gather_engine.pick((start,), int(settings.get("SINGLE_GATHER_ENGINE_MIN_HIST")))
 
 
 class force:

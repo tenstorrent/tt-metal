@@ -241,10 +241,10 @@ class Tag:
                 me.keys.append(str(key))
             return orig_e(self_, key, steps, section, oob=oob, **kw)
 
-        def s_region(self_, gathers, steps, section, after_last=False, cover=None, own=None):
+        def s_region(self_, gathers, steps, section):
             if me.on:
                 me.keys.append(str(cur["k"]))
-            return orig_s(self_, gathers, steps, section, after_last=after_last, cover=cover, own=own)
+            return orig_s(self_, gathers, steps, section)
 
         monkeypatch.setattr(gather_hide.Hide, "attention", attention)
         monkeypatch.setattr(gather_hide.Hide, "tails", tails)

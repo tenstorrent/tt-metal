@@ -9,28 +9,24 @@ forced on IN-PROCESS (call-time switches and module hooks; no environment change
 * the block top-k (PB.BM / TK.1: main's block maxima through the score op's batched writer + main's two-level
   topk_large_indices, narrow for k <= 512) on every indexer call whose capacity fits main's two-level width
   (indexer.force_block_select(True); its threshold INDEXER_BLOCK_SELECT_MIN_PACKED auto = 196608 keys);
-* the packed gather engine (GE.1; GATHER_ENGINE_ALWAYS=on, call-time; its threshold GATHER_ENGINE_MIN_HIST 393216);
-* the long-history gather hiding PB.6L (PACKED_LONG_HIDE=on, call-time; the gate's env, i.e. the served configuration,
-  sets it on, OV-142): its piece plan over every cover region whatever the items' length (gather_hide.Hide._long_items
-  -> True; it turns on by itself only when an item outlasts an attention phase, ~262k at 4x2k) and its whole-grid
-  index-key decodes whatever the rows (index_keys.DECODE_WIDE_ROWS -> 0). Where the engine runs it replaces the plan
-  (gather_hide.Hide: eng wins), so the plan has its own run.
+* the packed gather engine (GE.1; GATHER_ENGINE_ALWAYS=on, call-time; its rule tt/gather_engine.pick: the longest
+  history >= GATHER_ENGINE_MIN_HIST 393216 or >= 4 segments >= GATHER_ENGINE_LONG_HIST 229376, CP.3).
+(CP.3 deleted the long-history gather hiding PB.6L and this test's ``lf_long`` run of it: the packed history
+transfers are the basic plan or the engine.)
 
-The chunk runs four times, each from the same golden state:
+The chunk runs three times, each from the same golden state:
   ``def``     the gate's env with the default thresholds (diagnostic baseline: at 51200 the plain top-k, GH.1's plan);
   ``lf``      block top-k + gather engine (the deployment's path at ~1M), metrics err_lf_seg<k>_*;
-  ``lf_blk``  block top-k, the engine and PB.6L off, metrics err_lf_seg<k>_blk_*; its block top-k calls are checked
+  ``lf_blk``  block top-k, the engine off, metrics err_lf_seg<k>_blk_*; its block top-k calls are checked
               against the plain top-k of the same scores (tests/test_indexer_block_select.Checker: set equality up to
               512th-value ties; the other sides only count their calls: a host read inside a gather-hide region would
-              wait on its running gathers);
-  ``lf_long`` block top-k + PB.6L forced (the engine off), metrics err_lf_seg<k>_long_*.
+              wait on its running gathers).
 Each forced path is asserted to have run (block-path calls == the eligible ring calls, > 0; the engine's chunk, its
-pieces and regions; PB.6L's plan, its pieces, its key decodes), so a later threshold or structure change fails here
+pieces and regions), so a later threshold or structure change fails here
 instead of passing on a silent fallback.
 
 Diagnostics (recorded, not gated): per segment the max abs difference of the final hidden lf vs def, lf_blk vs def,
-lf vs lf_blk and lf_long vs lf_blk (the engine and PB.6L move data: lf and lf_long vs lf_blk are byte-identical when
-correct; known_issues DS41-576), and the first layer whose segment rows differ (the block top-k may differ from the
+and lf vs lf_blk (the engine moves data: lf vs lf_blk is byte-identical when correct), and the first layer whose segment rows differ (the block top-k may differ from the
 plain one at ties only; the tie rows are recorded, set mismatches asserted 0).
 
     BRINGUP_CHUNK=8192 DS41_PACKED=on <the gate's packed env> scripts/run_safe_pytest.sh --run-all --no-precompile \\
@@ -305,33 +301,6 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
     def delta(a: dict, b: dict) -> dict:
         return {k: int(b.get(k, 0)) - int(a.get(k, 0)) for k in set(a) | set(b)}
 
-    long_calls, items_force = [0], [None]
-    orig_long_plan, orig_long_items = GH.Hide._long_plan, GH.Hide._long_items
-
-    def _long_plan(self):
-        long_calls[0] += 1
-        return orig_long_plan(self)
-
-    def _long_items(self):  # (lf_long: True whatever the items' length)
-        return orig_long_items(self) if items_force[0] is None else bool(items_force[0])
-
-    monkeypatch.setattr(GH.Hide, "_long_plan", _long_plan)
-    monkeypatch.setattr(GH.Hide, "_long_items", _long_items)
-    IK = _mod("index_keys")
-    dec_calls = dict(n=0, wide=0)
-    orig_decode = IK._decode
-
-    def _decode(cache, buf, lo, hi):  # (the index-key decodes outside a batched block; PB.6L's grid choice)
-        if hi > lo and IK._PENDING is None:
-            dec_calls["n"] += 1
-            dec_calls["wide"] += int(_pc.settings.get("PACKED_LONG_HIDE") == "on" and hi - lo >= IK.DECODE_WIDE_ROWS)
-        return orig_decode(cache, buf, lo, hi)
-
-    monkeypatch.setitem(vars(IK), "_decode", _decode)
-
-    def long_off():
-        return _pc.switch("PACKED_LONG_HIDE", "off")
-
     counter = _Count()
 
     def valid(per: int) -> torch.Tensor:
@@ -363,18 +332,15 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
         d_def = delta(s0[0], s1[0])
         dec_def = list(decisions)
         decisions.clear()
-        long_def = long_calls[0]
-        print(f"[def] gather_hide {d_def}; long plan {long_def}; block taken {sum(t for _, t, _, _ in dec_def)}")
+        print(f"[def] gather_hide {d_def}; block taken {sum(t for _, t, _, _ in dec_def)}")
 
         # ---- lf: block top-k + gather engine
         for d in gl:
             d["BSEL_CHECK"][0] = counter
-        long_calls[0] = 0
         with contextlib.ExitStack() as forced:
             for d in gl:
                 forced.enter_context(d["force_block_select"](True))
             forced.enter_context(_pc.switch("GATHER_ENGINE_ALWAYS", "on"))
-            forced.enter_context(long_off())  # (the engine replaces PB.6L's plan where it runs: lf_long has its own)
             counter.on = True
             s0 = stats()
             out_lf = run("lf")
@@ -385,17 +351,14 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
         d_lf = delta(s0[0], s1[0])
         dec_lf = list(decisions)
         decisions.clear()
-        long_lf = long_calls[0]
 
         # ---- lf_blk: block top-k (checked vs the plain top-k), the engine off
         for d in gl:
             d["BSEL_CHECK"][0] = checker
-        long_calls[0] = 0
         with contextlib.ExitStack() as forced:
             for d in gl:
                 forced.enter_context(d["force_block_select"](True))
             forced.enter_context(GE.force(False))
-            forced.enter_context(long_off())
             checker.on = True
             s0 = stats()
             out_ll = run("lf_blk")
@@ -404,40 +367,7 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
         d_ll = delta(s0[0], s1[0])
         dec_ll = list(decisions)
         decisions.clear()
-        long_ll = long_calls[0]
         chk = checker.collect()
-
-        # ---- lf_long: block top-k + PB.6L forced (its plan whatever the length, its wide decodes whatever the rows)
-        for d in gl:
-            d["BSEL_CHECK"][0] = counter
-        long_calls[0] = 0
-        counter.calls = 0
-        for k in dec_calls:
-            dec_calls[k] = 0
-        wide0 = IK.DECODE_WIDE_ROWS
-        with contextlib.ExitStack() as forced:
-            for d in gl:
-                forced.enter_context(d["force_block_select"](True))
-            forced.enter_context(GE.force(False))
-            forced.enter_context(_pc.switch("PACKED_LONG_HIDE", "on"))
-            items_force[0] = True
-            IK.DECODE_WIDE_ROWS = 0
-            counter.on = True
-            s0 = stats()
-            try:
-                out_lg = run("lf_long")
-            finally:
-                items_force[0] = None
-                IK.DECODE_WIDE_ROWS = wide0
-                counter.on = False
-            s1 = stats()
-        plan_lg = dict(GH.LAST_PLAN)
-        d_lg = delta(s0[0], s1[0])
-        dec_lg = list(decisions)
-        decisions.clear()
-        long_lg = long_calls[0]
-        calls_lg = counter.calls
-        kdec_lg = dict(dec_calls)
     finally:
         for d in gl:
             d["BSEL_CHECK"][0] = None
@@ -451,7 +381,7 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
     failed = []
     untagged = contextlib.ExitStack()  # (E.check's own <metric>_limit records: DS41-577)
     untagged.enter_context(_untagged())
-    for out, sfx in ((out_lf, ""), (out_ll, "_blk"), (out_lg, "_long")):
+    for out, sfx in ((out_lf, ""), (out_ll, "_blk")):
         trail, hidden = out[0], out[1]
         for k, n in enumerate(runs):
             seg = f"lf_seg{k}{sfx}"
@@ -490,7 +420,6 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
         ("lf_vs_def", out_lf, out_def),
         ("blk_vs_def", out_ll, out_def),
         ("lf_vs_blk", out_lf, out_ll),
-        ("long_vs_blk", out_lg, out_ll),
     ):
         for k in range(len(segs)):
             d = float((a[1][k] - b[1][k]).abs().max())
@@ -498,7 +427,7 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
             _rec(f"lf_diag_final_maxabs_{name}_seg{k}", d)
             _rec(f"lf_diag_first_layer_{name}_seg{k}", fl)
             print(f"diag {name} seg{k}: final hidden max abs diff {d:.3e}, first differing layer {fl}")
-    for tag, out in (("def", out_def), ("lf", out_lf), ("blk", out_ll), ("long", out_lg)):
+    for tag, out in (("def", out_def), ("lf", out_lf), ("blk", out_ll)):
         _rec(f"lf_chunk_s_{tag}", round(out[3], 1))
 
     # ---- proofs that every forced path ran
@@ -516,34 +445,18 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
     _rec("lf_engine_pieces", int(plan_lf.get("pieces", 0) or 0))
     _rec("lf_engine_sources", len(plan_lf.get("engine", ()) or ()))
     _rec("lf_engine_regions", d_lf.get("regions", 0))
-    _rec("lf_long_plan_calls_def", long_def)
-    _rec("lf_long_plan_calls_off", long_lf + long_ll)
-    _rec("lf_long_plan_calls", long_lg)
-    _rec("lf_long_pieces", d_lg.get("prefetch", 0) + d_lg.get("flushed", 0))
-    _rec("lf_long_regions", d_lg.get("regions", 0))
-    _rec("lf_long_plan_regions", len(plan_lg.get("regions", {}) or {}))
-    _rec("lf_long_key_decodes", kdec_lg)
-    _rec("lf_block_calls_long", calls_lg)
     _rec("lf_blk_regions", d_ll.get("regions", 0))
     _rec("lf_blk_engine_chunks", d_ll.get("engine_chunks", 0))
     print(
         f"[lf] block {n_lf_calls} calls / {n_lf} taken of {len(dec_lf)} decisions; gather_hide {d_lf}; "
         f"engine plan pieces {plan_lf.get('pieces')} sources {plan_lf.get('engine')}"
     )
-    print(
-        f"[lf_blk] block {chk}; taken {n_ll} of {len(dec_ll)}; gather_hide {d_ll}; PB.6L plan calls "
-        f"def {long_def} lf {long_lf} blk {long_ll}"
-    )
-    print(
-        f"[lf_long] block {calls_lg} calls of {len(dec_lg)} decisions; PB.6L plan {long_lg}; gather_hide {d_lg}; "
-        f"key decodes {kdec_lg}; plan regions {plan_lg.get('regions')} unplaced {plan_lg.get('unplaced')}"
-    )
+    print(f"[lf_blk] block {chk}; taken {n_ll} of {len(dec_ll)}; gather_hide {d_ll}")
     _rec("lf_unit_s", round(time.time() - t_unit, 1))
 
     for tag, dec, calls in (
         ("lf", dec_lf, n_lf_calls),
         ("lf_blk", dec_ll, chk["calls"]),
-        ("lf_long", dec_lg, calls_lg),
     ):
         assert dec, f"[{tag}] no glued ring indexer call (packed_glued's use_block_select never called)"
         missed = [x for x in dec if x[0] and not x[1]]
@@ -554,10 +467,6 @@ def test_long_paths_forced_reference(mesh_device, monkeypatch):
     assert d_lf.get("engine_chunks", 0) == 1, f"[lf] the gather engine did not take the chunk: {d_lf}"
     assert int(plan_lf.get("pieces", 0) or 0) > 0, f"[lf] the engine's table has no piece: {plan_lf}"
     assert d_lf.get("regions", 0) > 0, f"[lf] no gather-hide region: {d_lf}"
-    assert long_lf == long_ll == 0, f"PB.6L's plan ran though PACKED_LONG_HIDE is off (lf {long_lf}, lf_blk {long_ll})"
-    assert long_lg > 0, "[lf_long] PB.6L's piece plan did not run though forced"
-    assert d_lg.get("prefetch", 0) + d_lg.get("flushed", 0) > 0, f"[lf_long] PB.6L gathered no piece: {d_lg}"
-    assert d_lg.get("engine_chunks", 0) == 0, f"[lf_long] the engine ran though forced off: {d_lg}"
     assert d_ll.get("engine_chunks", 0) == 0, f"[lf_blk] the engine ran though forced off: {d_ll}"
     assert chk["rows"] > 0, chk
     assert chk["mismatches"] == 0, f"block top-k: {chk['mismatches']} ids outside the plain top-k beyond ties"

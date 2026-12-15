@@ -832,3 +832,54 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   (DS41-484): null A/B, |margin| <= 0.67 ms = the method's noise floor.
 - Analysis scripts (offline, not in the tree): regret = sum over cells of max(0, chosen plan - better plan) with the
   mean of steady / resumed paired medians.
+
+## CP.3 (perf role): two packed history-transfer modes (basic plan / gather engine), long hiding deleted
+- Expected saving per chunk (written before the code, from CP.2's paired medians; the shipped plan in 221184..393215
+  of longest history is PB.6L long hiding): chunks whose >= 4 segments all sit at 229376..393215 take the engine
+  instead of long hiding, -0.3..-1.2 ms wall (4x2k 262144: long -0.89 vs engine -1.30 against basic; 229376: long
+  +0.35 vs engine -1.67); chunks with 1-2 long segments in that band take the basic plan instead of long hiding,
+  -0.5..-1.2 ms wall (4x2k_n1 262144 long +0.70, 8x1k_n1 +0.90, 8x1k_n2 +0.55 vs basic). Device: the exposed gathers,
+  0..-1 ms; host: long hiding's planning (`_long_plan`, its pieces' launches) gone in those chunks. Every other chunk:
+  0 (the rule picks what it picked before: basic below, engine at longest >= 393216).
+- What changed: `tt/gather_engine.pick(hists, min_hist)` is the one rule (DS41-580, CP.2): engine iff the longest
+  history >= min_hist OR (GATHER_ENGINE_RULE=count, default) >= GATHER_ENGINE_LONG_COUNT (4) histories >=
+  GATHER_ENGINE_LONG_HIST (229376). Packed: `gather_engine.use(hists)` with GATHER_ENGINE_MIN_HIST (393216), called by
+  `gather_hide.Hide.__init__` on `Hide.seg_histories()` (one start a segment, deduped by chunk-header lane: DS41-581)
+  and by `runners/adapter.compile` (the warm-up's engine-off rerun of the layouts the engine takes). Single:
+  `single_gather.use` calls `pick((start,), SINGLE_GATHER_ENGINE_MIN_HIST)` (917504 stays, CP.2). `Hide.mode`
+  ("basic" / "engine") and `gather_hide.STATS["mode_*"]` record what each packed chunk ran.
+- Off side kept selectable: GATHER_ENGINE_RULE=longest (the longest history alone). Long hiding itself is deleted
+  (owner's task), so the committed code's band 221184..393215 cannot be re-run; its numbers are CP.2's (unchanged
+  plans: the engine and the basic plan are the same code).
+- Deleted (PB.6L): settings PACKED_LONG_HIDE; gather_hide `long_on`, `Hide._long_plan / _long_items / _long_gathers /
+  _long_region / _long_flush / _loc_item / _range / _bw / _owners / _trim_keys`, `Split.region`'s after_last / cover /
+  own, the piece-plan constants; history_gather `prefetch_mark / prefetch_gather_range`; owned_keys `Keys.ms_a_row /
+  demand / use_plan` (the joint plan); index_keys `DECODE_WIDE_ROWS` and its grid choice (only PACKED_LONG_HIDE
+  selected it; under POS_DYNAMIC=on every decode already runs on the whole grid, LF.1 section 3). Kept: `Hide._pack`
+  (the engine's own pack step, owned groups only), `DEC_ROWS_US_WIDE`, `PACKS_A_REGION` (engine estimates).
+- Gotcha: `PACKED_LONG_HIDE` stays in hooks.batch_call_settings as a retired name (DS41-461): the gate lines still set
+  DS41_PACKED_LONG_HIDE=on; as a non-call variable it would make core/batch.model_key split the gate's units into
+  another process / load. Settings ignore unknown env variables. Overseer: drop `DS41_PACKED_LONG_HIDE=on` from every
+  tasks.yaml gate line (CP.3's 7 units and the other tasks' packed lines), then the hooks entry can go.
+- Tests: test_long_paths_forced_reference drops `lf_long`; test_long_paths_consistency drops fl / fla / *_plan / *_wide
+  and adds `fea` (a + engine forced, plain top-k): the served 4x2k@262144 chunk now takes the engine with the plain
+  top-k in a ('topk', i) region on 110 cores (DS41-427), so s is checked against fea and fea against ag. Its
+  shipped-path check uses gather_engine.pick. test_gather_cutoff_probe: plans long / wide and test_cutoff_bands gone;
+  new unforced plans `rule` / `longest`, `CP_CELLS=cp3` (CP3_CELLS). test_cl1 / test_stateless switch dicts,
+  test_gh1 / test_gather_engine_ab wrappers follow Split.region's signature.
+- Probe (results/probes/CP.3.json, pays; /scratch/dnijemcevic/cp3/probe.json): new code, 21 layers, 0 builds, 0 wrong
+  plans. 4x2k@262144 rule (engine) vs basic -1.72 ms wall / -1.80 device, exposed 2.99 -> 0.71; 8x1k@262144 -0.73 /
+  -0.83, exposed 3.03 -> 1.85; 4x2k_n1@262144 basic either way (+0.23, noise). Re-run: `resident submit --task CP.3
+  --cmd "<gate packed env> DS41_DECODER_SKIP=decode CP_CELLS=cp3 CP_PLANS=basic,rule CP_KINDS=steady CP_N=12
+  CP_STAMPED=3 CP_OUT=/scratch/$USER/cp3/probe.json scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py::test_gather_cutoff_probe"`.
+- Per-chunk values (rule 20): the segment starts (the chunk header's, already on the host for the descriptor) decide
+  the mode on the host per chunk; both modes' programs are warmed at startup (runners/adapter.compile); nothing new
+  reaches the device and no program key depends on the choice.
+- NON-MODEL CHANGES: none. Gate: `gate CP.3 --check` (devjob).
+- Gate: NOT RUN. `gate CP.3 --check` refuses before any device work (core/gate.one_load_errors, F283): "the gate needs 2
+  executed-layer model loads ... [CP.3#test_served_isolation] [CP.3#test_no_rebuild, CP.3#test_packed_walls]: they
+  differ in DS41_ENGRAM_TABLE". CP.3's test_served_isolation line in tasks.yaml lacks `DS41_ENGRAM_TABLE=resident`
+  (every other task's line for that unit has it, 17 of 17; the test itself asserts ENGRAM_TABLE == resident,
+  test_served_isolation.py:535; unset, a test reads mmap, F222). Overseer: add `DS41_ENGRAM_TABLE=resident` to CP.3's
+  test_served_isolation command (and drop `DS41_PACKED_LONG_HIDE=on` from every gate line), then `gate CP.3 --check`.

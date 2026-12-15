@@ -100,7 +100,6 @@ PACKED_SWITCHES = {  # the packed gate's call-time switches (bringup/hooks.batch
     "PACKED_ATTN_ONECALL": "on",
     "PACKED_HOST_FAST": "on",
     "PACKED_LANE_BALANCE": "on",
-    "PACKED_LONG_HIDE": "on",
     "PACKED_GLUED": "on",
     "PACKED_GLUED_ONECALL": "on",
     "PACKED_GLUED_DYNAMIC": "on",

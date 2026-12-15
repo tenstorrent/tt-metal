@@ -79,16 +79,9 @@ class Tagger:
 
         self.cur, self.tags, self.on = None, [], False
         gh = gather_hide
-        orig_lr, orig_tails, orig_att = gh.Hide._long_region, gh.Hide.tails, gh.Hide.attention
-        orig_lg, orig_kg, orig_region = gh.Hide._long_gathers, owned_keys.Keys.gathers, gh.Split.region
+        orig_tails, orig_att = gh.Hide.tails, gh.Hide.attention
+        orig_kg, orig_region = owned_keys.Keys.gathers, gh.Split.region
         me = self
-
-        def long_region(self, key, steps, section):
-            me.cur = {"key": str(key), "hist": [], "keys": [], "cover": round(self.cover.get(key, 0.0), 3)}
-            try:
-                return orig_lr(self, key, steps, section)
-            finally:
-                me.cur = None
 
         def tails(self, block, steps):
             me.cur = {"key": str(("tails", block.layer)), "hist": [], "keys": [], "cover": None}
@@ -98,24 +91,13 @@ class Tagger:
                 me.cur = None
 
         def attention(self, i, steps, key=None):
-            if me.cur is None and not self.long:
+            if me.cur is None:
                 me.cur = {"key": str(("attn", i) if key is None else key), "hist": [], "keys": [], "cover": None}
                 try:
                     return orig_att(self, i, steps, key=key)
                 finally:
                     me.cur = None
             return orig_att(self, i, steps, key=key)
-
-        def long_gathers(self, key):
-            plan = list(self.lplan.get(key, []))
-            out = orig_lg(self, key)
-            if me.cur is not None:
-                for j, a, b in plan:
-                    s = self.items[j][0]
-                    owners = getattr(self.items[j][2], "owners", 1)
-                    ms = gh.GATHER_FIXED_MS + int(owners) * (b - a) * self._rec / self._bw(j)
-                    me.cur["hist"].append((int(s), int(j), int(a), int(b), round(ms, 3)))
-            return out
 
         def key_gathers(self, key):
             plan = list(self.plan.get(key, []))
@@ -125,19 +107,16 @@ class Tagger:
                     me.cur["keys"].append((int(s), int(a), int(b), round(ms, 3)))
             return out
 
-        def region(self, gathers, steps, section, after_last=False, cover=None, own=None):
+        def region(self, gathers, steps, section):
             if me.on:
                 t = dict(me.cur) if me.cur is not None else {"key": "?", "hist": [], "keys": [], "cover": None}
                 t["n_gathers"], t["n_steps"] = len(gathers), len(steps)
-                t["est"] = round(sum(g[2] for g in gathers if len(g) > 2), 3) if cover is not None else None
-                t["region_cover"] = None if cover is None else round(cover, 3)
+                t["est"], t["region_cover"] = None, None
                 me.tags.append(t)
-            return orig_region(self, gathers, steps, section, after_last=after_last, cover=cover, own=own)
+            return orig_region(self, gathers, steps, section)
 
-        monkeypatch.setattr(gh.Hide, "_long_region", long_region)
         monkeypatch.setattr(gh.Hide, "tails", tails)
         monkeypatch.setattr(gh.Hide, "attention", attention)
-        monkeypatch.setattr(gh.Hide, "_long_gathers", long_gathers)
         monkeypatch.setattr(owned_keys.Keys, "gathers", key_gathers)
         monkeypatch.setattr(gh.Split, "region", region)
 

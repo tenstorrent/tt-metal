@@ -38,7 +38,7 @@ from . import index_keys
 from .common import DRAM
 
 PIECE_MS = 1.0  # a history piece's planned send time (an attention phase hides ~1.6 ms of gathering, gather_hide)
-FIXED_MS = 0.15  # planning estimate of one send's fixed cost (gather_hide.GATHER_FIXED_MS)
+FIXED_MS = 0.15  # planning estimate of one send's fixed cost (ms)
 STATS = {"chunks": 0, "pieces": 0, "flushed": 0, "tails": 0}  # since load (diagnostic, tests)
 
 
@@ -133,47 +133,6 @@ class Keys:
         sender(self.mesh)(out, R, 1, entries, self.dest, page=tb)
 
     # ------------------------------------------------------------------ history pieces
-    def ms_a_row(self, s) -> float:
-        """The planning estimate of one local row (every owner's) of source s's key send, ms."""
-        ents = self._entries(s)
-        width = int(ents[0][0].width) if ents else 128
-        return (int(self.mesh.shape[0]) - 1) * width * 17 / 16 / 24e6
-
-    def demand(self, sources) -> dict:
-        """GH.1 (b), before the decodes: {source: (history rows the decodes' region will hold, ms a row)} (the rows
-        index_keys decodes there: [0, c wr) of each segment, ``_span``; the largest a source)."""
-        out = {}
-        for s in sorted(sources):
-            tops = []
-            for r in self.segs:
-                c = r.state.compress.get(s)
-                ik = getattr(c, "index_k", None) if c is not None else None
-                if ik is None or not getattr(ik, "k_served", False):
-                    tops = []
-                    break
-                tops.append(int(index_keys._span(ik, r.start)[0]))
-            if tops and max(tops) > 0:
-                out[s] = (max(tops), self.ms_a_row(s))
-        return out
-
-    def use_plan(self, plan: dict, sources) -> None:
-        """GH.1 (b): after the decodes' region, the joint plan's pieces (gather_hide.Hide._long_plan) as this chunk's
-        plan; rows the decodes held past the planned ones (the estimate is the decodes' own span: none expected) go
-        serially at the indexer."""
-        self.plan.clear()
-        for key, pieces in plan.items():
-            if pieces:
-                self.plan[key] = list(pieces)
-        for s in sorted(sources):
-            ents = self._entries(s)
-            if not ents:
-                continue
-            held = [self._holds(ik, buf) for ik, buf in ents]
-            self.held[s] = held
-            got = max((b for k, v in self.plan.items() for s_, a, b in v if s_ == s), default=0)
-            if max(held) > got:
-                self.plan.setdefault(("serial", s), []).append((s, got, max(held)))
-
     def make_plan(self, order: list, dec_layer, sources, spread: bool = False) -> None:
         """After the decodes' region: each source's decoded history rows cut into pieces over the regions between it and
         the source's indexer (module docstring). GH.1 ``spread`` (GATHER_PLAN b, short histories): each source's pieces
