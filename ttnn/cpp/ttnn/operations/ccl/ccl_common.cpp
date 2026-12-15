@@ -220,10 +220,11 @@ tt::tt_fabric::Topology get_axis_topology(
         if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
             axis_can_wrap = is_axis_straight(mesh_device, axis);
         } else {
-            // TORUS_X rings fabric dim 1 and TORUS_Y fabric dim 0. A mesh axis can lie along either fabric dim (a 4x8
-            // mesh on the 8x4 Galaxy swaps them), so read it from the axis's first two chips: fabric chip ids are
-            // row-major, so a step of one row is dim 0 and a step of one within a row is dim 1. Any other step is
-            // not a fabric link, and the axis runs Linear.
+            // Fabric dims are fixed by the fabric definition: TORUS_X rings dim 1, TORUS_Y dim 0. Mesh axes come from
+            // the opened mesh shape, which can be transposed or resized, so a mesh axis may lie along either fabric dim
+            // (a 4x8 mesh on the 8x4 Galaxy swaps them). Read the dim from the axis's first two chips: fabric chip ids
+            // are row-major, so a step of one fabric row is dim 0 and a step of one within a row is dim 1. Any other
+            // step is not a fabric link, and the axis runs Linear.
             const auto nodes =
                 axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
             std::optional<uint32_t> fabric_dim;
