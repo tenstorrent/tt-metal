@@ -43,3 +43,27 @@ Run 7579, from 18:36 PST 12-14.
 - Then on the project host under fasth3-cpu: fetch the 30 exports to /home/smarton/fasth3/data/t1927/clips, rows1927.py
   (S wall, knit, mouth, F, F23, luma), detail by h3_clip_measures.py first_frames, table by RULE.txt, teeth picks and crops,
   page section, note to the serving project (`ttp note --reply 29b59f3e15810926`), box folder removed, result.json.
+
+## 18:59 PST 12-14: job 442 ended, export started
+
+- Head window for the head-shift rows, picked from the start picture alone (home.png with task 1923's boxes drawn,
+  `/home/smarton/fasth3/data/t1927/in/home-boxes.png`) before any clip of this task was read:
+  HEAD = (576, 136, 224, 208) (x y w h; bangs to mouth, task 1317's window size). Measure: task 1260's block match.
+- Job 442: `RC 0 SECONDS 148`, ended by itself (python total 127.5 s, model load 25.8 s). Rows and log copied to
+  `/home/smarton/fasth3/data/t1927/job/{rows.jsonl,job.log}`.
+- Same noise as job 410: the six raw-frames hashes equal job 410's records bit for bit:
+  a 42 2b95fd6e88b0892c, b 42 cef29a1c36ded426, a 43 2a02fc31d753a30e, b 43 a18b559b2bc9c368,
+  a 44 c61d96a189b42f36, b 44 bf3d726defdc2f7e; prompt ec9cec8320ee02db, picture fa510436a66e3eed.
+  So task 1923's background rows for a and b hold for these frames.
+- Seconds (secs1923.py on this job's rows; not clean, 1-minute load 7.3-9.5; timed clips are seeds 43 and 44):
+  a 6.17 s = small 2.41 + upscaler 0.33 + full 2.16 + decode 1.27 (6.155, 6.181)
+  b 6.45 s = small 2.67 + upscaler 0.34 + full 2.19 + decode 1.25 (6.459, 6.446)
+  No QUIET row came back in the logs I hold: the rows are given as not clean.
+- Export started on the box at 18:58 PST: `nohup bash export1927.sh > export.log` in the box folder (30 clips to
+  `out/export/`, with SHA256SUMS). Done marker: `export1927 ends at` in export.log.
+- rows1927.py written (measures per export: S wall, S knit, S mouth, F, F23, luma of the none export).
+- Data folder: `/home/smarton/fasth3/data/t1927/` (job/, clips/, crops/, in/).
+- Next: fetch1927.sh (30 clips, seed 42 first, sha256) -> rows1927.py -> detail (h3_clip_measures first_frames) ->
+  teeth1927.py (picks before crops; head shift and brightness of frames 1-8) -> table1927.py -> difference videos ->
+  page section -> note to the serving project (`ttp note --reply 29b59f3e15810926`) -> remove the box folder,
+  close ledger 10719 -> result.json.
