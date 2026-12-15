@@ -88,3 +88,21 @@ def test_auto_shared_landing():
                 assert got["shared_landing"]
                 assert lay["fits"] and N - 1 <= lay["landing_slots_per_accumulator"] <= cap
                 assert max(lay["accumulator_core_bytes"], lay["port_core_bytes"]) <= arena
+
+
+def test_narrow_rows_sums():
+    """Narrow rows (W = 1024 / r) share 4 KB sums tiles, r tokens each, so 256-wide rows fit where 1024-wide rows do not."""
+    N, S = 8, 2000
+    for W, r in ((1024, 1), (512, 2), (256, 4)):
+        got = moe_block_utils.combine_auto(N, S, W, 30, 8, arena_bytes=1400 << 10, a_max=8)
+        assert got["fits"], got.get("why")
+        tokens = -(-S // got["accumulator_count"])
+        assert got["layout"]["accumulator_fp32_bytes"] == -(-tokens // r) * 4096, (W, got["layout"])
+    narrow = moe_block_utils.combine_auto(N, 22000, 256, 30, 8, arena_bytes=1400 << 10)
+    wide = moe_block_utils.combine_auto(N, 22000, 1024, 30, 8, arena_bytes=1400 << 10)
+    assert narrow["fits"] and not wide["fits"], (narrow.get("why"), wide.get("why"))
+
+
+def test_zero_width_rejected(expect_error):
+    with expect_error(RuntimeError, "row width must be positive"):
+        moe_block_utils.combine_auto(8, 2000, 0, 30, 8, arena_bytes=1400 << 10)
