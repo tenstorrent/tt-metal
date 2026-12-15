@@ -361,11 +361,11 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                         poll_interleaved_sends();
                     }
                 }
-                // Later blocks prefetch X. Finish the first local shard of the launch
-                // before interleaving logits on the relay. Separate logits slots let the
-                // matrix cores publish both iterations without waiting for this port.
-                const bool send_local_x_first =
-                    buffered_logits && block == 0 && chunk == 0 && entry == 0 && args.num_entries > 1;
+                // The neighbour consumes one remote segment immediately after
+                // its own. Finish that local shard before polling for logits.
+                // Other ports can send logits while the neighbour is busy.
+                const bool send_local_x_first = buffered_logits && chunk == 0 && entry == 0 && args.num_entries > 1 &&
+                                                args.destination_tables.first_remote_shard(args.entries.shard(entry));
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
                 const auto real_row_tiles = x_gather_mask(chunk);  // (the chunk's real row tiles)

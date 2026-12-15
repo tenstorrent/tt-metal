@@ -318,6 +318,11 @@ struct XGatherDestinationTables {
     static constexpr uint32_t columns_at = num_ranks + num_family_0_columns + num_family_1_columns;
     volatile tt_l1_ptr uint32_t* words;
 
+    // The local shard occupies the first x_segments_per_shard ranks.
+    bool first_remote_shard(uint32_t shard) const {
+        return words[shard * x_segments_per_shard] == x_segments_per_shard;
+    }
+
     // x K step `k_step` of chunk `chunk`, row tile `row_tile` on the chip: its processing position there (the chip's
     // rank of the step's shard, then the step within the shard), the position's owner core (NoC) and its x-own address
     // (the matmul cores' arena layout) for the packet starting at tile `step_tile` of the step
