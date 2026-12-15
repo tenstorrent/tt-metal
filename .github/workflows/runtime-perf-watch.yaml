@@ -10,7 +10,7 @@ name: "(Runtime) Performance watch"
 #   * Daily: a Slack alert when no scheduled run passed in 24 h. Weekly: a metrics summary.
 #
 # Until the repository variable RUNTIME_PERF_WATCH_LIVE is "true", everything runs as a dry run that only
-# writes what it would do to the job summary.
+# writes what it would do, and the text of each issue, to the job summary.
 
 on:
   workflow_run:
@@ -37,6 +37,8 @@ permissions:
 
 env:
   ALERT_SLACK_OWNERS: U099A7FMKL2
+  # Working hours (Monday to Friday) the culprit's author has before an AI-drafted fix is started.
+  RUNTIME_PERF_AUTOFIX_GRACE_HOURS: ${{ vars.RUNTIME_PERF_AUTOFIX_GRACE_HOURS || '48' }}
   DRY_RUN: ${{ vars.RUNTIME_PERF_WATCH_LIVE != 'true' && '--dry-run' || '' }}
 
 jobs:

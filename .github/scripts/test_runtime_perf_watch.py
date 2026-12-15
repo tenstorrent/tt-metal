@@ -170,6 +170,8 @@ def test_issue_body_carries_markers_the_next_run_reads():
     assert watch.markers_in(body, "runtime-perf-bisect") == ["x..y"]
     assert "| `a` | t | 1 | 1.2 | +20.0% | 1.19 |" in body
     assert "--suite pgm_dispatch --environment wh_n300_perf --force" in body
+    assert "its author is assigned to this issue and is expected to fix or revert it" in body
+    assert "within 48 working hours" in body and "`autofix:skip`" in body and "`autofix:now`" in body
 
 
 STALE = {
@@ -227,6 +229,25 @@ def act(monkeypatch, tmp_path, decision, fake, dry_run):
     args = argparse.Namespace(repo="o/r", decision=str(path), cache=str(tmp_path / "cache"), dry_run=dry_run)
     assert watch.cmd_act(args) == 0
     return summary.read_text()
+
+
+def test_dry_run_shows_each_issue_body_and_writes_nothing(monkeypatch, tmp_path):
+    regression = {
+        "suite": KEY[0],
+        "environment": KEY[1],
+        "cases": [
+            {"case": "r", "metric": "t", "golden": 1.0, "actual": 1.2, "change_pct": 20.0, "previous_actual": 1.2}
+        ],
+    }
+    fake = FakeGitHub()
+    summary = act(monkeypatch, tmp_path, {"regressions": [regression], "stale": [STALE]}, fake, dry_run=True)
+    assert fake.writes == []
+    assert "- open an issue for `pgm_dispatch` on `wh_n300_perf` (1 cases)" in summary
+    assert "- open a STALE issue for `pgm_dispatch` on `wh_n300_perf` (1 cases)" in summary
+    assert f"<details><summary>Issue: {watch.issue_title(*KEY)}</summary>" in summary
+    assert f"<details><summary>Issue: {watch.stale_issue_title(*KEY)}</summary>" in summary
+    assert "| `r` | t |" in summary and "--confirm-with-run 2" in summary
+    assert summary.index("### Would") < summary.index("<details>")
 
 
 def stale_issue(number, cases):

@@ -11,7 +11,7 @@
   act       opens, updates and closes one issue per regressed suite and environment, starts a bisect on a
             perf runner for a new one, and alerts Slack. For STALE cases it opens, updates and closes a
             separate issue with the command a person runs to update the golden; golden updates never run in
-            CI. With --dry-run it only reports what it would do.
+            CI. With --dry-run it only reports what it would do, including the text of each issue.
   health    alerts Slack when no scheduled run passed in the last day.
   metrics   summarizes green runs, time to detect, and autofix PR outcomes.
 
@@ -216,6 +216,10 @@ def format_value(value: float | None) -> str:
     return "-" if value is None else f"{value:.4g}"
 
 
+def grace_hours() -> int:
+    return int(os.environ.get("RUNTIME_PERF_AUTOFIX_GRACE_HOURS") or 48)
+
+
 def issue_title(suite: str, environment: str) -> str:
     return f"Runtime perf regression: {suite} on {environment}"
 
@@ -254,6 +258,11 @@ def issue_body(regression: dict, run: Run, previous: Run, first_red: str, bisect
     lines += [
         "",
         "### What to do",
+        "- Once the bisect finds the culprit commit, its author is assigned to this issue and is expected to fix or "
+        "revert it.",
+        f"- If nobody comments here or links a pull request within {grace_hours()} working hours "
+        "(Monday to Friday) of the bisect result, an AI agent drafts a fix or revert PR for review. Label "
+        "`autofix:skip` to opt out, or `autofix:now` to skip the wait.",
         "- If the slowdown is a real regression, fix or revert the culprit commit. To investigate locally, the "
         "`autodebug` and `autofix` skills of [tenstorrent/skills](https://github.com/tenstorrent/skills) take "
         "this issue's cases and the culprit as input.",
@@ -604,6 +613,8 @@ def cmd_act(args) -> int:
     suites = registry.load()
     dry = args.dry_run
     actions = []
+    # (title, body) of each issue opened or updated, shown in full in dry runs.
+    bodies = []
     open_issues, stale_issues = {}, {}
     try:
         for issue in gh.open_issues(ISSUE_LABEL):
@@ -634,6 +645,7 @@ def cmd_act(args) -> int:
             bisects = [f"{rng[0]}..{rng[1]}"] if rng and runner_label else []
             body = issue_body(regression, run, previous, first_red, bisects, rng)
             actions.append(f"open an issue for `{suite}` on `{environment}` ({len(cases)} cases)")
+            bodies.append((issue_title(suite, environment), body))
             number = 0 if dry else gh.create_issue(issue_title(suite, environment), body)
             if bisects:
                 actions.append(f"bisect `{rng[0][:11]}..{rng[1][:11]}` on `{runner_label}`")
@@ -654,6 +666,7 @@ def cmd_act(args) -> int:
             rng = (good, bad, None)
         body = issue_body(regression, run, previous, first_red, bisects, rng)
         actions.append(f"update #{issue['number']}: the regressed cases of `{suite}` on `{environment}` changed")
+        bodies.append((issue_title(suite, environment), body))
         if not dry:
             gh.edit_issue(issue["number"], body)
             gh.comment(issue["number"], f"The regressed cases changed in [run {run.id}]({run.url}); see the table.")
@@ -674,12 +687,14 @@ def cmd_act(args) -> int:
         issue = stale_issues.get(f"{suite}/{environment}")
         if issue is None:
             actions.append(f"open a STALE issue for `{suite}` on `{environment}` ({len(stale['cases'])} cases)")
+            bodies.append((title, body))
             if not dry:
                 gh.create_issue(title, body, STALE_LABEL)
             continue
         if next(iter(markers_in(issue["body"], "runtime-perf-cases")), None) == cases_hash(stale["cases"]):
             continue
         actions.append(f"update STALE issue #{issue['number']}: the cases of `{suite}` on `{environment}` changed")
+        bodies.append((title, body))
         if not dry:
             gh.edit_issue(issue["number"], body)
             gh.comment(issue["number"], f"The STALE cases changed in [run {run.id}]({run.url}); see the table.")
@@ -699,6 +714,9 @@ def cmd_act(args) -> int:
         + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
         + ("\n\nDry run: set the repository variable RUNTIME_PERF_WATCH_LIVE to true to act." if dry else "")
     )
+    if dry:
+        for title, body in bodies:
+            write_summary(f"<details><summary>Issue: {title}</summary>\n\n{body}\n</details>\n")
     return 0
 
 

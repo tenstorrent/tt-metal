@@ -488,14 +488,27 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::issue-number must be a number"; exit 1; }
+          login=""
           if [[ "$CULPRIT" =~ ^[0-9a-f]{40}$ ]]; then
             title=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CULPRIT}" --jq '.commit.message | split("\n")[0]')
-            body="Bisect on \`${RUNNER_LABEL}\` found the first bad commit: ${CULPRIT} (${title}). [Bisect run](${RUN_URL})."
+            login=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CULPRIT}" --jq '.author.login // empty')
+            [[ "$login" =~ ^[A-Za-z0-9-]+$ ]] || login=""
+            body=""
+            if [ -n "$login" ]; then
+              body="@${login}, the bisect points at your commit; please fix or revert it."$'\n\n'
+            fi
+            body+="Bisect on \`${RUNNER_LABEL}\` found the first bad commit: ${CULPRIT} (${title}). [Bisect run](${RUN_URL})."
+            body+=$'\n\n'"If nobody acts on this issue within the grace period, an AI-drafted fix may follow for review."
             body+=$'\n\n'"<!-- runtime-perf-culprit:${CULPRIT} -->"
           else
             body="Bisect on \`${RUNNER_LABEL}\` for \`${COMMIT_RANGE}\` ended (${RESULT}) without a first bad commit. [Bisect run](${RUN_URL})."
           fi
           gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body "$body"
+          if [ -n "$login" ]; then
+            # Authors without access to the repository cannot be assigned; the mention above still reaches them.
+            gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-assignee "$login" ||
+              echo "::warning::could not assign @${login} to #${ISSUE}"
+          fi
       - name: Ask the autofix agent for a fix PR
         if: ${{ needs.test-dispatch.outputs.culprit != '' }}
         run: |
