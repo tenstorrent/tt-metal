@@ -205,14 +205,22 @@ bool wave_pending(const InterDomainPort& port, const InterDomainRouterControl& c
     return c.marker_target != 0 && c.marker_count < c.marker_target;
 }
 
+// A complete wave whose drop counters the host has not recorded: its markers came after the cleanup stopped waiting.
+bool wave_unrecorded(const InterDomainPort& port, const InterDomainRouterControl& c) {
+    return c.marker_target != 0 && !wave_pending(port, c) && c.wave_drops_recorded == 0;
+}
+
 bool drops_moved_since_confirmed(const InterDomainPort& port, const InterDomainRouterControl& c) {
     return c.marker_target != 0 && !wave_pending(port, c) &&
            (c.sender_drained_packets != c.confirmed_sender_drained_packets ||
             c.drained_packets != c.confirmed_drained_packets);
 }
 
+// The wave line goes first: a stale recorded word left by an interrupted call costs the new wave a restart, while a
+// cleared word over the old complete wave would let a retry confirm it.
 void write_wave(const InterDomainPort& port, uint32_t count, uint32_t target) {
     write_words(port, control_offset(port, ControlBlock::Field::marker_count), {count, target, 0, 0});
+    write_words(port, control_offset(port, ControlBlock::Field::wave_drops_recorded), {0});
 }
 
 bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
@@ -334,6 +342,15 @@ void connect_inter_domain(
     TT_FATAL(
         !wave_pending(port, before),
         "inter-domain: {} eth channel {}: its drain towards domain {} is not confirmed ({} of {} markers)",
+        port.node,
+        port.eth_chan,
+        before.peer_domain_id,
+        before.marker_count,
+        before.marker_target);
+    TT_FATAL(
+        !wave_unrecorded(port, before),
+        "inter-domain: {} eth channel {}: its drain towards domain {} is not confirmed ({} of {} markers, drop "
+        "counters not recorded: run the cleanup again)",
         port.node,
         port.eth_chan,
         before.peer_domain_id,
@@ -495,11 +512,28 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
             continue;
         }
         const bool pending = wave_pending(port, c);
-        if (drained(c) && !pending && !drops_moved_since_confirmed(port, c)) {
+        const bool unrecorded = wave_unrecorded(port, c);
+        if (drained(c) && !pending && !unrecorded && !drops_moved_since_confirmed(port, c)) {
             continue;
         }
         set_split(port, false);
-        if (!pending) {
+        if (!pending && !unrecorded) {
+            if (drops_moved_since_confirmed(port, c)) {
+                log_info(
+                    tt::LogFabric,
+                    "inter-domain: {} eth channel {}: drain towards domain {}: its wave is complete ({} of {} markers) "
+                    "but drops moved since it was confirmed (sender {}, confirmed {}; receiver {}, confirmed {}): a "
+                    "new wave starts",
+                    port.node,
+                    port.eth_chan,
+                    peer_domain_id,
+                    c.marker_count,
+                    c.marker_target,
+                    c.sender_drained_packets,
+                    c.confirmed_sender_drained_packets,
+                    c.drained_packets,
+                    c.confirmed_drained_packets);
+            }
             write_wave(port, 1, target);
         }
         if (!drained(c)) {
@@ -525,10 +559,12 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
                 " {} eth channel {} ({} of {} markers);", port.node, port.eth_chan, now.marker_count, now.marker_target);
             continue;
         }
+        // The counters go before the word, so an interrupted call leaves the wave for a retry to record.
         write_words(
             port,
             control_offset(port, ControlBlock::Field::confirmed_sender_drained_packets),
             {c->sender_drained_packets, c->drained_packets});
+        write_words(port, control_offset(port, ControlBlock::Field::wave_drops_recorded), {1});
     }
     if (!missing.empty()) {
         TT_THROW(

@@ -152,5 +152,8 @@ struct InterDomainRouterControl {
     uint32_t split_enabled;
     // The limit, in ms, of a DISCONNECT's wait for the peer's marker, read with the request. Zero sets no limit.
     uint32_t disconnect_timeout_ms;
-    uint32_t padding3[2];
+    // Host-only, no firmware access: 1 once the host has recorded the current wave's drop counters in the
+    // confirmed words, else 0.
+    uint32_t wave_drops_recorded;
+    uint32_t padding3[1];
 };

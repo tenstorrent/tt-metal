@@ -1254,6 +1254,7 @@ TEST(InterDomain, CleanupConfirmsWithSenderMarkers) {
             const auto c = get_inter_domain_control(d.ports[i]);
             EXPECT_EQ(c.marker_target, d.device_of.size()) << d.ports[i].node;
             EXPECT_EQ(c.marker_count, 1u) << d.ports[i].node << ": counted before any marker";
+            EXPECT_EQ(c.wave_drops_recorded, 0u) << d.ports[i].node << ": recorded before the wave completed";
         }
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the senders never finished after the cleanup";
         for (size_t i : cables) {
@@ -1264,6 +1265,10 @@ TEST(InterDomain, CleanupConfirmsWithSenderMarkers) {
             keys(d.cleanup(d.peer, false, std::chrono::seconds(30), std::chrono::milliseconds(0), true)),
             keys(d, cables));
         expect_confirmed(d, cables);
+        for (size_t i : cables) {
+            EXPECT_EQ(get_inter_domain_control(d.ports[i]).wave_drops_recorded, 1u)
+                << d.ports[i].node << ": drop counters not recorded";
+        }
         d.start_senders(cable, 0, false, {.count = 0, .open_exit = false, .marker = true});
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the extra markers were never posted";
         EXPECT_THAT(

@@ -65,7 +65,8 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // fails to connect, clean up the other end.
 //
 // Requires a live router in DRAIN, matching layout fingerprints, no outstanding request and a confirmed
-// drain if a wave exists. Drops after confirmation require another cleanup for the recorded peer. Drops count the
+// drain if a wave exists: every marker counted and its drop counters recorded by the cleanup. Drops after
+// confirmation require another cleanup for the recorded peer. Drops count the
 // packets the router discards in DRAIN on its forwarding channels and on its worker channels, which take a worker on
 // its chip.
 // Precondition failures throw std::runtime_error without modifying the port.
@@ -133,7 +134,8 @@ void stop_inter_domain_requests(
 // packets already in the owner's receive relay.
 //
 // Each wave requires one count per chip. The host supplies the exit chip's count only. A retry resumes pending
-// waves. Drops after confirmation require a new wave.
+// waves and confirms a wave whose markers arrived after the previous call stopped waiting. Drops after confirmation
+// require a new wave.
 //
 // Each forced router gets its own `timeout`. A timeout throws std::runtime_error and stops the scan at that port.
 // Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws

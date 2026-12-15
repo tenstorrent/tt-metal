@@ -1181,6 +1181,9 @@ static_assert(
 static_assert(offsetof(InterDomainRouterControl, split_enabled) % 16 == 0);
 static_assert(
     offsetof(InterDomainRouterControl, disconnect_timeout_ms) == offsetof(InterDomainRouterControl, split_enabled) + 4);
+static_assert(
+    offsetof(InterDomainRouterControl, wave_drops_recorded) ==
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) + 4);
 
 // The domain-to-exit table of a core that issues requests into other domains. The host writes `entries`; the
 // core's request handler writes the two counters and nothing else. The entries and the counters are in separate
