@@ -490,7 +490,7 @@ def _sync_llama_rope_config(config: LlamaConfig, hf_config: dict[str, Any]) -> N
                 hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
         if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
             hf_config["rope_theta"] = config.rope_theta
-        if "rope_scaling" not in hf_config:
+        if not isinstance(hf_config.get("rope_scaling"), dict):
             return
     elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
         hf_config["rope_theta"] = config.rope_theta
