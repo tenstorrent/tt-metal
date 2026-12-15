@@ -71,13 +71,18 @@ def _by_name(checks) -> dict:
 
 @pytest.fixture
 def no_norm(registries):
-    """A bring-up's Llama whose layout leaves the final norm out."""
+    """A bring-up's Llama whose spec leaves the final norm out."""
+    from dataclasses import replace
+
     llama = hf_architecture("llama")
 
-    def layout(config, names=None):
-        return {name: held for name, held in llama.layout(config, names).items() if name != "Llama/ln_fc/gamma"}
+    def spec_without_norm(config, names=None):
+        full = llama.spec(config, names)
+        return replace(
+            full, rules=tuple(r for r in full.rules if "Llama/ln_fc/gamma" not in {t.name for t in r.ttml.tensors})
+        )
 
-    register_hf_model("llama_no_norm", HfArchitecture(config=llama.config, model=llama.model, layout=layout))
+    register_hf_model("llama_no_norm", HfArchitecture(config=llama.config, model=llama.model, spec=spec_without_norm))
     return "llama_no_norm"
 
 
@@ -193,7 +198,7 @@ def test_an_adapter_peft_reads_as_another_projection_fails_the_logits_check(
     """A bring-up whose adapters PEFT reads as other projections, the same way on export and on load (as a wrong
     mapping does), round-trips: only peft's logits tell. Here q_proj's and o_proj's adapters (of one shape) trade
     names."""
-    peft_io = importlib.import_module("ttml.models.peft")
+    peft_io = importlib.import_module("ttml.formats.peft")
     export, load = peft_io.export_peft, peft_io.load_peft
 
     def trade(directory):
