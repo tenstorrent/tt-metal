@@ -84,10 +84,10 @@ Full variant on 16 chips (traced, 2026-12-13). Row 0 (8 chips): SigLIP vision (t
 is history) + the Gemma3-4B prefill. Denoise (8 chips): the action expert's 5 steps (and, with history, part of the
 MEM frames before each denoise pass).
 
-| Configuration | Test | Prefix tokens | e2e | Row 0: SigLIP + Gemma prefill | Denoise: action expert, 5 steps | Throughput | Actions PCC (new noise) |
-|---|---|---|---|---|---|---|---|
-| 4 cameras | `test_pcc_pi07_pipeline16.py` | 1,088 | 48.3 ms | 30.9 | 17.4 | 31.8 | 0.99956 (0.99965) |
-| **Full policy**: 4 cameras × 6 MEM history frames + 3 subgoal images + 6 history state tokens + RTC (d = 5) + CFG on the metadata (β = 1.7) | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **61.2 ms** | 37.7 | 23.5 | 42.2 | **0.99931 (0.99933)** |
+| Configuration | Test | Prefix tokens | e2e | Row 0: SigLIP + Gemma prefill | Denoise: action expert, 5 steps | Actions PCC (new noise) |
+|---|---|---|---|---|---|---|
+| 4 cameras | `test_pcc_pi07_pipeline16.py` | 1,088 | 48.3 ms | 30.9 | 17.4 | 0.99956 (0.99965) |
+| **Full policy**: 4 cameras × 6 MEM history frames + 3 subgoal images + 6 history state tokens + RTC (d = 5) + CFG on the metadata (β = 1.7) | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **61.2 ms** | 37.7 | 23.5 | **0.99931 (0.99933)** |
 
 Row 0 of the full policy is ~15 ms of MEM vision, the rest mostly the prefill; the subgoal images are encoded only when
 they change (every ~4 s in π0.7) and cached. The full policy was 106.2 ms before the row-0 work in post_mortem.md
