@@ -674,9 +674,9 @@ def test_moe_front_profile(mesh_device, device_params, rows):
     layer = Layer(mesh_device, rows)
     x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
     x_packed = ops.moe_pack_rows(layer.x)
-    for env in ({}, FUSED_TOPK):
+    for name in ("split_fuse", "split_fuse_ft", "split_fuse_best"):
         for _ in range(3):
-            with_env(env, layer.layer_split_front)(layer.x, split=1, num_workers_per_link=2, fuse_back=True)
+            VARIANTS[name](layer, layer.x)
             ttnn.synchronize_device(mesh_device)
     for _ in range(2):
         ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
