@@ -73,8 +73,10 @@ from ._state_dict import (
 )
 from ._topology import Chunk, chunk_boxes
 
+_BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
+_BF16_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 _FLOAT_DTYPES = frozenset({"BF16", "F32"})
-_FLOAT_INPUT_DTYPES = frozenset({np.dtype(ml_dtypes.bfloat16), np.dtype(np.float16), np.dtype(np.float32)})
+_FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
 _ASSIGN_WORDING = _PartialFailureWording(
     op="assign_canonical",
@@ -265,6 +267,27 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
+def _bf16_range(arr: np.ndarray) -> tuple[np.float32, np.float32]:
+    """Min and max of a non-empty bfloat16 array via float32 blocks, short-circuiting on NaN/Inf.
+
+    NumPy's min/max on ``ml_dtypes.bfloat16`` is unvectorised; widening to float32 is exact and keeps the temporary
+    bounded to ``_BF16_RANGE_BLOCK`` elements.
+    """
+    flat = arr.ravel(order="K") if (arr.flags.c_contiguous or arr.flags.f_contiguous) else arr.flat
+    lo = hi = None
+    for s in range(0, arr.size, _BF16_RANGE_BLOCK):
+        blk = flat[s : s + _BF16_RANGE_BLOCK].astype(np.float32)
+        blo, bhi = blk.min(), blk.max()
+        if not (np.isfinite(blo) and np.isfinite(bhi)):
+            return blo, bhi
+        if lo is None or blo < lo:
+            lo = blo
+        if hi is None or bhi > hi:
+            hi = bhi
+    assert lo is not None and hi is not None
+    return lo, hi
+
+
 def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
     """Validate that ``arr`` can convert to the logical numpy dtype of ``target_dtype`` without silent overflow,
     non-finite values, or lossy cross-kind / float64 downcasts, without allocating a converted copy."""
@@ -283,7 +306,7 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str) -> None:
             raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
         if arr.size > 0:
             with np.errstate(over="ignore", invalid="ignore"):
-                lo, hi = arr.min(), arr.max()
+                lo, hi = _bf16_range(arr) if native == _BF16_DTYPE else (arr.min(), arr.max())
                 if not (np.isfinite(lo) and np.isfinite(hi)):
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
                 if native != target and not (
