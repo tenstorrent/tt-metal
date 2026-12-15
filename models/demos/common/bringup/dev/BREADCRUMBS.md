@@ -3510,3 +3510,11 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   hit the same with the fast tier). PENDING (applied after the DeepSeek-V4.1 port chain, so passed units keep their stamps): the message says the overseer adds the new test to the gate; the real
   fix, not done unattended): the gate adds an attempt's new ISOLATION_TEST files under the task's paths as units by
   itself, and a reach-only failure stops for the overseer instead of starting an agent attempt.
+
+## F355: adding a test to a gate makes every kept unit of it stale (2026-12-15, DeepSeek-V4.1 IX.4)
+- under_test_key's F349 filter leaves out the test modules the GATE does not run; adding a new isolation test to the
+  gate command (F354) brings its file into the key of every unit, so all 11 passed IX.4 units turned stale although
+  their code was byte-identical (a pre-commit stash / restore at 02:15:22 rewrote the files with the same bytes:
+  verified, the stash patch reverses cleanly). Cost: IX.4's whole gate ran again (~75 min). PENDING fix (daytime):
+  key each unit on the test modules IT runs (plus helpers / conftest), keeping the whole-gate key as an alias so
+  existing stamps stay valid.
