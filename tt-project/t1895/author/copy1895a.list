@@ -2,5 +2,5 @@
 yyz2-c21u08 ex4-s46
 yyz2-d26u08 ex2-s45
 yyz2-d26u08 ex2-s46
-yyz2-c31u02 ex5-s45
-yyz2-c31u02 ex5-s46
+# yyz2-c31u02 ex5-s45   (12:45 PST 12-15: stopped with six forwards and final-latents.pt, all here; the line comes back when its decode starts after the other project's window, so nothing connects to that box in the window)
+# yyz2-c31u02 ex5-s46   (ended 12:33 PST 12-15, its states are here)
