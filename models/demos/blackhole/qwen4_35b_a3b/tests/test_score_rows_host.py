@@ -46,8 +46,12 @@ def test_wrapper_refuses_rows_that_do_not_fit_the_query_tile():
     assert "rows * heads > fp.TILE" in src and "1 <= rows <= 16" in src
 
 
+def norm(t):
+    return " ".join(t.split())
+
+
 def test_kernel_contracts():
-    r, w = (K / "idx_score_rows_reader.cpp").read_text(), (K / "idx_score_rows_writer.cpp").read_text()
+    r, w = norm((K / "idx_score_rows_reader.cpp").read_text()), norm((K / "idx_score_rows_writer.cpp").read_text())
     assert "static_assert(ROWS >= 1 && ROWS * heads <= 32" in r
     assert "const uint32_t qr = r * heads + h;" in r and "wh[h]" in r  # block-diagonal w, query row r * heads + h
     assert "live = l > live ? l : live;" in r and "live = l > live ? l : live;" in w  # the SAME max-live rule in both
@@ -58,7 +62,7 @@ def test_kernel_contracts():
 
 
 def test_wiring_is_default_off_and_needs_v2_and_rows():
-    s = (ROOT / "ttnn/qsa_stock.py").read_text()
+    s = norm((ROOT / "ttnn/qsa_stock.py").read_text())
     assert (
         "self.rpu > 1 and self.nl % self.rpu == 0 and paged_idx.v2_enabled() and score_rows.score_rows_enabled()" in s
     )

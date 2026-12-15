@@ -80,7 +80,7 @@ MUTANTS = {
         "z16[face * (face_bytes / 2) + (r % 16) * 16 + (c % 16)] = wh[h];",
         "z16[face * (face_bytes / 2) + (r % 16) * 16 + (c % 16)] = wh[0];",
     ),
-    "r_qrow_flat": (R, "const uint32_t qr = r * heads + h;", "const uint32_t qr = h;"),
+    "r_qrow_flat": (R, "r * heads + h;  // the tile row of (row r, head h)", "h;  // the tile row of (row r, head h)"),
     "r_row_lane0": (R, "const uint32_t trow = trow0 + r;", "const uint32_t trow = trow0;"),
     "w_mask_row0": (W_, "const uint32_t valid = vw[r * valid_stride];", "const uint32_t valid = vw[0];"),
     "w_page_lane": (
