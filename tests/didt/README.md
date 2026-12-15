@@ -198,11 +198,13 @@ every step that reads it. A step that needs a mesh graph descriptor sets it in i
 No device needed:
 
 ```bash
-python -m pytest -q --noconftest -p no:cacheprovider tests/didt/runner tests/didt/test_didt_chip.py \
-  tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py tests/didt/test_nd_core_map.py
+python -m pytest -q --noconftest -p no:cacheprovider -p tests.perf.unit.expect tests/didt/runner \
+  tests/didt/test_didt_chip.py tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py \
+  tests/didt/test_nd_core_map.py tests/didt/test_noc_mcast_schedule.py tests/didt/test_op_test_base_reference_from_loop.py
 ```
 
-Expected: every test passes, none skipped.
+Expected: every test passes, none skipped. `-p tests.perf.unit.expect` provides the repository's `expect_error`
+fixture, which `--noconftest` leaves out.
 
 ### Changing the runner
 
