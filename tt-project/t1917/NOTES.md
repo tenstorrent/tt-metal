@@ -538,3 +538,34 @@ latent three ways (about 02:55 PST 12-15), then pixels; fl243; R5; the table and
 - NEXT, in order: (1) the text-encoder rows from `/home/smarton/fasth3/data/t1917/te-bf16/embeds.pt` (steps in the
   section above), then `touch /home/smarton/fasth3/private/t1917/wake-state-b/seen-te`; (2) the Flash row-63 line;
   (3) the R5 rig from R5-PLAN.md, fl243, the times note once they have a box and a start time.
+
+## Run 7581 (18:57 to about 20:57 PST 12-14): text encoder three ways, R5 staged on yyz2-d35u02
+
+Done in this run (rows only, no verdict):
+- Text encoder three ways on lxr-fl: note e92244e057da3846 (coordinator + ltx-rt-mac). Output `/home/smarton/fasth3/private/t1917/j2/te-rows.txt`.
+- Flash row 63 line: note 0759abb482380099 (row 63 of the Flash voice job is an `<|image_pad|>` placeholder, picture 1 patch 51 = lxr-fl row 58).
+  Output `/home/smarton/fasth3/private/t1917/j2/token-rows-flash1870.txt` (script `tokrows1870f.py`).
+- Coordinator update 19:14 PST, item (1): authors' text encoder in bfloat16 on the Flash voice job's prompt (2293 rows):
+  rig `ref1917v.py` (ref1917t.py + `--voice`), launcher and watcher `te1917v.sh`, run on yyz2-c21u08 CPUs 32-39 at nice 19,
+  started 19:28:41 PST, folder `/mnt/raid/smarton/fasth3-c21u08/cpu1917/text-flash-voice-bf16` (ledger #10727, to 12-17).
+  The first watcher `t1917-te-flash` ended with 3 ("the launch failed") though the run went on: its rc means nothing; the watcher
+  was started again as `t1917-te-flashb` (run 7581). Result goes to `/home/smarton/fasth3/data/t1917/te-flash-bf16/`.
+  Compare (three ways, rows 0,63,67,69,87):
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I tt-project/t1917/terows1917.py
+   /home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/p1/dump/prompt-embeds-v0.npy
+   /home/smarton/fasth3/data/flash-fl-voice-cpu-ref/text-s42/text-state.pt
+   /home/smarton/fasth3/data/t1917/te-flash-bf16/embeds.pt 2293 0,63,67,69,87 > /home/smarton/fasth3/private/t1917/j2/te-rows-flash.txt`
+  then one note `ROWS per-forward read, text encoder (3): ...` under 900 characters to the coordinator and to ltx-rt-mac.
+- R5 (ErosMax stream recipe, forward 1 of the small pass, 896x512, 243 frames, seed 42, task 1893's plan-j4 set f1 pictures and prompt):
+  CPU rig `ref1917e.py` + `cpu1917e.sh` (see `R5-RIG.md`), staged on yyz2-d35u02 under `/mnt/raid/smarton/fasth3-d35u02/cpu1917`
+  (`bin/{ref1917e.py, cpu1917e.sh, convert_comfy_minimax_h3.py}`, `in/eros/{prompt.txt, first.png, last.png}`, sha256 equal, ledger #10728, to 12-17).
+  The serving worker there is pinned to CPUs 0,3-31 (one read, not to be repeated): no whole core lies outside its set.
+  The serving project was told (note 8fa8ee6f3b5e9c7a): R5 takes 12 whole cores idle in a sample right before the start, about 21:00 PST, not before.
+  Start and watch: `r5start1917.sh` detached (see below); stop: `r5stop1917.sh`.
+
+Still running: R3 (authors' bf16, lxr-fl; yyz2-c21u08 CPUs 40-63; forwards 2/3/4 about 21:05, 00:00, 02:55 PST 12-15), R4 fp32 (fl107;
+yyz2-d26u08; four forwards about 23:20 PST), R4 half-precision twin (yyz2-c31u02; forward 1 about 21:24 PST). Watchers under
+`tt-project/state/runs/7574/` post their rows themselves.
+
+Next steps after this run: R4 fed-in device job on yyz2-d30u08 once R4 fp32 has four forwards (broker, device-lint, behind task 1916);
+R5 device side (not written); fl243 forward 1 and its device clip; ROWS.md and the side-by-side sheet; o942 receipt.
