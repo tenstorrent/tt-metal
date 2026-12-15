@@ -8,12 +8,13 @@
 // outputs start as a sentinel. Test names: <S>_<sync>_<dest>, e.g. S3_full_fp32, S3_half_fp32in.
 // _lta: S2 with in/out as resident L1 tensors read through LocalTensorAccessor (no DFBs, no DM kernels), per L1
 // format; the Dest sync is the same as the DFB runs, so SyncHalf only.
+// _sem: _lta, but a DM kernel writes in from DRAM and then signals the compute kernel through a shared semaphore.
 // T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles, blocks of 4. R DM
 // readers -> in -> C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and
 // <co><wr> the out DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
-// kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
-// Quasar-only for now (not yet run on Blackhole).
+// kernel (the T_ topologies), more than two DM kernels per core (S7 has four), and a DM kernel without a config_1xx
+// (_sem: its sem_writer has none). The _relu / _l1acc cases are Quasar-only for now (not yet run on Blackhole).
 // _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0) and L1 accumulation (each section packed twice,
 // out = 2 x in).
 // _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
@@ -35,6 +36,7 @@ struct CopyCase {
     bool fp32;
     bool fp32_in = false;    // Float32 L1 in and out (fp32 Dest only)
     bool lta = false;        // operands via LocalTensorAccessor instead of DFBs
+    bool sem = false;        // lta, with in written by a DM kernel that signals compute through a semaphore
     std::uint32_t pack = 0;  // kernel mode for a pack feature: 20 = ReLU, 21 = L1 accumulation
     bool loop = false;       // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;    // source: a compute Scratchpad (no in DFB)
@@ -75,7 +77,9 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
     } else {
         name += "_fp16b";
     }
-    if (c.lta) {
+    if (c.sem) {
+        name += "_sem";
+    } else if (c.lta) {
         name += "_lta";
     } else if (c.pack == 20) {
         name += "_relu";
@@ -111,6 +115,7 @@ std::vector<CopyCase> copy_cases() {
     // Float32 _lta: no DFB, so the kernel has no UnpackMode and UnpackToDestEn is false; copy_direct_to_dest still
     // unpacks to Dest under the caller's borrow.
     cases.push_back({2, false, true, true, true});
+    cases.push_back({2, false, false, false, true, true});
     // Readers + writers <= 6 DM threads, ALL consumers <= 4.
     constexpr std::uint8_t TOPOS[][3] = {
         {1, 2, 1}, {1, 4, 1}, {2, 1, 1}, {2, 1, 2}, {4, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
@@ -132,7 +137,7 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.pack == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
+        if (c.family < 0 && c.s != 7 && !c.sem && c.pack == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
@@ -223,6 +228,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         io.full_sync = c.full_sync;
         io.fp32_l1 = c.fp32_in;
         io.lta = c.lta;
+        io.sem = c.sem;
         io.mid_depth = c.loop ? tps : 0;
         io.scratch_tiles = c.scratch ? n : 0;
         io.fp32_in_mask = c.mix ? 1 : 0;
