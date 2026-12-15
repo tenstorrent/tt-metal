@@ -214,6 +214,15 @@ ODD_REUSE_RT_CT = ((3, 3), (3, 4), (4, 3), (3, 5), (5, 3))
 ODD_REUSE_KT_DIMS = (1, 2)
 
 
+def matmul_tile_dims(rt_ct: Iterable[tuple], kt_dims: Iterable[int]) -> List[tuple]:
+    """(input_A_dimensions, input_B_dimensions) in elements for every (rt, ct) pair and kt, all in tiles."""
+    return [
+        ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
+        for rt_dim, ct_dim in rt_ct
+        for kt_dim in kt_dims
+    ]
+
+
 def mid_fill_rt_ct_pairs(max_tiles: int) -> List[tuple]:
     """Half-dest occupancy: 2×2, 1×(cap/2), (cap/2)×1 when they fit."""
     half = max_tiles // 2
