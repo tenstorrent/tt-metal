@@ -34,7 +34,13 @@
 #       - "bpc": bytes/cycle
 #       - "gbps": GB/s (requires clock frequency from device or fallback constant)
 #
-# These metadata fields are automatically injected into CSV files when using the --report flag.
+# Plotting:
+#   - plot: (optional) Whether the test gets a figure with the --plot flag
+#       Values: true (default) | false
+#       Set to false for tests with one or a few data points (e.g. directed tests), where a plot adds nothing.
+#
+# These metadata fields are automatically injected into CSV files when using the --report flag
+# (except name, comment and plot).
 
 tests:
   0:
@@ -57,6 +63,7 @@ tests:
   3:
     name: "DRAM Directed Ideal"
     directory: "dram_unary"
+    plot: false
     comment: |
       This test shows the ideal read and write bandwidth when transferring multiple 8KB packets.
       The read bandwidth is what is expected, however write bandwidth is expected to be 64
