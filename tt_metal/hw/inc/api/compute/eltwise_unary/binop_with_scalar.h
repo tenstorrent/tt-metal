@@ -24,15 +24,12 @@ namespace ckernel {
  * | mode           | 0, 1, 2, 3, and 4                                                          | uint32_t | 0, 1, 2, 3, 4 corresponding to add, mul, sub, div, and rsub | True     |
  * | param1         | fp32 value scalar encoded as uint32                                        | uint32_t | Must be less than the size of the DST register buffer       | True     |
  * | vector_mode    | The faces to compute (default: VectorMode::RC)                             | VectorMode | Subject to specific hardware/kernel limits                  | False    |
- * | ITERATIONS     | Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar. | int | 1 to 8 | False (8) |
+ * | ITERATIONS     | Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). | int | 1 to 8 | False (8) |
  */
 // clang-format on
 enum { ADD_UNARY = 0, SUB_UNARY = 1, MUL_UNARY = 2, DIV_UNARY = 3, RSUB_UNARY = 4 };
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void add_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "add_unary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -45,9 +42,6 @@ ALWI void add_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void sub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "sub_unary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -60,9 +54,6 @@ ALWI void sub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void mul_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "mul_unary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -75,9 +66,6 @@ ALWI void mul_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void div_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "div_unary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -90,9 +78,6 @@ ALWI void div_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode 
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, int ITERATIONS = 8>
 ALWI void rsub_unary_tile(uint32_t idst, uint32_t param1, VectorMode vector_mode = VectorMode::RC) {
-#ifdef ARCH_QUASAR
-    static_assert(ITERATIONS == 8, "rsub_unary_tile: ITERATIONS is fixed at 8 on Quasar");
-#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
