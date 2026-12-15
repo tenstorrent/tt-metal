@@ -106,10 +106,12 @@ class PleLaneRingD(PleLaneRingW):
 class PleRowsPacked:
     """The PLE rows of the W calls as ONE compact tensor ``P`` [1, 1, 32, 2048] (row ``j B + u`` = row j of user u, one 128 KB upload) and the one-hot selections ``S_c`` that move call c's rows to the lanes 0 .. B - 1."""
 
-    def __init__(self, mesh, B: int, W: int, hidden: int):
+    def __init__(self, mesh, B: int, W: int, hidden: int, select: bool = True):
         self.mesh, self.B, self.W, self.hidden = mesh, B, W, hidden
         self.packed = _dev(mesh, torch.zeros(1, 1, ROWS, hidden))
-        self.sel = [_dev(mesh, WF.select_matrix(c, B)) for c in range(W)]
+        self.sel = (
+            [_dev(mesh, WF.select_matrix(c, B)) for c in range(W)] if select else []
+        )  # D-732: the batched PLE pass reads ``packed`` whole
         self.stage = torch.zeros(ROWS, hidden, dtype=torch.int16)
         self.ckc = ttnn.init_device_compute_kernel_config(
             mesh.arch(),

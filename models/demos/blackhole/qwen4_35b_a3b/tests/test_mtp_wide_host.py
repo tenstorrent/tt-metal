@@ -509,6 +509,15 @@ def test_read0_reads_device0_between_the_full_checks(expect_error):
     m.final_chip_check()  # off: nothing read, nothing raised
 
 
+def test_read0_default_is_8_on_the_wide_path_and_zero_switches_it_off(monkeypatch):
+    monkeypatch.delenv("QWEN4_V2_READ0", raising=False)
+    assert mtp_wide.wide_read0() == 8 == mtp_wide.READ0_DEFAULT
+    monkeypatch.setenv("QWEN4_V2_READ0", "0")
+    assert mtp_wide.wide_read0() == 0
+    monkeypatch.setenv("QWEN4_V2_READ0", "4")
+    assert mtp_wide.wide_read0() == 4
+
+
 def test_read0_off_reads_every_device_every_round():
     m = make_model(4, 4, check_chips=True, devices=4, check_pos=False)
     assert m.read0 == 0

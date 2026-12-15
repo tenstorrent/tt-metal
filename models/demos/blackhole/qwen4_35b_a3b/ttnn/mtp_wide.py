@@ -63,6 +63,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
 logger = logging.getLogger(__name__)
 ENV_ABSORB = "QWEN4_WIDE_ABSORB"  # 1: the HC write rides on the next read (``HcChain(True)``); default off, not measured at W rows
+ENV_READ0 = "QWEN4_V2_READ0"
+READ0_DEFAULT = 8  # D-732: the wide path's default (G1 thread / spin A/B 17:02Z: device 0's verdict row only between the identity checks = -2.0 ms loop wall at W = 8 vs the all-device read, host_ms 3.5 -> 1.5)
 ENV_ABLATE = "QWEN4_WIDE_ABLATE"  # timing only (G1 per-term split): "gdn" runs the serial GDN at ONE row, "ple" the PLE at ONE call; tokens are garbage
 ENV_TIMING_ONLY = "QWEN4_WIDE_TIMING_ONLY"  # 1 acknowledges the ablation (the model refuses ENV_ABLATE without it)
 ABLATIONS = ("gdn", "ple")
@@ -279,6 +281,11 @@ class WideRound:
     width: int
 
 
+def wide_read0() -> int:
+    """``QWEN4_V2_READ0`` of the wide path: unset = ``READ0_DEFAULT`` (8), ``0`` = off (every round reads and compares all devices), N = the full-check cadence (``mtp_v2.read0_cadence``)."""
+    return read0_cadence() if ENV_READ0 in os.environ else READ0_DEFAULT
+
+
 @dataclass
 class WideLaunch:
     """A round whose stages are launched and whose D2H is queued (``launch_wide``); ``read_wide`` finishes it."""
@@ -363,8 +370,8 @@ class MtpWideModel(MtpVkModel):
         )  # every round: the verdict row must be identical on all devices
         self.async_read = os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
         self.read0 = (
-            read0_cadence()
-        )  # QWEN4_V2_READ0=N: device 0's verdict row only, the identity check on rounds 0..2, every N-th and at the end
+            wide_read0()
+        )  # QWEN4_V2_READ0=N (unset = 8, 0 = off): device 0's verdict row only, the identity check on rounds 0..2, every N-th and at the end
         self.widths = WP.widths_from_env(w)
         self.v2 = self.vk = WideCtx(
             self.mesh, self.wcfg, self.build.shared, widths=self.widths, dead_rows=o.v2_dead_rows, pairs=pairs
@@ -406,18 +413,29 @@ class MtpWideModel(MtpVkModel):
             self.mesh
         )  # K-G: the five tap slots, allocated BEFORE any capture (D-177 / D-315); None unless QWEN4_DFL_TAPS=1
         self.expert_log = None
-        self.ple_rows2 = self.ple_lane = None
+        self.ple_rows2 = self.ple_lane = self.ple_batch = None
         self.ple_rows_k = []
         if self.uses_ple:
-            self.ple_rows_k = [self.ple_rows] + [self.parts.alloc_ple_rows() for _ in range(w - 1)]
+            batch = WF.ple_batch()  # D-732: ONE PLE pass over the compact rows (default off)
+            self.ple_rows_k = [self.ple_rows] + (
+                [] if batch else [self.parts.alloc_ple_rows() for _ in range(w - 1)]
+            )  # the batched pass reads the ONE compact tensor: no per-call buffers (L1)
             self.ple_lane = PleLaneRingW(self.mesh, B, w)
-            if self.feed_mode != "off":  # D-724: the fewer-writes feed (lazy: wide_feed_dev imports this module)
+            if (
+                self.feed_mode != "off" or batch
+            ):  # D-724: the fewer-writes feed (lazy: wide_feed_dev imports this module)
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed_dev as FD
 
-                self.ple_lane = (FD.PleLaneRingD if self.feed_mode == "dev" else FD.PleLaneRingH)(self.mesh, B, w)
-                if self.feed_mode == "dev":
-                    self.ple_pack = FD.PleRowsPacked(self.mesh, B, w, WF.HIDDEN)
+                if self.feed_mode != "off":
+                    self.ple_lane = (FD.PleLaneRingD if self.feed_mode == "dev" else FD.PleLaneRingH)(self.mesh, B, w)
+                if self.feed_mode == "dev" or batch:
+                    self.ple_pack = FD.PleRowsPacked(self.mesh, B, w, WF.HIDDEN, select=not batch)
             self.parts.ple.lane_hook = self.ple_lane
+            if batch:
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import PleBatch
+
+                self.ple_batch = PleBatch(self.mesh, self.ple_lane, B, w, lambda: self.vk.w)
+                self.parts.ple.lane_hook = self.ple_batch  # the commit keeps the ring object (write masks, where chain)
         self._absorb = bool(
             os.environ.get(ENV_ABSORB, "0") == "1"
             and o.hc_absorb
@@ -459,9 +477,12 @@ class MtpWideModel(MtpVkModel):
         return self.widths
 
     feed_mode = "off"  # class default: the host tests build the model with ``__new__``
+    ple_batch = None  # D-732: the batched PLE pass (``wide_ple_batch.PleBatch``) when QWEN4_WIDE_PLE_BATCH=1
     _rot_derived = False
 
     def _ple(self, R):
+        if self.ple_batch is not None:
+            return self._ple_batched(R)
         n = 1 if "ple" in self._ablate else self.vk.w
         if self.feed_mode != "dev":
             return ple_vk(self.parts.ple, self.ple_lane, self.ple_rows_k[:n], R, self.vk.rs)
@@ -474,6 +495,15 @@ class MtpWideModel(MtpVkModel):
         finally:
             for r in rows:
                 ttnn.deallocate(r)
+
+    def _ple_batched(self, R):
+        """D-732: all ``vk.w`` calls in ONE ``PleDevice.step`` over the compact rows (the stash / taps by ``PleBatch``).  The dev feed still derives the rotated masks the COMMIT trace reads (``derive_taps``)."""
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import ple_batched
+
+        if self.feed_mode == "dev" and not self._rot_derived:
+            self.ple_lane.derive_taps()
+            self._rot_derived = True
+        return ple_batched(self.parts.ple, self.ple_batch, self.ple_pack.packed, R, self.vk.w)
 
     # ---- the round body ----------------------------------------------------------------------------------------------------------------------------------
     def _stage_body(self, st, ctx):
@@ -528,7 +558,9 @@ class MtpWideModel(MtpVkModel):
         """``rows_tok`` [B, w]: uploads the w PLE row buffers (lane u of call c = row c of user u); returns the host contexts after 0 .. w tokens [B, w + 1, C]."""
         host, n = self.parts.ple_host, rows_tok.shape[0]
         rows, ctx_after = host.table.lookup_tokens_lanes(rows_tok.astype(np.int64), host.contexts[:n])
-        if self.feed_mode == "dev":  # ONE compact upload; the traces select the call rows
+        if (
+            self.feed_mode == "dev" or self.ple_batch is not None
+        ):  # ONE compact upload; the traces select the call rows / read the compact rows
             self.ple_pack.upload(rows)
         elif self.feed_mode == "host":  # persistent staging, one assignment
             if getattr(self, "_ple_stage", None) is None:
@@ -545,6 +577,15 @@ class MtpWideModel(MtpVkModel):
 
     def _feed_taps(self, pos, w):
         """Launch side of the PLE ring feed: the tap masks of the round and the write mask of row 0."""
+        if (
+            self.ple_batch is not None
+        ):  # D-732: ONE carrier slot row (the masks are derived in the trace) + the lane slot row / write mask of row 0 the commit reads
+            self.ple_batch.set_slots(pos, w)
+            if self.feed_mode == "dev":
+                self.ple_lane.set_slots(pos)
+            else:
+                self.ple_lane.set_write0(pos)
+            return
         if self.feed_mode == "dev":
             self.ple_lane.set_slots(pos)
         elif self.feed_mode == "host":

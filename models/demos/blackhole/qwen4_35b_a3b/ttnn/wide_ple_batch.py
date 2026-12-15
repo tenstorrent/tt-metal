@@ -1,0 +1,117 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""K-H (D-732): ``QWEN4_WIDE_PLE_BATCH=1``: the W PLE calls of a verify round as ONE ``PleDevice.step`` over the W x B compact rows.
+
+The stage P of the wide round (``ple_vk``) runs ``PleDevice.step`` once per call c: call c moves the rows ``c B .. c B + B - 1`` of the residual to the lanes 0 .. B - 1 (``RowShiftK.up``, 9 ops: a per-stream slice + matmul +
+concat), runs the ~31 ops of ``step`` on a 32-row tile of which B rows are live, moves the result back (``down``, 9 ops) and adds: 3.27 ms at W = 8 (420 us per call, G1 v4 ``stage_us``) against ~0.4 ms of one pass.
+The calls do not depend on each other: every row's key / query / gate / ``xn`` is a function of that row's own PLE row and residual row; only the conv taps look at other rows (the ring of the previous positions, or ``xn`` of an
+earlier row of the same round).  Every op of ``step`` but the taps and the stash is row-wise, so ONE ``step`` over the compact rows (the layout the whole round already uses: row ``j B + u`` = row j of user u) gives every row
+the value the per-call path computes (the same program, the same row values: bit-equal, no accumulation order changes with the row).  This class is the ``lane_hook`` of that one call:
+
+* ``tap(j)``        the ring part: ``rep = Bc @ ring`` repeats the lane rows of the [9, 4, 32, 2048] ring over the compact groups (ONE batched matmul over the 36 slot x stream tiles: ``a`` [9, 4, 32, 32] holds ``Bc`` in
+                    every batch element, a one-hot product, exact), then ``sum_s rep[s] * M_i[s]`` with the per-row one-hot masks ``M_i = (slot9_carrier == K_i)`` (``wide_feed.tap_const``: tap i of call j reads slot
+                    ``(slot + j + 3 i) % 9`` while ``j + 3 i < 9``); plus the same-round part ``S_back @ xn`` (``wide_feed.shift_back_matrix``; only the taps with ``9 - 3 i < w``: i = 2 from W = 4, i = 1 from W = 7).
+* ``stash(xn)``     ``stash_buf[c]`` (the commit's ``where`` chain is UNCHANGED) = ``S_c @ xn`` for c = 1 .. w - 1 (one batched matmul each, written in place), ``stash_buf[0]`` = ``xn``.
+* the dead rows (>= w B) of the result are zeroed like the per-call path does (``live``).
+The commit trace, the write masks, the ring layout, the hc taps and the per-layer PLE rows are untouched.  Not covered by a numeric device test in the host suite (the host tests prove the numpy models equal the per-call taps /
+stash / ring state); the ttsim gate ``tests/perf/wide/ple_batch_sim.py`` and the G1 v5 window's cross-flag id gate are the checks.
+"""
+from __future__ import annotations
+
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed as WF
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import DRAM, SLOTS, STREAMS, _dev, _upload
+
+
+class PleBatch:
+    """The ``lane_hook`` of the batched PLE pass.  ``ring`` = the model's ``PleLaneRingW`` (ring, stash_buf, tap_mem, slot_offset: the commit keeps using it); ``get_w()`` = the round's width."""
+
+    wants_xn = True  # ``PleDevice.step`` hands the current ``xn`` to the hook before the taps
+
+    def __init__(self, mesh, ring, B: int, W: int, get_w):
+        if W * B > ROWS:
+            raise ValueError(f"{B} users x {W} rows exceed the {ROWS} compact rows")
+        self.mesh, self.ring, self.B, self.W, self.get_w = mesh, ring, B, W, get_w
+        self.slot9c = _dev(mesh, torch.full((SLOTS, 1, ROWS, 1), -1.0))
+        self.consts = [_dev(mesh, WF.tap_const(i, B)) for i in range(3)]
+        rep = lambda m, *lead: _dev(mesh, m.float().reshape(1, 1, ROWS, ROWS).expand(*lead, ROWS, ROWS))  # noqa: E731
+        self.bc = rep(WF.bcast_matrix(B), SLOTS, STREAMS)  # [9, 4, 32, 32]: batch-matched to the ring
+        self.up = [None] + [rep(WF.select_matrix(c, B), 1, STREAMS) for c in range(1, W)]  # [1, 4, 32, 32]
+        self.shift = {i: rep(WF.shift_back_matrix(SLOTS - WF.DIL * i, B), 1, STREAMS) for i in WF.same_round_taps(W)}
+        self.live = {w: _dev(mesh, WF.live_col(w * B)) for w in range(1, W + 1) if w * B < ROWS}
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )  # a one-hot selection is exact: one 1.0 product per output element
+        self.xn, self._rep, self._masks, self._tmp = None, None, None, []
+
+    # ---- host feed (one small upload per round)
+    def set_slots(self, pos, w):
+        _upload(WF.slot9_carrier_host(pos, w, self.ring.slot_offset), self.slot9c)
+
+    # ---- the lane_hook of ``PleDevice.step``
+    def _mm(self, a, b, out=None):
+        return ttnn.matmul(
+            a, b, memory_config=DRAM, dtype=ttnn.bfloat16, compute_kernel_config=self.ckc, optional_output_tensor=out
+        )
+
+    def _begin(self):
+        self._rep = self._mm(
+            self.bc, self.ring.ring
+        )  # [9, 4, 32, 2048]: the lane rows of every slot on every compact group
+        self._masks = [ttnn.eq(self.slot9c, k, memory_config=DRAM) for k in self.consts]
+
+    def tap(self, j: int):
+        if j == 0:
+            self._begin()
+        prod = ttnn.multiply(self._rep, self._masks[j], memory_config=self.ring.tap_mem)
+        g = ttnn.sum(prod, dim=0, keepdim=True, memory_config=DRAM)
+        ttnn.deallocate(prod)
+        if j in WF.same_round_taps(
+            self.get_w()
+        ):  # the rows j >= 9 - 3 j' tap a row of this round (their ring mask is zero)
+            sh = self._mm(self.shift[j], self.xn)
+            g2 = ttnn.add(g, sh, memory_config=DRAM)
+            ttnn.deallocate(g)
+            ttnn.deallocate(sh)
+            g = g2
+        self._tmp.append(g)
+        return g
+
+    def stash(self, xn):
+        ttnn.copy(
+            xn, self.ring.stash_buf[0]
+        )  # call 0: the lanes 0 .. B - 1 are rows 0 .. B - 1 (the other rows are never written: the write mask is zero there)
+        for c in range(1, self.get_w()):
+            self._mm(
+                self.up[c], xn, out=self.ring.stash_buf[c]
+            )  # rows c B .. c B + B - 1 -> lanes 0 .. B - 1, in place
+        for t in self._tmp:
+            ttnn.deallocate(t)
+        self._tmp.clear()
+        ttnn.deallocate(self._rep)
+        for m in self._masks:
+            ttnn.deallocate(m)
+        self.xn = self._rep = self._masks = None
+
+    def finish(self, h_new, w: int):
+        """The dead compact rows (>= w B) are zero in the per-call path (``keep_x`` + the ``down`` sums): zero them here (no op at w B = 32)."""
+        live = self.live.get(w)
+        if live is None:
+            return h_new
+        out = ttnn.multiply(h_new, live, memory_config=h_new.memory_config())
+        ttnn.deallocate(h_new)
+        return out
+
+
+def ple_batched(ple, hook: PleBatch, packed, h, w: int):
+    """The PLE injection of all w rows per user in ONE pass: ``packed`` = the compact PLE rows [1, 1, 32, 2048] (persistent), ``h`` = the compact residual [1, 4, 32, 2048]."""
+    h_new, delta = ple.step(packed, h)
+    ttnn.deallocate(delta)
+    return hook.finish(h_new, w)

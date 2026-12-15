@@ -147,3 +147,87 @@ def derive_writes(rot: list, adv32: torch.Tensor, w: int) -> list:
 def select_rows(packed: torch.Tensor, c: int, n: int) -> torch.Tensor:
     """``S_c @ P`` in fp32 (what the HiFi4 / fp32-accumulate matmul computes: one 1.0 product per output element, the rest exact zeros): [32, C] of the lanes of call c."""
     return (select_matrix(c, n).float().reshape(ROWS, ROWS) @ packed.float().reshape(ROWS, -1)).bfloat16()
+
+
+# ---- QWEN4_WIDE_PLE_BATCH (D-732): ONE PLE pass over the compact rows -----------------------------------------------------------------------------------
+ENV_PLE_BATCH = "QWEN4_WIDE_PLE_BATCH"
+
+
+def ple_batch(env=None) -> bool:
+    """``QWEN4_WIDE_PLE_BATCH`` 0 | 1 (default 0): the W PLE calls of a verify round as ONE ``PleDevice.step`` over the W x B compact rows (row ``j B + u``), the conv taps / stash by row-gather matmuls (``wide_ple_batch.py``)."""
+    raw = str((os.environ if env is None else env).get(ENV_PLE_BATCH, "")).strip().lower()
+    mode = {"": False, "0": False, "off": False, "1": True, "on": True}.get(raw)
+    if mode is None:
+        raise ValueError(f"{ENV_PLE_BATCH} must be 0 or 1, got {raw!r}")
+    return mode
+
+
+def slot9_carrier_host(pos, w: int, slot_offset: int = 0) -> torch.Tensor:
+    """[9, 1, 32, 1] bf16: row ``j B + u`` (j < w) = the slot ``(pos[u] + slot_offset) % 9`` of user u's position (the slot x_{t-9} lives in), -1 on every other row (no slot matches)."""
+    pos = np.asarray(pos, dtype=np.int64)
+    n = pos.size
+    if w * n > ROWS:
+        raise ValueError(f"{n} users x {w} rows exceed the {ROWS} compact rows")
+    col = np.full(ROWS, -1.0, dtype=np.float32)
+    col[: w * n] = np.tile((pos + int(slot_offset)) % SLOTS, w)
+    return torch.from_numpy(np.broadcast_to(col.reshape(1, 1, ROWS, 1), (SLOTS, 1, ROWS, 1)).copy()).bfloat16()
+
+
+def tap_const(i: int, n: int) -> torch.Tensor:
+    """[9, 1, 32, 1] bf16 ``K_i[s, 0, r, 0]``: ``slot9_carrier == K_i`` is the one-hot of slot ``(slot + j + 3 i) % 9`` for the ring rows of tap i (call j = r // n reads the position p + j - 9 + 3 i, a ring slot while
+    ``j + 3 i < 9``), and 9 (never equal to a slot or to -1) for the rows whose tap is a row of the same round."""
+    s = np.arange(SLOTS)[:, None]
+    j = np.arange(ROWS)[None, :] // n
+    k = np.where(j + DIL * i < SLOTS, (s - j - DIL * i) % SLOTS, SLOTS).astype(np.float32)
+    return torch.from_numpy(k.reshape(SLOTS, 1, ROWS, 1)).bfloat16()
+
+
+def bcast_matrix(n: int) -> torch.Tensor:
+    """[32, 32] bf16 ``Bc[r, r % n] = 1``: ``Bc @ ring_row`` repeats the lane rows 0 .. n - 1 over every compact group (row ``j n + u`` = lane u)."""
+    m = torch.zeros(ROWS, ROWS)
+    r = torch.arange(ROWS)
+    m[r, r % n] = 1
+    return m.bfloat16()
+
+
+def shift_back_matrix(back: int, n: int) -> torch.Tensor:
+    """[32, 32] bf16 ``S[r, r - back n] = 1`` (r >= back n): ``S @ xn`` = the normalised row of call ``j - back`` in the rows of call j (zero for j < back): the same-round conv tap."""
+    m = torch.zeros(ROWS, ROWS)
+    r = torch.arange(back * n, ROWS)
+    m[r, r - back * n] = 1
+    return m.bfloat16()
+
+
+def live_col(rows: int) -> torch.Tensor:
+    """[1, 1, 32, 1] bf16: 1 on the compact rows < ``rows``, 0 on the dead rows (the per-call path zeroes them)."""
+    c = torch.zeros(1, 1, ROWS, 1)
+    c[:, :, :rows] = 1
+    return c.bfloat16()
+
+
+def same_round_taps(w: int) -> tuple:
+    """Taps i whose call rows j < w include a same-round source (``j >= 9 - 3 i``): the shift matrices a width needs."""
+    return tuple(i for i in range(3) if SLOTS - DIL * i < w)
+
+
+# numpy models of the batched device math (the host tests prove them equal to the per-call taps / stash)
+def batched_ring_taps(ring: torch.Tensor, slot9c: torch.Tensor, n: int) -> list:
+    """The ring part of the three taps, [4, 32, H] each: ``rep = Bc @ ring`` (per slot and stream), ``sum_s rep[s] * (slot9c == K_i)[s]``."""
+    bc = bcast_matrix(n).float()
+    rep = torch.einsum("rl,sklh->skrh", bc, ring.float())
+    return [(rep * (slot9c == tap_const(i, n)).float()).sum(0) for i in range(3)]
+
+
+def batched_taps(ring: torch.Tensor, slot9c: torch.Tensor, xn: torch.Tensor, n: int, w: int) -> list:
+    """The three conv taps of the compact rows: the ring part + ``S_back @ xn`` where the tap is a row of the same round, [4, 32, H] each."""
+    out = batched_ring_taps(ring, slot9c, n)
+    for i in same_round_taps(w):
+        out[i] = out[i] + torch.einsum("rl,klh->krh", shift_back_matrix(SLOTS - DIL * i, n).float(), xn.float())
+    return out
+
+
+def batched_stash(xn: torch.Tensor, c: int, n: int) -> torch.Tensor:
+    """``stash_buf[c]`` = ``S_c @ xn``: the normalised rows of call c in the lanes 0 .. n - 1 (zero elsewhere; call 0 is ``xn`` itself)."""
+    if c == 0:
+        return xn.float()
+    return torch.einsum("rl,klh->krh", select_matrix(c, n).float().reshape(ROWS, ROWS), xn.float())

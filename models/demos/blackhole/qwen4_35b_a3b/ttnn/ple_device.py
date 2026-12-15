@@ -274,6 +274,10 @@ class PleDevice:
         if stop():
             return xn, gv
         # dilated causal depthwise conv over the state slots 0, 3, 6 and the current x, then silu
+        if self.ring and getattr(
+            self.lane_hook, "wants_xn", False
+        ):  # D-732 batched pass: the same-round taps are rows of THIS xn
+            self.lane_hook.xn = xn
         acc = ttnn.multiply(xn, self.taps[CONV_TAPS - 1], memory_config=mid)
         if self.ring:  # x_{t-9}, x_{t-6}, x_{t-3} live in the slots p, p+3, p+6 (mod 9); one addcmul per tap, no slices
             for j in range(CONV_TAPS - 1):
