@@ -230,7 +230,7 @@ TEST(ThreadPoolTest, DeviceBlocksKeepProcessesApart) {
     const std::vector<std::vector<uint32_t>> node_cpus = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}};
     const auto slots = thread_binding::device_slots({{0, 0}, {1, 0}, {2, 1}, {3, 1}});
     std::vector<uint32_t> all;
-    for (const std::vector<int> process_devices : {std::vector<int>{0, 2}, std::vector<int>{1, 3}}) {
+    for (const std::vector<int>& process_devices : {std::vector<int>{0, 2}, std::vector<int>{1, 3}}) {
         // Each process counts only its own workers, as cpu_placement() does.
         std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
         for (int pool_index = 0; pool_index < 2; pool_index++) {
