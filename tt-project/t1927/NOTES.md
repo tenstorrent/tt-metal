@@ -67,3 +67,12 @@ Run 7579, from 18:36 PST 12-14.
   teeth1927.py (picks before crops; head shift and brightness of frames 1-8) -> table1927.py -> difference videos ->
   page section -> note to the serving project (`ttp note --reply 29b59f3e15810926`) -> remove the box folder,
   close ledger 10719 -> result.json.
+
+## 19:05 PST 12-14: scripts for the rest written (6th compaction of the run)
+- fetch1927.sh, teeth1927.py, table1927.py, diff1927.sh, page1927.py are in the task folder. The export on the box
+  waits for a gap between broker jobs (at most 7 min from 18:58 PST), its log was empty at 19:04:43 PST.
+- Exact next steps: (1) one ssh read of export.log; on `export1927 ends at`:
+  `ttp detach t1927-fetch --step none -- bash tt-project/t1927/fetch1927.sh`; (2) `fasth3-cpu python teeth1927.py
+  <clips> <crops> <in/home.png>`; (3) `python table1927.py <clips>`; (4) `fasth3-cpu bash diff1927.sh <clips>
+  <page>/t1927/diff` detached; (5) look at the three teeth sheets, write answer1927.html, `page1927.py <data> <page>`;
+  (6) ROWS notes, the note to the serving project, box folder removed, ledger 10719 closed, result.json.
