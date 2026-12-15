@@ -883,3 +883,25 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   (every other task's line for that unit has it, 17 of 17; the test itself asserts ENGRAM_TABLE == resident,
   test_served_isolation.py:535; unset, a test reads mmap, F222). Overseer: add `DS41_ENGRAM_TABLE=resident` to CP.3's
   test_served_isolation command (and drop `DS41_PACKED_LONG_HIDE=on` from every gate line), then `gate CP.3 --check`.
+
+## AB.2 (perf role, measurement only): paired A/B of GATHER_ENGINE_RULE=count (shipped) vs =longest
+- Expected effect per chunk (written before the run, from CP.2 / CP.3's paired medians vs basic): in the band (>= 4
+  segments >= 229376, longest < 393216) count takes the engine where longest takes basic: 4x2k 262144 -1.3..-1.7 ms wall,
+  8x1k 262144 -0.7..-1.0, 229376 a tie (-0.2..-1.7, noisy), 327680 -1..-2 (CP.2: engine wins from 262144); device
+  -0.8..-1.8 ms (the exposed gathers); host +0..+0.5 ms (the engine's host calls). Controls (4x2k 131072 both basic,
+  1024000 both engine): 0, their paired median is the method's noise floor. No model code, setting or default changes.
+- Load: needs every executed layer (0-20 under DECODER_SKIP=decode) because the gathered sources 2 / 8 / 14 feed readers
+  up to layer 19 (as CP.1 / CP.2); one load through the gate (both units on the resident runner).
+- What changed (test only): tests/perf/test_gather_cutoff_probe.py gains `CP_MODE` (default ab2; cp2 = CP.2's sweep and
+  CP.1 / CP.3 with their CP_CELLS / CP_PLANS). ab2: plans `longest` (base) and `rule`, both unforced, switched per
+  chunk; AB2_CELLS (4x2k|131072 control, 4x2k / 4x1792s / 8x1k at 229376 / 262144 / 327680, 8x1k_n4|262144,
+  8x1k_n8|262144 (= 8x1k|262144, a replicate), 4x2k|1024000 control); cutoffs asserted at the shipped defaults; exactly
+  CP_N rounds (no OV-146 extension); paired diffs rule - longest; `ab2_summary` (median, IQR, slower / faster, sign p,
+  verdict). Metrics ab2_<tag>_h<h>_<side>_{steady,resumed}_ms, ..._{steady,resumed}_rule_minus_longest_ms.
+- Result (gate unit AB.2, 572 s, 0 builds, 0 wrong plans; results/AB.2_report.md, raw results/AB.2_probe.json.gz):
+  rule - longest < 0 in all 22 band cell-kinds, mean -1.20 ms steady / -1.31 resumed; win in 6 cells, tie in 5
+  (8x1k_n4 a true tie -0.06 / -0.26), loss in none. 4x2k steady: -0.85 / -1.36 / -1.83 ms at 229376 / 262144 / 327680.
+  Controls +-0.31 ms (noise floor). Exposed gathers 1.8-4.3 -> 0.4-0.8 ms. The replicate differs from its twin by up
+  to 0.8 ms (DS41-582): judge over cells, not one cell's verdict.
+- Gotcha: the report and the gz record sit in results/ beside CP.2's (the brief names AB.2_report.md; not in the
+  allowed-path list). Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none.

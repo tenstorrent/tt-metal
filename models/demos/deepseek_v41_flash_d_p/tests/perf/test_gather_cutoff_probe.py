@@ -68,6 +68,23 @@ their device ms. Recorded (no text tag): cp2_<tag>_h<h>_<plan>_{steady,resumed}_
 ..._{steady,resumed}_slower_rounds (non-basic plans), ..._{steady,resumed}_rounds; cp_program_builds. The JSON (CP_OUT,
 default /scratch/$USER/cp2/probe.json, written after every cell) carries every round, ``crossover`` (per packing) and
 ``fit`` (which quantity predicts the winner over every packed multi-segment cell, with its misclassified cells).
+The CP.2 sweep is CP_MODE=cp2 (CP.1's / CP.3's runs: CP_MODE=cp2 with their CP_CELLS / CP_PLANS).
+
+AB.2 (OWNER 2026-12-15; the default now, CP_MODE=ab2): a paired, interleaved A/B of CP.3's shipped rule against the old
+one, both unforced and switched in-process per chunk: ``rule`` (GATHER_ENGINE_RULE=count: longest >= 393216 OR >= 4
+segments >= 229376) vs ``longest`` (GATHER_ENGINE_RULE=longest: longest >= 393216 only); every cutoff at its shipped
+default (asserted). Cells (AB2_CELLS): where the two rules choose differently, 4x2k / 4x1792s / 8x1k at 229376, 262144,
+327680 (equal histories), 8x1k_n4|262144 and 8x1k_n8|262144 (k at 262144, the rest at 8192; n8 is the equal-history
+chunk again, built through the mixed-cell path: a replicate); controls where they agree: 4x2k|131072 (both basic,
+first) and 4x2k|1024000 (both engine, last). Per cell and kind (steady, resumed): both sides warmed, exactly CP_N (16)
+rounds of both in seeded random order (CP.1's fresh traffic; no extra rounds), CP_STAMPED stamped chunks a side (the
+exposed gathers), 0 program builds asserted, the plan each timed chunk took asserted (gather_engine.pick on the
+cell's histories under that side's rule), one profiled chunk a side (after one discarded: the device ms, slowest
+chip). Recorded: ab2_<tag>_h<h>_<side>_{steady,resumed}_ms (median wall), ..._device{,_resumed}_ms,
+..._exposed{,_resumed}_ms, ..._{steady,resumed}_spread_ms; ab2_<tag>_h<h>_{steady,resumed}_rule_minus_longest_ms (the
+paired median, can be < 0), ..._rule_minus_longest_slower_rounds; cp_program_builds. JSON: CP_OUT (default
+/scratch/$USER/ab2/probe.json) with every round and ``ab2`` (per cell: paired median, IQR, rounds slower, sign test,
+verdict win / tie / loss).
 """
 
 from __future__ import annotations
@@ -94,7 +111,7 @@ CHUNK, packed = _pc.CHUNK, _pc.packed
 
 S = spec()
 BATCH_SHARED = True
-BATCH_ITEM_VARS = ("CP_CELLS", "CP_PLANS", "CP_KINDS", "CP_N", "CP_STAMPED", "CP_OUT", "CP_SEED", "CP_OFFS")
+BATCH_ITEM_VARS = ("CP_MODE", "CP_CELLS", "CP_PLANS", "CP_KINDS", "CP_N", "CP_STAMPED", "CP_OUT", "CP_SEED", "CP_OFFS")
 BATCH_LAYERS = "executed"
 CP1_CELLS = ("4x2k|262144", "4x2k|524288", "8x1k|131072", "8x1k|262144")  # (CP.1's cells: CP_CELLS=<these>)
 SWEEP_H = (131072, 163840, 196608, 229376, 262144, 327680)  # (attempt 1's equal-history sweep: its records are reused)
@@ -119,6 +136,30 @@ CELLS_B = tuple(
 )
 CELLS = CELLS_A + CELLS_C + CELLS_B
 PLANS = ("basic", "engine")
+# AB.2 (CP_MODE=ab2, the default): CP.3's rule vs the old one where they choose differently, plus two controls
+AB2_BAND = tuple(f"{c}|{h}" for c in ("4x2k", "4x1792s", "8x1k") for h in (229376, 262144, 327680))
+AB2_CELLS = ("4x2k|131072",) + AB2_BAND + ("8x1k_n4|262144", "8x1k_n8|262144", "4x2k|1024000")
+AB2_PLANS = ("longest", "rule")  # (the base, then the shipped rule: diffs are rule - longest)
+# the shipped cutoffs AB.2 measures at (tt/settings.py defaults; asserted at run time)
+AB2_DEFAULTS = {
+    "GATHER_ENGINE_MIN_HIST": 393216,
+    "GATHER_ENGINE_LONG_HIST": 229376,
+    "GATHER_ENGINE_LONG_COUNT": 4,
+}
+
+
+def mode() -> str:
+    """CP_MODE: ab2 (AB.2's paired rule A/B, the default) or cp2 (CP.2's sweep; CP.1 / CP.3 with their CP_CELLS)."""
+    m = os.environ.get("CP_MODE", "").strip() or "ab2"
+    assert m in ("ab2", "cp2"), f"CP_MODE={m}: ab2 or cp2"
+    return m
+
+
+def base_plan() -> str:
+    """The plan the paired differences are taken against: longest (ab2) / basic (cp2)."""
+    return "longest" if mode() == "ab2" else "basic"
+
+
 # CP.3's probe (CP_PLANS=basic,rule,longest; CP3_CELLS): the band CP.3 moves, on the chunk shapes of the gate's walls
 CP3_CELLS = ("4x2k|262144", "8x1k|262144", "4x2k_n1|262144")
 SHIFT = 4096  # (test_packed_walls.SHIFT: segment k reads the text from k x SHIFT)
@@ -169,7 +210,7 @@ def _record(name: str, value) -> None:
 
 
 def _out_path() -> str:
-    return os.environ.get("CP_OUT", "").strip() or f"/scratch/{os.environ.get('USER', 'x')}/cp2/probe.json"
+    return os.environ.get("CP_OUT", "").strip() or f"/scratch/{os.environ.get('USER', 'x')}/{mode()}/probe.json"
 
 
 # ------------------------------------------------------------------------------------- CP.2: cells, plans, analysis
@@ -206,10 +247,11 @@ def histories(name: str) -> tuple[int, ...]:
 
 
 def cell_plans(name: str) -> list[str]:
-    """The plans a cell runs (CP_PLANS overrides): basic and engine."""
+    """The plans a cell runs (CP_PLANS overrides): basic and engine (cp2) / longest and rule (ab2)."""
+    dflt = AB2_PLANS if mode() == "ab2" else PLANS
     if os.environ.get("CP_PLANS", "").strip():
-        return _env_list("CP_PLANS", PLANS)
-    return list(PLANS)
+        return _env_list("CP_PLANS", dflt)
+    return list(dflt)
 
 
 RULE_PLANS = {"rule": "count", "longest": "longest"}  # CP.3: GATHER_ENGINE_RULE of the unforced sides
@@ -329,6 +371,67 @@ def fit(report: dict, long_at=(131072, 196608, 262144, 393216)) -> dict:
     return res
 
 
+def _sign_p(k: int, n: int) -> float:
+    """Two-sided sign test: P(|#slower - n/2| >= |k - n/2|) under no effect (ties already excluded from n)."""
+    from math import comb
+
+    if n <= 0:
+        return 1.0
+    d = abs(k - n / 2)
+    return round(min(1.0, sum(comb(n, i) for i in range(n + 1) if abs(i - n / 2) >= d) / 2**n), 4)
+
+
+def ab2_verdict(rows) -> str:
+    """AB.2's verdict on the paired differences rule - longest over both kinds (``rows``: the rule rows): win = the
+    paired median < 0 in both kinds with at most rounds / 4 rounds slower; loss = > 0 in both with at most rounds / 4
+    rounds faster; else tie."""
+    ds = [r for r in rows if r is not None and r.get("diff_vs_longest") is not None]
+    if len(ds) < 2:
+        return "n/a"
+
+    def q(d):
+        return d.get("rounds", len(d["diffs"])) // 4
+
+    if all(d["diff_vs_longest"] < 0 and d["slower_than_longest"] <= q(d) for d in ds):
+        return "win"
+    if all(d["diff_vs_longest"] > 0 and sum(x < 0 for x in d["diffs"]) <= q(d) for d in ds):
+        return "loss"
+    return "tie"
+
+
+def ab2_summary(report: dict) -> dict:
+    """Per AB.2 cell: what each rule chose, the paired median (rule - longest), its IQR, rounds slower / faster, the
+    sign test's p, both sides' walls and device ms per kind, and the verdict."""
+    out = {}
+    for name in AB2_CELLS:
+        rs, rr = report.get(f"{name}|steady"), report.get(f"{name}|resumed")
+        if not rs or "rule" not in rs:
+            continue
+        cell = dict(histories=list(histories(name)))
+        for kind, r in (("steady", rs), ("resumed", rr)):
+            if not r or "rule" not in r or "longest" not in r:
+                continue
+            ru, lo = r["rule"], r["longest"]
+            ds = ru.get("diffs", [])
+            nz = [d for d in ds if d != 0]
+            cell[kind] = dict(
+                plans=dict(rule=ru.get("plan"), longest=lo.get("plan")),
+                diff_ms=ru.get("diff_vs_longest"),
+                iqr_ms=ru.get("diff_iqr"),
+                slower=ru.get("slower_than_longest"),
+                faster=sum(d < 0 for d in ds),
+                rounds=ru.get("rounds"),
+                sign_p=_sign_p(sum(d > 0 for d in nz), len(nz)),
+                wall=dict(rule=ru.get("wall"), longest=lo.get("wall")),
+                host=dict(rule=ru.get("host"), longest=lo.get("host")),
+                exposed=dict(rule=ru.get("exposed"), longest=lo.get("exposed")),
+                device=dict(rule=ru.get("device"), longest=lo.get("device")),
+            )
+        cell["verdict"] = ab2_verdict([(rs or {}).get("rule"), (rr or {}).get("rule")])
+        out[name] = cell
+    return out
+
+
 def _mix_cell(SJ, runtime, kv, mesh_device, layers, case: str, hs, text):
     """test_section_jitter.PackedCell with one history per segment: the chunk's segment k starts at hs[k] (+ the fresh
     offset); GEA._run builds the segments at the cell's h (the longest), and ``make`` moves each by hs[k] - h."""
@@ -446,7 +549,11 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
     assert settings.get("PACKED_GATHER_HIDE") == "on", "CP.2 measures the gather-hide plans (PACKED_GATHER_HIDE=on)"
     assert settings.get("PACKED_GATHER_ENGINE") == "on", "the engine plan needs PACKED_GATHER_ENGINE=on"
     assert settings.get("SINGLE_GATHER_ENGINE") == "on", "the single engine plan needs SINGLE_GATHER_ENGINE=on"
-    cells = _env_list("CP_CELLS", CELLS)
+    md, base = mode(), base_plan()
+    if md == "ab2":
+        for k, v in AB2_DEFAULTS.items():
+            assert int(settings.get(k)) == v, f"AB.2 measures the shipped cutoffs: {k}={settings.get(k)} (want {v})"
+    cells = _env_list("CP_CELLS", AB2_CELLS if md == "ab2" else CELLS)
     if cells == ["cp3"]:  # (CP.3's probe cells by name: a runner command line carries no quoted "|")
         cells = list(CP3_CELLS)
     cplans = {c: cell_plans(c) for c in cells}
@@ -515,6 +622,8 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
     report = {k: v for k, v in prior.items() if isinstance(k, str) and k.count("|") == 2}
     reused = sorted(report)
     report["meta"] = dict(
+        mode=md,
+        base=base,
         layers=list(layers),
         chunk=CHUNK,
         rounds=n_rounds,
@@ -593,13 +702,14 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                         continue
                     # what to measure: a new cell every plan; a reused one only the plans it lacks (paired against a
                     # control basic) and the device ms of every plan
-                    if old is None:
+                    if old is None or md == "ab2":  # (ab2: a partial prior cell is measured again, whole)
+                        old = None
                         rplans = list(plans)
                     else:
                         miss = [p for p in plans if p not in old]
                         rplans = (["basic"] + miss) if miss else []
                     dplans = list(plans)
-                    res = {p: {"walls": [], "host": [], "exposed": [], "stamped": []} for p in rplans}
+                    res = {p: {"walls": [], "host": [], "exposed": [], "stamped": [], "plan": []} for p in rplans}
                     warm = {}
                     for p in dict.fromkeys(rplans + dplans):
                         w = warm_up(mesh_device, lambda p=p: round(chunk(p)["wall"], 1))
@@ -619,12 +729,16 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                                     walls[p] = r["wall"]
                                     res[p]["walls"].append(round(r["wall"], 2))
                                     res[p]["host"].append(round(r["host"], 2))
+                                    res[p]["plan"].extend(r["plan"])
                                 for p in rplans:
-                                    diffs[p].append(round(walls[p] - walls["basic"], 3))
+                                    diffs[p].append(round(walls[p] - walls[base], 3))
 
                         rounds(n_rounds)
-                        # OV-146's stop rule: a paired margin within 1x its IQR -> n_rounds more, once
-                        close = [p for p in rplans if p != "basic" and abs(_med(diffs[p])) <= _iqr(diffs[p])]
+                        # OV-146's stop rule (cp2 only; AB.2: exactly CP_N rounds): a paired margin within 1x its IQR
+                        # -> n_rounds more, once
+                        close = [
+                            p for p in rplans if md == "cp2" and p != base and abs(_med(diffs[p])) <= _iqr(diffs[p])
+                        ]
                         if close:
                             print(f"CP2 {key}: {close} within 1x IQR after {n_rounds}: {n_rounds} more", flush=True)
                             rounds(n_rounds)
@@ -662,9 +776,12 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                             p90=round(_q(ws, 0.9), 3),
                             host=_med(res[p]["host"]),
                             exposed=_med(res[p]["exposed"]) if stamped else None,
-                            diff_vs_basic=_med(diffs[p]),
+                            plan=sorted(set(res[p]["plan"])),
+                            **{
+                                f"diff_vs_{base}": _med(diffs[p]),
+                                f"slower_than_{base}": sum(d > 0 for d in diffs[p]),
+                            },
                             diff_iqr=_iqr(diffs[p]),
-                            slower_than_basic=sum(d > 0 for d in diffs[p]),
                             rounds=len(ws),
                             walls=ws,
                             diffs=diffs[p],
@@ -684,7 +801,7 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                         row[p] = dict(row[p], device=dev[p])
                     report[key] = row
                     for p in plans:
-                        tg = f"cp2_{tcase}_h{h0}_{p}"
+                        tg = f"{md}_{tcase}_h{h0}_{p}"
                         _record(f"{tg}_device{sfx}_ms", dev[p])
                         if p not in newrows:
                             continue
@@ -694,15 +811,21 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
                         _record(f"{tg}_{kind}_rounds", rp["rounds"])
                         if stamped:
                             _record(f"{tg}_exposed{sfx}_ms", rp["exposed"])
-                        if p != "basic":  # (the paired per-round difference: not *_steady_ms, can be < 0)
-                            _record(f"{tg}_{kind}_vs_basic_ms", rp["diff_vs_basic"])
-                            _record(f"{tg}_{kind}_slower_rounds", rp["slower_than_basic"])
+                        if p != base:  # (the paired per-round difference: not *_steady_ms, can be < 0)
+                            if md == "ab2":
+                                ab = f"ab2_{tcase}_h{h0}_{kind}_{p}_minus_{base}"
+                                _record(f"{ab}_ms", rp[f"diff_vs_{base}"])
+                                _record(f"{ab}_slower_rounds", rp[f"slower_than_{base}"])
+                            else:
+                                _record(f"{tg}_{kind}_vs_basic_ms", rp["diff_vs_basic"])
+                                _record(f"{tg}_{kind}_slower_rounds", rp["slower_than_basic"])
                     print(
                         f"CP2 {key} (histories {list(hs) if hs else h0}, builds {nb}, "
                         f"{'reused + ' + str(rplans) if old is not None else 'new'}): "
                         + "; ".join(
-                            f"{p} wall {row[p]['wall']:.2f} (vs basic {row[p].get('diff_vs_basic')}, slower "
-                            f"{row[p].get('slower_than_basic')}/{row[p].get('rounds', len(row[p].get('walls', [])))}"
+                            f"{p} {row[p].get('plan')} wall {row[p]['wall']:.2f} (vs {base} "
+                            f"{row[p].get(f'diff_vs_{base}')}, slower {row[p].get(f'slower_than_{base}')}/"
+                            f"{row[p].get('rounds', len(row[p].get('walls', [])))}"
                             f", IQR {row[p].get('diff_iqr')}) exposed {row[p].get('exposed')} device "
                             f"{row[p]['device']}"
                             for p in plans
@@ -717,17 +840,30 @@ def test_gather_cutoff_probe(mesh_device, monkeypatch):
             model.use_decoder_skip(loaded)
         report["wrong_plan"] = wrong
         report["seconds"] = round(time.time() - t_all, 1)
-        for k, f in (("crossover", crossover), ("fit", fit)):
+        for k, f in (("ab2", ab2_summary),) if md == "ab2" else (("crossover", crossover), ("fit", fit)):
             try:
                 report[k] = f(report)
             except Exception as e:  # noqa: BLE001 (the summary only: every round is in the report)
                 report[k] = f"{type(e).__name__}: {e}"
         dump()
-    print(f"CP2 crossover {json.dumps(report['crossover'], default=str)}", flush=True)
-    print(
-        f"CP2 fit {json.dumps({k: v for k, v in report['fit'].items() if k != 'points'} if isinstance(report['fit'], dict) else report['fit'], default=str)}",
-        flush=True,
-    )
+    if md == "ab2":
+        for c, v in report["ab2"].items() if isinstance(report["ab2"], dict) else []:
+            print(
+                f"AB2 {c}: {v['verdict']}; "
+                + "; ".join(
+                    f"{k} rule-longest {v[k]['diff_ms']} (IQR {v[k]['iqr_ms']}, slower {v[k]['slower']}/{v[k]['rounds']}"
+                    f", p {v[k]['sign_p']}) plans {v[k]['plans']} device {v[k]['device']}"
+                    for k in ("steady", "resumed")
+                    if k in v
+                ),
+                flush=True,
+            )
+    else:
+        print(f"CP2 crossover {json.dumps(report['crossover'], default=str)}", flush=True)
+        print(
+            f"CP2 fit {json.dumps({k: v for k, v in report['fit'].items() if k != 'points'} if isinstance(report['fit'], dict) else report['fit'], default=str)}",
+            flush=True,
+        )
     print(f"CP2 probe -> {path} ({time.time() - t_all:.0f} s)", flush=True)
     _record("cp_program_builds", builds_all)
     assert not wrong, f"CP.2: {len(wrong)} chunks ran another plan than switched: {wrong[:5]}"

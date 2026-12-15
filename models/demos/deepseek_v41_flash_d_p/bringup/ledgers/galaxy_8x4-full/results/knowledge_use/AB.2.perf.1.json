@@ -1,0 +1,62 @@
+{
+ "used": [
+  {
+   "id": "DS41-580",
+   "how": "picked the band cells (>= 4 segments >= 229376, longest < 393216) where count and longest differ, and 8x1k_n4 as the count edge",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-581",
+   "how": "asserted each chunk's plan via gather_engine.pick on per-segment histories (one start a segment), not per owned-group entry",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-579",
+   "how": "reported exposed gathers per cell as the mechanism (basic exposure grows with the longest history)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-577",
+   "how": "kept _record without the BRINGUP_POS_TOKENS text tag so the gate's ab2_*_steady_ms glob matches",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how large the run-to-run spread of one cell's paired median is (added as DS41-582: up to 0.8 ms on a replicate)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement only: no kernel, fork or model change; nothing padded"
+  }
+ ],
+ "cited_only": [
+  "DS41-582"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "AB.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T22:12:36",
+  "head": "27a9c1bfcff",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/AB.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/AB.2_probe.json.gz",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/AB.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/AB.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"
+  ]
+ }
+}
