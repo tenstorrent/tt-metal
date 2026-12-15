@@ -274,7 +274,7 @@ std::shared_ptr<SvcSeats> svc_seats_for(
 
 // Bench-only control (FLAT_SVC_MPFE_HOLD=1 with svc_gu off): hold idle DRISC service seats with MpfeWeights
 // applied and restored on close without touching Tensix kernels, placement, or L1 allocations.
-void svc_mpfe_hold_for(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t banks) {
+[[maybe_unused]] void svc_mpfe_hold_for(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t banks) {
     static std::map<const void*, std::vector<std::unique_ptr<ds::Client>>> held;
     auto& clients = held[&mesh_device];
     if (!clients.empty()) {

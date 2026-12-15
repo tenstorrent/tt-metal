@@ -680,7 +680,7 @@ bool TensorPrefetcherManager::on_x280_service() const {
     const char* env = std::getenv("TT_METAL_TP_X280_SERVICE");
     return env != nullptr && env[0] == '1' && env[1] == '\0' && !on_dispatch_engine();
 }
-void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePolicy>& mpfe_policy) {
+void TensorPrefetcherManager::start_on_x280_service(const std::optional<MpfePolicy>& /*mpfe_policy*/) {
     TT_THROW("TT_METAL_TP_X280_SERVICE=1 requires a build with -DTT_METAL_BUILD_X280=ON");
 }
 void TensorPrefetcherManager::worker_loop_x280_service() {}
