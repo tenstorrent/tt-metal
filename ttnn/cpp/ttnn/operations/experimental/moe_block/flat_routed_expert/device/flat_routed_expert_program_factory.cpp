@@ -151,12 +151,13 @@ std::shared_ptr<SvcSeats> svc_seats_for(
     }
     const uint32_t C = (max_b + 1) / 2;
     auto h = std::make_shared<SvcSeats>();
+    // Allocate from the top of L1. Other programs in the fused trace use static CBs at its base.
     const uint32_t nb = mesh_device.allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
     // [0 .. C-1]: DRISC DeviceControlPages (64 B each); [C]: dedicated Tensix-only persist line [call_base, seq].
     h->pages = tt::tt_metal::distributed::MeshBuffer::create(
         tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 64ull * nb * (C + 1)},
         tt::tt_metal::distributed::DeviceLocalBufferConfig{
-            .page_size = 64, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = true},
+            .page_size = 64, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = false},
         &mesh_device);
     const uint32_t base = static_cast<uint32_t>(h->pages->address());
     h->persist_addr = base + 64u * C;
@@ -309,11 +310,12 @@ uint32_t svc_staging_for(tt::tt_metal::distributed::MeshDevice& mesh_device) {
             return static_cast<uint32_t>(it->second->address());
         }
     }
+    // Allocate from the top of L1. Other programs in the fused trace use static CBs at its base.
     const uint32_t nb = mesh_device.allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
     auto b = tt::tt_metal::distributed::MeshBuffer::create(
         tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 512ull * nb},
         tt::tt_metal::distributed::DeviceLocalBufferConfig{
-            .page_size = 512, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = true},
+            .page_size = 512, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = false},
         &mesh_device);
     std::vector<uint32_t> zeros(128ull * nb, 0);
     for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
