@@ -400,7 +400,9 @@ TEST(InterDomainProtocol, ExchangeByDomain) {
             EXPECT_EQ(rejoined.first, local);
             EXPECT_TRUE(rejoined.second.empty());
         }
-        protocol.announce(Lifecycle::Connected);
+        bool connected = true;
+        protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
+        EXPECT_TRUE(connected);
     }
 }
 
@@ -416,7 +418,9 @@ TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
         EXPECT_EQ(protocol.sequence, sequence);
         const std::vector<SentRecord> mine{{static_cast<uint64_t>(*world->rank()), 1, 2}};
         const auto plan = protocol.all_gather_by_domain<SentRecord>(RecordKind::Planned, mine).second;
-        protocol.announce(Lifecycle::Connected);
+        bool connected = true;
+        protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
+        EXPECT_TRUE(connected);
         auto sent = protocol.all_gather_by_domain<SentRecord>(RecordKind::Sent, mine).second;
         const std::set<SentRecord> expected(plan.begin(), plan.end());
         EXPECT_NO_THROW(check_submissions(expected, sent));
@@ -464,6 +468,24 @@ TEST(InterDomainProtocol, RetainIdleCountsUntilClose) {
     EXPECT_NO_THROW(check_idle_cables(idle, first));
     idle.reset();
     EXPECT_NO_THROW(check_idle_cables(idle, {{{123, 4}, {7, 9}}}));
+}
+
+TEST(InterDomainProtocol, AdmissionRequiresEveryRank) {
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_GE(*world->size(), 2);
+    auto protocol = split_domains(world, *world->size() / 2);
+    for (int failed = 0; failed < *world->size(); ++failed) {
+        protocol.begin_attempt();
+        bool connected = *world->rank() != failed;
+        protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
+        EXPECT_FALSE(connected) << "rank " << failed << " failed the connection";
+        protocol.announce(Lifecycle::Cleaned);
+    }
+
+    protocol.begin_attempt();
+    bool connected = true;
+    protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
+    EXPECT_TRUE(connected);
 }
 
 TEST(InterDomainProtocol, DrainLateEventBeforeTagReuse) {

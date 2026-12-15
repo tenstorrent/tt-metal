@@ -29,7 +29,7 @@ using tt_metal::distributed::multihost::Rank;
 using tt_metal::distributed::multihost::RequestPtr;
 using tt_metal::distributed::multihost::Tag;
 
-enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected, Down, Resume };
+enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected, Down, Resume, Cleaned };
 enum class Reply { Required, None };
 enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned };
 
@@ -98,17 +98,28 @@ struct DomainProtocol {
     }
 
     // Collective locally. Two-way peers post both sends before receiving. All sends complete before return.
-    void announce(Lifecycle event, Reply reply = Reply::Required) const {
+    // Connected replaces each rank's success flag with the conjunction over both domains.
+    void announce(Lifecycle event, Reply reply = Reply::Required, bool* connected = nullptr) const {
+        TT_FATAL(
+            (event == Lifecycle::Connected) == (connected != nullptr) && (!connected || reply == Reply::Required),
+            "Domain {} {} requires a two-way result only for Connected",
+            domain,
+            enchantum::to_string(event));
         local->barrier();
-        Event message{sequence, epoch};
+        Event message{sequence, epoch, 0};
+        if (connected) {
+            uint32_t success = *connected;
+            local->all_reduce<uint32_t>(
+                {&success, 1}, {&message.success, 1}, tt_metal::distributed::multihost::ReduceOp::LAND);
+            *connected = message.success != 0;
+        }
         RequestPtr send;
         if (*local->rank() == 0) {
-            send = world->isend(
-                ttsl::as_writable_bytes(ttsl::Span(&message, 1)), peer_leader, Tag{static_cast<int>(event)});
+            send = world->isend(message.bytes(event), peer_leader, Tag{static_cast<int>(event)});
         }
         if (reply == Reply::Required) {
             TT_FATAL(
-                await(event, send),
+                await(event, send, connected),
                 "Domain {} timed out waiting for {} at sequence {}, local epoch {}, peer epoch {}",
                 domain,
                 enchantum::to_string(event),
@@ -122,15 +133,15 @@ struct DomainProtocol {
 
     // Collective locally. False means cancellation won. A matched event with the wrong identity throws.
     // Complete the leader's concurrent announcement before reporting any identity error.
-    [[nodiscard]] bool await(Lifecycle event, const RequestPtr& send = {}) const {
+    [[nodiscard]] bool await(Lifecycle event, const RequestPtr& send = {}, bool* connected = nullptr) const {
         struct {
             Event message;
             uint32_t delivered;
         } result{};
         if (*local->rank() == 0) {
             const auto deadline = std::chrono::steady_clock::now() + timeout;
-            auto recv = world->irecv(
-                ttsl::as_writable_bytes(ttsl::Span(&result.message, 1)), peer_leader, Tag{static_cast<int>(event)});
+            result.message.success = std::numeric_limits<uint32_t>::max();
+            auto recv = world->irecv(result.message.bytes(event), peer_leader, Tag{static_cast<int>(event)});
             result.delivered = 1;
             while (!recv->test()) {
                 if (std::chrono::steady_clock::now() >= deadline) {
@@ -141,6 +152,9 @@ struct DomainProtocol {
             }
             if (send) {
                 [[maybe_unused]] auto status = send->wait();
+            }
+            if (connected && result.delivered && result.message.success <= 1) {
+                result.message.success &= static_cast<uint32_t>(*connected);
             }
         }
         local->broadcast(ttsl::as_writable_bytes(ttsl::Span(&result, 1)), Rank{0});
@@ -157,6 +171,15 @@ struct DomainProtocol {
             epoch,
             result.message.sequence,
             result.message.epoch);
+        if (connected) {
+            TT_FATAL(
+                result.message.success <= 1,
+                "Domain {} sequence {} received invalid Connected result {}",
+                domain,
+                sequence,
+                result.message.success);
+            *connected = result.message.success != 0;
+        }
         return true;
     }
 
@@ -204,6 +227,13 @@ private:
     struct Event {
         uint32_t sequence;
         uint32_t epoch;
+        uint32_t success;
+
+        // The returned view borrows this message. Only Connected carries a success flag.
+        ttsl::Span<std::byte> bytes(Lifecycle event) {
+            auto data = ttsl::as_writable_bytes(ttsl::Span(this, 1));
+            return event == Lifecycle::Connected ? data : data.first(offsetof(Event, success));
+        }
     };
     struct Header {
         uint32_t sequence;
@@ -211,7 +241,7 @@ private:
         RecordKind kind;
         uint64_t count;
     };
-    static_assert(sizeof(Event) == 8 && sizeof(Header) == 24);
+    static_assert(sizeof(Event) == 12 && sizeof(Header) == 24);
 
     // Collective within each domain. Leaders swap the two spans in matching order, including empty records.
     void exchange_bytes(ttsl::Span<std::byte> outgoing, ttsl::Span<std::byte> incoming) const {

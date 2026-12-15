@@ -90,6 +90,27 @@ On a multi-chip survivor, look for `received Down`, distinct endpoint IDs and `c
 Use devices `0,1 2,3` with the P300 descriptor for same-mesh traffic or `0:1 2:3` with the dual-mesh descriptor
 for a transfer between meshes. Every rank must close each epoch once.
 
+### Partial connection recovery
+
+`TEST=InterDomainRecovery.PartialConnect` requires one rank per domain, one complete mesh on each rank and at
+least two distinct pairs of chips connected by cables. For example, run
+
+```bash
+TEST=InterDomainRecovery.PartialConnect ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh \
+    0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+```
+
+The first cable connects. On the second cable, domain 0 supplies a mismatched layout fingerprint and domain 1
+times out waiting for it. Both ranks must log zero submissions for sequence 1. On a multi-chip mesh, cleanup
+must time out without the other chips' markers and a direct connect must refuse the pending wave. The retry
+uses host-written marker counts to stand in for those chips. This checks the cleanup protocol, without proving
+marker delivery over the fabric. Both domains must confirm idle ports, complete requests and unchanged drop
+counts before sequence 2 exchanges fresh metadata and verifies bidirectional traffic at epochs (1,1).
+
+For all ordinary traffic cases each rank stops connecting its local ports at the first error. After all port calls
+return, `Connected` combines every rank's result across both domains before admitting traffic. The event deadline
+allows an additional 35 seconds per selected cable for a peer's connect and abort calls. The job timeout still applies.
+
 ### Environment
 
 | Variable | Default | Effect |
