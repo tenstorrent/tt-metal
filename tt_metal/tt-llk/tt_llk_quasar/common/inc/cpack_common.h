@@ -9,6 +9,9 @@
 
 namespace ckernel::pack
 {
+// Dest/L1 rows one PACR_STRIDE moves.
+constexpr std::uint32_t PACR_STRIDE_ROWS = 4;
+
 // Pack untilize stride config register struct
 // Covers ADDR32 54-55 (THCON_PACKER0_REG1)
 constexpr std::uint32_t NUM_WORDS_PACK_UNTILIZE_STRIDE_CFG = 2;
@@ -34,7 +37,6 @@ union pack_untilize_stride_cfg_u
     pack_untilize_stride_cfg_t f;
 };
 
-constexpr static std::uint32_t PACR_STRIDE_OFFSET_ROWS = 8;
 // Dest bank cleared by the dvalid pack section-done (SyncHalf), toggles 0/1 per section.
 // thread_local so each pack TRISC (one per Neo) has its own toggle (tt-llk#1678). Mirrors dest_register_offset:
 // ENV_LLK_INFRA uses a plain static; the metal build defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
@@ -65,7 +67,7 @@ constexpr std::uint32_t EDGE_MASK_FACE_ROW0_ROW8_MASK_1 = 0x00010001; // apply m
 namespace
 {
 // L1 outputs for Float16 / Float16_b pack input.
-inline bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
+constexpr bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
 {
     switch (dst)
     {
@@ -88,7 +90,7 @@ inline bool is_quasar_pack_f16_src_l1_dst_supported(const DataFormat dst)
 }
 
 // L1 outputs allowed for Float32 pack input (Quasar Packer Gasket table).
-inline bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
+constexpr bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
 {
     return dst == DataFormat::Float32 || dst == DataFormat::Tf32 || is_quasar_pack_f16_src_l1_dst_supported(dst);
 }
@@ -103,7 +105,7 @@ inline bool is_quasar_pack_f32_src_l1_dst_supported(const DataFormat dst)
  *
  * Rules follow the Quasar Packer Format Conversions table (gasket outside TDMA).
  */
-__attribute__((noinline, optimize("no-jump-tables"))) inline bool is_quasar_pack_reconfig_pair_supported(
+__attribute__((noinline, optimize("no-jump-tables"))) constexpr bool is_quasar_pack_reconfig_pair_supported(
     const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
 {
     const DataFormat src = static_cast<DataFormat>(pack_src_format);

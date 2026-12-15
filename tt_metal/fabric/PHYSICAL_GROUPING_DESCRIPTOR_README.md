@@ -9,7 +9,7 @@ A Physical Grouping Descriptor specifies the hierarchical structure of physical 
 ### Where to look
 - Schema: [`tt_metal/fabric/protobuf/physical_grouping_descriptor.proto`](protobuf/physical_grouping_descriptor.proto)
 - Example textproto: [`tests/tt_metal/tt_fabric/physical_groupings/bh_galaxy_rev_ab_physical_grouping_descriptor.textproto`](../../tests/tt_metal/tt_fabric/physical_groupings/bh_galaxy_rev_ab_physical_grouping_descriptor.textproto)
-- C++ API: [`tt_metal/api/tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp`](../api/tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp)
+- C++ API: [`tt_metal/fabric/physical_grouping_descriptor.hpp`](physical_grouping_descriptor.hpp)
 - Tests: [`tests/tt_metal/tt_fabric/fabric_router/test_physical_grouping_descriptor.cpp`](../../tests/tt_metal/tt_fabric/fabric_router/test_physical_grouping_descriptor.cpp)
 
 ## Overview
@@ -541,7 +541,7 @@ See the API documentation for details on auto-creation functionality.
 ### Usage Example
 
 ```cpp
-#include <tt-metalium/experimental/fabric/physical_grouping_descriptor.hpp>
+#include "tt_metal/fabric/physical_grouping_descriptor.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 
 // Load PGD

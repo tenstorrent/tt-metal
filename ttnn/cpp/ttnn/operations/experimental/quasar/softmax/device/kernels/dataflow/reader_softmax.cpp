@@ -11,12 +11,16 @@
 // core, else NEO 0's row of the same round (a duplicate the writer stores again).
 //
 // Per row: tiles 0..Wt-1, streamed once per compute pass (3 passes, 2 without NUMERIC_STABLE).
+// MASK_PADDED_DATA (last dim not tile-aligned): the padded tile Wt-1 is streamed first in every pass, then
+// tiles 0..Wt-2, so the compute can mask it before a pass's reduction starts. One pad-mask tile per NEO goes
+// through dfb::mask (explicit sync, like the scaler).
 //
 // dfb::in uses DFB implicit sync (noc.async_read<TXN_ID>, DM0 ISR posts credits in half-window batches);
-// the reduce-scaler tile is filled by the RISC and pushed explicitly, so the host opts it out of implicit
-// sync.
+// the reduce-scaler and pad-mask tiles are filled by the RISC and pushed explicitly, so the host opts them out
+// of implicit sync.
 //
-// Compile-time args: Wt, compute_threads   Runtime args: row_start, NCHt   Defines: NUMERIC_STABLE
+// Compile-time args: Wt, compute_threads, num_pad_cols   Runtime args: row_start, NCHt
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA
 
 #include <cstdint>
 
@@ -27,6 +31,9 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#ifdef MASK_PADDED_DATA
+#include "ttnn/operations/normalization/softmax/device/kernels/attention/dataflow/mask_padded_tile.hpp"
+#endif
 
 // Reduce scaler for a 32x32 bf16 tile: row 0 of every 16x16 face = 1.0, everything else 0 (the layout the
 // reduce LLK reads for REDUCE_ROW). The tile is 512 u32 words; a face is 128 words, its row 0 is 8 words.
@@ -76,12 +83,27 @@ void kernel_main() {
     for (uint32_t j = 0; j < group; ++j) {
         generate_reduce_scaler_one(scaler);
     }
+#ifdef MASK_PADDED_DATA
+    constexpr uint32_t num_pad_cols = get_arg(args::num_pad_cols);
+    static_assert(num_pad_cols > 0 && num_pad_cols < 32, "bad pad column count");
+    DataflowBuffer mask(dfb::mask);
+    for (uint32_t j = 0; j < group; ++j) {
+        // Row 0 of faces 0 and 1 only: 0 on the real columns, bf16 -inf on the padded ones. The row broadcast
+        // only uses row 0 of faces 0 and 1, so the rest of the tile is left unwritten.
+        push_mask_padded_tile<num_pad_cols, 32 * 32, /*first_row_only=*/true>(mask);
+    }
+    // Stream position w -> tile: the padded tile first, then the rest in order.
+    auto tile_of = [](uint32_t w) __attribute__((always_inline)) { return w == 0 ? Wt - 1 : w - 1; };
+#else
+    auto tile_of = [](uint32_t w) __attribute__((always_inline)) { return w; };
+#endif
 
     for (uint32_t k = 0; k < rounds; ++k) {
         for (uint32_t pass = 0; pass < passes; ++pass) {
             for (uint32_t w = 0; w < Wt; ++w) {
                 for (uint32_t j = 0; j < group; ++j) {
-                    noc.async_read<NocOptions::TXN_ID>(in_acc, in, {.page_id = row_of(p + j * R, k) * Wt + w}, {});
+                    noc.async_read<NocOptions::TXN_ID>(
+                        in_acc, in, {.page_id = row_of(p + j * R, k) * Wt + tile_of(w)}, {});
                 }
             }
         }
