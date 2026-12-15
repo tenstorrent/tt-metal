@@ -525,9 +525,14 @@ FlatRoutedExpertPlan make_plan(
     // Cap MT to 2 (64 rows) when half-sync row passes would split MT=4 anyway: eliminates multi-pass stall, keeps
     // 3 down h-buffers + larger x_ring, and reduces combine tail latency.
     constexpr uint32_t kHalfSyncRowPassMtCap = 2;
-    const uint32_t effective_mt_max = (p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles)
-                                          ? std::min(MT_MAX, kHalfSyncRowPassMtCap)
-                                          : MT_MAX;
+    // (research knob MOE_FLAT_NO_MT2CAP=1, from 953da9ee988: GLM-5.3 8x4 5120 hot 1305.0 -> 1115.2 us standalone on
+    // bh-52, but GLM-5.3 4x4 10240 +37..+101 us)
+    const char* no_mt2cap_env = std::getenv("MOE_FLAT_NO_MT2CAP");
+    const bool no_mt2cap = no_mt2cap_env && std::atoi(no_mt2cap_env) != 0;
+    const uint32_t effective_mt_max =
+        (!no_mt2cap && p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles)
+            ? std::min(MT_MAX, kHalfSyncRowPassMtCap)
+            : MT_MAX;
     const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
     p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
     // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
