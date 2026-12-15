@@ -66,3 +66,43 @@ Next:
 3. `ttp detach t1932-post --idle-ok "waits on the scoring host" -- env TR=<rows> bash tt-project/t1932/post1932.sh`.
 4. Table from `/home/smarton/fasth3/data/t1932/meas/{span.jsonl,measures.jsonl}` and `stats.jsonl`; ROWS note,
    times note, the two replies (e507442db34a726d to ltx-rt-mac, af2bdeceeab2b38a to serving), result.json.
+
+## State (05:24 PST 12-15, run 7655, after the 6th compaction)
+
+- Broker job 509 (sent 05:02 PST) never ran: yyz2-d30u08's broker power-cycled the box twice (05:13 and 05:16 PST,
+  "idle escalation: 1/32 chip(s) off the bus") and the host rebooted, so the job expired in the queue
+  (`tt-device-mcp status -j 509`: "Cause: the host rebooted since it was queued, so its client is gone"). The kit
+  returned RC 75 SECONDS 0, chain 1 ended "END device job code 75: no post step". No device second was spent.
+- 05:18 PST: the box is back (startup "all 32 chips' ARC heartbeat advancing", fabric-check 0, queue empty), my files
+  on /mnt/raid are intact. Sent again at 05:23 PST with the same tag `a2`:
+  detached `t1932-a2b` (the kit's send.sh run) and behind it `t1932-chain2` (chain1932.sh on t1932-a2b.rc: on code 0
+  decode on the box, pull, tracks, measure on yyz2-c21u08, own-window measure; on code 7 it sends again, twice at most).
+  Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7655/t1932-chain2.rc`;
+  progress: `tail tt-project/t1932/chain.state` (the last line starts with END; `END ok` = rows are there).
+- Measured already (05:12 PST, /home/smarton/fasth3/data/t1932/meas): the two check tracks reproduce task 1841's rows
+  (authors 0.557 / 0.511 / 0.589, ours before the repair 0.519 / 0.414 / 0.524), and the served tracks of task 1808
+  seeds 42-44 (before the repair): line window 0.519, 0.476, 0.466; first 5 s 0.414, 0.586, 0.547; whole 0.524,
+  0.582, 0.563.
+- Finding: before the repair, seeds 43 and 44 speak the line in the first 5 s and other speech follows (seed 44: the
+  11 words at 0.0-3.86 s, 26 more words after; seed 43: only 5 of the 11 words found, 39 words heard). The fixed
+  window 5.08-9.96 s is where seed 42 speaks the line, so on seeds 43/44 it reads other speech. The table gives the
+  fixed windows as ordered plus, per track, where the line is heard and the likeness there (own1932.py; seed 44
+  before the repair: 0.551 on 0.0-3.86 s). Whisper's word times on the authors' track span 0.0-9.98 s though its
+  first 5 s is garbled speech: for the authors' row the fixed window stays the measure.
+- New tools: own1932.py (ECAPA on a window of the track's own, runs on yyz2-c21u08), rows1932.py (`windows`: the
+  arguments of own1932.py from measures.jsonl; `table`: the table, the NOISE lines and the ROWS line). post1932.sh's
+  measure step ends with the own-window step.
+- Ledger: #10789 (yyz2-d30u08 folder), #10791 (yyz2-c21u08 /mnt/raid/smarton/fasth3-t1932), #10792 (project host
+  /home/smarton/fasth3/data/t1932).
+
+Exact next step (a wake): `tail -n 3 tt-project/t1932/chain.state`.
+- `END ok`: `python3 tt-project/t1932/rows1932.py table` (table, NOISE lines with the hash check per seed, ROWS line);
+  `cat tt-project/t1932/broker/a2.rec` (RC 0 SECONDS, box hours booked); then the ROWS note, a `ROWS ..., times:` note,
+  `ttp note --reply e507442db34a726d` (ltx-rt-mac: authors' final rows + tip rows, no verdict) and
+  `ttp note --reply af2bdeceeab2b38a` (serving: tip rows), each under 900 characters, ending `[Authored by AI]`;
+  result.json with `message` (the table for the chat), cells s42 s43 s44, no_push.
+- `END device job code 75` again (the box went down again): look at `ssh yyz2-d30u08 tt-device-mcp status`; if the
+  broker is up and free, send once more as above (new detach names); if the box keeps cycling, yyz2-c21u08 needs the
+  stage copied first (tree, two builds, weights: check what is there under /mnt/raid/smarton) or hand off with the
+  new time. Code 137 or a hung job: one urgent note to Quad with the last 20 log lines; never stop a device job.
+- Clips stay on the box: /mnt/raid/smarton/fasth3-d30u08/t1932/out/a2/a2/s<seed>/{frames.yuv,audio.wav}.

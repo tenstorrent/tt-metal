@@ -71,7 +71,18 @@ measure)
     [ -s $D/meas/done.$tok ] && break
   done
   [ -s $D/meas/done.$tok ] || { say "END the measure has not ended after 50 looks"; exit 6; }
-  say "measure done: span rc $(cat $D/meas/span.rc 2> /dev/null), clips rc $(cat $D/meas/clips.rc 2> /dev/null)" ;;
+  say "measure done: span rc $(cat $D/meas/span.rc 2> /dev/null), clips rc $(cat $D/meas/clips.rc 2> /dev/null)"
+  # the line on a window of its own: where each track speaks the line (rows1932.py windows), ECAPA only (own1932.py).
+  # A miss here is a line in the state, never a failed step: the fixed-window rows are the ordered ones.
+  R35=/mnt/raid/smarton/fasth3-t1735; args=""
+  for w in $(python3 $P/t1932/rows1932.py windows $D); do args="$args $S/clips/$L/wav16/$w"; done
+  if [ -n "$args" ]; then
+    rsync -a --timeout=120 -e "$SSH" $P/t1932/own1932.py $H:$S/bin/ &&
+    timeout 280 $SSH $H "mkdir -p $S/work/w-own && cd $S/work && HF_HOME=$R35/hf-home HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 nice -n 19 \
+      $R35/venv/bin/python -I $S/bin/own1932.py $R35/scripts $R35/set $R35/dl-ecapa $S/work/w-own $S/work/own.jsonl $args > $S/work/own.out 2> $S/work/own.err" &&
+    timeout 55 rsync -a --timeout=40 -e "$SSH" $H:$S/work/own.jsonl $H:$S/work/own.err $D/meas/
+    say "own windows: rc $?, rows $(cat $D/meas/own.jsonl 2> /dev/null | wc -l)"
+  fi ;;
 *) say "unknown step $st"; exit 2 ;;
 esac; done
 say "END ok: $steps"
