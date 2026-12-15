@@ -1,0 +1,195 @@
+--- a/vllm/entrypoints/speech_to_text/base/utils.py
++++ b/vllm/entrypoints/speech_to_text/base/utils.py
+@@ -8,7 +8,7 @@
+ from vllm.exceptions import VLLMValidationError
+ from vllm.utils.mem_constants import KiB_bytes, MiB_bytes
+ 
+-_READ_CHUNK_SIZE = 64 * KiB_bytes
++_READ_CHUNK_SIZE = 16 * MiB_bytes
+ 
+ 
+ async def read_upload_with_limit(
+@@ -47,6 +47,21 @@
+             value=file.size / MiB_bytes,
+         )
+ 
++    # Fast path for in-memory SpooledTemporaryFile (no disk I/O or threadpool hops)
++    backing = getattr(file, "file", None)
++    if backing is not None and not getattr(backing, "_rolled", True):
++        inner = getattr(backing, "_file", None)
++        getvalue = getattr(inner, "getvalue", None)
++        if callable(getvalue):
++            data = getvalue()
++            if len(data) > max_bytes:
++                raise VLLMValidationError(
++                    "Maximum file size exceeded",
++                    parameter="audio_filesize_mb",
++                    value=len(data) / MiB_bytes,
++                )
++            return data
++
+     chunks: list[bytes] = []
+     total = 0
+     while True:
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -664,23 +664,49 @@
+         # or finished and not yet removed from the batch.
+         if not self.scheduler.has_requests():
+             return {}, False
+-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
+-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+-        with (
+-            self.capture_iteration_details(scheduler_output) as iteration_details,
+-            self.log_error_detail(scheduler_output),
+-        ):
+-            model_output = future.result()
+-            if model_output is None:
+-                model_output = self.model_executor.sample_tokens(grammar_output)
++        _prof = getattr(self, "_ct2_prof", None)
++        if _prof is not None:
++            _t0 = time.perf_counter()
++            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
++            _t1 = time.perf_counter()
++            future = self.model_executor.execute_model(scheduler_output, non_block=True)
++            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
++            with (
++                self.capture_iteration_details(scheduler_output) as iteration_details,
++                self.log_error_detail(scheduler_output),
++            ):
++                model_output = future.result()
++                _t2 = time.perf_counter()
++                if model_output is None:
++                    model_output = self.model_executor.sample_tokens(grammar_output)
++                _t3 = time.perf_counter()
++            self._process_aborts_queue()
++            engine_core_outputs = self.scheduler.update_from_output(
++                scheduler_output, model_output
++            )
++            _t4 = time.perf_counter()
++            _prof["sched"] += _t1 - _t0
++            _prof["exec"] += _t2 - _t1
++            _prof["samp"] += _t3 - _t2
++            _prof["upd"] += _t4 - _t3
++        else:
++            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
++            future = self.model_executor.execute_model(scheduler_output, non_block=True)
++            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
++            with (
++                self.capture_iteration_details(scheduler_output) as iteration_details,
++                self.log_error_detail(scheduler_output),
++            ):
++                model_output = future.result()
++                if model_output is None:
++                    model_output = self.model_executor.sample_tokens(grammar_output)
+ 
+-        # Before processing the model output, process any aborts that happened
+-        # during the model execution.
+-        self._process_aborts_queue()
+-        engine_core_outputs = self.scheduler.update_from_output(
+-            scheduler_output, model_output
+-        )
++            # Before processing the model output, process any aborts that happened
++            # during the model execution.
++            self._process_aborts_queue()
++            engine_core_outputs = self.scheduler.update_from_output(
++                scheduler_output, model_output
++            )
+         self._attach_iteration_details(engine_core_outputs, iteration_details)
+         self._attach_weight_version(engine_core_outputs)
+ 
+@@ -1146,6 +1172,11 @@
+     ):
+         self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
+         self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes]()
++        self._deferred_client_reqs: list[tuple[EngineCoreRequestType, Any]] = []
++        self._ct2_prof: dict[str, float | int] = {
++            "iq": 0.0, "iq_bg": 0.0, "iq_n": 0, "iq_bg_n": 0,
++            "sched": 0.0, "exec": 0.0, "samp": 0.0, "upd": 0.0, "outq": 0.0,
++        }
+         executor_fail_callback = lambda: self.input_queue.put_nowait(
+             (EngineCoreRequestType.EXECUTOR_FAILED, b"")
+         )
+@@ -1198,6 +1229,14 @@
+                 executor_fail_callback,
+                 internal_dp_balancing,
+             )
++            try:
++                _w = getattr(self.model_executor, "driver_worker", None)
++                _r = getattr(_w, "model_runner", None) if _w is not None else None
++                _m = getattr(_r, "model", None) if _r is not None else None
++                if _m is not None and hasattr(_m, "set_engine_core_hooks"):
++                    _m.set_engine_core_hooks(self._drain_add_requests_bg, self._ct2_prof)
++            except Exception:
++                pass
+ 
+             # Initialize fault tolerance settings.
+             self.enable_fault_tolerance = (
+@@ -1570,8 +1609,34 @@
+             )
+             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+ 
++    def _drain_add_requests_bg(self) -> int:
++        """Drain waiting ADD requests from input_queue while device trace executes."""
++        iq = self.input_queue
++        if iq.empty():
++            return 0
++        t0 = time.perf_counter()
++        n = 0
++        while True:
++            try:
++                req = iq.get_nowait()
++            except queue.Empty:
++                break
++            if req[0] == EngineCoreRequestType.ADD:
++                self._handle_client_request(*req)
++                n += 1
++            else:
++                self._deferred_client_reqs.append(req)
++        self._ct2_prof["iq_bg"] += time.perf_counter() - t0
++        self._ct2_prof["iq_bg_n"] += n
++        return n
++
+     def _process_input_queue(self):
+         """Exits when an engine step needs to be performed."""
++        if self._deferred_client_reqs:
++            deferred = self._deferred_client_reqs
++            self._deferred_client_reqs = []
++            for req in deferred:
++                self._handle_client_request(*req)
+         waited = False
+         while not self.has_work() and self.is_running():
+             # Notify callbacks waiting for engine to become idle.
+@@ -1596,17 +1661,26 @@
+             logger.debug("EngineCore loop active.")
+ 
+         # Handle any more client requests.
+-        while not self.input_queue.empty():
+-            req = self.input_queue.get_nowait()
+-            self._handle_client_request(*req)
++        if not self.input_queue.empty():
++            _tiq0 = time.perf_counter()
++            _niq = 0
++            while not self.input_queue.empty():
++                req = self.input_queue.get_nowait()
++                self._handle_client_request(*req)
++                _niq += 1
++            self._ct2_prof["iq"] += time.perf_counter() - _tiq0
++            self._ct2_prof["iq_n"] += _niq
+ 
+     def _process_engine_step(self) -> bool:
+         """Called only when there are unfinished local requests."""
+         # Step the engine core.
+         outputs, model_executed = self.step_fn()
+         # Put EngineCoreOutputs into the output queue.
+-        for output in outputs.items() if outputs else ():
+-            self.output_queue.put_nowait(output)
++        if outputs:
++            _to0 = time.perf_counter()
++            for output in outputs.items():
++                self.output_queue.put_nowait(output)
++            self._ct2_prof["outq"] += time.perf_counter() - _to0
+         # Post-step hook.
+         self.post_step(model_executed)
+ 

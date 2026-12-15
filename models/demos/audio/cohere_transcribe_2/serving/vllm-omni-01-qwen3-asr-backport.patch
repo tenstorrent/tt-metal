@@ -1,0 +1,147 @@
+diff --git a/vllm_omni/config/config_factory.py b/vllm_omni/config/config_factory.py
+index 06c9ddbdf..4ebf8983e 100644
+--- a/vllm_omni/config/config_factory.py
++++ b/vllm_omni/config/config_factory.py
+@@ -295,6 +295,12 @@ class StageConfigFactory:
+         user_deploy_config: DeployConfig | None = None,
+     ) -> PipelineConfig | None:
+         """Resolve the PipelineConfig for a model path/name."""
++        # Out-of-tree pipelines (register_pipeline) and HF configs come from the
++        # general plugins, and the API server can get here before anything else
++        # has loaded them (_should_serve_duplex). Loading is idempotent.
++        from vllm_omni.plugins import load_omni_general_plugins
++
++        load_omni_general_plugins()
+         model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code)
+         hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code)
+ 
+diff --git a/vllm_omni/entrypoints/openai/serving_transcription.py b/vllm_omni/entrypoints/openai/serving_transcription.py
+index 57e2db08f..0e5505230 100644
+--- a/vllm_omni/entrypoints/openai/serving_transcription.py
++++ b/vllm_omni/entrypoints/openai/serving_transcription.py
+@@ -28,6 +28,7 @@ from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingT
+ from vllm.inputs import split_enc_dec_input
+ from vllm.outputs import RequestOutput
+ from vllm.renderers.inputs.preprocess import parse_model_prompt
++from vllm.sampling_params import RequestOutputKind, SamplingParams
+ from vllm.utils import length_from_prompt_token_ids_or_embeds
+ from vllm.utils.async_utils import merge_async_iterators
+ 
+@@ -198,6 +199,8 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
+         request: TranscriptionRequest,
+         raw_request: Request | None = None,
+     ):
++        if getattr(self.model_cls, "has_host_frontend", False):
++            return await self._create_host_frontend_transcription(audio_data, request, raw_request)
+         is_qwen3_asr = getattr(getattr(self.model_config, "hf_config", None), "model_type", None) == "qwen3_asr"
+         # Qwen retains its verbose_json word-alignment default. Other ASR
+         # models opt into forced alignment by explicitly requesting words.
+@@ -366,3 +369,108 @@ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
+         except Exception:
+             await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
+             raise
++
++    async def _create_host_frontend_transcription(
++        self,
++        audio_data: bytes,
++        request: TranscriptionRequest,
++        raw_request: Request | None = None,
++    ):
++        """Transcription for a model class that owns its host front end.
++
++        The class (``has_host_frontend``) loads and chunks the audio and builds
++        the prompt (``host_frontend_prepare``), and turns the generated ids of
++        the chunks into the transcript (``host_frontend_text``), so the text is
++        exactly what the model's own front end makes. Each chunk is one engine
++        request: its prompt ids, with the chunk's model inputs (for example the
++        samples) as ``additional_information`` for the stage. Decoding is greedy;
++        the request's sampling fields are not used.
++        """
++        error = await self._check_model(request)
++        if error is not None:
++            return error
++        if not request.model:
++            request.model = self.models.model_name()
++        self._preflight()
++        if request.response_format not in {"json", "text", "verbose_json"}:
++            return self.create_error_response("This model supports json, text and verbose_json responses.")
++        if request.stream or request.use_beam_search or request.timestamp_granularities:
++            return self.create_error_response("This model takes no streaming, beam search or timestamps.")
++
++        request_id = f"transcribe-{self._base_request_id(raw_request)}"
++        metadata = RequestResponseMetadata(request_id=request_id)
++        if raw_request is not None:
++            raw_request.state.request_metadata = metadata
++        model_cls = self.model_cls
++        engine_request_ids: list[str] = []
++        try:
++            job = await asyncio.get_running_loop().run_in_executor(
++                self._preprocess_executor,
++                model_cls.host_frontend_prepare,
++                self.model_config,
++                audio_data,
++                request.language,
++            )
++            lora_request = self._maybe_get_adapters(request)
++            trace_headers = None if raw_request is None else await self._get_trace_headers(raw_request.headers)
++            generators = []
++            for index, chunk in enumerate(job.chunks):
++                parsed_prompt = parse_model_prompt(self.model_config, {"prompt_token_ids": list(chunk.prompt_token_ids)})
++                (engine_input,) = await self.renderer.render_cmpl_async([parsed_prompt])
++                prompt = dict(engine_input)
++                prompt["additional_information"] = dict(chunk.stage_inputs)
++                params = SamplingParams.from_optional(
++                    temperature=0.0,
++                    max_tokens=chunk.max_tokens,
++                    output_kind=RequestOutputKind.FINAL_ONLY,
++                    skip_clone=True,
++                )
++                chunk_id = request_id if len(job.chunks) == 1 else f"{request_id}-{index}"
++                engine_request_ids.append(chunk_id)
++                generators.append(
++                    self.engine_client.generate(
++                        prompt,
++                        params,
++                        chunk_id,
++                        output_modalities=["text"],
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                    )
++                )
++
++            token_ids: list[list[int] | None] = [None] * len(job.chunks)
++            prompt_tokens = 0
++            async for index, result in merge_async_iterators(*generators):
++                if result.error:
++                    raise RuntimeError(result.error)
++                if result.final_output_type != "text" or not result.finished:
++                    continue
++                output = result.outputs[0]
++                if output.finish_reason == "error":
++                    raise RuntimeError("ASR generation failed.")
++                token_ids[index] = list(output.token_ids)
++                prompt_tokens += len(result.prompt_token_ids or [])
++            if any(ids is None for ids in token_ids):
++                raise RuntimeError("ASR did not return a transcription for every audio chunk.")
++            text = model_cls.host_frontend_text(self.model_config, job, token_ids)
++            completion_tokens = sum(len(ids) for ids in token_ids)
++            metadata.final_usage_info = UsageInfo(
++                prompt_tokens=prompt_tokens,
++                completion_tokens=completion_tokens,
++                total_tokens=prompt_tokens + completion_tokens,
++            )
++            if request.response_format == "verbose_json":
++                return TranscriptionResponseVerbose(
++                    duration=job.duration_s, language=job.language or "", text=text, segments=[]
++                )
++            return TranscriptionResponse(text=text, usage={"type": "duration", "seconds": math.ceil(job.duration_s)})
++        except asyncio.CancelledError:
++            await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
++            raise
++        except ValueError as exc:
++            if engine_request_ids:
++                await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
++            return self.create_error_response(str(exc))
++        except Exception:
++            await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
++            raise

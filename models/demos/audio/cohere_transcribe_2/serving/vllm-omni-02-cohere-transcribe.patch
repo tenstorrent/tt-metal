@@ -1,0 +1,1348 @@
+--- a/vllm_omni/core/sched/omni_ar_scheduler.py
++++ b/vllm_omni/core/sched/omni_ar_scheduler.py
+@@ -21,6 +21,7 @@
+ from vllm.v1.metrics.perf import PerfStats
+ from vllm.v1.outputs import ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
++from vllm.sampling_params import RequestOutputKind
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+ 
+ from vllm_omni.core.sched.fast_allocate import install_decode_allocate_fast_path
+@@ -279,6 +280,8 @@
+         finished_status: RequestStatus,
+     ) -> list[Request]:
+         """Finish requests and discard any incomplete KV-wait timing."""
++        if finished_status == RequestStatus.FINISHED_ABORTED:
++            self._has_aborted_queued_requests = True
+         # Annotated explicitly so every branch keeps the same static type
+         # (typing-only; the runtime values are unchanged).
+         cleanup_ids: tuple[str, ...]
+@@ -909,6 +912,12 @@
+             or pooler_outputs
+         )
+         new_prompt_len_snapshot = self._new_prompt_len_snapshot
++        requests = self.requests
++        req_id_to_index = model_runner_output.req_id_to_index
++        is_final_output_stage = bool(getattr(self.vllm_config.model_config, "final_output", False))
++        held_token_ids = self._held_token_ids
++        hold_payloadless = self._hold_payloadless_outputs
++        check_async_discard = self.chunk_transfer_adapter is not None or self.scheduler_config.async_scheduling
+         # One processor call per step when the next-stage processor has an
+         # opted-in batch form (``per_step_batch``; it needs per-request finish
+         # flags, not step tokens).
+@@ -920,7 +929,200 @@
+             and not requires_token_updates
+             else None
+         )
+-        for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
++        # Fast batch path for FINAL_ONLY non-detokenizing final-stage requests (e.g. CT2).
++        # Any request that does not satisfy the tight preconditions falls through cleanly
++        # to the general loop below via ``iter_items``.
++        iter_items: Any = num_scheduled_tokens.items()
++        if (
++            fast_decode
++            and sampled_token_ids
++            and not check_async_discard
++            and is_final_output_stage
++            and not requires_token_updates
++            and not hold_payloadless
++            and not mm_outputs
++            and not inter_stage_outputs
++            and not logprobs
++            and not getattr(self, "_is_block_output_model", False)
++            and not getattr(self, "num_spec_tokens", 0)
++            and getattr(self, "aux_output_connector", None) is None
++        ):
++            fallback_items: list[tuple[str, int]] = []
++            _RUNNING = RequestStatus.RUNNING
++            _FIN_STOP = RequestStatus.FINISHED_STOPPED
++            _FIN_LEN = RequestStatus.FINISHED_LENGTH_CAPPED
++            _FINAL_ONLY = RequestOutputKind.FINAL_ONLY
++            _FR_STOP = FinishReason.STOP
++            _FR_LEN = FinishReason.LENGTH
++            _max_model_len = self.max_model_len
++            _can_fast_free = (
++                self.connector is None
++                and getattr(self, "ec_connector", None) is None
++                and not getattr(self, "defer_block_free", False)
++                and not getattr(self, "_native_data_plane", False)
++                and not getattr(self, "requests_needing_kv_transfer", None)
++                and not getattr(self, "transfer_triggered_requests", None)
++                and not getattr(self, "waiting_for_transfer_free", None)
++                and getattr(self, "input_coordinator", None) is None
++                and not self.kv_cache_manager.enable_caching
++                and not self._uses_native_mooncake_connector()
++            )
++            _kv_free = self.kv_cache_manager.free
++            _fin_ids = self.finished_req_ids
++            _fin_ids_dict = self.finished_req_ids_dict
++            _omits_cache = self._omits_kv_transfer_cache
++            _inflight_prefills = getattr(self, "_inflight_prefills", None)
++            _snap = new_prompt_len_snapshot
++            _req_get = requests.get
++            _held_get = held_token_ids.get
++            _held_pop = held_token_ids.pop
++            _stopped_add = stopped_running_reqs.add
++
++            for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
++                if num_tokens_scheduled <= 0:
++                    fallback_items.append((req_id, num_tokens_scheduled))
++                    continue
++                request = _req_get(req_id)
++                if request is None or request.status != _RUNNING or request.num_stale_output_tokens > 0:
++                    fallback_items.append((req_id, num_tokens_scheduled))
++                    continue
++                sp = request.sampling_params
++                fast_ok = getattr(request, "_omni_fast_final", None)
++                if fast_ok is None:
++                    fast_ok = (
++                        sp is not None
++                        and sp.output_kind == _FINAL_ONLY
++                        and not sp.detokenize
++                        and sp.num_logprobs is None
++                        and not sp.stop_token_ids
++                        and sp.repetition_detection is None
++                        and sp.min_tokens == 0
++                        and not request.mm_features
++                        and request.structured_output_request is None
++                        and not request.pooling_params
++                        and request._block_hasher is None
++                    )
++                    request._omni_fast_final = fast_ok
++                if not fast_ok or request.num_output_placeholders > 1:
++                    fallback_items.append((req_id, num_tokens_scheduled))
++                    continue
++                toks = sampled_token_ids[req_id_to_index[req_id]]
++                if not toks:
++                    fallback_items.append((req_id, num_tokens_scheduled))
++                    continue
++
++                n_new = len(toks)
++                eos = sp.eos_token_id
++                all_ids = request._all_token_ids
++                out_ids = request._output_token_ids
++                max_rem_model = _max_model_len - len(all_ids)
++                max_rem_out = request.max_tokens - len(out_ids)
++                max_rem = max_rem_model if max_rem_model < max_rem_out else max_rem_out
++
++                eos_idx = -1
++                if eos is not None:
++                    if n_new == 1:
++                        if toks[0] == eos:
++                            eos_idx = 0
++                    elif eos in toks:
++                        eos_idx = toks.index(eos)
++
++                trim_to = n_new
++                if eos_idx >= 0 and eos_idx + 1 <= max_rem:
++                    stopped = True
++                    trim_to = eos_idx + 1
++                    fin_status = _FIN_STOP
++                    fin_reason = _FR_STOP
++                elif n_new < max_rem:
++                    stopped = False
++                else:
++                    stopped = True
++                    trim_to = max(0, max_rem)
++                    fin_status = _FIN_LEN
++                    fin_reason = _FR_LEN
++
++                if not stopped:
++                    request.num_in_flight_tokens -= num_tokens_scheduled
++                    if request.num_output_placeholders > 0:
++                        request.num_output_placeholders -= 1
++                    if n_new == 1:
++                        t0 = toks[0]
++                        out_ids.append(t0)
++                        all_ids.append(t0)
++                    else:
++                        out_ids.extend(toks)
++                        all_ids.extend(toks)
++                        request.num_computed_tokens += n_new - 1
++                    held = _held_get(req_id)
++                    if held is not None:
++                        held.extend(toks)
++                    else:
++                        held_token_ids[req_id] = list(toks)
++                    continue
++
++                # Stopped request: fast inline finish when no connectors/resumable/prefill_stats
++                if (
++                    not _can_fast_free
++                    or request.resumable
++                    or getattr(request, "kv_transfer_params", None) is not None
++                    or request.num_nans_in_logits != 0
++                    or request.stop_reason is not None
++                ):
++                    fallback_items.append((req_id, num_tokens_scheduled))
++                    continue
++
++                if trim_to < n_new:
++                    del toks[trim_to:]
++                request.num_in_flight_tokens -= num_tokens_scheduled
++                if request.num_output_placeholders > 0:
++                    request.num_output_placeholders -= 1
++                if toks:
++                    out_ids.extend(toks)
++                    all_ids.extend(toks)
++                request.status = fin_status
++                request.resumable = False
++                num_gen = len(out_ids)
++                ps = request.take_prefill_stats()
++                if ps is not None:
++                    ps.finalize(0)
++                if _omits_cache:
++                    _omits_cache.pop(req_id, None)
++                if _inflight_prefills:
++                    _inflight_prefills.discard(request)
++                _fin_ids.add(req_id)
++                if _snap:
++                    _snap.pop(req_id, None)
++                c_idx = request.client_index
++                if _fin_ids_dict is not None:
++                    _fin_ids_dict[c_idx].add(req_id)
++                _kv_free(request)
++                del requests[req_id]
++                _stopped_add(request)
++
++                held = _held_pop(req_id, None)
++                if held:
++                    held.extend(toks)
++                    emit_toks = held
++                    is_coal = True
++                else:
++                    emit_toks = toks
++                    is_coal = False
++                outputs[c_idx].append(
++                    OmniEngineCoreOutput(
++                        request_id=req_id,
++                        new_token_ids=emit_toks,
++                        finish_reason=fin_reason,
++                        events=request.take_events(),
++                        prefill_stats=ps,
++                        trace_headers=request.trace_headers,
++                        is_segment_finished=False,
++                        num_generation_tokens=num_gen,
++                        is_coalesced=is_coal,
++                    )
++                )
++            iter_items = fallback_items
++
++        for req_id, num_tokens_scheduled in iter_items:
+             if num_tokens_scheduled <= 0:
+                 # A zero-token schedule entry used to die on the bare assert
+                 # below with no context. Report which request and in what state
+@@ -940,7 +1142,7 @@
+                     dict(list(num_scheduled_tokens.items())[:8]),
+                 )
+             assert num_tokens_scheduled > 0
+-            request = self.requests.get(req_id)
++            request = requests.get(req_id)
+             if request is not None:
+                 # Settle the in-flight tokens counted in schedule().
+                 # Must happen before the skips below — failed-KV-load and
+@@ -969,22 +1171,17 @@
+                 # request is aborted while the model is executing it (e.g.,
+                 # in pipeline parallelism or async scheduling).
+                 continue
+-            req_index = model_runner_output.req_id_to_index[req_id]
++            req_index = req_id_to_index[req_id]
+             generated_token_ids = sampled_token_ids[req_index] if sampled_token_ids else []
+ 
+-            stale_async_tokens = int(getattr(request, "async_tokens_to_discard", 0) or 0)
+-            async_output_is_stale = bool(generated_token_ids and stale_async_tokens > 0)
+-            if async_output_is_stale:
+-                # Drain this marker even when the same frame also belongs to
+-                # the scheduled-token stale window below. Both accounting
+-                # domains must consume the old frame before new output passes.
+-                request.async_tokens_to_discard = max(0, stale_async_tokens - len(generated_token_ids))
++            async_output_is_stale = False
++            if check_async_discard:
++                stale_async_tokens = int(getattr(request, "async_tokens_to_discard", 0) or 0)
++                async_output_is_stale = bool(generated_token_ids and stale_async_tokens > 0)
++                if async_output_is_stale:
++                    request.async_tokens_to_discard = max(0, stale_async_tokens - len(generated_token_ids))
+ 
+             if async_output_is_stale or (output_is_stale and request.drop_stale_output):
+-                # Output of a step scheduled before the request's in-flight
+-                # tokens were discarded (segment stop / session replacement).
+-                # num_computed_tokens was rolled back at the discard site, so
+-                # this output must not be appended or emitted.
+                 continue
+ 
+             status_before_stop = request.status
+@@ -993,7 +1190,7 @@
+                 fast_decode
+                 and generated_token_ids
+                 and not output_is_stale
+-                and not (self._hold_payloadless_outputs and not (mm_outputs and mm_outputs[req_index]))
++                and not (hold_payloadless and not (mm_outputs and mm_outputs[req_index]))
+                 and not request.has_encoder_inputs
+                 and not request.use_structured_output
+                 and request.sampling_params is not None
+@@ -1002,6 +1199,21 @@
+             ):
+                 new_token_ids, stopped = self._update_request_with_output(request, generated_token_ids)
+                 if not stopped:
++                    if len(new_token_ids) > 1 and not (spec_decode_tokens and spec_decode_tokens.get(req_id)):
++                        request.num_computed_tokens += len(new_token_ids) - 1
++                    if (
++                        request.sampling_params.output_kind == RequestOutputKind.FINAL_ONLY
++                        and not request.sampling_params.detokenize
++                        and not (mm_outputs and mm_outputs[req_index])
++                        and not requires_token_updates
++                        and is_final_output_stage
++                    ):
++                        held = held_token_ids.get(req_id)
++                        if held is not None:
++                            held.extend(new_token_ids)
++                        else:
++                            held_token_ids[req_id] = list(new_token_ids)
++                        continue
+                     prefill_stats = request.take_prefill_stats()
+                     if prefill_stats is not None:
+                         prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
+@@ -1158,6 +1370,8 @@
+                     new_token_ids, stopped = self._update_request_with_output(request, new_token_ids, is_stale=True)
+                 else:
+                     new_token_ids, stopped = self._update_request_with_output(request, new_token_ids)
++                if not stopped and len(new_token_ids) > 1 and not scheduled_spec_token_ids:
++                    request.num_computed_tokens += len(new_token_ids) - 1
+                 if new_logprobs is not None and len(new_token_ids) < num_sampled_tokens:
+                     # A mid-step stop (e.g. spec-decode tokens sampled past
+                     # EOS) trims new_token_ids after the validation slice
+@@ -1307,19 +1521,24 @@
+                 and not stopped
+                 and not mm_output
+                 and pooler_output is None
+-                and prefill_stats is None
+                 and new_logprobs is None
+                 and prompt_logprobs_tensors is None
+                 and prompt_token_id_logprobs is None
+                 and kv_transfer_params is None
+                 and request.num_nans_in_logits == 0
+-                and self._hold_payloadless_outputs
+                 and request.sampling_params is not None
+                 and not request.sampling_params.detokenize
++                and (
++                    (self._hold_payloadless_outputs and prefill_stats is None)
++                    or (
++                        request.sampling_params.output_kind == RequestOutputKind.FINAL_ONLY
++                        and not requires_token_updates
++                        and getattr(self.vllm_config.model_config, "final_output", False)
++                    )
++                )
+             ):
+-                # Token-only step of a final audio stage: the client sees
+-                # nothing new, so carry the tokens on the next emitted output
+-                # instead of sending one output per decode step.
++                # Token-only step of a final audio stage or FINAL_ONLY non-detokenizing stage:
++                # carry the tokens on the final emitted output instead of sending per-step IPC.
+                 self._held_token_ids.setdefault(req_id, []).extend(new_token_ids)
+                 has_stage_output = False
+             if has_stage_output and emit_every_step is None and not stopped and kv_transfer_params is None:
+@@ -1436,7 +1655,7 @@
+ 
+         # Include external errors, control messages and synthetic aborts in the
+         # same flush, after every output path has finished assembling its batch.
+-        if self._hold_payloadless_outputs:
++        if self._hold_payloadless_outputs or self._held_token_ids:
+             for client_output in engine_core_outputs.values():
+                 for output in client_output.outputs:
+                     held = self._held_token_ids.pop(output.request_id, None)
+@@ -2083,6 +2302,8 @@
+         request_id = request.request_id
+         self.finished_req_ids.add(request_id)
+         self._new_prompt_len_snapshot.pop(request_id, None)
++        if status == RequestStatus.FINISHED_ABORTED:
++            self._has_aborted_queued_requests = True
+         if self.finished_req_ids_dict is not None:
+             self.finished_req_ids_dict[request.client_index].add(request_id)
+         elif status == RequestStatus.FINISHED_ABORTED:
+--- a/vllm_omni/core/sched/omni_scheduler_mixin.py
++++ b/vllm_omni/core/sched/omni_scheduler_mixin.py
+@@ -1117,6 +1117,8 @@
+             if adapter is not None:
+                 self._finish_parked_streaming_session(existing, adapter)
+                 return
++        if getattr(request, "resumable", False) or request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
++            self._has_streaming_requests = True
+         super().add_request(request)
+ 
+     def _take_async_chunk_prewarm(self, request: Request) -> None:
+@@ -1413,17 +1415,22 @@
+         self.running[:] = [req for req in self.running if keep_running(req)]
+ 
+     def _drop_aborted_queued_requests(self) -> None:
++        if not getattr(self, "_has_aborted_queued_requests", False):
++            return
+         for request_queue in (self.waiting, self.kv_holding_waiting):
+             aborted = [req for req in request_queue if req.status == RequestStatus.FINISHED_ABORTED]
+             if aborted:
+                 request_queue.remove_requests(aborted)
+                 self.deferred_waiting.difference_update(aborted)
+         self.running[:] = [req for req in self.running if req.status != RequestStatus.FINISHED_ABORTED]
++        self._has_aborted_queued_requests = False
+ 
+     def _resync_streaming_input_counter(self) -> None:
+         counter = getattr(self, "num_waiting_for_streaming_input", None)
+         if counter is None:
+             return
++        if counter == 0 and not getattr(self, "_has_streaming_requests", False) and self.chunk_transfer_adapter is None:
++            return
+         parked = sum(
+             1
+             for queue in (getattr(self, "waiting", None), getattr(self, "kv_holding_waiting", None))
+--- a/vllm_omni/engine/async_omni_engine.py
++++ b/vllm_omni/engine/async_omni_engine.py
+@@ -8,12 +8,14 @@
+ import asyncio
+ import concurrent.futures
+ import copy
++import queue
+ import shutil
+ import threading
+ import time
+ from collections.abc import Callable, Mapping, Sequence
+ from typing import Any, Literal, cast
+ 
++import msgspec
+ from vllm.inputs import PromptType
+ from vllm.logger import init_logger
+ from vllm.multimodal.cache import ShmObjectStoreSenderCache
+@@ -21,7 +23,11 @@
+ from vllm.v1.kv_hints import KvHintsEnvelope
+ 
+ from vllm_omni.data_entry_keys import REQUEST_ARTIFACT_DIRS_KEY, TRANSFORM_OWNED_META_KEYS
+-from vllm_omni.engine import OmniEngineCoreRequest
++from vllm_omni.engine import (
++    AdditionalInformationEntry,
++    AdditionalInformationPayload,
++    OmniEngineCoreRequest,
++)
+ from vllm_omni.engine.async_engine_utils import (
+     apply_omni_final_stage_metadata,
+     inject_global_id,
+@@ -890,6 +896,105 @@
+                 len(companions),
+             )
+ 
++    async def add_requests_batch_fast(
++        self,
++        request_ids: list[str],
++        prompts: list[Any],
++        sampling_params_per_item: list[Any],
++        *,
++        arrival_time: float,
++        lora_request: Any = None,
++    ) -> None:
++        """Fast batch submission for single-stage text+scalar-additional_information requests.
++
++        Runs full InputProcessor.process_inputs once per (prompt_token_ids, max_tokens) template
++        and clones the resulting OmniEngineCoreRequest via msgspec.structs.replace for all
++        subsequent chunks, enqueueing the whole burst with put_nowait (falling back to await put).
++        """
++        cache = getattr(self, "_fast_req_templates", None)
++        if cache is None:
++            cache = {}
++            self._fast_req_templates = cache
++
++        can_template = (
++            lora_request is None
++            and self.stage_metadata[0].stage_type != "diffusion"
++            and getattr(self, "prompt_transform_func", None) is None
++            and getattr(self, "prompt_expand_func", None) is None
++        )
++        enq_ts = time.perf_counter()
++        sync_q = self.request_queue.sync_q
++
++        for req_id, prompt, sp in zip(request_ids, prompts, sampling_params_per_item):
++            msg = None
++            if can_template and isinstance(prompt, dict):
++                ptids = prompt.get("prompt_token_ids")
++                raw_info = prompt.get("additional_information")
++                if (
++                    isinstance(ptids, list)
++                    and isinstance(raw_info, dict)
++                    and all(isinstance(v, (str, int, float, bool)) for v in raw_info.values())
++                ):
++                    tkey = (tuple(ptids), getattr(sp, "max_tokens", None), getattr(sp, "temperature", None))
++                    tmpl = cache.get(tkey)
++                    if tmpl is not None:
++                        entries = {k: AdditionalInformationEntry(scalar_data=v) for k, v in raw_info.items()}
++                        req = msgspec.structs.replace(
++                            tmpl,
++                            request_id=req_id,
++                            external_req_id=req_id,
++                            arrival_time=arrival_time,
++                            additional_information=AdditionalInformationPayload(entries=entries),
++                        )
++                        msg = StageSubmissionMessage(
++                            type="add_request",
++                            request_id=req_id,
++                            prompt=req,
++                            original_prompt=prompt,
++                            output_prompt_text=None,
++                            sampling_params_list=[sp],
++                            final_stage_id=0,
++                            final_output_stage_ids=[0],
++                            preprocess_ms=0.0,
++                            request_timestamp=arrival_time,
++                            enqueue_ts=enq_ts,
++                            request_artifact_dirs=None,
++                            entry_stage_id=0,
++                            lora_request=None,
++                        )
++                    else:
++                        built_msg, companions = self._prepare_add_request(
++                            request_id=req_id,
++                            prompt=prompt,
++                            sampling_params_list=[sp],
++                            final_stage_id=0,
++                            final_output_stage_ids=[0],
++                            arrival_time=arrival_time,
++                            lora_request=None,
++                            entry_stage_id=0,
++                        )
++                        if not companions and isinstance(built_msg.prompt, OmniEngineCoreRequest):
++                            cache[tkey] = built_msg.prompt
++                        msg = built_msg
++
++            if msg is None:
++                await self.add_request_async(
++                    request_id=req_id,
++                    prompt=prompt,
++                    sampling_params_list=[sp],
++                    final_stage_id=0,
++                    final_output_stage_ids=[0],
++                    arrival_time=arrival_time,
++                    lora_request=lora_request,
++                    entry_stage_id=0,
++                )
++            else:
++                try:
++                    sync_q.put_nowait(msg)
++                except queue.Full:
++                    outcome = {"parent_enqueued": False}
++                    await self._put_request_queue_group(msg, [], outcome)
++
+     def add_streaming_update(
+         self,
+         request_id: str,
+--- a/vllm_omni/entrypoints/async_omni.py
++++ b/vllm_omni/entrypoints/async_omni.py
+@@ -31,8 +31,9 @@
+ 
+ from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
+ from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+-from vllm_omni.engine.messages import ErrorMessage
++from vllm_omni.engine.messages import ErrorMessage, OutputMessage
+ from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
++from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+ from vllm_omni.entrypoints.client_request_state import ClientRequestState
+ from vllm_omni.errors import client_error_metadata
+ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
+@@ -401,6 +402,138 @@
+                 reservations.pop(key, None)
+             self._log_summary_and_cleanup(request_id)
+ 
++    async def generate_batch_final(
++        self,
++        prompts: list[Any],
++        sampling_params_per_item: list[Any],
++        request_ids: list[str],
++        *,
++        lora_request: Any = None,
++    ) -> list[Any]:
++        """Fast single-stage FINAL_ONLY batch submission & collection for multi-chunk ASR.
++
++        Submits all chunks in one contiguous burst before awaiting a single completion Event,
++        avoiding N separate pause-condition locks, N asyncio.Tasks, and merge_async_iterators.
++        """
++        n_items = len(prompts)
++        if n_items == 0:
++            return []
++
++        async with self._pause_cond:
++            await self._pause_cond.wait_for(lambda: not self._paused and not getattr(self, "_sleeping_tags", None))
++            self._admitting = getattr(self, "_admitting", 0) + 1
++        admitting = True
++        internal_ids: list[str] = []
++
++        class _BatchCollector:
++            __slots__ = ("results", "remaining", "error", "done")
++
++            def __init__(self, count: int):
++                self.results: list[Any] = [None] * count
++                self.remaining = count
++                self.error: BaseException | None = None
++                self.done = asyncio.Event()
++
++        class _SlotSink:
++            __slots__ = ("_c", "_idx")
++
++            def __init__(self, collector: _BatchCollector, idx: int):
++                self._c = collector
++                self._idx = idx
++
++            async def put(self, msg: Any) -> None:
++                c = self._c
++                if isinstance(msg, ErrorMessage):
++                    if c.error is None:
++                        c.error = (
++                            OmniEngineDeadError(msg.error, error_stage_id=msg.stage_id)
++                            if msg.fatal
++                            else RuntimeError(msg.error)
++                        )
++                    c.done.set()
++                    return
++                if isinstance(msg, OutputMessage):
++                    if getattr(msg, "error", None):
++                        if c.error is None:
++                            c.error = RuntimeError(msg.error)
++                        c.done.set()
++                        return
++                    if msg.finished and c.results[self._idx] is None:
++                        c.results[self._idx] = msg.engine_outputs
++                        c.remaining -= 1
++                        if c.remaining <= 0:
++                            c.done.set()
++
++        try:
++            _sleeping_tags = getattr(self, "_sleeping_tags", None)
++            if _sleeping_tags:
++                raise RuntimeError(
++                    f"Generation rejected: Engine is partially or fully asleep. "
++                    f"Currently sleeping tags: {list(_sleeping_tags)}."
++                )
++            self._final_output_handler()
++            wall_start_ts = time.time()
++            collector = _BatchCollector(n_items)
++
++            for idx in range(n_items):
++                ext_id = request_ids[idx]
++                req_id = self._get_unique_request_id(ext_id)
++                internal_ids.append(req_id)
++                req_state = ClientRequestState(
++                    request_id=req_id,
++                    external_request_id=ext_id,
++                    final_stage_id=0,
++                )
++                req_state.queue = _SlotSink(collector, idx)  # type: ignore[assignment]
++                req_state.request_arrival_ts = wall_start_ts
++                self.request_states[req_id] = req_state
++
++            if hasattr(self.engine, "add_requests_batch_fast"):
++                await self.engine.add_requests_batch_fast(
++                    internal_ids,
++                    prompts,
++                    sampling_params_per_item,
++                    arrival_time=wall_start_ts,
++                    lora_request=lora_request,
++                )
++            else:
++                for idx, req_id in enumerate(internal_ids):
++                    await self.engine.add_request_async(
++                        request_id=req_id,
++                        prompt=prompts[idx],
++                        sampling_params_list=[sampling_params_per_item[idx]],
++                        final_stage_id=0,
++                        final_output_stage_ids=[0],
++                        arrival_time=wall_start_ts,
++                        lora_request=lora_request,
++                        entry_stage_id=0,
++                    )
++
++            await self._release_generate_admission()
++            admitting = False
++
++            await collector.done.wait()
++            if collector.error is not None:
++                raise collector.error
++            return collector.results
++        except (asyncio.CancelledError, GeneratorExit):
++            with anyio.CancelScope(shield=True):
++                if internal_ids:
++                    await self._abort_internal_requests(internal_ids, timeout=ABORT_TIMEOUT_S)
++            raise
++        except Exception:
++            if internal_ids:
++                try:
++                    await self._abort_internal_requests(internal_ids, timeout=ABORT_TIMEOUT_S)
++                except Exception:
++                    pass
++            raise
++        finally:
++            if admitting:
++                await self._release_generate_admission()
++            for req_id in internal_ids:
++                self.request_states.pop(req_id, None)
++
+     async def _release_generate_admission(self) -> None:
+         """Drop one in-flight generate admission slot held across add_request."""
+         async with self._pause_cond:
+--- a/vllm_omni/entrypoints/openai/serving_transcription.py
++++ b/vllm_omni/entrypoints/openai/serving_transcription.py
+@@ -3,14 +3,317 @@
+ """Transcription with an optional forced-aligner pipeline stage."""
+ 
+ import asyncio
++import ctypes
++import io
+ import json
+ import math
++import os
++import struct
+ from collections.abc import AsyncGenerator, Mapping
++
++# Keep large per-request upload buffers (40 MB), decoded float32 WAV buffers (80 MB),
++# and PyTorch STFT/mel temporaries (2-8 MB) in the main glibc sbrk arena instead of
++# hitting non-main arena 64 MiB sub-heap limits and triggering millions of mmap/munmap page faults.
++try:
++    _libc = ctypes.CDLL("libc.so.6")
++    _libc.mallopt(-8, 1)                  # M_ARENA_MAX = 1 (unbounded main sbrk arena)
++    _libc.mallopt(-4, 0)                  # M_MMAP_MAX = 0 (reuse heap, no mmap/munmap churn)
++    _libc.mallopt(-1, -1)                 # M_TRIM_THRESHOLD = -1 (keep hot heap pages mapped)
++    _libc.mallopt(-3, 128 * 1024 * 1024)  # M_MMAP_THRESHOLD = 128 MiB
++except Exception:
++    pass
+ from copy import copy
+ from typing import Annotated
+ 
+-from fastapi import APIRouter, Form, Request
++from fastapi import APIRouter, Form, HTTPException, Request, UploadFile
+ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
++import starlette.formparsers as _starlette_formparsers
++from python_multipart.multipart import parse_options_header
++import vllm.envs as vllm_envs
++from vllm.exceptions import VLLMValidationError
++
++# Keep up to 128 MB audio uploads in RAM instead of spooling 40 MB WAV files to /tmp.
++_starlette_formparsers.MultiPartParser.spool_max_size = 128 * 1024 * 1024
++_UPLOAD_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
++_UPLOAD_BUF_POOLS: dict[int, asyncio.Queue] = {}
++_UPLOAD_POOL_SIZE = 6
++_LIST_FORM_FIELDS = frozenset({"timestamp_granularities[]", "timestamp_granularities"})
++
++
++def _get_upload_semaphore() -> asyncio.Semaphore:
++    loop = asyncio.get_running_loop()
++    key = id(loop)
++    sem = _UPLOAD_SEMAPHORES.get(key)
++    if sem is None:
++        sem = asyncio.Semaphore(2)
++        _UPLOAD_SEMAPHORES[key] = sem
++    return sem
++
++
++def _get_upload_buf_pool() -> asyncio.Queue:
++    loop = asyncio.get_running_loop()
++    key = id(loop)
++    q = _UPLOAD_BUF_POOLS.get(key)
++    if q is None:
++        q = asyncio.Queue(maxsize=_UPLOAD_POOL_SIZE)
++        for _ in range(_UPLOAD_POOL_SIZE):
++            q.put_nowait(bytearray())
++        _UPLOAD_BUF_POOLS[key] = q
++    return q
++
++
++class _PooledAudioSlice:
++    """Zero-copy slice into a reusable upload bytearray, returned to pool immediately after load_audio."""
++
++    __slots__ = ("_buf", "_start", "_end", "_on_release", "_mv", "_released")
++
++    def __init__(self, buf: bytearray, start: int, end: int, on_release):
++        self._buf = buf
++        self._start = start
++        self._end = end
++        self._on_release = on_release
++        self._mv: memoryview | None = None
++        self._released = False
++
++    def memoryview(self) -> memoryview:
++        if self._mv is None:
++            self._mv = memoryview(self._buf)[self._start : self._end]
++        return self._mv
++
++    def tobytes(self) -> bytes:
++        return bytes(self.memoryview())
++
++    def release(self) -> None:
++        if self._mv is not None:
++            try:
++                self._mv.release()
++            except Exception:
++                pass
++            self._mv = None
++        if not self._released:
++            self._released = True
++            cb = self._on_release
++            self._on_release = None
++            self._buf = None  # type: ignore[assignment]
++            if cb is not None:
++                cb()
++
++
++def _parse_multipart_bytes(
++    buf: bytes | bytearray,
++    n_buf: int,
++    boundary: bytes,
++    max_file_bytes: int,
++) -> tuple[tuple[int, int], dict] | None:
++    """Fast C-level multipart/form-data parser for audio uploads.
++
++    Uses O(1) RIFF WAV chunk-size verification (falling back to C bytes.find)
++    and returns ((body_start, body_end), form_fields) for zero-copy slicing.
++    """
++    dash_boundary = b"--" + boundary
++    delim = b"\r\n--" + boundary
++    delim_len = len(delim)
++    pos = buf.find(dash_boundary, 0, n_buf)
++    if pos < 0:
++        return None
++    pos += len(dash_boundary)
++    fields: dict = {}
++    audio_span: tuple[int, int] | None = None
++
++    while pos < n_buf:
++        tail = buf[pos : pos + 2]
++        if tail == b"--":
++            break
++        if tail == b"\r\n":
++            pos += 2
++        else:
++            return None
++
++        hdr_end = buf.find(b"\r\n\r\n", pos, n_buf)
++        if hdr_end < 0:
++            return None
++        header_block = bytes(buf[pos:hdr_end]).decode("latin-1")
++        disp_val = None
++        for line in header_block.split("\r\n"):
++            colon = line.find(":")
++            if colon > 0 and line[:colon].strip().lower() == "content-disposition":
++                disp_val = line[colon + 1 :].strip()
++                break
++        if disp_val is None:
++            return None
++
++        _, disp_params = parse_options_header(disp_val.encode("latin-1"))
++        raw_name = disp_params.get(b"name")
++        if raw_name is None:
++            return None
++        name = raw_name.decode("utf-8", errors="replace")
++        raw_filename = disp_params.get(b"filename")
++
++        body_start = hdr_end + 4
++        next_delim = -1
++        if name == "file" and raw_filename is not None and body_start + 12 <= n_buf:
++            if buf[body_start : body_start + 4] == b"RIFF":
++                wav_len = 8 + struct.unpack_from("<I", buf, body_start + 4)[0]
++                cand = body_start + wav_len
++                if cand + delim_len <= n_buf and buf[cand : cand + delim_len] == delim:
++                    next_delim = cand
++        if next_delim < 0:
++            next_delim = buf.find(delim, body_start, n_buf)
++        if next_delim < 0:
++            return None
++
++        if name == "file" and raw_filename is not None:
++            file_len = next_delim - body_start
++            if file_len > max_file_bytes:
++                raise VLLMValidationError(
++                    "Maximum file size exceeded",
++                    parameter="audio_filesize_mb",
++                    value=file_len / (1024 * 1024),
++                )
++            audio_span = (body_start, next_delim)
++            filename = raw_filename.decode("utf-8", errors="replace")
++            fields["file"] = UploadFile(io.BytesIO(b""), filename=filename, size=file_len)
++        else:
++            val = bytes(buf[body_start:next_delim]).decode("utf-8")
++            if name in _LIST_FORM_FIELDS:
++                fields.setdefault(name, []).append(val)
++            else:
++                fields[name] = val
++
++        pos = next_delim + 2 + len(dash_boundary)
++
++    if audio_span is None:
++        return None
++    return audio_span, fields
++
++
++async def _read_and_parse_transcription_request(raw_request: Request) -> "tuple[bytes | _PooledAudioSlice, TranscriptionRequest]":
++    """Read multipart upload into a bounded pool of reusable bytearrays so first clips start immediately
++    and 128 concurrent uploads avoid a 5 GB / 1.2M-page-fault allocation storm."""
++    content_type = raw_request.headers.get("content-type", "")
++    ctype, params = parse_options_header(content_type.encode("latin-1"))
++    boundary = params.get(b"boundary") if ctype == b"multipart/form-data" else None
++    max_file_bytes = int(vllm_envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB * 1024 * 1024)
++
++    if boundary:
++        loop = asyncio.get_running_loop()
++        pool = _get_upload_buf_pool()
++        sem = _get_upload_semaphore()
++        ba: bytearray = await pool.get()
++        returned = False
++
++        def _return_buf() -> None:
++            nonlocal returned
++            if not returned:
++                returned = True
++                try:
++                    loop.call_soon_threadsafe(pool.put_nowait, ba)
++                except RuntimeError:
++                    pass
++
++        try:
++            async with sem:
++                cl_hdr = raw_request.headers.get("content-length")
++                cl = None
++                if cl_hdr is not None:
++                    try:
++                        cl = int(cl_hdr)
++                    except ValueError:
++                        cl = None
++                max_body_bytes = max_file_bytes + 4 * 1024 * 1024
++                if cl is not None and cl > max_body_bytes:
++                    raise VLLMValidationError(
++                        "Maximum file size exceeded",
++                        parameter="audio_filesize_mb",
++                        value=cl / (1024 * 1024),
++                    )
++                if cl is not None and cl > 0:
++                    if len(ba) < cl:
++                        ba.extend(b"\x00" * (cl - len(ba)))
++                    mv = memoryview(ba)
++                    pos = 0
++                    overflow = None
++                    try:
++                        async for chunk in raw_request.stream():
++                            n = len(chunk)
++                            if overflow is not None:
++                                overflow.extend(chunk)
++                            elif pos + n <= cl:
++                                mv[pos : pos + n] = chunk
++                                pos += n
++                            else:
++                                mv.release()
++                                overflow = bytearray(ba[:pos])
++                                overflow.extend(chunk)
++                    finally:
++                        try:
++                            mv.release()
++                        except Exception:
++                            pass
++                    if overflow is not None:
++                        buf_obj: bytes | bytearray = overflow
++                        n_buf = len(overflow)
++                        use_pooled = False
++                    else:
++                        buf_obj = ba
++                        n_buf = pos
++                        use_pooled = True
++                else:
++                    chunks: list[bytes] = []
++                    total = 0
++                    async for chunk in raw_request.stream():
++                        total += len(chunk)
++                        if total > max_body_bytes:
++                            raise VLLMValidationError(
++                                "Maximum file size exceeded",
++                                parameter="audio_filesize_mb",
++                                value=total / (1024 * 1024),
++                            )
++                        chunks.append(chunk)
++                    buf_obj = b"".join(chunks)
++                    n_buf = len(buf_obj)
++                    use_pooled = False
++
++            parsed = _parse_multipart_bytes(buf_obj, n_buf, boundary, max_file_bytes)
++            if parsed is not None:
++                (body_start, body_end), fields = parsed
++                try:
++                    req = TranscriptionRequest.model_validate(fields)
++                except HTTPException:
++                    raise
++                except VLLMValidationError:
++                    raise
++                except Exception as exc:
++                    raise HTTPException(status_code=422, detail=str(exc)) from exc
++                if use_pooled:
++                    return _PooledAudioSlice(ba, body_start, body_end, _return_buf), req
++                _return_buf()
++                return bytes(memoryview(buf_obj)[body_start:body_end]), req
++            # Preserve already-read body so Starlette's form() fallback can parse it
++            raw_request._body = bytes(memoryview(buf_obj)[:n_buf])
++            _return_buf()
++        except BaseException:
++            _return_buf()
++            raise
++
++    # Fallback to Starlette FormData parser for non-standard uploads
++    form = await raw_request.form()
++    fields = {}
++    for k, v in form.multi_items():
++        if k in _LIST_FORM_FIELDS:
++            fields.setdefault(k, []).append(v)
++        else:
++            fields[k] = v
++    try:
++        req = TranscriptionRequest.model_validate(fields)
++    except HTTPException:
++        raise
++    except VLLMValidationError:
++        raise
++    except Exception as exc:
++        raise HTTPException(status_code=422, detail=str(exc)) from exc
++    audio_data = await read_upload_with_limit(req.file)
++    return audio_data, req
+ from transformers.models.whisper.tokenization_whisper import LANGUAGES
+ from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
+@@ -61,13 +364,13 @@
+         kwargs.setdefault("output_modalities", ["text"])
+         return self._engine_client.generate(*args, **kwargs)
+ 
++    def generate_batch_final(self, *args, **kwargs):
++        return self._engine_client.generate_batch_final(*args, **kwargs)
++
+ 
+-@router.post("/v1/audio/transcriptions")
+ @with_cancellation
+-@load_aware_call
+-async def create_transcriptions(raw_request: Request, request: Annotated[TranscriptionRequest, Form()]):
++async def _run_transcription(raw_request: Request, request: TranscriptionRequest, audio_data: bytes):
+     handler = raw_request.app.state.openai_serving_transcription
+-    audio_data = await read_upload_with_limit(request.file)
+     result = await handler.create_transcription(audio_data, request, raw_request)
+     if isinstance(result, ErrorResponse):
+         return JSONResponse(content=result.model_dump(), status_code=result.error.code)
+@@ -78,6 +381,17 @@
+     return StreamingResponse(content=result, media_type="text/event-stream")
+ 
+ 
++@router.post("/v1/audio/transcriptions")
++@load_aware_call
++async def create_transcriptions(raw_request: Request):
++    audio_data, request = await _read_and_parse_transcription_request(raw_request)
++    try:
++        return await _run_transcription(raw_request=raw_request, request=request, audio_data=audio_data)
++    finally:
++        if isinstance(audio_data, _PooledAudioSlice):
++            audio_data.release()
++
++
+ class OmniOpenAIServingTranscription(OpenAIServingTranscription):
+     """Expose native transcription and optional forced word timestamps.
+ 
+@@ -195,12 +509,20 @@
+ 
+     async def create_transcription(
+         self,
+-        audio_data: bytes,
++        audio_data: bytes | memoryview | _PooledAudioSlice,
+         request: TranscriptionRequest,
+         raw_request: Request | None = None,
+     ):
+         if getattr(self.model_cls, "has_host_frontend", False):
+             return await self._create_host_frontend_transcription(audio_data, request, raw_request)
++        if isinstance(audio_data, _PooledAudioSlice):
++            raw_bytes = audio_data.tobytes()
++            audio_data.release()
++            audio_data = raw_bytes
++        elif isinstance(audio_data, memoryview):
++            mv = audio_data
++            audio_data = mv.tobytes()
++            mv.release()
+         is_qwen3_asr = getattr(getattr(self.model_config, "hf_config", None), "model_type", None) == "qwen3_asr"
+         # Qwen retains its verbose_json word-alignment default. Other ASR
+         # models opt into forced alignment by explicitly requesting words.
+@@ -403,53 +725,196 @@
+             raw_request.state.request_metadata = metadata
+         model_cls = self.model_cls
+         engine_request_ids: list[str] = []
++        job = None
++        loop = asyncio.get_running_loop()
++        lora_request = self._maybe_get_adapters(request)
++        trace_headers = None if raw_request is None else await self._get_trace_headers(raw_request.headers)
++        use_fast_batch = (
++            getattr(self.engine_client, "num_stages", 0) == 1
++            and hasattr(self.engine_client, "generate_batch_final")
++        )
++        prompt_cache = getattr(self, "_host_frontend_prompt_cache", None)
++        if prompt_cache is None:
++            prompt_cache = {}
++            self._host_frontend_prompt_cache = prompt_cache
++
++        async def _get_base_engine_input(prompt_key: tuple[int, ...]) -> dict:
++            base = prompt_cache.get(prompt_key)
++            if base is None:
++                parsed_prompt = parse_model_prompt(self.model_config, {"prompt_token_ids": list(prompt_key)})
++                (rendered,) = await self.renderer.render_cmpl_async([parsed_prompt])
++                base = dict(rendered)
++                prompt_cache[prompt_key] = base
++            return base
++
++        do_early = (
++            use_fast_batch
++            and getattr(self, "_inflight_engine_chunks", 0) < 30
++            and getattr(self, "_early_stream_active", 0) < 3
++        )
++        if do_early:
++            self._early_stream_active = getattr(self, "_early_stream_active", 0) + 1
++        main_finished = False
++        early_task: asyncio.Task | None = None
++        early_count = 0
++        early_shm_paths: list[str] = []
++        submitted_chunks = 0
++
++        async def _run_early_batch(prompt_ids_list: list[int], max_tokens_val: int, early_chunks: list) -> list:
++            nonlocal submitted_chunks
++            base_input = await _get_base_engine_input(tuple(prompt_ids_list))
++            shared_sp = SamplingParams.from_optional(
++                temperature=0.0,
++                max_tokens=max_tokens_val,
++                output_kind=RequestOutputKind.FINAL_ONLY,
++                detokenize=False,
++                skip_clone=True,
++            )
++            batch_prompts = []
++            batch_params = []
++            batch_ids = []
++            for idx, ch in enumerate(early_chunks):
++                p = dict(base_input)
++                p["additional_information"] = dict(ch.stage_inputs)
++                cid = f"{request_id}-{idx}"
++                engine_request_ids.append(cid)
++                batch_prompts.append(p)
++                batch_params.append(shared_sp)
++                batch_ids.append(cid)
++            n_sub = len(batch_ids)
++            submitted_chunks += n_sub
++            self._inflight_engine_chunks = getattr(self, "_inflight_engine_chunks", 0) + n_sub
++            return await self.engine_client.generate_batch_final(
++                batch_prompts,
++                batch_params,
++                batch_ids,
++                lora_request=lora_request,
++            )
++
++        def _start_early_batch(prompt_ids_list: list[int], max_tokens_val: int, early_chunks: list) -> None:
++            nonlocal early_task, early_count
++            if main_finished or early_task is not None:
++                return
++            early_count = len(early_chunks)
++            early_task = loop.create_task(_run_early_batch(prompt_ids_list, max_tokens_val, early_chunks))
++
++        def _early_submit_cb(prompt_ids_list, max_tokens_val, early_chunks, early_shm_path):
++            early_shm_paths.append(early_shm_path)
++            try:
++                loop.call_soon_threadsafe(_start_early_batch, prompt_ids_list, max_tokens_val, early_chunks)
++            except RuntimeError:
++                pass
++
+         try:
+-            job = await asyncio.get_running_loop().run_in_executor(
+-                self._preprocess_executor,
+-                model_cls.host_frontend_prepare,
+-                self.model_config,
+-                audio_data,
+-                request.language,
+-            )
+-            lora_request = self._maybe_get_adapters(request)
+-            trace_headers = None if raw_request is None else await self._get_trace_headers(raw_request.headers)
++            if do_early:
++                _early_bs = 5 if getattr(self, "_inflight_engine_chunks", 0) == 0 else 10
++                job = await loop.run_in_executor(
++                    self._preprocess_executor,
++                    lambda: model_cls.host_frontend_prepare(
++                        self.model_config,
++                        audio_data,
++                        request.language,
++                        early_submit_cb=_early_submit_cb,
++                        early_batch_size=_early_bs,
++                    ),
++                )
++            else:
++                job = await loop.run_in_executor(
++                    self._preprocess_executor,
++                    model_cls.host_frontend_prepare,
++                    self.model_config,
++                    audio_data,
++                    request.language,
++                )
++            main_finished = True
+             generators = []
+-            for index, chunk in enumerate(job.chunks):
+-                parsed_prompt = parse_model_prompt(self.model_config, {"prompt_token_ids": list(chunk.prompt_token_ids)})
+-                (engine_input,) = await self.renderer.render_cmpl_async([parsed_prompt])
+-                prompt = dict(engine_input)
++            base_engine_input = await _get_base_engine_input(tuple(job.prompt_ids))
++            max_tokens_val = job.chunks[0].max_tokens if job.chunks else 1
++            shared_params = SamplingParams.from_optional(
++                temperature=0.0,
++                max_tokens=max_tokens_val,
++                output_kind=RequestOutputKind.FINAL_ONLY,
++                detokenize=False,
++                skip_clone=True,
++            )
++            start_idx = early_count if early_task is not None else 0
++            for index in range(start_idx, len(job.chunks)):
++                chunk = job.chunks[index]
++                prompt = dict(base_engine_input)
+                 prompt["additional_information"] = dict(chunk.stage_inputs)
+-                params = SamplingParams.from_optional(
++                params = shared_params if chunk.max_tokens == max_tokens_val else SamplingParams.from_optional(
+                     temperature=0.0,
+                     max_tokens=chunk.max_tokens,
+                     output_kind=RequestOutputKind.FINAL_ONLY,
++                    detokenize=False,
+                     skip_clone=True,
+                 )
+                 chunk_id = request_id if len(job.chunks) == 1 else f"{request_id}-{index}"
+                 engine_request_ids.append(chunk_id)
+-                generators.append(
++                generators.append((prompt, params, chunk_id))
++
++            token_ids: list[list[int] | None] = [None] * len(job.chunks)
++            prompt_tokens = 0
++            if use_fast_batch:
++                batch_prompts = [g[0] for g in generators]
++                batch_params = [g[1] for g in generators]
++                batch_ids = [g[2] for g in generators]
++                if batch_ids:
++                    n_sub = len(batch_ids)
++                    submitted_chunks += n_sub
++                    self._inflight_engine_chunks = getattr(self, "_inflight_engine_chunks", 0) + n_sub
++                if early_task is not None and batch_ids:
++                    early_results, rest_results = await asyncio.gather(
++                        early_task,
++                        self.engine_client.generate_batch_final(
++                            batch_prompts,
++                            batch_params,
++                            batch_ids,
++                            lora_request=lora_request,
++                        ),
++                    )
++                    raw_results = list(early_results) + list(rest_results)
++                elif early_task is not None:
++                    raw_results = list(await early_task)
++                else:
++                    raw_results = await self.engine_client.generate_batch_final(
++                        batch_prompts,
++                        batch_params,
++                        batch_ids,
++                        lora_request=lora_request,
++                    )
++                for index, res in enumerate(raw_results):
++                    if res is None:
++                        raise RuntimeError("ASR did not return a transcription for every audio chunk.")
++                    if isinstance(res, list):
++                        res = res[0]
++                    output = res.outputs[0]
++                    if output.finish_reason == "error":
++                        raise RuntimeError("ASR generation failed.")
++                    token_ids[index] = list(output.token_ids)
++                    prompt_tokens += len(res.prompt_token_ids or [])
++            else:
++                async_gens = [
+                     self.engine_client.generate(
+-                        prompt,
+-                        params,
+-                        chunk_id,
++                        p,
++                        sp,
++                        cid,
+                         output_modalities=["text"],
+                         lora_request=lora_request,
+                         trace_headers=trace_headers,
+                     )
+-                )
+-
+-            token_ids: list[list[int] | None] = [None] * len(job.chunks)
+-            prompt_tokens = 0
+-            async for index, result in merge_async_iterators(*generators):
+-                if result.error:
+-                    raise RuntimeError(result.error)
+-                if result.final_output_type != "text" or not result.finished:
+-                    continue
+-                output = result.outputs[0]
+-                if output.finish_reason == "error":
+-                    raise RuntimeError("ASR generation failed.")
+-                token_ids[index] = list(output.token_ids)
+-                prompt_tokens += len(result.prompt_token_ids or [])
++                    for p, sp, cid in generators
++                ]
++                async for index, result in merge_async_iterators(*async_gens):
++                    if result.error:
++                        raise RuntimeError(result.error)
++                    if result.final_output_type != "text" or not result.finished:
++                        continue
++                    output = result.outputs[0]
++                    if output.finish_reason == "error":
++                        raise RuntimeError("ASR generation failed.")
++                    token_ids[index] = list(output.token_ids)
++                    prompt_tokens += len(result.prompt_token_ids or [])
+             if any(ids is None for ids in token_ids):
+                 raise RuntimeError("ASR did not return a transcription for every audio chunk.")
+             text = model_cls.host_frontend_text(self.model_config, job, token_ids)
+@@ -465,12 +930,45 @@
+                 )
+             return TranscriptionResponse(text=text, usage={"type": "duration", "seconds": math.ceil(job.duration_s)})
+         except asyncio.CancelledError:
++            main_finished = True
++            if early_task is not None and not early_task.done():
++                early_task.cancel()
++                await asyncio.gather(early_task, return_exceptions=True)
+             await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
+             raise
+         except ValueError as exc:
++            main_finished = True
++            if early_task is not None and not early_task.done():
++                early_task.cancel()
++                await asyncio.gather(early_task, return_exceptions=True)
+             if engine_request_ids:
+                 await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
+             return self.create_error_response(str(exc))
+         except Exception:
++            main_finished = True
++            if early_task is not None and not early_task.done():
++                early_task.cancel()
++                await asyncio.gather(early_task, return_exceptions=True)
+             await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
+             raise
++        finally:
++            main_finished = True
++            if do_early:
++                self._early_stream_active = max(0, getattr(self, "_early_stream_active", 1) - 1)
++            if submitted_chunks:
++                self._inflight_engine_chunks = max(0, getattr(self, "_inflight_engine_chunks", 0) - submitted_chunks)
++            if isinstance(audio_data, _PooledAudioSlice):
++                audio_data.release()
++            elif isinstance(audio_data, memoryview):
++                try:
++                    audio_data.release()
++                except Exception:
++                    pass
++            cleanup = getattr(model_cls, "host_frontend_cleanup", None)
++            if callable(cleanup) and job is not None:
++                cleanup(job)
++            for p in early_shm_paths:
++                try:
++                    os.unlink(p)
++                except OSError:
++                    pass
+--- a/vllm_omni/metrics/stats.py
++++ b/vllm_omni/metrics/stats.py
+@@ -944,7 +944,7 @@
+                 parts.append(f"transfers=[{','.join(transfer_parts)}]")
+             if "ar2diffusion_ms" in pt:
+                 parts.append(f"ar2diffusion={pt['ar2diffusion_ms']:.2f}ms")
+-            logger.info("[OmniTiming] %s", " ".join(parts))
++            logger.debug("[OmniTiming] %s", " ".join(parts))
+ 
+     def build_and_log_summary(self) -> dict[str, Any]:
+         if not self.log_stats:

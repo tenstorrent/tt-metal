@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+pipeline: cohere_asr_v2
+model_runner: v1
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    max_model_len: 512
+    max_num_seqs: 1210
+    max_num_batched_tokens: 8192
+    block_size: 64
+    enable_prefix_caching: false
+    async_scheduling: false
+    additional_config:
+      tt:
+        trace_mode: decode_only
+        enable_model_warmup: false
+        l1_small_size: 65536
+        trace_region_size: 402653184
+        num_command_queues: 2
+        fabric_config: DISABLED
+        sample_on_device_mode: all
+        decode_interleave_enabled: false
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 506
