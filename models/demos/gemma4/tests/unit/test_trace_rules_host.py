@@ -880,6 +880,31 @@ def _trace_generator():
     return g
 
 
+def test_traced_chunks_reuse_the_sequential_prefill_row():
+    g = _trace_generator()
+    m = g.model[0]
+    table = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
+    m._active_page_tables_per_layer = [table]
+    g._install_per_layer_page_tables = lambda *args, **kwargs: None
+    for row in range(2):
+        pt = table[row : row + 1]
+        g._activate_sequential_per_layer_row(pt)
+        for start in (0, 2048):
+            g._easy_trace_prefill(
+                torch.zeros(1, 2048, dtype=torch.long),
+                page_table=pt,
+                model_id=0,
+                last_token_idx=start + 2047,
+                num_cached_tokens=start,
+                prefill_seq_len=2048,
+                force_chunk_page_table=True,
+            )
+            assert m._sequential_row_cursor == row + 1
+            assert torch.equal(m._active_page_tables_per_layer[0], pt)
+    g._clear_sequential_batch_page_tables()
+    assert m._sequential_row_cursor == 0
+
+
 @pytest.mark.usefixtures("_pad_knob")
 def test_the_traced_single_user_call_is_keyed_and_captured_at_the_gemma4_bucket():
     g = _trace_generator()
