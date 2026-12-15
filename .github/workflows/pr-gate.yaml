@@ -167,10 +167,12 @@ jobs:
       any-code-changed: ${{ steps.find-changes.outputs.any-code-changed }}
       run-clang-tidy: ${{ steps.find-changes.outputs.run-clang-tidy }}
       docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
+      docs-build-changed: ${{ steps.find-changes.outputs.docs-build-changed }}
       cmake-changed: ${{ steps.find-changes.outputs.cmake-changed }}
       tt-metalium-changed: ${{ steps.find-changes.outputs.tt-metalium-changed }}
       tt-nn-changed: ${{ steps.find-changes.outputs.tt-nn-changed }}
       tt-metalium-or-tt-nn-tests-changed: ${{ steps.find-changes.outputs.tt-metalium-or-tt-nn-tests-changed }}
+      build-workflows-changed: ${{ steps.find-changes.outputs.build-workflows-changed }}
       tt-train-changed: ${{ steps.find-changes.outputs.tt-train-changed }}
       model-charts-changed: ${{ steps.find-changes.outputs.model-charts-changed }}
       llk-wormhole-changed: ${{ steps.find-changes.outputs.llk-wormhole-changed }}
@@ -369,9 +371,15 @@ jobs:
       enable-kernel-ccache: true
 
   build-docs:
+    # Runs only for changes that the docs build reads: the ttnn and tt-metalium sources
+    # (docstrings, doxygen headers), the build that makes the ttnn import artifact, and
+    # the files that docs-build-changed lists in find-changed-files.sh.
     if: >-
-      ${{ needs.find-changed-files.outputs.any-code-changed == 'true' ||
-          needs.find-changed-files.outputs.docs-changed == 'true' }}
+      ${{ needs.find-changed-files.outputs.tt-nn-changed == 'true' ||
+          needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
+          needs.find-changed-files.outputs.cmake-changed == 'true' ||
+          needs.find-changed-files.outputs.build-workflows-changed == 'true' ||
+          needs.find-changed-files.outputs.docs-build-changed == 'true' }}
     needs: [find-changed-files, asan-build, build-docker-images]
     uses: ./.github/workflows/docs-latest-public.yaml
     secrets: inherit

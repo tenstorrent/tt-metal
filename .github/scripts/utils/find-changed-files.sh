@@ -236,6 +236,24 @@ if git diff --name-only --diff-filter=D "${MERGE_BASE}..HEAD" -- \
     LLK_TESTS_CHANGED=true
 fi
 
+# docs-build-changed: the files that the build-docs job of the PR Gate reads and that
+# tt-nn-changed, tt-metalium-changed, and cmake-changed do not cover. docs-changed and
+# tt-nn-tests-changed are too wide for that job: docs-changed is true for each .md or
+# .rst file in the repository. The tools pattern is there because the job runs
+# `uv pip install .` and setup.py finds its packages in tools/.
+DOCS_BUILD_CHANGED=false
+while IFS= read -r FILE; do
+    case "$FILE" in
+        docs/*|INSTALLING.md|ttnn/tutorials/*|\
+        tests/ttnn/docs_examples/*|\
+        tests/ttnn/unit_tests/operations/debug/test_generic_op_program_spec.py|\
+        scripts/detect_undocumented_ttnn_ops.py|tests/scripts/run_build_docs.sh|\
+        setup.py|pyproject.toml|MANIFEST.in|tools/*/__init__.py)
+            DOCS_BUILD_CHANGED=true
+            ;;
+    esac
+done <<< "$CHANGED_FILES"
+
 # --- run-clang-tidy inputs: raw snapshot + dedicated re-scans ---------------
 # Snapshot the language-agnostic per-file flags NOW, before the blanket
 # submodule/workflow "treat as everything changed" fallback below mutates
@@ -435,6 +453,7 @@ declare -A changes=(
     [any-code-changed]=$ANY_CODE_CHANGED
     [run-clang-tidy]=$RUN_CLANG_TIDY
     [docs-changed]=$DOCS_CHANGED
+    [docs-build-changed]=$DOCS_BUILD_CHANGED
     [model-charts-changed]=$MODEL_CHARTS_CHANGED
     [models-changed]=$MODELS_CHANGED
     [build-workflows-changed]=$BUILD_WORKFLOWS_CHANGED

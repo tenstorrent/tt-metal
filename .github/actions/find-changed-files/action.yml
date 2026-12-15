@@ -30,6 +30,8 @@ outputs:
     value: ${{ steps.find-changed-files.outputs.run-clang-tidy }}
   docs-changed:
     value: ${{ steps.find-changed-files.outputs.docs-changed }}
+  docs-build-changed:
+    value: ${{ steps.find-changed-files.outputs.docs-build-changed }}
   model-charts-changed:
     value: ${{ steps.find-changed-files.outputs.model-charts-changed }}
   models-changed:

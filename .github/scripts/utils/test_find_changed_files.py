@@ -87,3 +87,40 @@ def test_other_deletions_stay_unrouted(repo, deleted):
     (repo / deleted).unlink()
     flags = _flags(repo)
     assert not any(flags.values()), [name for name, on in flags.items() if on]
+
+
+def _add(repo: Path, name: str) -> None:
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("content\n")
+    _git(repo, "add", name)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "docs/source/ttnn/ttnn/api.rst",
+        "INSTALLING.md",
+        "ttnn/tutorials/ttnn_intro.ipynb",
+        "tests/ttnn/docs_examples/examples_mapping.py",
+        "tests/ttnn/unit_tests/operations/debug/test_generic_op_program_spec.py",
+        "tools/new_package/__init__.py",
+    ],
+)
+def test_docs_build_inputs_set_docs_build_changed(repo, changed):
+    _add(repo, changed)
+    assert _flags(repo)["docs-build-changed"]
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "models/demos/README.md",
+        "tt-train/docs/FSDP.md",
+        "tests/ttnn/unit_tests/operations/test_add.py",
+        "tools/tracy/process_ops_logs.py",
+    ],
+)
+def test_files_that_the_docs_build_does_not_read_leave_docs_build_changed_off(repo, changed):
+    _add(repo, changed)
+    assert not _flags(repo)["docs-build-changed"]
