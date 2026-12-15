@@ -39,9 +39,11 @@ struct SDPAProgramConfig {
     // dynamic_local_n, K splits, segmented accumulation or matmul_math_fidelity.
     bool streaming_fp32_dest = false;
     // Ring joint only: also run SDPA on the cores (x .. grid.x - 1, grid.y) of the CCL row below the grid that the
-    // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset). Only the core a (head, Q
-    // chunk) unit runs on changes: outputs are byte-identical to the rectangle. No K splits, GQA / shared-K multicast,
-    // cross attention, sliding window, dynamic_local_n or KV cache.
+    // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset, row-major on that row;
+    // every CCL-row core must be in the op's sub-device). Only the core a (head, Q chunk) unit runs on changes: outputs
+    // are byte-identical to the rectangle. Non-causal, unbalanced MHA self-attention only: no joint inputs, attention
+    // sink, K / V dtype other than Q's, K splits, GQA / shared-K multicast, cross attention, sliding window,
+    // dynamic_local_n or KV cache.
     std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
 };
 
