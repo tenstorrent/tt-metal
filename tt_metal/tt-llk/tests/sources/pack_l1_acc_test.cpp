@@ -65,13 +65,13 @@ void unpack_dest_bank_tiles(
     }
     else
     {
+        const ckernel::TensorShape tensor_shape = tilize_tensor_shape(num_faces);
         for (std::uint32_t row = 0; row < block_rt_dim; ++row)
         {
             const std::uint32_t read_offset = row * block_ct_dim;
             for (std::uint32_t column = 0; column < block_ct_dim; ++column)
             {
-                _llk_unpack_tilize_wrapper_(
-                    L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape(num_faces));
+                _llk_unpack_tilize_wrapper_(L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tensor_shape);
             }
         }
     }
@@ -95,12 +95,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_TILES_IN_BLOCK * NUM_BLOCKS;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         unpack_dest_bank_init(formats, num_faces, block_ct_dim);
         PROFILER_SYNC();
     }
@@ -129,7 +133,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
