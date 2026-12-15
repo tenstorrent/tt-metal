@@ -33,16 +33,18 @@ def host_prefill_tables(config, position_ids: torch.Tensor, rows: int) -> tuple[
 
 
 class TtDecodeRope:
-    """``cos``, ``sin`` of one decoded token, looked up on device by its rotary position.
+    """``cos``, ``sin`` of decoded tokens and of the expert's action tokens, looked up on device by
+    their rotary positions below ``max_position``.
 
-    Decoded tokens are text, whose three M-RoPE positions are equal, so one row of a plain
-    1D table serves them.
+    Both are text positions, equal on the three M-RoPE axes, so one row of a plain 1D table serves
+    each token.
     """
 
     def __init__(self, device, config: TextConfig, max_position: int):
         positions = torch.arange(max_position).expand(3, -1)
         cos, sin = mrope_cos_sin(config, positions)
         self.head_dim = config.head_dim
+        self.max_position = max_position
 
         def upload(t):
             return ttnn.from_torch(

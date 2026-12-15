@@ -43,7 +43,7 @@ class TtTracedFlow:
         self.noise = ttnn.to_device(
             self._host_noise(torch.zeros(n, action_config.action_dim)), device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
-        self.trace = TtTrace(device, self._flow, lambda actions: ttnn.to_torch(actions)[0, 0].float())
+        self.trace = TtTrace(device, self._flow)
 
     @staticmethod
     def _host_noise(noise: torch.Tensor) -> ttnn.Tensor:
@@ -68,7 +68,7 @@ class TtTracedFlow:
     def __call__(self) -> torch.Tensor:
         """Actions ``[n_waypoints, action_dim]`` from the set noise, over the cache rows before
         ``positions.cache_index`` and at ``positions.expert_positions``."""
-        return self.trace()
+        return self.trace(lambda actions: ttnn.to_torch(actions)[0, 0].float())
 
     def release(self):
         self.trace.release()

@@ -24,7 +24,6 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
-from models.experimental.alpamayo2_edge.tt.trace import PendingToken
 from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 
@@ -82,21 +81,6 @@ class TtLanguageModel(LightweightModule):
         """``token_ids`` uint32 ``[1, rows]`` -> embeddings ``[1, 1, rows, hidden]``."""
         x = ttnn.embedding(token_ids, self.embed_tokens, layout=ttnn.TILE_LAYOUT, memory_config=memory_config)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
-
-    @staticmethod
-    def step_to_host(
-        outputs: tuple[ttnn.Tensor, ttnn.Tensor], read_logits: bool = False, wait: bool = True
-    ) -> tuple[torch.Tensor | None, int | PendingToken]:
-        """A prefill's or decode step's logits as ``logits_to_torch`` if ``read_logits``, and its drawn token,
-        or without ``wait`` a ``PendingToken`` read of it that leaves the device running."""
-        logits, token = outputs
-        if not wait:
-            assert not read_logits, "logits are read only when waiting for the step"
-            return None, PendingToken(token)
-        return (
-            TtLanguageModel.logits_to_torch(logits) if read_logits else None,
-            int(ttnn.to_torch(token).reshape(-1)[0]),
-        )
 
     @staticmethod
     def host_last_token_selector(prompt_len: int, rows: int) -> ttnn.Tensor:

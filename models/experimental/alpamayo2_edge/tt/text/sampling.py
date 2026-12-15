@@ -69,6 +69,7 @@ class TtTokenSampler:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.token = _row_major(torch.zeros(1, DECODE_ROWS, dtype=torch.int32), ttnn.uint32, device)
+        self.anchor = tokens.future_start
         self.seed = _row_major(torch.zeros(1, dtype=torch.int32), ttnn.uint32, device)
         assert vocab % (FOLD_ROWS * TILE) == 0, f"{vocab} columns do not fold into {FOLD_ROWS} rows of tiles"
         self.fold = vocab // FOLD_ROWS
@@ -98,6 +99,34 @@ class TtTokenSampler:
         ttnn.plus_one(self.seed)
         token = ttnn.repeat(ttnn.reshape(ids, (1, 1)), (1, DECODE_ROWS))
         ttnn.deallocate(ids)
+        ttnn.copy(token, self.token)
+        return token
+
+    def anchor_at(self, drawn: ttnn.Tensor, position: ttnn.Tensor, anchor_position: ttnn.Tensor) -> ttnn.Tensor:
+        """``drawn`` with the anchor in its place if ``position`` is ``anchor_position`` (both as
+        ``TtDecodeRope.host_position`` lays them out), also written to ``token``. Consumes ``drawn``."""
+
+        def as_float(t):
+            # fp32 holds every token id and position exactly.
+            tiles = ttnn.to_layout(ttnn.reshape(t, (1, 1, 1, DECODE_ROWS)), ttnn.TILE_LAYOUT)
+            out = ttnn.typecast(tiles, ttnn.float32)
+            ttnn.deallocate(tiles)
+            return out
+
+        position_float, anchor_float = as_float(position), as_float(anchor_position)
+        at_anchor = ttnn.eq(position_float, anchor_float)
+        ttnn.deallocate(position_float)
+        ttnn.deallocate(anchor_float)
+        drawn_float = as_float(drawn)
+        ttnn.deallocate(drawn)
+        chosen = ttnn.where(at_anchor, float(self.anchor), drawn_float)
+        ttnn.deallocate(at_anchor)
+        ttnn.deallocate(drawn_float)
+        tiles = ttnn.typecast(chosen, ttnn.uint32)
+        ttnn.deallocate(chosen)
+        ids = ttnn.to_layout(tiles, ttnn.ROW_MAJOR_LAYOUT)
+        ttnn.deallocate(tiles)
+        token = ttnn.reshape(ids, (1, DECODE_ROWS))
         ttnn.copy(token, self.token)
         return token
 

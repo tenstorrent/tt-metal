@@ -171,8 +171,8 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
 
     Raises:
         ValueError: The flow is guided or not Euler, the expert attends causally, the vision MLP is not tanh GELU,
-            the expert cannot read the LM's KV cache layer for layer, or the action tokens are not whole tiles of the
-            cache.
+            the expert cannot read the LM's KV cache layer for layer or rotates with other frequencies, or the action
+            tokens are not whole tiles of the cache.
     """
     acfg = cfg.action
     if acfg.use_classifier_free_guidance or acfg.int_method != "euler":
@@ -186,6 +186,9 @@ def validate_supported(cfg: Alpamayo2EdgeConfig) -> None:
     for name in ("layers", "kv_heads", "head_dim"):
         if getattr(cfg.text, name) != getattr(cfg.expert, name):
             raise ValueError(f"LM and expert must share KV-cache geometry ({name})")
+    # The expert's action tokens look up their rotations in the language model's decode table.
+    if cfg.text.rope_theta != cfg.expert.rope_theta:
+        raise ValueError("LM and expert must share rotary frequencies (rope_theta)")
     # The expert writes its action rows into the cache with fill_cache, a whole tile at a time.
     if acfg.n_waypoints % 32 != 0:
         raise ValueError(f"the action token count must be a multiple of 32, got {acfg.n_waypoints}")
