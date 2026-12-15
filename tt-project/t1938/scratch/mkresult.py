@@ -34,7 +34,7 @@ r = {
              "restrictions_block_bytes_after_23_retirements": 137978, "system_md_bytes_after_retirements_estimate": 252472,
              "draft_block_bytes": 64882, "retire_actions": 23, "paperwork_actions": 3, "exception_drafts": 8,
              "agent_orders_without_exception": 22, "agent_orders_still_open": 3, "reply_note": "c6065b0a761285af", "harness_commit": "5b91bfee",
-             "task_folder_head": "12dd17c0f538"},
+             "task_folder_commit": "d6a610889755"},
  "tried": [
   {"title": "Trim the 28 prompt-note sections from ttproject's notes draft, each checked for rules, commands and cites", "outcome": "kept", "result": "47,293 B to 39,169 B; system.md 299,452 B to 291,328 B"},
   {"title": "Store the draft's numbered Restrictions form (B1-B20, E1-E48) through charter actions", "outcome": "rejected", "result": "the charter tool keeps one line per exception and ban and has no same-meaning rewrite; 0 B saved this way"},
