@@ -32,3 +32,37 @@ def test_conv2d(device):
         return_output_dim=True,
     )
     logger.debug(f"Output shape: {output.shape}, output height and width: {output_height}, {output_width}")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_prepare_conv_weights(device):
+    # Prepare the weights once for this input and these arguments, then pass them to each ttnn.conv2d call with them
+    input_tensor = ttnn.from_torch(
+        torch.randn(1, 16, 16, 32), dtype=ttnn.bfloat16, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    conv_args = dict(
+        in_channels=32,
+        out_channels=64,
+        batch_size=1,
+        input_height=16,
+        input_width=16,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16),
+    )
+    weight_tensor = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(torch.randn(64, 32, 3, 3), dtype=ttnn.bfloat16),
+        weights_format="OIHW",
+        has_bias=False,
+        input_memory_config=input_tensor.memory_config(),
+        input_layout=input_tensor.layout,
+        input_dtype=input_tensor.dtype,
+        **conv_args,
+    )
+
+    output = ttnn.conv2d(input_tensor=input_tensor, weight_tensor=weight_tensor, **conv_args)
+    logger.debug(f"Output shape: {output.shape}")
