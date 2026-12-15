@@ -492,7 +492,7 @@ models:
     bh_p150: 30
   vllm:
     wh_galaxy_perf: 430
-    bh_quietbox_2: 310
+    bh_quietbox_2: 370  # +60 for Qwen3.8-27B structured output
     wh_llmbox: 370
     bh_loudbox: 320
     bh_galaxy: 150  # Qwen3-32B 65 + GLM-5.3-Flash 85 (PR #64931)
