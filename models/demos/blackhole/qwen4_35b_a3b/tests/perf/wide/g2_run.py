@@ -8,6 +8,12 @@
     The seams of K-H are untouched: ``DraftInLoop`` wraps ``model.reset_state`` / ``round`` / ``commit_wide`` on the INSTANCE (restored by ``uninstall``) and is the ``draft_hook`` / ``on_round`` of ``generate_wide``.
     D and the verify run SERIALIZED on the 1 x 4 mesh (one queue order: the draft's device work is enqueued after the commit and read before the next launch).
 
+D-733 PLAN OF RECORD OF THIS TREE (wt/qwen4_wide_g2b = K-H h5 line + K-E): the verify loop runs with QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8 and the real chunked GDN kernel (``run`` sets these three with
+``setdefault`` before the model is built: anything exported wins), the drafter is the LOCKSTEP drafter below. READ THE NUMBERS RIGHT: G-E2b's 3.315 ms is ONE tp rank (one quarter of the draft: 4 q heads, 1 KV head, 1/4 of the MLP and of the
+lm_head), which on its own does not produce proposals (the 12 partial sums need the ring all-reduce). The lockstep drafter runs the 4 ranks one after the other on chip 0, so its measured ``draft_ms`` is ~4 x 3.3 = ~13 ms [E] (+ the
+taps hop, + the host merge) and the loop wall / tok/s/user measured here are NOT the production figures: the verdict carries ``projection`` = tok/s/user at D = 3.315 (the one-rank bound, no CCL, no merge: unreachable) and D = 5.04 (the
+measured mesh drafter, ``--drafter mesh``, G-E4 17:50Z) from the same rounds: round_D = loop_ms - draft_ms + D.
+
 HOW THE DRAFT RANK RUNS (v1): the drafter is ``LockstepDrafter``: its tp = 4 ranks (``DraftFused``, the v3 default config of G-E2b) run one after the other on a 1 x 1 SUBMESH of chip 0 (``mesh.create_submesh``); the five tap slots are
 copied chip 0 -> host -> the submesh (~0.6 ms [E]; ``SubmeshTapsFeed``). So the measured D is ~ tp x the per-rank figure of G-E2b (3.32 ms / rank on its own chip, PAR) and is reported as ``draft_ms`` (serial); the figures that
 matter here are AL, the tokens and the loop wiring. A mesh drafter (rank r on chip r, ttnn all-reduce on the ring) is K-E phase 3. ``--trace-draft`` captures the append + block of the 4 ranks in ONE trace (the selector merge reads the host: eager).
@@ -26,6 +32,8 @@ AR decode) of the same prompt, up to the first position arm B (the same chunked 
 
     g2_run.py --out g2.jsonl --rounds-out g2_rounds.jsonl [--kinds agentx --quartets 6 --new-tokens 128 --ring prefill|cold --trace-draft --ti-dir <dir>]      (env of ``g2_window.sh``)
 Exit: 0 PASS (no crash, AL >= --al-gate on the pooled batches, tokens equal where references exist) | 1 AL below the gate | 4 a token gate failed | 2 crash.
+``--token-gate info``: the token gates (TI arm A / B, ``--tokens-ref``) are reported, never fail the run (the D-733 window: the chunk kernel and PLE_BATCH ids vs the serial path are informational);
+``--tokens-out F`` writes the committed ids of every main-pass prompt, ``--tokens-ref F`` compares this run's ids with such a file (the PLE_BATCH=0 / feed off reference cell).
 Pure helpers + ``DraftInLoop`` first (host tested: tests/test_g2_run_no_device.py, ttsim: tests/g2_loop_sim.py); the device part is ``run``."""
 
 from __future__ import annotations
@@ -46,6 +54,11 @@ G0 = "/home/ttuser/ssinghal/qwen4_program/g0"
 TI_DIR = "/home/ttuser/ssinghal/qwen4_program/dfl_ka/ti"
 PROMPTS_SHA = "3abd7d70fcb184958a787d2d5a1cc0389999c3b560112c0d5192434b8317df99"  # g0/ti_prompts_v1.json (K-A, D-726)
 SKIP = 4  # first decode rounds capture the verify traces / warm the programs: left out of the steady figures (g1_run.SKIP_ROUNDS)
+PLAN_ENV = (
+    ("QWEN4_WIDE_PLE_BATCH", "1"),
+    ("QWEN4_WIDE_FEED", "dev"),
+    ("QWEN4_V2_READ0", "8"),
+)  # D-733: batched PLE pass, device feed, device-0 verdict reads (K-H h5 line)
 AL_GATE = 3.0  # AgentX pooled AL floor of G2 (K-I pooled lower bound 2.96; CPU 3.13)
 
 
@@ -240,8 +253,25 @@ def summarize(rec: list, skip: int = SKIP) -> dict:
             host_ms=round(loop - ver - com - dr, 3),
             al_steady=round(al_st, 4),
             tok_s_user=round(al_st / (loop / 1e3), 2),
+            tok_s_users=[round(float(x) / (loop / 1e3), 2) for x in np.mean([r["adv"] for r in st], 0)],
         )
     return out
+
+
+D_PROJECT = (
+    3.315,
+    5.04,
+)  # ms: one tp rank of G-E2b v3 (a bound: no CCL, no merge) / the measured mesh drafter (ke_ge4 traced 17:50Z)
+
+
+def project(s: dict, ds=D_PROJECT) -> dict:
+    """tok/s/user of the steady rounds of ``summarize`` if the draft took ``D`` ms instead of the measured ``draft_ms``: round_D = loop_ms - draft_ms + D (verify, commit and host unchanged)."""
+    if "loop_ms" not in s:
+        return {}
+    return {
+        f"{d:g}": dict(round_ms=round(s["loop_ms"] - s["draft_ms"] + d, 3), tok_s_user=round(s["al_steady"] / ((s["loop_ms"] - s["draft_ms"] + d) / 1e3), 2))
+        for d in ds
+    }  # fmt: skip
 
 
 # ---- the device parts ---------------------------------------------------------------------------------------------------------------------------------------
@@ -411,6 +441,11 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
     drafter = loop.dr
     kinds = [k for k in a.kinds.split(",") if k]
     pooled, gate_bad, first_tokens, main_rec, cold_pool = [], False, {}, {}, []
+    info = getattr(a, "token_gate", "hard") == "info"  # the token gates are reported, they do not fail the run
+    ids_ref = None
+    if getattr(a, "tokens_ref", None):
+        ids_ref = {int(k): v for k, v in json.load(open(a.tokens_ref)).items()}
+    ids_out, ids_cmp = {}, []
     for bi, b in enumerate(batches + batches[: a.cold_quartets]):
         cold = bi >= len(batches)
         loop.ring = "cold" if cold else a.ring
@@ -428,6 +463,16 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
             continue
         first_tokens[b["q"]] = res.tokens
         main_rec[b["q"]] = list(loop.rec)
+        for u, gi in enumerate(b["idx"]):
+            ids_out[gi] = [int(t) for t in res.tokens[u]]
+            if (
+                ids_ref is not None and gi in ids_ref
+            ):  # informational: this run's committed ids vs the reference cell's (the same prompt)
+                n = min(len(ids_out[gi]), len(ids_ref[gi]))
+                div = next((i for i in range(n) if ids_out[gi][i] != ids_ref[gi][i]), None)
+                ids_cmp.append(dict(prompt=gi, compared=n, equal=div is None, first_div=div))
+        if ids_ref is not None:
+            rec(ev="ids_ref", q=b["q"], prompts=[c for c in ids_cmp if c["prompt"] in b["idx"]])
         gates = []
         for u, gi in enumerate(b["idx"]):
             if not ti_ok:
@@ -465,14 +510,27 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
         rec(ev="cold_loss", quartets=a.cold_quartets, al_main=summarize(main_same)["al"], al_cold=summarize(cold_pool)["al"],
             loss_pct=round(100 * (1 - summarize(cold_pool)["al"] / summarize(main_same)["al"]), 2))  # fmt: skip
     al_ok = tot.get("al", 0.0) >= a.al_gate
+    if getattr(a, "tokens_out", None):
+        json.dump(ids_out, open(a.tokens_out, "w"))
+    fail_tokens = gate_bad and not info
     split = (
         drafter.prof_summary() if hasattr(drafter, "prof_summary") else None
     )  # the mesh drafter's host split of a round (enqueue A, read + merge + stage, enqueue B)
-    rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, trace_error=getattr(drafter, "trace_error", None),
-        line=f"G2 {'PASS' if al_ok and not gate_bad else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
+    ids_ok = None if not ids_cmp else all(c["equal"] for c in ids_cmp)
+    proj = project(tot)
+    proj_txt = (
+        "; tok/s/user if D were " + ", ".join(d + " ms: " + str(v["tok_s_user"]) for d, v in proj.items())
+        if proj
+        else ""
+    )
+    rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, projection=proj, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, token_gate="info" if info else "hard",
+        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None),
+        line=f"G2 {'PASS' if al_ok and not fail_tokens else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
         f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} ({'mesh drafter: D' if getattr(a, 'drafter', 'lockstep') == 'mesh' else 'serial lockstep'}) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
-        f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else ('FAIL' if gate_bad else 'equal')}")  # fmt: skip
-    return 4 if gate_bad else (0 if al_ok else 1)
+        f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else (('DIFFER (informational)' if info else 'FAIL') if gate_bad else 'equal')}"
+        + ("" if ids_ok is None else f"; ids vs the reference cell: {'equal' if ids_ok else 'DIFFER (informational)'} on {len(ids_cmp)} prompts")
+        + proj_txt)  # fmt: skip
+    return 4 if fail_tokens else (0 if al_ok else 1)
 
 
 def parse(argv=None):
@@ -527,6 +585,22 @@ def parse(argv=None):
         "--ti-dir", default=TI_DIR, help="K-A's TI arm files (arm_a.json / arm_b.json); absent = no token gate"
     )
     ap.add_argument("--al-gate", type=float, default=AL_GATE)
+    ap.add_argument(
+        "--token-gate",
+        choices=("hard", "info"),
+        default="hard",
+        help="hard: tokens != TI arm A (before arm B's first mismatch) fail the run (rc 4); info: reported only",
+    )
+    ap.add_argument(
+        "--tokens-out",
+        default=None,
+        help="write the committed ids of every main-pass prompt (json {prompt index: ids})",
+    )
+    ap.add_argument(
+        "--tokens-ref",
+        default=None,
+        help="compare this run's ids with such a file (informational ``ids_ref`` records + the verdict)",
+    )
     ap.add_argument("--g0", default=G0)
     ap.add_argument("--trace-mb", type=int, default=768)
     ap.add_argument("--l1-small", type=int, default=4096)
@@ -564,6 +638,8 @@ def run(a) -> int:
     def say(*s):
         print("  ", *s, flush=True)
 
+    for k, v in PLAN_ENV:  # D-733: the plan-of-record verify loop (exported values win; the window exports them too)
+        os.environ.setdefault(k, v)
     W = WP.width_from_env()
     if W is None:
         raise SystemExit("QWEN4_WIDE=<W> must be set (8: K = 7)")
@@ -628,7 +704,7 @@ def run(a) -> int:
             ms.uninstall()
         model.phase_s = {}
         rec(ev="built", build_s=round(model.build_s, 1), B=B, W=W, K=K, context=context, quartets=len(batches), kinds=kinds, ring=a.ring, kernel_real=kernel_real,
-            gdn=os.environ.get("QWEN4_WIDE_GDN", "serial"), ti_refs=ti_ok, fused=a.fused, trace_draft=a.trace_draft, drafter=a.drafter)  # fmt: skip
+            gdn=os.environ.get("QWEN4_WIDE_GDN", "serial"), plan_env={k: os.environ.get(k) for k, _ in PLAN_ENV}, ti_refs=ti_ok, fused=a.fused, trace_draft=a.trace_draft, drafter=a.drafter)  # fmt: skip
         if a.drafter == "mesh":
             drafter, ddev, dcfg = build_mesh(model, mesh, a, K, say)
             feed = None  # the slots of the verify model ARE the drafter's taps (same mesh, no host hop)

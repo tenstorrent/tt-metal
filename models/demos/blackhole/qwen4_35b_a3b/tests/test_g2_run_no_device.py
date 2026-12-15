@@ -291,3 +291,91 @@ def test_mesh_drafter_flag_and_the_host_split_in_the_verdict(tmp_path, monkeypat
         and recs[-1]["drafter"] == "lockstep"
         and "serial lockstep" in recs[-1]["line"]
     )
+
+
+# ---- D-733: projection, informational token gates, ids reference, the plan env -------------------------------------------------------------------------------
+def test_projection_replaces_only_the_draft_ms_of_the_round():
+    s = dict(loop_ms=30.0, draft_ms=13.0, al_steady=3.0)
+    p = g2.project(s, (3.315, 5.04))
+    assert p["3.315"]["round_ms"] == pytest.approx(20.315) and p["3.315"]["tok_s_user"] == pytest.approx(
+        3.0 / 20.315e-3, rel=1e-3
+    )
+    assert p["5.04"]["round_ms"] == pytest.approx(22.04)
+    assert g2.project(dict(rounds=3)) == {}
+
+
+def test_per_lane_tok_s_in_the_summary_and_the_projection_in_the_verdict(tmp_path):
+    clock = iter(np.arange(0, 100, 0.001).tolist())
+    m, dr, loop = loop_for()
+    loop.clock = lambda: next(clock)
+    m.generate_wide(prompts_of(4, 9, seed=4), 40, draft_hook=loop.hook, on_round=loop.on_round)
+    s = g2.summarize(loop.rec, skip=1)
+    assert len(s["tok_s_users"]) == 4 and np.mean(s["tok_s_users"]) == pytest.approx(s["tok_s_user"], rel=1e-2)
+    rc, recs, _ = _run(tmp_path)
+    assert set(recs[-1]["projection"]) <= {"3.315", "5.04"}
+
+
+def test_token_gate_info_reports_but_does_not_fail(tmp_path):
+    bs = _batches()
+    rc, recs, _ = _run(tmp_path, ti=_ti(bs, 24, flip=(5, 7)), args=dict(token_gate="info"))
+    v = recs[-1]
+    assert (
+        rc == 0
+        and v["tokens_ok"] is False
+        and v["token_gate"] == "info"
+        and "DIFFER (informational)" in v["line"]
+        and "G2 PASS" in v["line"]
+    )
+    assert [g["ok"] for g in recs[1]["token_gate"]] == [True, False, True, True]  # still recorded
+
+
+def test_tokens_out_and_ref_compare_by_prompt(tmp_path):
+    out = tmp_path / "ids.json"
+    _run(tmp_path, args=dict(tokens_out=str(out)))
+    ids = json.load(open(out))
+    assert sorted(map(int, ids)) == list(range(8)) and all(len(v) >= 24 for v in ids.values())
+    rc, recs, _ = _run(tmp_path, args=dict(tokens_ref=str(out)))
+    v = recs[-1]
+    assert (
+        rc == 0
+        and v["ids_ref_ok"] is True
+        and v["ids_ref_prompts"] == 8
+        and "ids vs the reference cell: equal" in v["line"]
+    )
+    ids["3"][5] += 1  # one flipped id in the reference
+    json.dump(ids, open(out, "w"))
+    rc, recs, _ = _run(tmp_path, args=dict(tokens_ref=str(out)))
+    bad = [c for r in recs if r["ev"] == "ids_ref" for c in r["prompts"] if not c["equal"]]
+    assert rc == 0 and recs[-1]["ids_ref_ok"] is False and [(c["prompt"], c["first_div"]) for c in bad] == [(3, 5)]
+
+
+def test_plan_env_defaults_and_flags():
+    assert dict(g2.PLAN_ENV) == {"QWEN4_WIDE_PLE_BATCH": "1", "QWEN4_WIDE_FEED": "dev", "QWEN4_V2_READ0": "8"}
+    a = g2.parse(["--token-gate", "info", "--tokens-out", "o.json", "--tokens-ref", "r.json"])
+    assert (a.token_gate, a.tokens_out, a.tokens_ref) == ("info", "o.json", "r.json") and g2.parse(
+        []
+    ).token_gate == "hard"
+
+
+def test_window_report_lines(tmp_path):
+    rep = importlib.util.spec_from_file_location(
+        "g2_report_v2", Path(__file__).parent / "perf" / "wide" / "g2_report_v2.py"
+    )
+    R = importlib.util.module_from_spec(rep)
+    rep.loader.exec_module(R)
+    rc, recs, a = _run(tmp_path, args=dict(drafter="lockstep"))
+    lines = R.report("main", recs)
+    txt = "\n".join(lines)
+    assert (
+        "in-loop AL" in txt
+        and "per lane" in txt
+        and "PROJECTED with D = 3.315" in txt
+        and "PROJECTED with D = 5.04" in txt
+        and "cold ring" in txt
+    )
+    assert R.report("x", [])[-1].startswith("x: NO VERDICT")
+    p = tmp_path / "j.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in recs) + "\nnoise\n")
+    assert R.main(["main", str(p)]) == 0
+    p.write_text("noise\n")
+    assert R.main(["main", str(p)]) == 1
