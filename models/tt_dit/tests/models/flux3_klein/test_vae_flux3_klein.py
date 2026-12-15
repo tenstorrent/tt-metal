@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """FLUX 3 Klein VAE on a Galaxy against the torch VAE: the decoder at each served size, and the reference encoder on
-references of many shapes. After the pipeline's warm-up encodes, the warmed shapes and any shape from 256 px per side
-compile nothing; a smaller shape compiles on its first encode only."""
+references of many shapes. After the pipeline's warm-up encodes, the warmed shapes and any shape from
+MIN_ZERO_PROGRAM_SIDE (720 px) per side compile nothing; a smaller shape compiles on its first encode only."""
 
 from __future__ import annotations
 
@@ -26,9 +26,9 @@ from ....utils import tensor
 from ....utils.test import ring_params_8k
 
 # (width, height) before prepare_reference: the smallest reference, rows that split over the devices and rows that do
-# not, wide and tall 4 MP ones, small ones at and above MIN_ZERO_PROGRAM_SIDE, and a small one the warm-up does not run.
-# From MIN_ZERO_PROGRAM_SIDE per side a reference builds no programs, even on its first encode; a smaller one may build
-# them on its first encode only.
+# not, wide and tall 4 MP ones, and small ones the warm-up does not run. From MIN_ZERO_PROGRAM_SIDE per side a
+# reference builds no programs, even on its first encode; a smaller one may build them on its first encode only (the
+# group norm's grid follows the rows per device below its shared range: 256 x 256 builds 4, 512 x 384 builds 3).
 REFERENCE_SIZES = (
     (64, 64),
     (1000, 750),
@@ -39,14 +39,14 @@ REFERENCE_SIZES = (
     (2720, 1536),
     (1530, 2720),
     (2560, 1600),
+    (128, 64),
     (256, 256),
     (512, 384),
-    (128, 64),
 )
 # (width, height) before prepare_multi_reference, which has no minimum side: a reference below the warmed 64x64
 MULTI_REFERENCE_SIZES = ((16, 16),)
 DECODE_SIZES = (1024, 2048)
-MIN_ZERO_PROGRAM_SIDE = 256
+MIN_ZERO_PROGRAM_SIDE = 720
 SP_AXIS = 1
 # Rows past the image's in a decode state, as the DiT pads its sequence to whole tiles per device
 SP_PADDING_ROWS = 8 * 32
