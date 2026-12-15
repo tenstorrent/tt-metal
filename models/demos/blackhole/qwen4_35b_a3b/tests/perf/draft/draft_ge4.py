@@ -256,6 +256,9 @@ if args.bench:
         prof_bench.append(dict(dr.prof[-1]))
         p = [x + 1 for x in p]
 trace_errors = dr.trace_errors
+trace_unsafe = dr.trace_unsafe[
+    0
+]  # replays the allocation tracker flagged (TT_METAL_TRACE_ALLOC_TRACKING=1; 0 without it)
 for stage in list(dr._a.values()) + list(dr._b.values()):
     stage.release()
 (close_dev if args.tiny and not args.spmd else close_ring)(mesh)
@@ -283,7 +286,7 @@ num_ok = args.tiny or (eq >= FLOOR_EQ - SLACK and abs(al_dev - al_cpu) <= 0.05)
 d_med = stats(d_bench, skip)["median"] if d_bench else stats(d_replay, skip)["median"]
 d_ok = args.tiny or d_med <= args.d_target
 out = dict(
-    label=args.label, spmd=spmd, trace=args.trace, trace_errors=trace_errors, fused=args.fused, groups=args.groups, lane_rounds=len(res),
+    label=args.label, spmd=spmd, trace=args.trace, trace_errors=trace_errors, trace_unsafe_replays=trace_unsafe, fused=args.fused, groups=args.groups, lane_rounds=len(res),
     equal_frac=eq, floor_eq=FLOOR_EQ, pos_agree=pos, al_device_on_cpu_trajectory=al_dev, al_cpu=al_cpu,
     d_replay_ms=stats(d_replay, skip), d_bench_ms=stats(d_bench, skip) if d_bench else None,
     host_split_replay_ms=host(prof_replay) if prof_replay else None, host_split_bench_ms=host(prof_bench) if prof_bench else None,

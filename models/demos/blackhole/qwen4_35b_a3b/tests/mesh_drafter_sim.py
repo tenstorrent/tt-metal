@@ -103,6 +103,13 @@ def main(argv=None):
     bad, res = [], []
     slots = None
     ks = [a.k] if a.k else [7, 3, 5, 4, 7, 5]
+    for (
+        r
+    ) in (
+        ref.ranks
+    ):  # (the reference's lazily allocated per-K selection matrix would be a tensor allocated after a capture, alive across its replays: allocate before the first one)
+        for k in set(ks):
+            r.prep_k(k)
     for rnd in range(a.rounds):
         k = ks[rnd % len(ks)]
         live = np.ones(B, bool)
@@ -144,9 +151,16 @@ def main(argv=None):
         pos = np.array(p)
         x_next = np.array([int(ids[u][p[u] + int(adv[u])]) for u in range(B)])
         rin = RoundIn(pos, np.maximum(adv, 1), x_next, live)
-        r_out, m_out = ref.step(tap_dev, rin, k), mesh.step(tap_dev, rin, k)
-        (dr_, nv_r), (dm_, nv_m) = r_out.read(), m_out.read()
-        h_r, h_m = ref.ranks[0].place.read(ref.last_hid), mesh.ranks[0].place.read(mesh.last_hid)
+        # ORDER matters with --trace: the reference runs eagerly and allocates device tensors; one still alive when the mesh drafter's traces replay may sit on a freed intermediate of a trace and be overwritten
+        # (tt-metal's unsafe allocation: G-E4 traced smoke, rounds 3.. read junk in the reference's ``last_hid``). So the reference's results go to the host and its device tensors are dropped BEFORE ``mesh.step``.
+        r_out = ref.step(tap_dev, rin, k)
+        dr_, nv_r = r_out.read()
+        h_r = ref.ranks[0].place.read(ref.last_hid)
+        rows_r = ref.ranks[0].place.read(ref.ranks[0].select_rows(ref.last_hid, k)) if a.mode == "mesh4" else None
+        r_out = ref.last_hid = None
+        m_out = mesh.step(tap_dev, rin, k)
+        dm_, nv_m = m_out.read()
+        h_m = mesh.ranks[0].place.read(mesh.last_hid) if mesh.last_hid is not None else None
         extra = ""
         if a.mock:  # mock device: reads are zeros, nothing to compare (the host API ran: that was the point)
             eq = hid_eq = True
@@ -154,15 +168,14 @@ def main(argv=None):
             # the block is not bit-equal (the ring all-reduce adds in another order): hidden PCC >= 0.999. The proposals of the two drafters then differ at near-tied scores of the random fixture
             # (isolated flips that cascade through the walk; informational: ``prop_frac``). The SELECTOR (per-chip top-16, host merge, codebook rows + their all-reduce, walk) is judged on ONE shared input:
             # the reference's selector fed the mesh drafter's own selected rows must give the mesh drafter's proposals BIT-EQUAL (the codebook all-reduce adds zero rows: exact in any order).
-            # With --trace the full hidden ``last_hid`` is an intermediate of trace A (its buffer may be reused by trace B's replay: G-E4 smoke attempt 4 read junk there while the proposals were right), so the
-            # hidden is judged on ``rows[k]`` (the persistent selected rows B reads: exactly what the production round consumes) and ``last_hid`` is informational.
+            # With --trace the mesh drafter does not expose its hidden (``last_hid`` is None: a traced stage returns persistent tensors only), the hidden is judged on ``rows[k]`` (the persistent selected rows B
+            # reads: exactly what the production round consumes).
             def pcc_of(x, y):
                 return float(torch.corrcoef(torch.stack([x.float().flatten(), y.float().flatten()]))[0, 1])
 
-            r0 = ref.ranks[0]
-            pcc_hid = pcc_of(h_r, h_m)
-            pcc_rows = pcc_of(r0.place.read(r0.select_rows(ref.last_hid, k)), mesh.ranks[0].place.read(mesh.rows[k]))
-            hid_eq = pcc_rows >= 0.999 and (pcc_hid >= 0.999 or a.trace)
+            pcc_hid = pcc_of(h_r, h_m) if h_m is not None else float("nan")
+            pcc_rows = pcc_of(rows_r, mesh.ranks[0].place.read(mesh.rows[k]))
+            hid_eq = pcc_rows >= 0.999 and (a.trace or pcc_hid >= 0.999)
             sel = np.asarray(selector_lockstep(ref.ranks, None, x_next, k, rows=mesh.rows[k]))
             eq = bool((sel[live] == dm_[live]).all())
             prop_frac = float((dr_[live] == dm_[live]).mean())
@@ -172,7 +185,7 @@ def main(argv=None):
             )
         else:
             eq = bool((dr_[live] == dm_[live]).all())
-            hid_eq = bool(torch.equal(h_r, h_m))
+            hid_eq = h_m is None or bool(torch.equal(h_r, h_m))  # (None: --trace, the traced drafter exposes no hidden)
         dl = bool((ref.dlen == mesh.dlen).all())
         nv = bool((nv_r == nv_m).all())
         res.append((rnd, k, eq, hid_eq, dl, nv))
@@ -201,6 +214,10 @@ def main(argv=None):
         bad.append(("carry",))
     if a.trace:
         print(f"trace_errors: {mesh.trace_errors}", flush=True)
+        n_unsafe, reports = mesh.trace_unsafe
+        print(f"trace_unsafe_replays: {n_unsafe} (TT_METAL_TRACE_ALLOC_TRACKING=1 reports them)", flush=True)
+        for rep in reports:
+            print("TRACE_UNSAFE_REPORT " + rep.replace("\n", "\nTRACE_UNSAFE_REPORT "), flush=True)
     close_ring(dev) if a.mode == "mesh4" else close_dev(dev)
     sim = int(a.mode != "mesh4")
     print(

@@ -229,6 +229,55 @@ def test_trace_stage_failing_capture_falls_back_to_eager_and_reports(monkeypatch
     assert off.tid is None and off.error is None
 
 
+def test_trace_stage_allocation_tracker_report_is_a_diagnostic_not_a_stop(monkeypatch):
+    """TT_METAL_TRACE_ALLOC_TRACKING=1 makes ``execute_trace`` raise while a buffer allocated after a capture is alive: the stage records the report, replays anyway, and re-raises anything else."""
+    ft = FakeTrace()
+    ft.install(monkeypatch)
+    mode = []
+
+    def guarded(dev, tid, cq_id=0, blocking=False):
+        if mode:
+            raise RuntimeError(mode[0])
+        ft.log.append(("run", tid))
+
+    monkeypatch.setattr(ttnn, "execute_trace", guarded)
+    monkeypatch.setattr(
+        ttnn,
+        "_ttnn_execute_trace",
+        lambda dev, tid, cq_id=0, blocking=False: ft.log.append(("raw", tid)),
+        raising=False,
+    )
+    st = M.TraceStage(None, lambda: "out", trace=True, warm=0)
+    st()  # the capture (+ its replay)
+    mode.append("Found 1 device buffer(s) still alive before trace replay. Buffer 5 [op: matmul]")
+    assert st() == "out" and st() == "out"
+    assert st.unsafe_n == 2 and len(st.unsafe) == 2 and ft.log[-2:] == [("raw", 7), ("raw", 7)]
+    mode[0] = "something else"
+    try:
+        st()
+    except RuntimeError as e:
+        assert "something else" in str(e)
+    else:
+        raise AssertionError("another RuntimeError must not be swallowed")
+
+
+def test_traced_stage_a_returns_persistent_topk_and_no_hidden(monkeypatch):
+    d, place = _drafter(True)
+    d.trace, d.keep_hidden, d.B = True, False, 4
+    d.ks, d.rows = (7,), {7: "rows"}
+    d.tkv, d.tki = {7: ["pv"]}, {7: ["pi"]}
+    r0 = d.ranks[0]
+    r0.head, r0.mm = "head", lambda a, b: "logits"
+    r0.select_rows = lambda hid, k, out=None: out
+    d._block = lambda taps: "hid"
+    monkeypatch.setattr(ttnn, "topk", lambda x, **kw: ("v_tmp", "i_tmp"))
+    monkeypatch.setattr(ttnn, "copy", lambda a, b: b)  # the in-trace copy returns the persistent destination
+    hid, outs = d._stage_a(None, 7)
+    assert hid is None and outs == [("pv", "pi")]
+    d.trace, d.keep_hidden = False, True  # eager: the fresh tensors and the hidden
+    assert d._stage_a(None, 7) == ("hid", [("v_tmp", "i_tmp")])
+
+
 # ------------------------------------------------------------------------------------------------------------------------------ MeshDrafter host parts
 def _drafter(spmd, tp=4, B=4, n_dev=4):
     place = SimpleNamespace(n=n_dev if spmd else 1)
