@@ -493,7 +493,14 @@ class Qwen4MTPForCausalLM:
             os.environ.get("QWEN4_PF_MASK_CHUNKS", "256,128 (default)"),
         )
         driver, io = entry.attach(model, mesh, ms, RING_CHIPS, holder, ttnn.Topology.Ring, chunk=4096, max_ctx=context)
-        prefix = cls._make_prefix(model, driver, context) if prefix_enabled() else None
+        drafter = carry = None
+        if (
+            wide_on
+        ):  # K-S: the mesh drafter on the model's mesh, the per-chunk ring hook armed, the ring carry for the prefix records (spec_build.py); the drafter must exist before the first capture
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import spec_build
+
+            drafter, carry = spec_build.attach(model, mesh, driver, B, wide.dfl_k())
+        prefix = cls._make_prefix(model, driver, context, draft=carry) if prefix_enabled() else None
         return cls(
             model,
             driver,
@@ -504,10 +511,11 @@ class Qwen4MTPForCausalLM:
             ms_cls=msl.MeshSlices,
             vision=cls._make_vision(mesh),
             prefix=prefix,
+            drafter=drafter,
         )
 
     @staticmethod
-    def _make_prefix(model, driver, context):
+    def _make_prefix(model, driver, context, draft=None):
         """QWEN4_PREFIX_CACHE=1: shared pages of the model's own PagedKV + ``QWEN4_PREFIX_RECORD_SLOTS`` (197) device records of the SP4 backend's carries on the cold plan's chunk grid.  The slots are allocated at the warmup
         (``DeviceRecordStore.prepare``, before any capture).  Not called by the host tests."""
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
@@ -525,7 +533,7 @@ class Qwen4MTPForCausalLM:
             paged,
             salt,
             arena_slots=slots,
-            store=DeviceRecordStore(driver.backend, slots),
+            store=DeviceRecordStore(driver.backend, slots, draft=draft),
             grid=drv.grid_chunk(4096),
             tip=os.environ.get(TIP_ENV, "0")
             == "1",  # D-633: a record at the last full page of every prompt (off the grid): the next turn resumes there, not at the 4096 point below it

@@ -27,16 +27,8 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import wide
 
 logger = logging.getLogger("vllm.qwen4.serve_drafter")
 
-ENV_DRAFTER = "QWEN4_DFL_DRAFTER"  # 'mesh' (default when QWEN4_DFL_K >= 2) | 'lockstep' (one chip, tp ranks in turn: ~13 ms/round [E], debug only) | 'off' = refuse to build (no drafter: the adapter raises)
 ENV_ROOT = "QWEN4_DRAFT_ROOT"  # the Dflash2 draft checkpoint dir (config.json + model.safetensors; ``g0/draft`` of the bring-up program): REQUIRED when a drafter is built
 ENV_TRACE = "QWEN4_DRAFT_TRACE"  # '1' (default) = the drafter's two traces; '0' = eager drafter (D ~14 ms: for a first boot / bisect only)
-
-
-def drafter_kind(environ=None) -> str:
-    raw = str((os.environ if environ is None else environ).get(ENV_DRAFTER, "")).strip().lower() or "mesh"
-    if raw not in ("mesh", "lockstep", "off"):
-        raise ValueError(f"{ENV_DRAFTER}={raw!r}: mesh | lockstep | off")
-    return raw
 
 
 def draft_root(environ=None) -> str:
