@@ -12,7 +12,8 @@
             perf runner for a new one, and alerts Slack. For STALE cases it opens, updates and closes a
             separate issue with the command a person runs to update the golden; golden updates never run in
             CI. With --dry-run it only reports what it would do, including the text of each issue.
-  health    alerts Slack when no scheduled run passed in the last day.
+  health    alerts Slack when no scheduled perf run passed in the last day, or when a runtime unit,
+            integration or sanity run never started.
   metrics   summarizes green runs, time to detect, and autofix PR outcomes.
 
 Used by .github/workflows/runtime-perf-watch.yaml. A regression or STALE case must repeat in two runs in a row,
@@ -334,20 +335,42 @@ def parse_time(value: str) -> dt.datetime:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def health(runs: list[Run], now: dt.datetime, hours: int) -> str | None:
+PERF_NAME = "(Runtime) Performance Tests"
+# The scheduled runtime workflows the daily health check watches: file, name, rule and window in hours. Perf runs
+# every 4 h, so it alerts when no run passed in a day. The others run nightly and alert only when no run started
+# in 36 h or the latest one failed to start; their own slack-report jobs already report test failures.
+HEALTH_CHECKS = [
+    (PERF_WORKFLOW, PERF_NAME, "no_pass", 24),
+    ("runtime-unit-tests.yaml", "(Runtime) Unit Tests", "never_started", 36),
+    ("runtime-integration-tests.yaml", "(Runtime) Integration Tests", "never_started", 36),
+    ("runtime-sanity-tests.yaml", "(Runtime) Sanity Tests", "never_started", 36),
+]
+
+
+def health(runs: list[Run], now: dt.datetime, hours: int, name: str = PERF_NAME) -> str | None:
     """Alert text when no scheduled run in the last ``hours`` passed, or None when one did."""
     since = now - dt.timedelta(hours=hours)
     recent = [r for r in runs if parse_time(r.created_at) >= since]
     if any(r.conclusion == "success" for r in recent):
         return None
     if not recent:
-        return f"no scheduled run of (Runtime) Performance Tests started on main in the last {hours} h"
+        return f"no scheduled run of {name} started on main in the last {hours} h"
     counts: dict[str, int] = {}
     for r in recent:
         conclusion = r.conclusion or "in progress"
         counts[conclusion] = counts.get(conclusion, 0) + 1
     summary = ", ".join(f"{n} {c}" for c, n in sorted(counts.items()))
-    return f"no scheduled run of (Runtime) Performance Tests passed on main in the last {hours} h ({summary})"
+    return f"no scheduled run of {name} passed on main in the last {hours} h ({summary})"
+
+
+def never_started(runs: list[Run], now: dt.datetime, hours: int, name: str) -> str | None:
+    """Alert text when no scheduled run was created in the last ``hours`` or the latest failed to start."""
+    latest = max(runs, key=lambda r: parse_time(r.created_at), default=None)
+    if latest is None or parse_time(latest.created_at) < now - dt.timedelta(hours=hours):
+        return f"no scheduled run of {name} started on main in the last {hours} h"
+    if latest.conclusion == "startup_failure":
+        return f"the latest scheduled run of {name} ({latest.created_at}) failed to start"
+    return None
 
 
 def median_hours(pairs) -> float | None:
@@ -396,8 +419,8 @@ class GitHub:
     def run(self, run_id: int) -> Run:
         return Run.from_api(self.api(f"actions/runs/{int(run_id)}"))
 
-    def scheduled_runs(self, limit: int) -> list[Run]:
-        query = f"actions/workflows/{PERF_WORKFLOW}/runs?branch=main&event=schedule&per_page={min(limit, 100)}"
+    def scheduled_runs(self, limit: int, workflow: str = PERF_WORKFLOW) -> list[Run]:
+        query = f"actions/workflows/{workflow}/runs?branch=main&event=schedule&per_page={min(limit, 100)}"
         return [Run.from_api(r) for r in self.api(query)["workflow_runs"]]
 
     def scheduled_runs_since(self, since: str) -> list[Run]:
@@ -726,15 +749,26 @@ def issue_url(number: int) -> str:
 
 def cmd_health(args) -> int:
     gh = GitHub(args.repo)
-    message = health(gh.scheduled_runs(60), dt.datetime.now(dt.timezone.utc), args.hours)
-    if message is None:
-        print(f"a scheduled run passed in the last {args.hours} h")
+    now = dt.datetime.now(dt.timezone.utc)
+    problems = []
+    for workflow, name, rule, hours in HEALTH_CHECKS:
+        runs = gh.scheduled_runs(60, workflow)
+        if rule == "no_pass":
+            message = health(runs, now, args.hours, name)
+        else:
+            message = never_started(runs, now, hours, name)
+        if message:
+            url = f"https://github.com/{gh.repo}/actions/workflows/{workflow}?query=event%3Aschedule+branch%3Amain"
+            problems.append(f"{message} ({url})")
+    if not problems:
+        print("every runtime workflow started, and a scheduled perf run passed in the last day")
         return 0
-    write_summary(message)
+    text = "Runtime CI health:\n" + "\n".join(f"- {p}" for p in problems)
+    write_summary(text)
     if args.dry_run:
         print("dry run: not posting to Slack")
     else:
-        slack(f"Runtime perf: {message}.")
+        slack(text)
     return 0
 
 
@@ -760,8 +794,8 @@ def main(argv=None) -> int:
     p.add_argument("--cache", default="perf-artifacts")
     p.add_argument("--dry-run", action="store_true", help="only report what would be done")
     p.set_defaults(func=cmd_act)
-    p = sub.add_parser("health", help="alert when no scheduled run passed recently")
-    p.add_argument("--hours", type=int, default=24)
+    p = sub.add_parser("health", help="alert when the runtime workflows stop starting or perf stops passing")
+    p.add_argument("--hours", type=int, default=24, help="window for the perf no-pass rule")
     p.add_argument("--dry-run", action="store_true", help="do not post to Slack")
     p.set_defaults(func=cmd_health)
     p = sub.add_parser("metrics", help="summarize the auto-fix metrics")

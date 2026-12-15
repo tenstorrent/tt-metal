@@ -313,6 +313,69 @@ def test_health_alerts_only_without_a_recent_green_run():
     assert "started" in watch.health([], now, 24)
 
 
+NOW = dt.datetime(2026, 12, 7, 12, tzinfo=dt.timezone.utc)
+NIGHTLY = [(w, name, hours) for w, name, rule, hours in watch.HEALTH_CHECKS if rule == "never_started"]
+
+
+def nightly(conclusion, created="2026-12-07T04:00:00Z"):
+    return [watch.Run(2, "s", conclusion, created, "u"), watch.Run(1, "s", "success", "2026-12-06T04:00:00Z", "u")]
+
+
+def test_health_checks_cover_the_four_runtime_workflows_with_their_rules():
+    rules = {w: (rule, hours) for w, _, rule, hours in watch.HEALTH_CHECKS}
+    assert rules == {
+        "runtime-perf-tests.yaml": ("no_pass", 24),
+        "runtime-unit-tests.yaml": ("never_started", 36),
+        "runtime-integration-tests.yaml": ("never_started", 36),
+        "runtime-sanity-tests.yaml": ("never_started", 36),
+    }
+
+
+@pytest.mark.parametrize("workflow, name, hours", NIGHTLY)
+@pytest.mark.parametrize("conclusion", ["success", "failure", None, "cancelled"])
+def test_nightly_workflows_do_not_alert_when_the_latest_run_started(workflow, name, hours, conclusion):
+    assert watch.never_started(nightly(conclusion), NOW, hours, name) is None
+
+
+@pytest.mark.parametrize("workflow, name, hours", NIGHTLY)
+def test_nightly_workflows_alert_on_startup_failure_or_no_run_in_the_window(workflow, name, hours):
+    assert "failed to start" in watch.never_started(nightly("startup_failure"), NOW, hours, name)
+    old = nightly("success", created="2026-12-05T23:00:00Z")[:1]
+    assert watch.never_started(old, NOW, hours, name) == f"no scheduled run of {name} started on main in the last 36 h"
+    assert "started on main" in watch.never_started([], NOW, hours, name)
+
+
+def test_health_sends_one_slack_message_listing_every_unhealthy_workflow(monkeypatch):
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    runs = {
+        "runtime-perf-tests.yaml": [watch.Run(9, "s", "success", now, "u")],
+        "runtime-unit-tests.yaml": [watch.Run(8, "s", "startup_failure", now, "u")],
+        "runtime-integration-tests.yaml": [],
+        "runtime-sanity-tests.yaml": [watch.Run(7, "s", "failure", now, "u")],
+    }
+
+    class Fake:
+        repo = "o/r"
+
+        def scheduled_runs(self, limit, workflow):
+            return runs[workflow]
+
+    sent = []
+    monkeypatch.setattr(watch, "GitHub", lambda repo: Fake())
+    monkeypatch.setattr(watch, "slack", sent.append)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert watch.cmd_health(argparse.Namespace(repo="o/r", hours=24, dry_run=False)) == 0
+    (text,) = sent
+    lines = text.splitlines()[1:]
+    assert len(lines) == 2
+    assert "(Runtime) Unit Tests" in lines[0] and "failed to start" in lines[0]
+    assert "(Runtime) Integration Tests" in lines[1]
+    assert "https://github.com/o/r/actions/workflows/runtime-integration-tests.yaml?query=" in lines[1]
+    sent.clear()
+    assert watch.cmd_health(argparse.Namespace(repo="o/r", hours=24, dry_run=True)) == 0
+    assert sent == []
+
+
 def test_metrics_markdown_counts_runs_issues_and_bot_prs():
     runs = [watch.Run(i, "s", c, "2026-12-01T00:00:00Z", "u") for i, c in enumerate(["success", "failure", None])]
     issues = [

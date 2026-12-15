@@ -7,7 +7,8 @@ name: "(Runtime) Performance watch"
 #   * When the same cases were faster than their golden (STALE) in both runs: one issue per suite and
 #     environment with the `python -m tests.perf update` command a person runs; golden updates never run in CI.
 #     It closes when two runs in a row have no STALE cases.
-#   * Daily: a Slack alert when no scheduled run passed in 24 h. Weekly: a metrics summary.
+#   * Daily: one Slack alert when no scheduled perf run passed in 24 h, or when the latest scheduled run of
+#     (Runtime) Unit, Integration or Sanity Tests failed to start or none started in 36 h. Weekly: metrics.
 #
 # Until the repository variable RUNTIME_PERF_WATCH_LIVE is "true", everything runs as a dry run that only
 # writes what it would do, and the text of each issue, to the job summary.
@@ -108,7 +109,7 @@ jobs:
             tests/perf
           sparse-checkout-cone-mode: false
       - run: pip3 install PyYAML
-      - name: Alert when no scheduled perf run passed in 24 h
+      - name: Alert when perf did not pass in 24 h or a runtime workflow never started
         run: python3 .github/scripts/runtime_perf_watch.py health --hours 24 ${DRY_RUN:+"$DRY_RUN"}
 
   metrics:
