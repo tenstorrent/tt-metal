@@ -1003,8 +1003,8 @@ struct MatmulConfig {
 // Face-major offset of (row, col) in one rows x cols tile: faces of min(rows, 16) x 16, row-major,
 // the dense layout the unpacker reads and the packer writes for tiny tiles.
 inline std::size_t tile_face_major_index(std::uint32_t row, std::uint32_t col, std::uint32_t rows, std::uint32_t cols) {
-    constexpr std::uint32_t face_cols = 16;
-    const std::uint32_t face_rows = std::min<std::uint32_t>(rows, 16);
+    constexpr std::uint32_t face_cols = tt::constants::FACE_WIDTH;
+    const std::uint32_t face_rows = std::min<std::uint32_t>(rows, tt::constants::FACE_HEIGHT);
     const std::uint32_t face = (row / face_rows) * (cols / face_cols) + col / face_cols;
     return face * face_rows * face_cols + (row % face_rows) * face_cols + col % face_cols;
 }
@@ -1080,6 +1080,10 @@ void run_matmul_block_resident(
         in1_tile[1],
         static_cast<int>(test_config.math_fidelity));
 
+    // One page per buffer, not one per tile: the reader and writer kernels walk a single DRAM bank
+    // linearly (one bank_id, the address advancing by one operand tile per transfer), and a page-per-tile
+    // buffer is interleaved across the channels, so tile k would be fetched from page
+    // k * num_banks and the walk would leave that bank's share of the buffer part way through.
     auto make_dram = [&](std::uint32_t num_tiles, std::uint32_t tile_size) {
         const std::uint32_t buffer_size = tile_size * num_tiles;
         distributed::DeviceLocalBufferConfig dram_config{
@@ -1115,6 +1119,9 @@ void run_matmul_block_resident(
             .tile_format_metadata = tt_metal::Tile({tile[0], tile[1]}),
         };
     };
+
+    // One matmul_block call indexes a rt_dim x 1 slice of in0 and a 1 x ct_dim slice of in1 off the
+    // read pointer within a single dest acquire, so both operands must be fully resident.
     DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB, in0_num_tiles, in0_tile_size, in0_tile);
     DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB, in1_num_tiles, in1_tile_size, in1_tile);
     DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB, out_num_tiles, out_tile_size, out_tile);
@@ -1223,7 +1230,7 @@ void run_matmul_block_resident(
         .target_nodes = node,
     };
     ProgramSpec spec{
-        .name = "single_core_matmul_no_mop",
+        .name = test_config.no_mop ? "single_core_matmul_no_mop" : "single_core_matmul_block_resident",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {inp0_dfb_spec, inp1_dfb_spec, out_dfb_spec},
         .work_units = {wu},
@@ -1258,8 +1265,8 @@ void run_matmul_block_resident(
     };
     program_run.set_program_run_args(params);
 
-    // make_operand_stimulus emits face-major tile order, which is the DRAM page order the reader
-    // streams and the order make_matmul_golden indexes, so no tilize/untilize round trip is needed.
+    // streams and the order make_matmul_golden_tiled indexes (face-major per operand tile shape), so no
+    // tilize/untilize round trip is needed.
     MatmulStimulus stimulus = make_matmul_stimulus(
         tt::DataFormat::Float16_b,
         tt::DataFormat::Float16_b,
@@ -1306,13 +1313,14 @@ std::vector<std::pair<std::array<std::uint32_t, 2>, std::array<std::uint32_t, 2>
     };
 }
 
-// (rt, ct, kt): one tile; K accumulation; reuse_a over several output tiles; !reuse_a.
+// (rt, ct, kt): one tile; K accumulation; a block with no K accumulation; reuse_a over several output tiles; !reuse_a.
 void run_tiny_matmul(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     std::array<std::uint32_t, 2> in0_tile,
     std::array<std::uint32_t, 2> in1_tile,
     bool no_mop) {
-    const std::vector<std::array<std::uint32_t, 3>> dims = {{1, 1, 1}, {1, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
+    const std::vector<std::array<std::uint32_t, 3>> dims = {
+        {1, 1, 1}, {1, 1, 2}, {2, 2, 1}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
     for (const auto& [rt, ct, kt] : dims) {
         run_matmul_block_resident(
             mesh_device,
@@ -1540,6 +1548,16 @@ TEST_P(MatmulTinyTilesFixture, TensixTestSingleCoreComputeMatmulTinyTiles) {
 INSTANTIATE_TEST_SUITE_P(
     Quasar,
     MatmulTinyTilesFixture,
-    ::testing::Combine(::testing::ValuesIn(unit_tests::compute::matmul::tiny_matmul_shapes()), ::testing::Bool()));
-
+    ::testing::Combine(::testing::ValuesIn(unit_tests::compute::matmul::tiny_matmul_shapes()), ::testing::Bool()),
+    [](const ::testing::TestParamInfo<MatmulTinyTilesFixture::ParamType>& info) {
+        const auto& shapes = std::get<0>(info.param);
+        const bool no_mop = std::get<1>(info.param);
+        return fmt::format(
+            "in0_{}x{}_in1_{}x{}_{}",
+            shapes.first[0],
+            shapes.first[1],
+            shapes.second[0],
+            shapes.second[1],
+            no_mop ? "nomop" : "mop");
+    });
 }  // namespace tt::tt_metal
