@@ -39,10 +39,12 @@ pull)
 tracks)
   br=$(ffprobe -v error -select_streams a:0 -show_entries stream=bit_rate -of csv=p=0 $AU/full/authors-export.mp4); br=${br:-128000}
   : > $D/clips/$L/ORDER.new; : > $D/src.list
-  add() { echo "$1" >> $D/clips/$L/ORDER.new; echo "$1=$2" >> $D/src.list; [ -s $D/clips/$L/wav16/$1.wav ] || $cpu ffmpeg -y -loglevel error -i "$2" -vn -ac 1 -ar 16000 $D/clips/$L/wav16/$1.wav || say "no 16 kHz track of $1"; }
+  add() { [ -s "$2" ] || { say "not there yet: $1"; return 0; }
+    [ -s $D/clips/$L/wav16/$1.wav ] || $cpu ffmpeg -y -loglevel error -i "$2" -vn -ac 1 -ar 16000 $D/clips/$L/wav16/$1.wav || { say "no 16 kHz track of $1"; return 0; }
+    echo "$1" >> $D/clips/$L/ORDER.new; echo "$1=$2" >> $D/src.list; }
   for s in 42 43 44; do add tip-a2-s$s-dec $D/box/dec/wav/tip-a2-s$s-dec.wav; done
   for s in 42 43 44; do
-    [ -s $D/aac/tip-a2-s$s-aac.m4a ] || $cpu ffmpeg -y -loglevel error -i $D/box/dec/wav/tip-a2-s$s-dec.wav -c:a aac -b:a $br $D/aac/tip-a2-s$s-aac.m4a
+    [ -s $D/aac/tip-a2-s$s-aac.m4a ] || [ ! -s $D/box/dec/wav/tip-a2-s$s-dec.wav ] || $cpu ffmpeg -y -loglevel error -i $D/box/dec/wav/tip-a2-s$s-dec.wav -c:a aac -b:a $br $D/aac/tip-a2-s$s-aac.m4a
     add tip-a2-s$s-aac $D/aac/tip-a2-s$s-aac.m4a
   done
   for s in 42 43 44; do add pre-a2-s$s-srv $PRE/s$s/audio.wav; done
@@ -53,22 +55,22 @@ tracks)
   $cpu $PY -I $P/t1932/stats1932.py $(grep -v 'aac=' $D/src.list | tr '\n' ' ') | sed -n 's/^STAT //p' > $D/stats.jsonl
   say "tracks done: $(ls $D/clips/$L/wav16 | grep -c '\.wav$') at 16 kHz, codec bit rate $br, $(wc -l < $D/stats.jsonl) level rows" ;;
 measure)
-  rm -f $D/meas/done
+  tok=$(date +%s); rm -f $D/meas/done.*
   timeout 60 $SSH $H "mkdir -p $S/clips/$L $S/work $S/bin" || { say "END no ssh to $H"; exit 75; }
   ttp copy -- rsync -a --timeout=120 -e "$SSH" $D/clips/$L/ $H:$S/clips/$L/ || { say "END copy to $H failed"; exit 3; }
   rsync -a --timeout=120 -e "$SSH" $P/t1841/span1841.py $P/t1932/meas1932.sh $H:$S/bin/ || { say "END script copy to $H failed"; exit 3; }
-  start="(nohup setsid bash $S/bin/meas1932.sh > $S/work/meas.out 2>&1 < /dev/null &); sleep 1; echo started"
+  start="(nohup setsid bash $S/bin/meas1932.sh $tok >> $S/work/meas.out 2>&1 < /dev/null &); sleep 1; echo started"
   ttp lock --timeout 15 --cpu $H -- timeout 60 $SSH $H "$start"; rc=$?
   if [ $rc = 75 ]; then say "NOLOCK the lock of $H is busy: the measure starts without it (CPU only, 2 x 8 threads, nice 19)"; timeout 60 $SSH $H "$start"; rc=$?; fi
   [ $rc = 0 ] || { say "END no start on $H: rc $rc"; exit 3; }
   for i in $(seq 1 50); do
     sleep 60
-    timeout 55 rsync -a --timeout=40 -e "$SSH" --include='span.jsonl' --include='measures.jsonl' --include='done' --include='*.rc' --include='span.err' \
+    timeout 55 rsync -a --timeout=40 -e "$SSH" --include='span.jsonl' --include='measures.jsonl' --include="done.$tok" --include='*.rc' --include='span.err' \
       --include='measure.log' --include='meas.out' --exclude='*' $H:$S/work/ $D/meas/ 2> /dev/null
     say "rows: span $(cat $D/meas/span.jsonl 2> /dev/null | wc -l), clips $(cat $D/meas/measures.jsonl 2> /dev/null | wc -l)"
-    [ -s $D/meas/done ] && break
+    [ -s $D/meas/done.$tok ] && break
   done
-  [ -s $D/meas/done ] || { say "END the measure has not ended after 50 looks"; exit 6; }
+  [ -s $D/meas/done.$tok ] || { say "END the measure has not ended after 50 looks"; exit 6; }
   say "measure done: span rc $(cat $D/meas/span.rc 2> /dev/null), clips rc $(cat $D/meas/clips.rc 2> /dev/null)" ;;
 *) say "unknown step $st"; exit 2 ;;
 esac; done
