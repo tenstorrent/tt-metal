@@ -45,6 +45,8 @@ MULTI_REFERENCE_SIZES = ((16, 16),)
 DECODE_SIZES = (1024, 2048)
 MIN_ZERO_PROGRAM_SIDE = 256
 SP_AXIS = 1
+# Rows past the image's in a decode state, as the DiT pads its sequence to whole tiles per device
+SP_PADDING_ROWS = 8 * 32
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -122,7 +124,7 @@ def test_vae_reference_encode(*, mesh_device: ttnn.MeshDevice, klein_vae) -> Non
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
-def test_vae_decode(*, mesh_device: ttnn.MeshDevice, klein_vae) -> None:
+def test_vae_decode(*, mesh_device: ttnn.MeshDevice, klein_vae, expect_error) -> None:
     vae, torch_vae = klein_vae
     torch.manual_seed(0)
     failures = []
@@ -151,4 +153,14 @@ def test_vae_decode(*, mesh_device: ttnn.MeshDevice, klein_vae) -> None:
             failures.append(f"{size}: {new_programs} new programs on the second decode")
         if pcc < 0.99:
             failures.append(f"{size}: pcc {pcc:.5f} vs the torch decoder")
+
+    # A state that carries the DiT's sequence-parallel padding rows after the image's decodes to the same image.
+    padded = torch.cat([latents, torch.randn(1, SP_PADDING_ROWS, latents.shape[2])], dim=1)
+    state = tensor.from_torch(padded, device=mesh_device, dtype=ttnn.float32, mesh_axes=[None, SP_AXIS, None])
+    padded_image = tensor.to_torch(vae.decode(state, size=size), mesh_axes=[None, vae.h_axis, vae.w_axis, None])
+    if not torch.equal(padded_image, image):
+        failures.append(f"{size}: the state with {SP_PADDING_ROWS} padding rows decodes to a different image")
+    # A size whose latent patches do not split over the mesh is refused.
+    with expect_error(ValueError, "do not split over"):
+        vae.decode(state, size=size + SCALE * PATCH)
     assert not failures, "\n".join(failures)
