@@ -1,0 +1,46 @@
+{
+ "used": [
+  {
+   "id": "DS41-522",
+   "how": "maxima compared as bits (_bits), and each compared call now writes into a fresh sentinel-filled buffer so an unwritten block shows as a difference instead of uninitialized bytes",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; no padding or kernel workaround"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder / A/B in this task (ab_mode none); the op probe's layouts single / 4x2k / mid unchanged"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no ladder / A/B in this task (ab_mode none)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "PT.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T16:37:42",
+  "head": "025dd249d49",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/PT.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py"
+  ]
+ }
+}

@@ -1,0 +1,205 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-15T16:17:16",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-15T16:17:16",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-15T16:17:16",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-15T16:17:16",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-15T16:17:16",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-15T16:17:16",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-15T16:17:16",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-15T16:17:16",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-15T16:17:16",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-15T16:17:16",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-15T16:17:16",
+   "value": 261.1
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-15T16:17:16",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-15T16:09:37",
+   "value": 0
+  },
+  "iq1_mismatch": {
+   "t": "2026-12-15T16:09:34",
+   "value": 0
+  },
+  "iq1_off_ms_TtCandidateIndexer_4x2k_p1024000": {
+   "t": "2026-12-15T16:08:16",
+   "value": 20.8776
+  },
+  "iq1_off_ms_TtCandidateIndexer_4x2k_p131072": {
+   "t": "2026-12-15T16:04:24",
+   "value": 2.8293
+  },
+  "iq1_off_ms_TtCandidateIndexer_mid_p1024000": {
+   "t": "2026-12-15T16:09:34",
+   "value": 20.5864
+  },
+  "iq1_off_ms_TtCandidateIndexer_mid_p131072": {
+   "t": "2026-12-15T16:05:41",
+   "value": 2.8433
+  },
+  "iq1_off_ms_TtCandidateIndexer_single_p1024000": {
+   "t": "2026-12-15T16:06:58",
+   "value": 20.9247
+  },
+  "iq1_off_ms_TtCandidateIndexer_single_p131072": {
+   "t": "2026-12-15T16:03:08",
+   "value": 2.6518
+  },
+  "iq1_off_ms_TtIndexer_4x2k_p1024000": {
+   "t": "2026-12-15T16:01:12",
+   "value": 6.6557
+  },
+  "iq1_off_ms_TtIndexer_4x2k_p131072": {
+   "t": "2026-12-15T15:59:29",
+   "value": 1.0344
+  },
+  "iq1_off_ms_TtIndexer_mid_p1024000": {
+   "t": "2026-12-15T16:01:46",
+   "value": 6.7139
+  },
+  "iq1_off_ms_TtIndexer_mid_p131072": {
+   "t": "2026-12-15T16:00:03",
+   "value": 1.0518
+  },
+  "iq1_off_ms_TtIndexer_single_p1024000": {
+   "t": "2026-12-15T16:00:37",
+   "value": 6.8447
+  },
+  "iq1_off_ms_TtIndexer_single_p131072": {
+   "t": "2026-12-15T15:58:56",
+   "value": 0.9799
+  },
+  "iq1_on_ms_TtCandidateIndexer_4x2k_p1024000": {
+   "t": "2026-12-15T16:08:16",
+   "value": 17.4578
+  },
+  "iq1_on_ms_TtCandidateIndexer_4x2k_p131072": {
+   "t": "2026-12-15T16:04:24",
+   "value": 2.3981
+  },
+  "iq1_on_ms_TtCandidateIndexer_mid_p1024000": {
+   "t": "2026-12-15T16:09:34",
+   "value": 17.4394
+  },
+  "iq1_on_ms_TtCandidateIndexer_mid_p131072": {
+   "t": "2026-12-15T16:05:41",
+   "value": 2.4262
+  },
+  "iq1_on_ms_TtCandidateIndexer_single_p1024000": {
+   "t": "2026-12-15T16:06:58",
+   "value": 17.5525
+  },
+  "iq1_on_ms_TtCandidateIndexer_single_p131072": {
+   "t": "2026-12-15T16:03:08",
+   "value": 2.2238
+  },
+  "iq1_on_ms_TtIndexer_4x2k_p1024000": {
+   "t": "2026-12-15T16:01:12",
+   "value": 6.1186
+  },
+  "iq1_on_ms_TtIndexer_4x2k_p131072": {
+   "t": "2026-12-15T15:59:29",
+   "value": 0.9625
+  },
+  "iq1_on_ms_TtIndexer_mid_p1024000": {
+   "t": "2026-12-15T16:01:46",
+   "value": 6.2159
+  },
+  "iq1_on_ms_TtIndexer_mid_p131072": {
+   "t": "2026-12-15T16:00:03",
+   "value": 0.9644
+  },
+  "iq1_on_ms_TtIndexer_single_p1024000": {
+   "t": "2026-12-15T16:00:37",
+   "value": 6.3904
+  },
+  "iq1_on_ms_TtIndexer_single_p131072": {
+   "t": "2026-12-15T15:58:56",
+   "value": 0.8811
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1797351174141101980,
+   "pid": 3820548,
+   "t": "2026-12-15T16:12:54",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-15T15:58:18",
+   "value": 1
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-15T16:17:18",
+   "value": 173.95
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-15T16:09:36",
+   "value": 0
+  },
+  "resident_model_s": {
+   "t": "2026-12-15T16:09:36",
+   "value": 0.76
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-15T16:17:18",
+   "value": 174.15
+  }
+ },
+ "task": "PT.1"
+}

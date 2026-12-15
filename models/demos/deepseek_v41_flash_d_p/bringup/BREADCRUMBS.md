@@ -759,3 +759,26 @@
 - Re-run: `gate LF.1 --check` (devjob); DS41-576 reproducer: `LC_POS=262144 LC_CASES=4x2k <the gate env>
   scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py`
   through `resident submit --task LF.1` (~6 min on a held model).
+
+## PT.1 (perf role, test-only): IQ.1 q-chunk probe repointed at main's block maxima
+- Expected saving per chunk: none (device 0 ms, host 0 ms): a test-only change; no model / fork code touched. ab_mode
+  none: no probe record (core/probe.is_perf_pick, F304).
+- Repointed, not retired: the gate's own unit is this file, and no other test does both checks. test_il2_qk_probe compares
+  q chunks only for the candidate / re-index kinds (HiFi2 vs LoFi forms). test_mw1_probe / test_ix4_probe compare main's
+  maxima against other epilogues, never across q chunks.
+- What changed (tests/perf/test_iq1_qchunk_probe.py only): the plain indexer's block path now compares main's maxima
+  (TtIndexer.bsel_epilogue -> block_max_output, [Sq, T / 32] bf16 row-major): every real row's [a:b, :kv / 32], q chunk
+  32 vs 128 and 128 twice. The strip-major [Sq / 32 x NB / 8, 256] reshape is gone (MW.1 deleted block_max_compute).
+  The candidate's fp32 [Sq, ceil32(T / 8)] check is unchanged in form. The calls now pass `**ix.score_qk`, as
+  _index_dynamic does (IL.1 / IL.2 LoFi transposed tiles), so the test runs today's call. Every compared call writes
+  its maxima into a fresh buffer that ttnn.full fills with -1e30. A block that one side leaves unwritten is therefore a
+  difference, not uninitialized bytes (DS41-522 bits kept). _diag is now per row for the row-major maxima. The JSON
+  rows carry `maxima` (main_bf16 / cand_fp32 / None).
+- Result (gate unit PT.1, held model, /scratch/dnijemcevic/iq1/op_probe.json): iq1_mismatch 0 in all 12 cases (2
+  kinds x single / 4x2k / mid x 131072 / 1024000). The block path (main_bf16) is taken at 1024000 only (below the
+  packed threshold at 131072). Timings (q chunk 32 / 128, ms a call): plain 131k 0.98 / 0.88, 1M 6.66-6.84 / 6.12-6.39;
+  candidate 131k 2.65-2.84 / 2.22-2.43, 1M 20.6-20.9 / 17.4-17.6.
+- Per-chunk values (rule 20): none (test only). Kept the shared helpers (_bits, _layouts, _words) that
+  test_il2_qk_probe imports.
+- Re-run: `gate PT.1 --check` (devjob), or `resident submit --task PT.1 --cmd "BRINGUP_CHUNK=8192
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py"`.
