@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +513,17 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 18
+        run: |
+          set -o pipefail
+          grep -E "sampler=(host|bounded|FullVocabSampler)|Asynchronous scheduling" "$FILE_SERVER_LOG" | tail -6 || true
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
@@ -814,6 +831,12 @@ jobs:
             exit 1
           fi
 
+      - name: Test Gemma 4 startup selection
+        if: ${{ always() && !cancelled() && startsWith(matrix.test-group.name, 'QG g1 ') }}
+        timeout-minutes: 5
+        run: |
+          python3 -m pytest -q models/demos/gemma4/tests/unit/test_trace_rules_host.py -k 'test_plain_gemma4_sampling_bound or test_fractured_gemma4_routes' 
+          
       - name: Show server log
         if: always()
         continue-on-error: true
