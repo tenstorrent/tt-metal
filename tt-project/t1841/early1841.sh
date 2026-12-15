@@ -18,7 +18,7 @@ cpu=$P/harness/bin/fasth3-cpu
 say() { echo "[early1841 $(date -u +%FT%TZ)] $*"; }
 mkdir -p $F $W/raw $W/$L/wav16
 exec 9> $D/early.lock; flock -n 9 || { say "another early1841 runs"; exit 75; }
-cd $P
+cd $P; export PATH=$P/harness/bin:$PATH TTP_PROJECT=${TTP_PROJECT:-$P}  # the daemon runs this as a step of pass1841.sh too
 # 1. the forwards arm A has saved (a box that does not answer: go on with what is here)
 ttp copy -- rsync -a --timeout=300 -e "$SSH" --include='forward0?.pt' --include='progress.jsonl' --exclude='*' $A:$AO/ $F/ \
   || say "no copy from $A now: using the forwards in $F"

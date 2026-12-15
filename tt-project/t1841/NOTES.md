@@ -460,3 +460,47 @@ the saved forwards in `.../full`.
 - Next: wake on `bash tt-project/t1841/probe1841.sh c 4` (forward 4 saved, or the job gone after a reboot), run the
   early read, send `ROWS flash voice vs authors, early read: ...`; again at forward 5; the end as in the section above
   (finish1841.sh and steps 3-6 there).
+
+## State at 16:35 PST 12-14 (run 7546, second part): the early read's first rows; the wait runs it without a model
+
+- Early read ran end to end (job `early1841`, rc 0, 16:25 PST). Likeness sA, line 0.68, plain picture + voice route,
+  seed 42 (rows in `/home/smarton/fasth3/data/flash-voice-authors/snd-early/measures.jsonl`):
+
+  | estimate at forward | authors (arm A) | ours (arm a2, device dump) |
+  |---|---|---|
+  | 1 | 0.167 (words wrong 0.73) | 0.095 |
+  | 2 | 0.218 | -0.068 |
+  | 3 | 0.359 (whole 0.362) | 0.369 (whole 0.288) |
+  | 4 | saved about 17:25 PST | 0.525 |
+  | 5 | about 20:55-22:15 PST | 0.520 |
+  | 6 | about 00:25-03:00 PST 12-15 | 0.517 |
+  | end, decoded in the rig | about 01:00-03:40 PST 12-15 | 0.516 (served clip 0.518) |
+
+  On our port the estimate is within 0.01 of the end from forward 4 on: the authors' forward-4 row is the first
+  near-final number. `grid_agrees` true for the three authors' files; `step_rule_max_diff` 0.007-0.009 on our dump.
+- Audio target rows, authors against ours (`$D/scratch/traj1841.py`, run with fasth3-cpu and python_env `-I`):
+  forward 1 xa cosine 1.0000, va 0.9899, estimate 0.9349; forward 2 xa 1.0000, va 0.9800, estimate 0.9206;
+  forward 3 xa 0.9985, va 0.9214, estimate 0.8314. Reading so far: the authors' run tracks ours, no sign of a port
+  fault; one seed, an early read, not the verdict.
+- Sent: note `ROWS flash voice vs authors, early read (...)` with these rows; progress on o893 and o900 at 16:28 PST.
+- New scripts:
+  - `beat1841.sh N EPOCH`: wake probe; exit 0 once arm A has row N (probe1841.sh c N: also when its job ended or is
+    gone) or once the clock passes EPOCH (the 2-hourly progress line of o893 and o900).
+  - `pass1841.sh`: the wait's on_pass_cmd, no model. Runs early1841.sh, and for each newly saved forward k (4..6, marker
+    `snd-early/pass-k.noted`) sends `ROWS flash voice vs authors, early read, forward k: ...` and the progress lines;
+    nothing new: only the progress line with arm A's live state. Exits: 0 fine; 4 the box does not answer; 5 arm A's
+    job ended non-zero or is gone (restart from the last saved forward: `upd26-1841.sh` on the box); 6 early1841.sh
+    failed; 7 no row; 8 note not sent; 9 a row needs judging (authors >= 0.60, or |authors - ours| > 0.08, or words
+    wrong > 0.3). `DRY=1 FROM=3` prints instead of sending (tested in a bare environment, exit 0).
+  - early1841.sh now sets PATH and TTP_PROJECT itself (`ttp lock` refused to run outside a run without it).
+- Wait handed off by run 7546: `beat1841.sh 4 <18:20 PST>` + pass1841.sh, then `beat1841.sh 5 <19:25 PST>` +
+  pass1841.sh, then `beat1841.sh 5 <21:15 PST>` + pass1841.sh, then `probe1841.sh c 5` with no command: that wakes the
+  task (standard tier) once forward 5 is saved or the job is gone.
+- Next steps for that wake: (1) read `snd-early/measures.jsonl` and `pass.log`; if pass-5.noted is missing, run
+  `bash tt-project/t1841/pass1841.sh` (or early1841.sh detached) and judge the forward-5 row; (2) milestone receipt on
+  o900 with the forward-4/5 rows (`ttp obligation receipt --milestone`), progress on o893; (3) hand off `waiting` on
+  `bash tt-project/t1841/probe1841.sh c 7` (arm A DONE), then the end as in the 03:20 PST section (finish1841.sh,
+  frames, verdict note, receipts, FLASH-HANDOVER.md section + note to ltx-rt-mac, note to serving, clean-up).
+- If yyz2-d26u08 restarted (Quad's kill repro from about 17:20 PST): restart arm A from its last saved forward
+  (`upd26-1841.sh` on the box; forwards 1-3 are also in `/home/smarton/fasth3/data/flash-voice-authors/full`), and a
+  new `ROWS voice full run, times:` note under 900 characters.
