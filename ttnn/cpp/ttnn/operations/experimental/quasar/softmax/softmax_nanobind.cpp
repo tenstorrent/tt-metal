@@ -28,6 +28,10 @@ void bind_softmax(nb::module_& mod) {
             memory_config (ttnn.MemoryConfig, optional): Defaults to `None`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Defaults to `None`.
             numeric_stable (bool): subtract the row max before the exponent. Defaults to `True`.
+            fast_and_approximate_mode (bool): FLOAT32 only. `False` runs every step on the SFPU in full float32.
+                `True` keeps the max subtraction on the SFPU and runs the row sum and the final multiply on the
+                FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow
+                with the logit size. Either way FLOAT32 requires `fp32_dest_acc_en`. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: the output tensor, in the input's data type.
@@ -46,13 +50,15 @@ void bind_softmax(nb::module_& mod) {
             int,
             const std::optional<ttnn::MemoryConfig>&,
             std::optional<const ttnn::DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::operations::experimental::quasar::softmax),
         nb::arg("input_tensor"),
         nb::kw_only(),
         nb::arg("dim") = -1,
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("numeric_stable") = true);
+        nb::arg("numeric_stable") = true,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::detail
