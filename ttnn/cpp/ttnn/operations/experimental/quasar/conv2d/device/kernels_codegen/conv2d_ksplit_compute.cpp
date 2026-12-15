@@ -24,7 +24,6 @@
 
 #include <cstdint>
 
-#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -147,6 +146,13 @@ void kernel_main() {
     const uint32_t s_rt = recv.get_consumer_stride_tiles();
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight, dfb::cb_send);
+    // The product is set up for the band and the weight here, on the unpackers' formats of the startup above, and
+    // again only after an own pass's adds, which re-aim the unpackers (below). A pass that sends its partials changes
+    // nothing of it, and the own pass's bias broadcast runs under it. The row pitch is one stick of the shard.
+    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, K_s * FACE_ROWS_A_TILE_ROW);
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#endif
 
     band.wait_front(band_entries);  // the input's shard, once (every NEO: ALL)
 #ifdef CONV2D_HAS_BIAS
@@ -177,16 +183,15 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
             if (own) {
                 // The bias row of the own block broadcast down every accumulator: an exact copy the products add onto.
-                unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-                for (uint32_t i = 0; i < M_b; ++i) {
-                    for (uint32_t d = 0; d < N_blk; ++d) {
-                        unary_bcast<BroadcastType::ROW>(dfb::cb_bias, k_own * N_blk + d, i * N_blk + d);
-                    }
+                // A channel tile's bias is loaded once for the accumulators of both tile-rows, and the product's
+                // set-up stays as it is: the window's unpacker reads the bias in between.
+                mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+                for (uint32_t d = 0; d < N_blk; ++d) {
+                    mm_tilize_in0_bcast_row(dfb::cb_bias, k_own * N_blk + d, d, N_blk, M_b);
                 }
+                mm_tilize_in0_bcast_row_end(dfb::cb_band);
             }
 #endif
-            reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-            mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, K_s * FACE_ROWS_A_TILE_ROW);  // pitch: one stick
             // The unit's two tile-rows in the shard (in L1 rows one tile wide: K_s a stick) and the pass's block of
             // the weight, taken once a pass.
             const uint32_t win0 = mm_tilize_in0_front_row(dfb::cb_band) + (q * M_b) * 32 * K_s;
@@ -203,6 +208,9 @@ void kernel_main() {
                 mm_tilize_in0_init(dfb::cb_ident, dfb::cb_recv, FACE_ROWS_A_TILE_ROW);
                 identity_adds<blk>(mm_tilize_in0_in1_front(dfb::cb_recv) + q * blk * s_rt, Q * blk, G_k - 1, s_rt);
                 added = true;
+                if (u + 1 < U) {  // the next row-pair's products: the unpackers back at the band and the weight
+                    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, K_s * FACE_ROWS_A_TILE_ROW);
+                }
             };
             for (uint32_t kk = 0; kk < K_s; ++kk) {
                 if (u == 0) {  // the pass's first row-pair follows the wave: the share holding its K tile kk
