@@ -10,7 +10,6 @@ from loguru import logger
 
 import ttnn
 
-from ...layers import linear as linear_module
 from ...layers.linear import RowParallelLinear
 from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
 from ...parallel.manager import CCLManager, CCLOp
@@ -23,8 +22,7 @@ Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
 def _manager(ring: list, shape: tuple = (4, 8), topology=None) -> CCLManager:
     """No device: `ring` is what the fabric resolves per axis (Linear on a 2-chip axis); Linear stays Linear."""
     manager = CCLManager.__new__(CCLManager)
-    manager.mesh_device, manager.topology, manager.num_links = SimpleNamespace(shape=shape), topology, 2
-    manager._linear_request, manager._pair_link_counts = topology == Linear, {}
+    manager.mesh_device, manager.topology = SimpleNamespace(shape=shape), topology
     manager._usable = lambda topology: list(ring) if topology is None else [topology] * len(ring)
     manager._topologies, manager._op_topologies = manager._usable(None), {}
     return manager
@@ -45,28 +43,21 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
-def test_reduce_scatter_rings_on_a_device_pair(monkeypatch) -> None:
-    """On a 2-chip axis the strided and fused matmul reduce-scatters run Ring, unless the manager was asked for Linear;
-    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async. The pair ring runs
-    half the pair's links each way, so a pair with fewer than two stays Linear."""
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: ttnn.FabricConfig.FABRIC_1D_RING)
-    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
-    manager = _manager([Ring, Linear], shape=(4, 2))
-    assert [manager.get_topology(1), manager.get_topology(1, CCLOp.REDUCE_SCATTER)] == [Linear, Ring]
-    assert manager._minimal_rs_topology(1) == Linear
-    assert [manager.get_num_links(1), manager.get_num_links(1, CCLOp.REDUCE_SCATTER)] == [2, 1]
-    manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, 1)
-    assert [manager.get_topology(1, CCLOp.REDUCE_SCATTER), manager.get_num_links(1, CCLOp.REDUCE_SCATTER)] == [
-        Linear,
-        2,
-    ]
-    manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
-    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Ring
-    assert _manager([Linear, Linear], shape=(4, 2), topology=Linear).get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
-    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 4)
-    assert _manager([Ring, Linear], shape=(4, 2)).get_num_links(1, CCLOp.REDUCE_SCATTER) == 2
-    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 1)
-    assert _manager([Ring, Linear], shape=(4, 2)).get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
+@pytest.mark.parametrize("fused_first", [True, False], ids=["fused_first", "plain_first"])
+def test_reduce_scatter_buffers_keep_output_only_pairs_apart(monkeypatch, fused_first) -> None:
+    """The fused matmul + reduce-scatter's output-only pair and a plain reduce-scatter's full pair of the same shape and
+    axis are separate entries in either order: the plain one has intermediates, and no output buffer is shared."""
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *args: object())
+    manager = _manager([Ring, Linear])
+    manager._ping_pong_buffer_cache, manager._ping_pong_buffer_indices = {}, {}
+    shape = (1, 1, 64, 256)
+    calls = [{"return_intermediate": False}, {}]
+    pairs = [manager.get_rs_ping_pong_buffer(shape, 3, 0, **kw) for kw in (calls if fused_first else calls[::-1])]
+    fused, plain = pairs if fused_first else pairs[::-1]
+    assert fused[0] is None and plain[0] is not None
+    assert fused[1] is not plain[1]
+    assert len(manager._ping_pong_buffer_cache) == 2
 
 
 def test_reduce_scatter_buffers_fill_an_output_only_entry(monkeypatch) -> None:
@@ -88,30 +79,6 @@ def test_reduce_scatter_buffers_fill_an_output_only_entry(monkeypatch) -> None:
 def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
     with expect_error(ValueError, "can't take topology"):
         CCLManager._usable(CCLManager.__new__(CCLManager), topology)
-
-
-def test_fused_addcmul_on_a_device_pair_runs_half_its_links(monkeypatch) -> None:
-    """A 2-link pair runs the fused op with one link each way, though the manager has two."""
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the ops are stubs
-    linear.ccl_manager = _manager([Ring, Linear], shape=(4, 2))
-    for name in ("get_rs_ping_pong_semaphore", "get_barrier_semaphore", "get_mm_progress_counters_buffer"):
-        setattr(linear.ccl_manager, name, lambda *args: None)
-    linear.mesh_axis, linear.fsdp_mesh_axis, linear.bias = 1, None, None
-    linear.mm_memory_config = linear.compute_config = None
-    linear.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(64, 128)))
-    linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: ttnn.FabricConfig.FABRIC_1D_RING)
-    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
-    monkeypatch.setattr(
-        linear_module, "get_fused_mmrs_config", lambda *args: {"mm_window_blocks": None, "num_links": args[-1]}
-    )
-    calls = []
-    monkeypatch.setattr(
-        ttnn.experimental, "minimal_matmul_strided_reduce_scatter_async", lambda **kw: calls.append(kw) or (None, "out")
-    )
-    x = SimpleNamespace(shape=(1, 1, 32, 64), padded_shape=(1, 1, 32, 64))
-    assert linear.forward_fused_addcmul(x, "a", "b", 0.5, use_persistent_buffer=False) == "out"
-    assert [(call["topology"], call["num_links"]) for call in calls] == [(Ring, 1)]
 
 
 @pytest.mark.parametrize(
@@ -168,9 +135,9 @@ _CELLS = [
 def test_get_topology_matches_the_ops(
     mesh_device: ttnn.MeshDevice, submesh_shape, axis, topology, expect_error
 ) -> None:
-    """The manager's topology on `axis` is `topology`, set_topology takes a reduce-scatter Ring only where that is Ring
-    or the axis is a 2-chip pair, a Ring request warns about an axis that doesn't ring and raises when none does, and a
-    reduce-scatter through the persistent buffers it sizes sums correctly."""
+    """The manager's topology on `axis` is `topology`, set_topology takes Ring only where that is Ring, a Ring request
+    warns about an axis that doesn't ring and raises when none does, and a reduce-scatter through the persistent
+    buffers it sizes sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     if any(n == g for n, g in zip(submesh_shape, _GALAXY)):
         warnings = []
@@ -192,7 +159,7 @@ def test_get_topology_matches_the_ops(
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
     assert manager.get_topology(axis) == topology
-    if topology == Ring or n == 2:
+    if topology == Ring:
         manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     else:
         with expect_error(ValueError, "can't run"):
@@ -246,13 +213,12 @@ def test_topology_request(mesh_device: ttnn.MeshDevice) -> None:
     assert got == expected
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 2), (1, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
 def test_manager_without_fabric(mesh_device: ttnn.MeshDevice, expect_error) -> None:
-    """With fabric off nothing wraps: every axis runs Linear, even where the mesh is ring-wired, a 2-chip
-    reduce-scatter too, so Ring raises on a mesh longer than one chip."""
+    """With fabric off nothing wraps: every axis runs Linear, even where the mesh is ring-wired, so Ring raises on a
+    mesh longer than one chip."""
     manager = CCLManager(mesh_device)
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
-    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
     if mesh_device.shape[1] > 1:
         with expect_error(ValueError, "no axis"):
             CCLManager(mesh_device, topology=Ring)

@@ -61,8 +61,6 @@ class CCLManager:
         self.mesh_device = mesh_device
         self.num_links = num_links
         self._topologies = self._usable(topology)
-        self._linear_request = topology in (ttnn.Topology.Linear, ttnn.Topology.Mesh)
-        self._pair_link_counts = {}
         # Ops that take one topology read this: Torus runs Ring, Mesh Linear, and None Ring if an axis rings.
         if topology is None:
             topology = ttnn.Topology.Ring if ttnn.Topology.Ring in self._topologies else ttnn.Topology.Linear
@@ -71,7 +69,7 @@ class CCLManager:
         )
         self._op_topologies = {}
 
-        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis, rs topology), value = [buffer1, buffer2]
+        # Cache for ping pong buffers: key = (shape_tuple, dim, mesh_axis, ...), value = [buffer1, buffer2]
         self._ping_pong_buffer_cache = {}
         self._ping_pong_buffer_indices = {}
         self._used_ping_pong_keys = set()
@@ -194,7 +192,7 @@ class CCLManager:
     ):
         """
         Get or create ping pong buffers for reduce scatter operations.
-        Caches buffers based on shape, dim, and mesh_axis.
+        Caches buffers based on shape, dim, mesh_axis, and which buffers are returned.
 
         Args:
             shape: Tensor shape tuple
@@ -205,9 +203,11 @@ class CCLManager:
                 pair. Only the line topology's tiled intermediate takes a larger
                 buffer, and the output must match the input's rows, so it needs
                 `return_output_buffer=False`.
+            return_output_buffer: True/False
+            return_intermediate: True/False
 
         Returns:
-            Current ping pong buffer (alternates between two buffers)
+            [intermediate buffer, output buffer]
         """
         # Create cache key from the parameters
         shape = tuple(shape)
@@ -215,23 +215,24 @@ class CCLManager:
         if rows is not None:
             row_dim = len(shape) - 2
             assert (
-                self._minimal_rs_topology(mesh_axis) == ttnn.Topology.Linear
+                self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Linear
             ), "rows= needs the line topology's tiled intermediate"
             assert not return_output_buffer, "rows= sizes the intermediate only; the output must match the input"
             assert dim != row_dim, f"rows={rows} sizes the row dim, which is the scatter dim {dim} of {shape}"
             assert shape[row_dim] <= rows, f"{shape} has more rows than the pair's capacity {rows}"
             shape = (*shape[:row_dim], rows, *shape[row_dim + 1 :])
-        topology = self._minimal_rs_topology(mesh_axis)
-        cache_key = (shape, dim, mesh_axis, topology) if rows is None else ("rs_rows", shape, dim, mesh_axis, topology)
+        topology = self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)
+        cache_key = (shape, dim, mesh_axis, return_output_buffer, return_intermediate, topology)
+        if rows is not None:
+            cache_key = ("rs_rows", *cache_key)
 
-        # Create buffers if not cached. An entry made output-only (the fused matmul + reduce-scatter's) gets its
-        # intermediates when a plain reduce-scatter on the same shape first asks for them.
-        buffers = self._ping_pong_buffer_cache.get(cache_key)
-        wanted = (return_intermediate, return_output_buffer)
-        if buffers is None or any(want and half is None for want, half in zip(wanted, buffers[0])):
+        # Create buffers if not cached
+        if cache_key not in self._ping_pong_buffer_cache:
             # Synchronize devices to ensure all are ready to allocate and proceed
             if device_synchronize:
                 ttnn.synchronize_device(self.mesh_device)
+            # Create two buffers for ping pong
+            buffers = []
             output_buffer_shape = list(shape)
             output_buffer_shape[dim] //= self.mesh_device.shape[mesh_axis]
 
@@ -242,24 +243,36 @@ class CCLManager:
             intermediate_buffer_shape = list(shape)
             if topology == ttnn.Topology.Linear:
                 intermediate_buffer_shape[0] *= 2
-            buffers = buffers or [[None, None], [None, None]]
-            for pair in buffers:  # ping and pong
-                for half, (want, half_shape) in enumerate(
-                    zip(wanted, (intermediate_buffer_shape, output_buffer_shape))
-                ):
-                    if want and pair[half] is None:
-                        # Device-native, uninitialized allocation: these scratch ping-pong buffers are fully
-                        # overwritten by the reduce-scatter op, so no zero-init is needed.
-                        pair[half] = ttnn.allocate_tensor_on_device(
-                            ttnn.Shape(half_shape),
-                            ttnn.bfloat16,
-                            ttnn.TILE_LAYOUT,
-                            self.mesh_device,
-                            ttnn.DRAM_MEMORY_CONFIG,
-                        )
+            for _ in range(2):
+                # Device-native, uninitialized allocation: these scratch ping-pong
+                # buffers are fully overwritten by the reduce-scatter op, so no
+                # zero-init is needed.
+                intermediate_buffer = (
+                    ttnn.allocate_tensor_on_device(
+                        ttnn.Shape(intermediate_buffer_shape),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.mesh_device,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    if return_intermediate
+                    else None
+                )
+                output_buffer = (
+                    ttnn.allocate_tensor_on_device(
+                        ttnn.Shape(output_buffer_shape),
+                        ttnn.bfloat16,
+                        ttnn.TILE_LAYOUT,
+                        self.mesh_device,
+                        ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    if return_output_buffer
+                    else None
+                )
+                buffers.append([intermediate_buffer, output_buffer])
 
             self._ping_pong_buffer_cache[cache_key] = buffers
-            self._ping_pong_buffer_indices.setdefault(cache_key, 0)
+            self._ping_pong_buffer_indices[cache_key] = 0
             if device_synchronize:
                 ttnn.synchronize_device(self.mesh_device)
 
@@ -971,42 +984,15 @@ class CCLManager:
             )
         return wraps
 
-    def _pair_ring(self, op, mesh_axis):
-        # A 2-device reduce-scatter runs Ring (the strided and fused matmul ones send the neighbour both ways, each
-        # direction on its own links, so the pair needs two); other ops have no 2-device ring.
-        return op == CCLOp.REDUCE_SCATTER and self.mesh_device.shape[mesh_axis] == 2 and self._pair_links(mesh_axis) > 0
-
-    def _pair_links(self, mesh_axis):
-        # Links each way on a 2-device ring: half the pair's, at most num_links (a control-plane query, so cached).
-        if mesh_axis not in self._pair_link_counts:
-            fabric_off = ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED
-            links = 0 if fabric_off else ttnn.get_num_links(self.mesh_device, mesh_axis) // 2
-            self._pair_link_counts[mesh_axis] = min(self.num_links, links)
-        return self._pair_link_counts[mesh_axis]
-
     def set_topology(self, op, topology, mesh_axis):
-        pair_ring = topology == ttnn.Topology.Ring and self._pair_ring(op, mesh_axis)
-        if not pair_ring and self._usable(None if topology == ttnn.Topology.Ring else topology)[mesh_axis] != topology:
+        if self._usable(None if topology == ttnn.Topology.Ring else topology)[mesh_axis] != topology:
             raise ValueError(f"{op} can't run {topology} on mesh axis {mesh_axis}")
         self._op_topologies[op, mesh_axis] = topology
 
     def get_topology(self, mesh_axis, op=None):
         if (op, mesh_axis) in self._op_topologies:
             return self._op_topologies[op, mesh_axis]
-        if not self._linear_request and self._pair_ring(op, mesh_axis):
-            return ttnn.Topology.Ring
         return self._topologies[mesh_axis]
-
-    def get_num_links(self, mesh_axis, op=None):
-        if self._pair_ring(op, mesh_axis) and self.get_topology(mesh_axis, op) == ttnn.Topology.Ring:
-            return self._pair_links(mesh_axis)
-        return self.num_links
-
-    def _minimal_rs_topology(self, mesh_axis):
-        # reduce_scatter_minimal_async has no 2-device ring: it runs Linear on a pair.
-        if self.mesh_device.shape[mesh_axis] == 2:
-            return ttnn.Topology.Linear
-        return self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)
 
     def all_gather(
         self,
@@ -1094,7 +1080,8 @@ class CCLManager:
             tensor = ttnn.reshape(tensor, list(shape))
             dim += 4 - rank
 
-        if use_persistent_buffer and rows is not None and self._minimal_rs_topology(mesh_axis) == ttnn.Topology.Linear:
+        topology = self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)
+        if use_persistent_buffer and rows is not None and topology == ttnn.Topology.Linear:
             intermediate, _ = self.get_rs_ping_pong_buffer(shape, dim, mesh_axis, return_output_buffer=False, rows=rows)
             persistent_output_buffers = [intermediate]
         elif use_persistent_buffer:
@@ -1113,7 +1100,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self._minimal_rs_topology(mesh_axis),
+            topology=topology,
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(shape),
         )
