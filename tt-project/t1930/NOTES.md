@@ -50,3 +50,30 @@ Open part: which input differs between task 1925's and task 1926's jobs.
    folders into /mnt/raid/smarton/fasth3-d30u08/t1930 (change ledger entry first).
 4. Notes `ROWS capture-first kernels:` and `ROWS capture-first kernels, times:`; result.json with cells
    kernels-named, miss-cause, fix-proposal; no_push.
+
+## State at the 4th compaction (21:40 PST 12-14)
+
+Ruled out as the differing input between task 1925's and task 1926's passes:
+- `.build_state`: one hash per target type, the same for every kernel of a process; standard kernels hit, so it matches.
+- TT_METAL_KERNEL_PATH: both jobs use `$T/t1908/tree-c1386094baad` (job1925.sh line 13, job1926.sh line 15).
+- Kernel source and op python: byte-identical in tree 1f1a3ed0714e, tree c17e9ede81bb and the KP tree.
+- Build folder: both job headers say build-91b739f8f40b; the dephash of both standard and tt_dit kernels names
+  build-a29b7b89691c (not explained, but the same for both tasks).
+
+What an entry's validity hangs on (build.cpp about 1040-1140): `state_changed || need_compile(obj)`;
+`need_compile` = object missing or `!dependencies_up_to_date(out_dir, obj)` (the `.o.dephash`: each dependency's
+absolute path + content hash). The aa_snake_reader `.o.dephash` (13992 bytes) lists 110 build headers, the kernel
+source under the KP tree, and two files genfiles rewrites in every process: `../chlkc_descriptors.h` and
+`../kernel_includes.hpp`.
+
+Candidates left:
+1. `chlkc_descriptors.h` differs between the two tasks' processes for the same hash folder (genfiles.cpp
+   `generate_all_descriptors` 1279: takes the whole JitBuildOptions; the folder hash covers only hlk_desc fields +
+   Kernel::compute_hash). job1925 always sets MINIMAX_H3_AUDIO_T_SHARD=0; the pipelines differ.
+2. A dependency found through cwd or HOME (`$Q/cwd`, `$Q/home` differ per task).
+
+Next step: read genfiles.cpp 1118-1135, 1253-1278 and depend.cpp `dependencies_up_to_date`
+(`/dev/shm/.t1930-genfiles.cpp`, a temp copy to delete). If the read does not pin it: one capture-first broker job
+with a before/after copy of `chlkc_descriptors.h`, `kernel_includes.hpp`, `ncrisc/*.dephash` of
+`aa_snake_reader/10532067925227708196` into `/mnt/raid/smarton/fasth3-d30u08/t1930` (ledger entry first).
+Device jobs so far: 0 of 3. Notes sent: one milestone. No ROWS notes yet, no result.json.
