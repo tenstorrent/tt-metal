@@ -40,7 +40,6 @@ Design notes:
   expert dataflow kernels' phase words address), never defines;
 - fabric connections are main's (`append_fabric_connection_rt_args`, opened with `build_from_args`): their args stay
   runtime args (kept by the args table), the eth channel a per-device runtime arg of the one program for the mesh;
-  the kernel_lib multicast families use main's `Mcast::attach`;
 - the routing exchange's and the planner's ports follow the fabric's own first hop between every pair of chips
   (`MoEBlockResources::first_hops`, asked of the fabric's routing tables), and the gather's ring ties follow the
   fabric too: nothing assumes how the fabric routes;
@@ -133,7 +132,7 @@ and the watcher, head_router_program.cpp for the router and planner cores):
 
 | Kernel | Cores | RISC, NoC | Responsibility |
 |---|---|---|---|
-| `dataflow/shared_expert_row_dataflow.cpp` | matmul cores | RISCV_0 (BRISC), NoC 0 | loads this core's steps of the chip's x shard from DRAM into x-own L1; multicasts x steps, the router's x (row lead) and h along the row; hands the latent and the reduce-scatter sub-blocks to the port cores |
+| `dataflow/shared_expert_row_dataflow.cpp` | matmul cores | RISCV_0 (BRISC), NoC 0 | loads local X steps into L1, multicasts router X, gate/up X and H along the row, and signals the port cores when latent and reduce-scatter outputs are ready |
 | `dataflow/shared_expert_column_dataflow.cpp` | matmul cores | RISCV_1 (NCRISC), NoC 1 | reads W_r^T (column lead) and its W blocks from DRAM and multicasts them down the column; sends the partial logits to the router cores / ports; feeds the reduce-scatter arrivals to the compute and writes y; writes the dispatch prep's rows to DRAM |
 | `compute/shared_expert_compute.cpp` | matmul cores | compute | gate / up, the GLU, down, the router's partial logits, the dispatch prep's untilize |
 | `dataflow/fabric_port_stager.cpp` | port cores (a direction and link each) | RISCV_0 (BRISC), NoC 1 | stages what the port sends into CB 0 from the matmul cores' L1: the chip's own and the relayed x shards, the reduce-scatter sub-blocks (FINB), the latent rows |
@@ -155,8 +154,15 @@ During router logits, each column lead can prefetch its entire slice of router w
 expert arena starting at `wown` and ending before the earlier of `rx` and `xin`. Each K chunk gets its own NoC
 read transaction ID. The first iteration waits for that chunk before multicasting it. Later iterations reuse the
 same weights until the row block ends. If the slice or transaction IDs do not fit, the lead reads each chunk
-directly into a credited receiver slot. Both schedules keep the same double-buffered multicast and acknowledgments.
-The last multicast must drain before the shared expert reuses the source space.
+directly into a credited receiver slot. Router and shared-expert weights use the same column transfer.
+The sender links each payload to a ready signal and waits for its own copy of the signal before reusing
+the source word. The receivers acknowledge slot reuse separately.
+
+The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
+receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets
+its counter before sending the payload and its linked ready signal. Each receiver clears the signal
+before it can credit the next transfer, so credits from successive transfers cannot mix. H reserves
+the whole row at once and only its first sender collects credits.
 
 For column reduce-scatter, each producer sends its own contiguous block of down-projection results.
 A packet cannot span producers. The planner groups output columns so each block fills whole packets
@@ -193,7 +199,9 @@ Each column packs its activated gate/up pairs in `[K][row]` tile order. The row 
 only the live tiles from each sender. For example, when 11 columns share 16 pairs, the gather holds
 16 tiles per row instead of 22. The first down pass can consume each complete K step as soon as it
 arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k * row_tiles_per_core + row`,
-so the down projection keeps its K order and accumulation boundaries.
+so the down projection keeps its K order and accumulation boundaries. UNPACK releases H after
+reading the last down pass. The next chunk can then reuse the tail of H for X while packing
+and reduction finish.
 
 Without a latent projection, columns with fewer pairs go first in the multicast. They can send while
 the other columns finish activation. With a latent projection, the scheduler fills spare slots with
@@ -217,23 +225,22 @@ Shared pieces are headers, one a component:
 - `padded_rows.hpp` (a padded forward's real rows) and `row_block.hpp` (every kernel's `kernel_main` runs
   `row_block::begin` / its work / `row_block::end` in a plain `for` loop).
 
-Where the args live (head_workload.cpp `head_args_to_dram`): every kernel's runtime and common args move into this
-core's block of a per-chip DRAM table. Each kernel reads them once in `kernel_main`, after `moe_block_args::load()`,
-into a named struct of its role (`read_*_args`), at the indices the host laid them out at; a variable-length table
-stays in place as a view (`moe_block_args::arg_pointer` / `common_pointer`, common/kernels/moe_block_args.hpp) and the
-helpers take the struct, never an index into the arg list. A compute
-kernel gets its block as one page of CB 31 from its core's RISCV_0 kernel. What stays a real runtime / common arg: the
-converter's table args, the row blocks' table (the named arg `row_block_barrier_arg` is its first common arg)
-and the shared expert BRISC's multicast args (the kernel_lib multicast families "x0", "x1" and "h", attached with main's `Mcast::attach`).
+The host packs per-core arguments into a DRAM table for each chip in `head_args_to_dram`
+(`head_workload.cpp`). Each kernel calls `moe_block_args::load()` once and reads its arguments
+into a role-specific struct. Variable-length tables stay in place as views through
+`moe_block_args::arg_pointer` or `common_pointer`. The shared expert's BRISC uses the same table
+for step owners and their NoC coordinates. It supplies the compute kernel's arguments as a page
+of CB 31. The table addresses and row-block barrier arguments remain runtime arguments.
+`row_block_barrier_arg` identifies the first common argument for the barrier.
 
-Every compile-time value is a named compile-time arg (`kernels/head_named_args.hpp`: the host sets it with
-`named_arg(kernel, moe_head_named_args::kName, value)`, the kernel reads it with `get_named_compile_time_arg_val`),
-which the program hash includes. A feature that is off still has its names (0, or 1 chunk, 1 iteration), so the
-`if constexpr` branch not taken compiles. What stays positional: the `TensorAccessorArgs` chains (the offsets they start
-at are named args) and the kernel_lib multicast families' args. What stays a define: the list defines
-(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` (they select the SFPU headers
-included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
-hash may include them: addresses are common runtime args, read into the kernels' args structs. A
+The host sets the named compile-time arguments in `kernels/head_named_args.hpp` with
+`named_arg(kernel, moe_head_named_args::kName, value)`. The kernel reads them with
+`get_named_compile_time_arg_val`. Disabled features retain their names and default values so
+both branches of `if constexpr` compile. The `TensorAccessorArgs` chains remain positional,
+with named starting offsets. Preprocessor definitions supply the list initializers
+(`ROUTE_WORDS_*_INIT`) and select SFPU headers (`ROUTER_SQRTSOFTPLUS` and the LLK's
+`INP_FLOAT32`). The program hash includes structural values. Addresses stay in runtime
+arguments so the same program can serve different buffers. A
 value that differs by chip (`ROUTING_EXCHANGE_MY_CHIP`, `ROUTING_PLANNER_MY_CHIP`, `ROUTING_PLANNER_PORTS`,
 `ROUTING_PLANNER_NUM_PORTS`, `ROUTER_MY_CHIP`, `ROUTER_TP_POSITION`, `WATCHER_ROUTING_ARGS_OFFSET`) becomes a common
 arg of the chip's block (`ChipProgram::chip_values`), so one program serves the mesh.

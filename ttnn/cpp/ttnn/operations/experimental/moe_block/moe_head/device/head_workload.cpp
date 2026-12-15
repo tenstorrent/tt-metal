@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The head's kernel args into per-chip DRAM tables, the mesh workload (build_head_workload) with what a cache hit
-// writes, and the engine's mcast families.
+// The head's kernel args into per-chip DRAM tables, the mesh workload (build_head_workload) and the table
+// writes on a cache hit.
 #include "head_chip_program.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -260,40 +260,6 @@ ProgramAddresses head_args_to_dram(
         .arena_cbs = {}};
 }
 
-// The engine BRISC's kernel_lib families: its x slots 0 / 1 (a receiver group a row). Attached to the finished
-// program (the args in DRAM, the chips merged): their runtime args stay runtime args - the same on every chip.
-void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_descriptor) {
-    namespace kernel_lib_host = ttnn::kernel_lib::host;
-    const SharedExpertSizing& sizing = *model.sizing;
-    auto* engine_kernel = std::find_if(
-        program_descriptor.kernels.begin(),
-        program_descriptor.kernels.end(),
-        [](const KernelDescriptor& kernel_descriptor) {
-            return kernel_descriptor.kernel_source.ends_with("dataflow/shared_expert_row_dataflow.cpp");
-        });
-    TT_FATAL(engine_kernel != program_descriptor.kernels.end(), "moe_head: no engine BRISC kernel");
-    const auto engine_rectangle = model.engine_cores();
-    auto owners = [&](const std::vector<uint32_t>& family) -> kernel_lib_host::McastSenderConfig {
-        if (family.size() > 1) {
-            return kernel_lib_host::McastRotatingSenderConfig{.sender_cores = model.column_cores(family)};
-        }
-        return kernel_lib_host::McastFixedSenderConfig{.sender_index = family[0]};
-    };
-    uint32_t next_id = kNumOwnSemaphores;
-    for (const auto& [name, sender_config] : std::vector<std::pair<std::string, kernel_lib_host::McastSenderConfig>>{
-             {"x0", owners(sizing.family0_columns)}, {"x1", owners(sizing.family1_columns)}}) {
-        kernel_lib_host::Mcast mcast(
-            *model.mesh,
-            kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true},
-            engine_rectangle,
-            sizing.engine_columns,
-            sender_config);
-        const std::array kernels{std::ref(*engine_kernel)};
-        mcast.attach(program_descriptor, name, kernels, next_id);
-        next_id = mcast.next_semaphore_id();
-    }
-}
-
 HeadWorkload build_head_workload(
     const HeadModel& model, const HeadBuffers& buffers, const std::vector<ttnn::MeshCoordinate>& coords) {
     // (the arena: an L1 tensor of the arena cores, a shard of at least arena_bytes each - the CBs over its regions bind
@@ -398,7 +364,6 @@ HeadWorkload build_head_workload(
     }
     HeadWorkload out;
     for (auto& program : workload.programs) {
-        attach_engine_mcasts(model, program.descriptor);
         // (every kernel's row-block count: its kernel_main's loop - row_block.hpp; the strides and the barrier's args
         // are 0 with one block: add_row_block_barrier sets them)
         for (auto& kernel_descriptor : program.descriptor.kernels) {

@@ -598,7 +598,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterGoFlagId, model.router_iterations > 1 ? kRouterGoFlag : 0},
         {names::kRouterRowTilesPerGroup, sizing.router_row_tiles_per_group},
         {names::kRouterDepth, 3},
-        {names::kXAcknowledgeFlagId, kXAckFlag},
         {names::kWAcknowledgeFlagId, kWAckFlag},
         {names::kRouterWReadyFlagId, kRouterWReadyFlag},
         {names::kRouterDoneCredit, sizing.router_overlay},
@@ -608,9 +607,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterXByStep, router_x_by_step},
         {names::kReuseRouterX, reuse_router_x},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
-        {names::kXReadLocalFlagId, kXReadLocalFlag},
+        {names::kRowCreditFlag, kRowCreditFlag},
         {names::kRowSentFlags, kRowSentFlags},
-        {names::kHCreditFlag, kHCreditFlag},
         {names::kRowReadyFlags, kRowReadyFlags},
         {names::kRouterAccessorOffset, router_accessor_offset},
         // (the dispatch prep)

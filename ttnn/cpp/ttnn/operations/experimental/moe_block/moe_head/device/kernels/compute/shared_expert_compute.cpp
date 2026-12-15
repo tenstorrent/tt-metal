@@ -728,6 +728,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         }
                         cb_pop_front(cb_w, w_slot_tiles);
                     }
+                    // The next X segment can borrow H as soon as UNPACK reads
+                    // the last down pass, while packing and reduction continue.
+                    if (down_passes_done + 1 == down_passes) {
+                        cb_pop_front(cb_h_gathered, h_gathered_tiles);
+                    }
                     pack_reconfig_l1_acc(0);
                     if (final_rows) {  // (the final-block rows: their fp32 sums reloaded, packed bf16)
                         cb_push_back(cb_partial_sums, down_scratch_tiles);
@@ -839,7 +844,6 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 cb_wait_front(cb_partial_sums, pad);
                 cb_pop_front(cb_partial_sums, pad);
             }
-            cb_pop_front(cb_h_gathered, h_gathered_tiles);
             // (the chunk's syncs and arrival zones popped: the next chunk's - or the next row block's - from their
             // start; with deferred finishes after them, after the next chunk's gate / up)
             if (defer_output_finishes && chunk + 1 < live_chunks) {

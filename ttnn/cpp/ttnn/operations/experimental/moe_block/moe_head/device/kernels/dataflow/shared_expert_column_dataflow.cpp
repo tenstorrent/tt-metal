@@ -403,6 +403,21 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
     };
     const auto y_accessor = TensorAccessor(y_args, y_address, moe_block_tiles::kBf16TileBytes);
+    // Router and shared-expert weights use the same column in consecutive phases.
+    // Link the payload to its ready word so receivers see the data first. Keep
+    // the source word separate from the sender's own loopback notification.
+    auto multicast_weights =
+        [&](uint32_t source, uint32_t destination, uint32_t bytes, uint32_t ready, uint32_t round)
+            __attribute__((always_inline)) {
+                auto column = [&](uint32_t address) {
+                    return get_noc_multicast_addr(
+                        args.column_noc_x, args.column_bottom_noc_y, args.column_noc_x, args.column_top_noc_y, address);
+                };
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.w_valid_word) = round + 1;
+                noc_async_write_multicast_loopback_src(
+                    source, column(destination), bytes, engine_rows, /*linked=*/true);
+                noc_semaphore_set_multicast_loopback_src(args.w_valid_word, column(ready), engine_rows);
+            };
     // Publish the local partial logits to the owner or to the fabric port serving it.
     auto send_router_out = [&](uint32_t iteration) {
         constexpr uint32_t pages = router_expert_tiles_per_column * router_core_row_tiles;
@@ -506,31 +521,17 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         read_weights(k_chunk, router_source);
                         noc_async_read_barrier();
                     }
-                    noc_async_write_multicast_loopback_src(
+                    multicast_weights(
                         router_source,
-                        get_noc_multicast_addr(
-                            args.column_noc_x,
-                            args.column_bottom_noc_y,
-                            args.column_noc_x,
-                            args.column_top_noc_y,
-                            router_w_buffer_address),
+                        router_w_buffer_address,
                         args.router_expert_tiles * router_k_chunk_tiles * moe_block_tiles::kBf16TileBytes,
-                        engine_rows);
+                        args.phase_words_address + router_w_ready_flag_id,
+                        round);
                     if (stagger && prefetch && iteration == 0 && k_chunk + 1 < router_k_chunks) {
                         prefetch_weights(k_chunk + 1);
                     }
-                    noc_async_writes_flushed();
-                    *args.phase_word(router_w_ready_flag_id) = round + 1;
-                    noc_semaphore_set_multicast_loopback_src(
-                        (args.phase_words_address + router_w_ready_flag_id),
-                        get_noc_multicast_addr(
-                            args.column_noc_x,
-                            args.column_bottom_noc_y,
-                            args.column_noc_x,
-                            args.column_top_noc_y,
-                            (args.phase_words_address + router_w_ready_flag_id)),
-                        engine_rows);
                 }
+                // The sender waits for its own notification before reusing the source word.
                 while (args.router_expert_tiles && *args.phase_word(router_w_ready_flag_id) < round + 1) {
                     invalidate_l1_cache();
                 }
@@ -856,21 +857,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             }
             const uint32_t send_offset = w_ring ? ring_offset(w_blocks_sent) : w_own_offset_of(w_block);
             const uint32_t slot_address = args.w_in_address + w_slot_of(send_round) * w_slot_tiles * w_tile_bytes;
-            auto column = [&](uint32_t address) {
-                return get_noc_multicast_addr(
-                    args.column_noc_x, args.column_bottom_noc_y, args.column_noc_x, args.column_top_noc_y, address);
-            };
-            // Keep the payload and its ready word adjacent on the same multicast path. The
-            // unlinked flag ends the transaction and reaches each receiver after the tiles.
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.w_valid_word) = send_round + 1;
-            noc_async_write_multicast_loopback_src(
+            multicast_weights(
                 args.w_own_address + send_offset * w_tile_bytes,
-                column(slot_address),
+                slot_address,
                 w_tiles * w_tile_bytes,
-                engine_rows,
-                /*linked=*/true);
-            noc_semaphore_set_multicast_loopback_src(
-                args.w_valid_word, column(get_semaphore(w_valid_semaphore_id)), engine_rows);
+                get_semaphore(w_valid_semaphore_id),
+                send_round);
             noc_async_writes_flushed();  // A prefetch can now reuse the source slot.
             send_round = advance_round(send_index, send_round);
             ++w_blocks_sent;

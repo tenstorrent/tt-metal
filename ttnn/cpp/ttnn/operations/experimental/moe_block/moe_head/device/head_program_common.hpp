@@ -35,7 +35,6 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -72,23 +71,22 @@ constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore =
 constexpr uint32_t kNumOwnSemaphores = kXLoadedSemaphore + 1;
 // (the matmul cores' phase words, the "ewords" persistent words: byte offsets, a flag each, kFlagBytes apart; the
 // kernels get them as the *_flag_id named args, router_go_flag_id on the router cores)
-constexpr uint32_t kRouterWReadyFlag = 0, kXReadLocalFlag = 96, kXAckFlag = 128, kWAckFlag = 144;
+constexpr uint32_t kRouterWReadyFlag = 0, kWAckFlag = 144;
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
-// Router X and H share multicast flags. Match the low NoC address bits of each
+// All X and H transfers share the row flags. Match the low NoC address bits of each
 // column's signal at source and destination, and keep the row credit on its own line.
 constexpr uint32_t kRowSentFlags = kRouterWReadyFlag + kFlagBytes;
-constexpr uint32_t kHCreditFlag = kXReadLocalFlag + kFlagBytes;
+constexpr uint32_t kRowCreditFlag = kWAckFlag - kFlagBytes;
 constexpr uint32_t kRowReadyFlags = kRouterGoFlag + kFlagBytes;
-static_assert(kRowSentFlags + kMaxEngineColumns * sizeof(uint32_t) <= kXReadLocalFlag);
-static_assert(kHCreditFlag + kFlagBytes <= kXAckFlag);
+static_assert(kRowSentFlags + kMaxEngineColumns * sizeof(uint32_t) <= kRowCreditFlag);
 static_assert(kRowReadyFlags + kMaxEngineColumns * sizeof(uint32_t) <= kLiveChunksFlag);
 // (the "ewords" region's bytes: up to its last flag - 256, 64 words)
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(
-    kRouterWReadyFlag < kLiveChunksFlag && kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag &&
-        kWAckFlag < kLiveChunksFlag && kRouterGoFlag < kLiveChunksFlag,
+    kRouterWReadyFlag < kLiveChunksFlag && kRowCreditFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
+        kRouterGoFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
 // (a port's mailbox, the "mbox" persistent words - bytes from its base: the reduce-scatter hand-off words

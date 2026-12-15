@@ -198,14 +198,6 @@ public:
     CoreRangeSet engine_cores() const {
         return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(sizing->engine_columns - 1, sizing->engine_rows - 1)));
     }
-    CoreRangeSet column_cores(const std::vector<uint32_t>& columns) const {  // (these engine columns' cores)
-        std::vector<CoreRange> ranges;
-        ranges.reserve(columns.size());
-        for (uint32_t column : columns) {
-            ranges.emplace_back(CoreCoord(column, 0), CoreCoord(column, sizing->engine_rows - 1));
-        }
-        return CoreRangeSet(ranges);
-    }
     std::vector<CoreCoord> all_ports() const {
         std::set<std::pair<size_t, size_t>> port_cells;
         for (const auto& [_, gather_chip] : chips) {
