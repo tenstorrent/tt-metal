@@ -442,11 +442,14 @@ read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when 
   minutes with no batch, when one of the four rc files is new (lane chain, blx04 chain, download watcher, measure
   watcher), or at `T1936_WAKE` (default 15:25 PST). The run that reads rows writes
   `<lane post-*.ok count> <lines of chain-steps.log> <meas.done>` into `probe.seen` and read rc paths into `probe.rcseen`.
-- Lane clips: after the shim lines the watcher (restarted 14:27 PST as `t1936-meas2`) runs `lane1936.sh <folder>`:
+- Lane clips: after the shim lines the watcher (restarted 14:20 PST as `t1936-meas2`) runs `lane1936.sh <folder>`:
   `rows1936.py --ref` on each k25 clip (S wall / knit / mouth, F, F23, teeth; no raw and no luma lines, the lane
   brings no frames), first frames on the u00 clips, background against `full-s<seed>` once step b brought it, then
-  `table1936.py <folder>` into `<folder>/table.txt`. Dry test on one served clip: `<Q>/lanetest/` (log
-  `runs/7694/t1936-lanetest.log`).
+  `table1936.py <folder>` into `<folder>/table.txt`, on the seeds whose base has a shim line (`T1936_SEEDS`; the
+  served clips' rows are copied in from `<Q>/clips/measures.jsonl`). With fewer than three seeds the table stops at
+  its baseline condition (2 of 3 seeds): then read `measures.jsonl`, `shim.txt` and `first_frames.jsonl` by hand.
+  Dry test on one served clip linked in as base-s42 (14:22 PST, folder removed after): rows, first frames and shim
+  lines came out, the table ran to that stop.
 - To check at the first lane clips: steps a, c and b share the label t1936 and each lists base. The rule compares an
   arm with the base of its own job: read in `<folder>/rows.jsonl` whether each job rendered base again or kept the
   first job's clip, and say which in the rows.

@@ -12,6 +12,9 @@ for f in "$D"/post-*.ok; do
   [ -e "$f" ] || continue; n=$(basename "$f" .ok); n=${n#post-}; [ -e "$D/$n-k25.mp4" ] && A+=("$n=$D/$n-k25.mp4")
 done
 [ ${#A[@]} -gt 0 ] || { echo "T1936 LANE no clips in $D"; exit 0; }
+grep -- '-srv-s4' "$Q/clips/measures.jsonl" | while IFS= read -r l; do   # the served clips' rows, which the table reads
+  c=${l#*\"clip\": \"}; c=${c%%\"*}; grep -q "\"clip\": \"$c\"" "$D/measures.jsonl" 2> /dev/null || echo "$l" >> "$D/measures.jsonl"
+done
 $PY "$K/rows1936.py" "$D" --ref "${A[@]}" | tail -n 1 || echo "T1936 LANE ROWS FAIL"
 N=$(ls "$D"/*-u00.mp4 | wc -l)
 if [ "$(cat "$D/first_frames.n" 2> /dev/null)" != "$N" ]; then
@@ -25,4 +28,6 @@ for s in 42 43 44; do
     $PY "$T/h3_bg_stability.py" --pair "$D/full-s$s-u00.mp4" "$p" >> "$D/bg.jsonl" || echo "T1936 LANE BG FAIL $a"
   done
 done
-$PY -I "$K/table1936.py" "$D" > "$D/table.txt" 2>&1; echo "T1936 LANE TABLE rc $? ($D/table.txt), rows $(wc -l < "$D/measures.jsonl" 2> /dev/null)"
+S=; for s in 42 43 44; do grep -q "^base-s$s-k25.mp4 " "$D/shim.txt" 2> /dev/null && S=$S,$s; done   # seeds whose base has its shim line
+[ -n "$S" ] || { echo "T1936 LANE TABLE none: no base clip with a shim line yet"; exit 0; }
+T1936_SEEDS=${S#,} $PY -I "$K/table1936.py" "$D" > "$D/table.txt" 2>&1; echo "T1936 LANE TABLE rc $? seeds ${S#,} ($D/table.txt), rows $(wc -l < "$D/measures.jsonl" 2> /dev/null)"

@@ -21,7 +21,8 @@ import os
 import sys
 
 D = sys.argv[1]
-SEEDS = (42, 43, 44)
+# T1936_SEEDS: the seeds to read, for a folder that has not all three yet (lane1936.sh): a part read, not the rule's
+SEEDS = tuple(int(x) for x in os.environ.get("T1936_SEEDS", "42,43,44").split(","))
 LX, BASE = "lx2v-srv", "base"
 REFS = (LX, "emfast-srv", "full")
 
