@@ -22,7 +22,9 @@ gtest counts a skip as a pass, so a direct run proves nothing.
 `domain_protocol.hpp` is shared by the fabric fixture and `InterDomainProtocol.*` in `single_host_mp_tests`.
 Every connection attempt consumes a sequence starting at 1, including a retry with unchanged mesh epochs.
 Lifecycle events carry the sequence and sender epoch. Record headers carry the sequence, both epochs in domain
-order, record kind and count. The reopening side sends `Up` once before exchanging records, without waiting for a reply.
+order, record kind and count. Before traffic, mesh retirement or cleanup retry, both leaders confirm validation
+of `Connected`, `Disconnected` or `Cleaned` on all local ranks. The job timeout bounds this acknowledgement.
+The reopening side sends `Up` once before exchanging records, without waiting for a reply.
 
 Run the MPI checks without opening devices. The four-rank suite includes the transport cancellation tests.
 Together these runs cover every split of two, four and five ranks into two nonempty domains, including 1+1,

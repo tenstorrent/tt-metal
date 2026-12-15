@@ -152,6 +152,22 @@ struct DomainProtocol {
                 sequence,
                 epoch,
                 peer_epoch);
+            if (event == Lifecycle::Connected || event == Lifecycle::Disconnected || event == Lifecycle::Cleaned) {
+                // An eager send can complete even if the peer cancelled its receive. Only validated ranks acknowledge.
+                local->barrier();
+                std::array<uint32_t, 2> ack{sequence, static_cast<uint32_t>(event)};
+                std::array<uint32_t, 2> peer_ack{};
+                exchange_bytes(
+                    ttsl::as_writable_bytes(ttsl::Span(ack)), ttsl::as_writable_bytes(ttsl::Span(peer_ack)), Tag{201});
+                TT_FATAL(
+                    peer_ack == ack,
+                    "Domain {} expected acknowledgement ({}, {}), received ({}, {})",
+                    domain,
+                    sequence,
+                    ack[1],
+                    peer_ack[0],
+                    peer_ack[1]);
+            }
         } else if (send) {
             [[maybe_unused]] auto status = send->wait();
         }
@@ -166,6 +182,8 @@ struct DomainProtocol {
         } result{};
         if (*local->rank() == 0) {
             const auto deadline = std::chrono::steady_clock::now() + timeout;
+            // cancel_or_complete reports a match without a byte count. A short prefix must leave an invalid suffix.
+            result.message.epoch = ~peer_epoch;
             result.message.success = std::numeric_limits<uint32_t>::max();
             auto recv = world->irecv(result.message.bytes(event), peer_leader, Tag{static_cast<int>(event)});
             result.delivered = 1;
@@ -270,9 +288,8 @@ private:
     static_assert(sizeof(Event) == 12 && sizeof(Header) == 24);
 
     // Collective within each domain. Leaders swap the two spans in matching order, including empty records.
-    void exchange_bytes(ttsl::Span<std::byte> outgoing, ttsl::Span<std::byte> incoming) const {
+    void exchange_bytes(ttsl::Span<std::byte> outgoing, ttsl::Span<std::byte> incoming, Tag tag = Tag{200}) const {
         if (*local->rank() == 0) {
-            const Tag tag{200};
             auto send = world->isend(outgoing, peer_leader, tag);
             const auto received = world->irecv(incoming, peer_leader, tag)->wait();
             [[maybe_unused]] auto status = send->wait();

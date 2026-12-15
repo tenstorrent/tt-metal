@@ -522,6 +522,23 @@ TEST(InterDomainProtocol, DrainLateEventBeforeTagReuse) {
     }
 }
 
+TEST(InterDomainProtocol, RejectShortEvents) {
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_GE(*world->size(), 2);
+    auto protocol = split_domains(world, 1);
+    protocol.begin_attempt();
+    std::array<uint32_t, 2> event{1, 1};
+    auto bytes = ttsl::as_writable_bytes(ttsl::Span(event));
+    for (size_t n = 0; n < bytes.size(); ++n) {
+        if (protocol.domain == 0) {
+            world->send(bytes.first(n), protocol.peer_leader, Tag{static_cast<int>(Lifecycle::Up)});
+        } else {
+            EXPECT_THROW((void)protocol.await(Lifecycle::Up), std::runtime_error) << "accepted " << n << " bytes";
+        }
+    }
+    protocol.announce(Lifecycle::Up);
+}
+
 TEST(InterDomainProtocol, RejectMismatchedIdentities) {
     const auto& world = DistributedContext::get_current_world();
     ASSERT_GE(*world->size(), 2);

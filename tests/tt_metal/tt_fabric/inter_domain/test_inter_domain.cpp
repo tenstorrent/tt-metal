@@ -788,7 +788,8 @@ void InterDomainFixture::discover_local_chips() {
         const auto node = mesh_->get_fabric_node_id(coord);
         const uint64_t asic = *tt::tt_metal::internal::get_chip_unique_id_from_fabric_node_id(*mesh_, node);
         const ChipId chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(node);
-        chips_.emplace(asic, LocalChip{.coord = coord, .id = chip_id, .node = node});
+        ASSERT_TRUE(chips_.emplace(asic, LocalChip{.coord = coord, .id = chip_id, .node = node}).second)
+            << "duplicate local ASIC " << asic;
         log_info(tt::LogTest, "domain {}: {} is device {}, asic {}", domain_, node, chip_id, asic);
     }
 }
@@ -819,6 +820,11 @@ void InterDomainFixture::exchange_domain_ports(bool expect_idle) {
 
     log_info(tt::LogTest, "domain {} mesh {}: EXCHANGE_METADATA_HOST ({} ports)", domain_, my_mesh_, my_ports.size());
     const auto [mine_all, peer_all] = protocol_.all_gather_by_domain<PortInfo>(RecordKind::Ports, my_ports);
+    std::set<std::pair<uint64_t, uint32_t>> owned;
+    for (const auto& port : mine_all) {
+        ASSERT_TRUE(owned.emplace(port.asic, port.chan).second)
+            << "multiple owners for ASIC " << port.asic << " channel " << port.chan;
+    }
     cables_ = pair_domain_cables(mine_all, peer_all);
     for (auto& [_, cable] : cables_) {
         for (size_t i = 0; i < local_ports.size(); ++i) {
@@ -854,10 +860,15 @@ void InterDomainFixture::exchange_metadata_host_rx() {
         ASSERT_TRUE(local_rx_.emplace(rx.asic, rx).second) << "duplicate asic " << rx.asic << " in domain " << domain_;
     }
     for (const auto& rx : peer_all) {
+        ASSERT_FALSE(local_rx_.contains(rx.asic)) << "ASIC " << rx.asic << " belongs to both domains";
         ASSERT_TRUE(peer_rx_.emplace(rx.asic, rx).second)
             << "duplicate asic " << rx.asic << " in domain " << peer_domain_;
     }
     ASSERT_FALSE(peer_rx_.empty()) << "no receive chips in domain " << peer_domain_;
+    for (const auto& [_, cable] : cables_) {
+        ASSERT_TRUE(local_rx_.contains(cable.exit.asic)) << "missing local endpoint " << cable.exit.asic;
+        ASSERT_TRUE(peer_rx_.contains(cable.peer.asic)) << "missing peer endpoint " << cable.peer.asic;
+    }
 }
 
 CableFlowSnapshot InterDomainFixture::snapshot_idle_cables() const {
