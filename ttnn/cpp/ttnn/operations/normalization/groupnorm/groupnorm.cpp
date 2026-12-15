@@ -314,13 +314,13 @@ Tensor group_norm_impl(
         warn_sharded_fallback(*call.sharded_fallback);
         const Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
         const std::optional<Tensor> no_output;
+        const gn::GroupNormInputs copy_inputs{.input = interleaved, .gamma = gamma, .beta = beta, .output = no_output};
         TT_FATAL(
             !ttnn::core::current_mesh_command_queue(*input_tensor.device()).trace_id().has_value() ||
-                gn::program_cached(
-                    call.params,
-                    gn::GroupNormInputs{.input = interleaved, .gamma = gamma, .beta = beta, .output = no_output}),
-            "group_norm: the sharded input's interleaved fallback has no program in the program cache for this trace "
-            "capture; run the call once outside the capture under the L1 occupancy the capture will see");
+                (gn::program_cached(call.params, copy_inputs) && gn::plan_fits_free_l1(call.params, copy_inputs)),
+            "group_norm: the sharded input's interleaved fallback has no program in the program cache that fits the "
+            "free L1 of this trace capture; run the call once outside the capture under the L1 occupancy the capture "
+            "will see");
         Tensor result = ttnn::prim::group_norm(interleaved, gamma, beta, std::nullopt, call.params);
         const Layout layout =
             output_tensor.has_value() ? output_tensor->layout() : output_layout.value_or(input_tensor.layout());
@@ -582,6 +582,9 @@ std::optional<ResolvedCall> resolve_attempt(
             call.params = dram;
             call.move_output_to = native_default ? input.memory_config() : *memory_config;
         }
+    }
+    if (warmed && !plan_fits_free_l1(call.params, tensors)) {
+        return std::nullopt;
     }
     if ((warmed || rank == kLiveBudget) && !program_cached(call.params, tensors)) {
         return std::nullopt;

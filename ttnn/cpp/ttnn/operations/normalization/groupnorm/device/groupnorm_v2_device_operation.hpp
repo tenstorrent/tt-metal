@@ -63,6 +63,11 @@ bool rm_shard_sticks_padded(const Tensor& input);
 // looks up, plan included). False with the cache disabled.
 bool program_cached(const GroupNormParams& attrs, const GroupNormInputs& t);
 
+// Whether the plan for attrs.l1_budget, with the output it takes off that budget, fits the free L1 below the lowest
+// live L1 buffer now. A budget recorded by a sibling signature (another output placement or shard geometry) can be
+// cached without fitting.
+bool plan_fits_free_l1(const GroupNormParams& attrs, const GroupNormInputs& t);
+
 }  // namespace ttnn::operations::normalization::group_norm
 
 namespace ttnn::prim {

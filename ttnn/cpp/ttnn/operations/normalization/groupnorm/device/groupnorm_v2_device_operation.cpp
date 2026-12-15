@@ -213,6 +213,31 @@ GroupNormParams check_support(
     if (shape[1] != 1) {
         throw std::invalid_argument(fmt::format("{}: input shape[1] must be 1, got shape {}", kOp, shape));
     }
+    // The interleaved kernels address rows by the logical shape: a TILE tensor holds only the padding to whole tiles, a
+    // ROW_MAJOR one none. A sharded tensor's shard padding is part of its shard spec, which the planner reads.
+    auto check_padding = [](std::string_view name, const Tensor& t) {
+        if (t.is_sharded()) {
+            return;
+        }
+        const auto& logical = t.logical_shape();
+        const auto& padded = t.padded_shape();
+        const bool tile = t.layout() == Layout::TILE;
+        bool minimal = logical.rank() == padded.rank();
+        for (int i = 0; minimal && i < static_cast<int>(logical.rank()); ++i) {
+            const bool tiled_dim = tile && i >= static_cast<int>(logical.rank()) - 2;
+            const uint32_t want = tiled_dim ? tt::round_up(logical[i], tt::constants::TILE_HEIGHT) : logical[i];
+            minimal = padded[i] == want;
+        }
+        if (!minimal) {
+            throw std::invalid_argument(fmt::format(
+                "{}: {} must carry only the padding of its layout (logical shape {}, padded shape {})",
+                kOp,
+                name,
+                logical,
+                padded));
+        }
+    };
+    check_padding("input", input);
     const uint32_t N = shape[0];
     const uint32_t HW = shape[2];
     const uint32_t C = shape[3];
@@ -230,6 +255,7 @@ GroupNormParams check_support(
                     fmt::format("{}: {} must be an allocated tensor on the input's device", kOp, name));
             }
             check_tile(name, **t);
+            check_padding(name, **t);
             const auto& s = (*t)->logical_shape();
             if (s.rank() != 4 || s[0] != 1 || s[1] != 1 || s[2] != 1 || s[3] != C) {
                 throw std::invalid_argument(
@@ -506,6 +532,11 @@ bool program_cached(const GroupNormParams& attrs, const GroupNormInputs& t) {
     } catch (const PlanNotImplemented&) {
         return false;
     }
+}
+
+bool plan_fits_free_l1(const GroupNormParams& attrs, const GroupNormInputs& t) {
+    const std::optional<planner::Plan> plan = planner::try_solve_plan(plan_inputs(attrs, t));
+    return plan.has_value() && planner::plan_need(attrs.l1_budget, *plan) <= l1_budget_before_output(t.input);
 }
 
 }  // namespace ttnn::operations::normalization::group_norm
