@@ -23,7 +23,6 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
-from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 
@@ -32,8 +31,7 @@ class TtLanguageModel(LightweightModule):
     upstream's text model and its ``lm_head`` in one module.
 
     Both modes take input embeddings: ``embed`` looks up token ids, and the caller puts image
-    tokens in a prompt's image rows. Both return the next token's logits as one row-major row and
-    the token their sampler draws from them.
+    tokens in a prompt's image rows. Both return the next token's logits as one row-major row.
     """
 
     def __init__(self, device, config: TextConfig, state_dict, lm_head_state_dict, max_cache_len: int):
@@ -71,11 +69,6 @@ class TtLanguageModel(LightweightModule):
             load_weights(cfg.model_dir, "vlm.lm_head."),
             max_cache_len,
         )
-
-    @staticmethod
-    def logits_to_torch(logits: ttnn.Tensor) -> torch.Tensor:
-        """Logits ``[1, 1, 1, vocab]`` as float32 ``[vocab]`` on host."""
-        return ttnn.to_torch(logits).reshape(-1).float()
 
     def embed(self, token_ids, memory_config):
         """``token_ids`` uint32 ``[1, rows]`` -> embeddings ``[1, 1, rows, hidden]``."""
@@ -122,16 +115,13 @@ class TtLanguageModel(LightweightModule):
             ttnn.deallocate(chunk_row)
         return row
 
-    def prefill(
-        self, x, chunks: list[PrefillChunk], last_token_selector: ttnn.Tensor, sampler: TtTokenSampler
-    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def prefill(self, x, chunks: list[PrefillChunk], last_token_selector: ttnn.Tensor) -> ttnn.Tensor:
         """Writes the prompt ``x`` ``[1, 1, rows, hidden]`` to the caches from index 0, chunk by chunk,
         each chunk through every layer before the next. Consumes ``x``.
 
-        Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM, and the
-        token ``sampler`` draws from them, as ``decode`` does. The ``host_last_token_selector`` on device
-        picks that token from the last chunk, so the prompt length is data the prefill reads, not part of
-        its ops.
+        Returns the logits after the prompt's last token, ``[1, 1, 1, vocab]`` row-major in DRAM, as
+        ``decode`` does. The ``host_last_token_selector`` on device picks that token from the last chunk,
+        so the prompt length is data the prefill reads, not part of its ops.
         """
         hidden = x.shape[-1]
         for chunk in chunks:
@@ -149,18 +139,15 @@ class TtLanguageModel(LightweightModule):
         ttnn.deallocate(h)
         last_sharded = ttnn.interleaved_to_sharded(last, self.residual_memory_config)
         ttnn.deallocate(last)
-        logits = self._next_token_logits(last_sharded)
-        return logits, sampler(logits)
+        return self._next_token_logits(last_sharded)
 
-    def decode(self, x, cos, sin, cache_index, sampler: TtTokenSampler) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def decode(self, x, cos, sin, cache_index) -> ttnn.Tensor:
         """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
 
-        Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM, and the token
-        ``sampler`` draws from them, which it also writes to its ``token``.
+        Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM.
         """
         residual = ttnn.interleaved_to_sharded(x, self.residual_memory_config)
         ttnn.deallocate(x)
         for layer, cache in zip(self.layers, self.caches):
             residual = layer.forward_decode(residual, cos, sin, cache_index, cache)
-        logits = self._next_token_logits(residual)
-        return logits, sampler(logits)
+        return self._next_token_logits(residual)

@@ -119,9 +119,9 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
 @traced_model
 @pytest.mark.timeout(1500)
 def test_e2e_free_running_smoke(device, cfg, sample_inputs):
-    """Seeded sampling on device gives a CoT that ends with the anchor within `COT_CAP` tokens, or is cut
-    there and the anchor decoded after it, and a finite trajectory. With a cap of one token, the same seed gives its
-    first draw and then the anchor, or the anchor alone if it is that draw.
+    """Seeded sampling on device gives a CoT that ends with the anchor within `COT_CAP` tokens, or, at the cap,
+    the anchor the device draws in place of the next token, and a finite trajectory. With a cap of one token,
+    the same seed gives its first draw and then the anchor, or the anchor alone if it is that draw.
 
     The device draws from its own generator, so the CoT is not the one the official model samples with the same seed.
     """
@@ -139,6 +139,6 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     assert tokens[-1] == anchor and anchor not in tokens[:-1]
     assert len(tokens) <= COT_CAP + 1
     # Cut after one draw: the anchor is decoded in place of the second.
-    assert cut.cot_tokens[0].tolist() in ([tokens[0], anchor], [anchor])
+    assert cut.cot_tokens[0].tolist() == ([anchor] if tokens[0] == anchor else [tokens[0], anchor])
     assert pred.xyz.shape == (1, cfg.action.n_waypoints, 3)
     _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)
