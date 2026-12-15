@@ -29,11 +29,13 @@ from helpers.llk_params import (
     PERF_RUN_TYPES_QUASAR,
     DestAccumulation,
 )
-from helpers.param_config import input_output_formats, parametrize, runtime
+from helpers.param_config import input_output_formats, parametrize
 from quasar.test_matmul_custom_no_mop_quasar import (
     MATMUL_NO_MOP_SWEEP,
     MATMUL_NO_MOP_TRANSPOSE_SWEEP,
-    matmul_no_mop_dimensions,
+    SDPA_QK_BLOCKS,
+    SDPA_QKV_BLOCKS,
+    sdpa_dimensions,
 )
 from quasar.test_matmul_custom_no_mop_quasar import (
     test_matmul_custom_no_mop_quasar as run_matmul_custom_no_mop_quasar,
@@ -41,43 +43,6 @@ from quasar.test_matmul_custom_no_mop_quasar import (
 from quasar.test_matmul_custom_no_mop_quasar import (
     test_matmul_custom_no_mop_transpose_quasar as run_matmul_custom_no_mop_transpose_quasar,
 )
-
-# (rt_dim, ct_dim, kt_dim) of the blocks the SDPA streaming path hands to
-# matmul_block_no_mop with a 16-bit Dest (8 tiles in Half sync). Subblocks come
-# from determine_largest_subblock_size and streaming_qktv_h; kt is the inner dim
-# of one matmul chain. 32-token chunks give Sq_chunk_t = Sk_chunk_t = 1, and
-# 256-token chunks give 8. Head dim 64 is DHt = 2; head dim 128 is DHt = 4.
-#
-# Q@K^T runs with transpose=true (B transposed by the unpacker):
-#   32-token chunks, head dim 64:    1x1, kt = DHt = 2
-#   256-token chunks, head dim 64:   2x4, kt = 2
-#   256-token chunks, head dim 128:  2x4, kt = 4
-SDPA_QK_BLOCKS = {(1, 1, 2), (2, 4, 2), (2, 4, 4)}
-# softmax(Q@K^T)@V runs without transpose, subblock height capped at 2, kt = the
-# Q@K^T subblock width:
-#   32-token chunks, head dim 64:    1x2, kt = 1
-#   256-token chunks, head dim 64:   2x2, kt = 4
-#   256-token chunks, head dim 128:  2x4, kt = 4
-SDPA_QKV_BLOCKS = {(1, 2, 1), (2, 2, 4), (2, 4, 4)}
-
-
-def _block(dimensions):
-    (m, k), (_, n) = dimensions
-    return (m // 32, n // 32, k // 32)
-
-
-def _sdpa_dimensions(blocks):
-    """The functional dimensions that are SDPA blocks, so perf stays a subset."""
-
-    def dimensions(formats, dest_acc):
-        return [
-            dims
-            for dims in matmul_no_mop_dimensions(formats, dest_acc)
-            if _block(dims) in blocks
-        ]
-
-    return runtime(dimensions)
-
 
 # The SDPA configuration; every other axis is the functional sweep. Quasar perf
 # runs DestSync.Half only, and the functional sweep is Half-only already.
@@ -88,12 +53,12 @@ _SDPA_AXES = {
 PERF_MATMUL_NO_MOP_SWEEP = {
     **MATMUL_NO_MOP_SWEEP,
     **_SDPA_AXES,
-    "dimensions": _sdpa_dimensions(SDPA_QKV_BLOCKS),
+    "dimensions": sdpa_dimensions(SDPA_QKV_BLOCKS),
 }
 PERF_MATMUL_NO_MOP_TRANSPOSE_SWEEP = {
     **MATMUL_NO_MOP_TRANSPOSE_SWEEP,
     **_SDPA_AXES,
-    "dimensions": _sdpa_dimensions(SDPA_QK_BLOCKS),
+    "dimensions": sdpa_dimensions(SDPA_QK_BLOCKS),
 }
 
 _PERF_AXES = dict(

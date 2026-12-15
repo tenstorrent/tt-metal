@@ -140,6 +140,51 @@ def _run_matmul_custom_no_mop(
 
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
+    test_config_kwargs = dict(
+        test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
+        formats=formats,
+        templates=[
+            LOOP_FACTOR(loop_factor),
+            MATH_FIDELITY(math_fidelity),
+            ENABLE_2X_FORMAT(enable_2x_format),
+            DEST_SYNC(DEST_SYNC_MODE),
+            UNPACK_TRANS_FACES(unpack_transpose_faces),
+        ],
+        runtimes=[
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+            TILE_COUNT(matmul_dims.output_tile_cnt),
+            NUM_FACES(NUM_FACES_PER_TILE, NUM_FACES_PER_TILE, NUM_FACES_PER_TILE),
+            # Full 32x32 tiles: 16x16 faces in a 2x2 grid.
+            IN_FACE_DIMS(16, 16, 16, 16),
+            NUM_FACES_R_DIM(2, 2),
+            NUM_FACES_C_DIM(2, 2),
+        ],
+        variant_stimuli=StimuliConfig(
+            tilized_A.flatten(),
+            formats.input_format,
+            tilized_B.flatten(),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_B,
+            tile_count_res=matmul_dims.output_tile_cnt,
+            num_faces=NUM_FACES_PER_TILE,
+        ),
+        unpack_to_dest=False,
+        dest_acc=dest_acc,
+    )
+
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
+        boot_mode=boot_mode,
+    )
+    if is_perf:
+        configuration.run(perf_report)
+        return
+
+    # Golden only for functional runs: perf runs discard it.
     # MX inputs are quantized onto their lattice by the unpacker, so golden has to see
     # quantized operands rather than the raw stimuli (mirrors test_matmul_quasar).
     src_A_golden = src_A
@@ -195,50 +240,6 @@ def _run_matmul_custom_no_mop(
         math_format=pack_src_format,
         dest_acc=dest_acc,
     )
-
-    test_config_kwargs = dict(
-        test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
-        formats=formats,
-        templates=[
-            LOOP_FACTOR(loop_factor),
-            MATH_FIDELITY(math_fidelity),
-            ENABLE_2X_FORMAT(enable_2x_format),
-            DEST_SYNC(DEST_SYNC_MODE),
-            UNPACK_TRANS_FACES(unpack_transpose_faces),
-        ],
-        runtimes=[
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
-            TILE_COUNT(matmul_dims.output_tile_cnt),
-            NUM_FACES(NUM_FACES_PER_TILE, NUM_FACES_PER_TILE, NUM_FACES_PER_TILE),
-            # Full 32x32 tiles: 16x16 faces in a 2x2 grid.
-            IN_FACE_DIMS(16, 16, 16, 16),
-            NUM_FACES_R_DIM(2, 2),
-            NUM_FACES_C_DIM(2, 2),
-        ],
-        variant_stimuli=StimuliConfig(
-            tilized_A.flatten(),
-            formats.input_format,
-            tilized_B.flatten(),
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_B,
-            tile_count_res=matmul_dims.output_tile_cnt,
-            num_faces=NUM_FACES_PER_TILE,
-        ),
-        unpack_to_dest=False,
-        dest_acc=dest_acc,
-    )
-
-    configuration = create_test_or_perf_config(
-        is_perf=is_perf,
-        run_types=run_types,
-        test_config_kwargs=test_config_kwargs,
-        boot_mode=boot_mode,
-    )
-    if is_perf:
-        configuration.run(perf_report)
-        return
 
     res_from_L1 = configuration.run().result
 
@@ -306,6 +307,44 @@ def test_matmul_custom_no_mop_quasar(
     )
 
 
+# (rt_dim, ct_dim, kt_dim) of the blocks the SDPA streaming path hands to
+# matmul_block_no_mop with a 16-bit Dest (8 tiles in Half sync). Subblocks come
+# from determine_largest_subblock_size and streaming_qktv_h; kt is the inner dim
+# of one matmul chain. 32-token chunks give Sq_chunk_t = Sk_chunk_t = 1, and
+# 256-token chunks give 8. Head dim 64 is DHt = 2; head dim 128 is DHt = 4.
+#
+# Q@K^T runs with transpose=true (B transposed by the unpacker):
+#   32-token chunks, head dim 64:    1x1, kt = DHt = 2
+#   256-token chunks, head dim 64:   2x4, kt = 2
+#   256-token chunks, head dim 128:  2x4, kt = 4
+SDPA_QK_BLOCKS = {(1, 1, 2), (2, 4, 2), (2, 4, 4)}
+# softmax(Q@K^T)@V runs without transpose, subblock height capped at 2, kt = the
+# Q@K^T subblock width:
+#   32-token chunks, head dim 64:    1x2, kt = 1
+#   256-token chunks, head dim 64:   2x2, kt = 4
+#   256-token chunks, head dim 128:  2x4, kt = 4
+SDPA_QKV_BLOCKS = {(1, 2, 1), (2, 2, 4), (2, 4, 4)}
+
+
+def _block(dimensions):
+    """(rt, ct, kt) in tiles of one A x B dimensions pair."""
+    (m, k), (_, n) = dimensions
+    return (m // 32, n // 32, k // 32)
+
+
+def sdpa_dimensions(blocks):
+    """The functional dimensions that are SDPA blocks, so perf and the gate subset stay inside the sweep."""
+
+    def dimensions(formats, dest_acc):
+        return [
+            dims
+            for dims in matmul_no_mop_dimensions(formats, dest_acc)
+            if _block(dims) in blocks
+        ]
+
+    return runtime(dimensions)
+
+
 # B transposed by the unpacker, as the SDPA Q@K^T matmul runs it (transpose=true). Only unpack
 # changes; the no-MOP MVMUL stream is the same. Transpose does not depend on fidelity, so this is
 # LoFi only, as in test_matmul_quasar.
@@ -316,6 +355,9 @@ MATMUL_NO_MOP_TRANSPOSE_SWEEP = {
 }
 
 
+# The full transpose sweep is nightly; test_matmul_custom_no_mop_transpose_sdpa_quasar keeps the
+# PR-gate coverage.
+@pytest.mark.nightly
 @pytest.mark.quasar
 @parametrize(**MATMUL_NO_MOP_TRANSPOSE_SWEEP)
 def test_matmul_custom_no_mop_transpose_quasar(
@@ -345,6 +387,30 @@ def test_matmul_custom_no_mop_transpose_quasar(
         perf_report=perf_report,
         run_types=run_types,
         loop_factor=loop_factor,
+    )
+
+
+# Transposed B on the blocks the SDPA Q@K^T matmul runs (the perf twin's shapes), unmarked so the PR
+# gate keeps transpose coverage while the full sweep above runs nightly.
+@pytest.mark.quasar
+@parametrize(
+    **{**MATMUL_NO_MOP_TRANSPOSE_SWEEP, "dimensions": sdpa_dimensions(SDPA_QK_BLOCKS)}
+)
+def test_matmul_custom_no_mop_transpose_sdpa_quasar(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dimensions,
+    unpack_transpose_faces,
+    boot_mode=BootMode.DEFAULT,
+):
+    test_matmul_custom_no_mop_transpose_quasar(
+        math_fidelity,
+        formats,
+        dest_acc,
+        dimensions,
+        unpack_transpose_faces,
+        boot_mode=boot_mode,
     )
 
 
@@ -551,10 +617,12 @@ def _run_matmul_custom_no_mop_tiny(
         input_A_tile_dimensions, input_B_tile_dimensions
     )
 
-    configuration = TestConfig(
+    # Through the same factory as the other runners: the kernel reads LOOP_FACTOR and PERF_RUN_TYPE.
+    test_config_kwargs = dict(
         test_name="sources/quasar/matmul_custom_no_mop_quasar_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(1),
             MATH_FIDELITY(math_fidelity),
             ENABLE_2X_FORMAT(False),
             DEST_SYNC(DEST_SYNC_MODE),
@@ -599,6 +667,11 @@ def _run_matmul_custom_no_mop_tiny(
         ),
         unpack_to_dest=False,
         dest_acc=dest_acc,
+    )
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[PerfRunType.L1_TO_L1],
+        test_config_kwargs=test_config_kwargs,
     )
 
     res_from_L1 = configuration.run().result

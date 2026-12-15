@@ -12,6 +12,13 @@
 // UNPACK_ISOLATE and PACK_ISOLATE measure the same code perf_matmul_quasar does; MATH_ISOLATE is the no-MOP
 // REPLAY + MVMUL issue this kernel exists for. The no-MOP stream pulses the same source dvalids as the MOP one
 // (same replay image, same closing MVMULs), so the matmul source dvalid stand-ins apply unchanged.
+//
+// REINIT times mm_no_mop_reinit_short, which SDPA runs before most matmul subblocks: unpack reprograms both
+// operand descriptors and the matmul init, math reprograms the ALU formats and re-records the replay image
+// (every Quasar LLK records at replay slot 0, so an interleaved op overwrites it). Pack and SFPU have no reinit.
+// REINIT runs after TILE_LOOP, as SDPA runs it after the previous matmul block. Code between INIT and TILE_LOOP
+// changes how the compiler builds the math TILE_LOOP: an out-of-line reinit there slowed the small-block
+// MATH_ISOLATE TILE_LOOP by up to 13% on the simulator, an inlined one sped it up by up to 9%.
 
 #include <algorithm>
 #include <cstdint>
@@ -24,12 +31,49 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
-#include "sfpu_stub.h"
 
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
+
+// In L1_TO_L1 the REINIT zone runs from unpack's start to pack's end, so hold pack's end until every thread has
+// finished its reinit. On Quasar this is a four-thread rendezvous, so the idle SFPU thread joins it too.
+template <PerfRunType run_type>
+inline void sync_reinit_zone()
+{
+#if defined(LLK_PROFILER)
+    if constexpr (run_type == PerfRunType::L1_TO_L1)
+    {
+        llk_profiler::sync_threads();
+    }
+#endif
+}
+
+#ifdef LLK_TRISC_ISOLATE_SFPU
+
+using namespace ckernel;
+
+#include "params.h"
+
+// The SFPU thread is idle here (the sfpu_stub.h role), but every zone boundary is a four-thread rendezvous, so it
+// opens the same three zones as the other threads.
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+    (void)params;
+    {
+        START_PERF_MEASURE("INIT")
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+    }
+    {
+        START_PERF_MEASURE("REINIT")
+        sync_reinit_zone<PERF_RUN_TYPE>();
+    }
+}
+
+#endif
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -101,6 +145,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         PROFILER_SYNC();
+    }
+    {
+        // Unpack half of mm_no_mop_reinit_short (llk_unpack_AB_matmul_init): both descriptors, then the init.
+        START_PERF_MEASURE("REINIT")
+        ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<bfd_b>(tensor_shape_B, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+        _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, CT_DIM, rt_block, KT_DIM, tensor_shape_A, tensor_shape_B);
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
     }
 }
 
@@ -186,6 +239,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         PROFILER_SYNC();
     }
+    {
+        // Math half of mm_no_mop_reinit_short (llk_math_matmul_reinit_no_mop): ALU formats, addrmods and the
+        // replay image re-recorded.
+        START_PERF_MEASURE("REINIT")
+        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(src_a_format, src_b_format);
+        _llk_math_matmul_init_no_mop_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_2X_FORMAT>(
+            src_a_format, src_b_format, CT_DIM, rt_block, tensor_shape_A, tensor_shape_B);
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
+    }
 }
 
 #endif
@@ -262,6 +325,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
         PROFILER_SYNC();
+    }
+    {
+        // Pack has no reinit: the empty zone lets L1_TO_L1 pair it with unpack's REINIT.
+        START_PERF_MEASURE("REINIT")
+        PROFILER_SYNC();
+        sync_reinit_zone<PERF_RUN_TYPE>();
     }
 }
 
