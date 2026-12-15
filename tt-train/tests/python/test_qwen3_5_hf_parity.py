@@ -27,9 +27,10 @@ LOGITS_TOL = 0.05
 GRAD_TOL = 0.15
 
 
-@pytest.fixture(scope="module")
-def tiny_checkpoint(tmp_path_factory):
-    return tiny.make_tiny_checkpoint(tmp_path_factory.mktemp("qwen3_5_tiny"))
+@pytest.fixture(scope="module", params=[128, 256], ids=["head128", "head256"])
+def tiny_checkpoint(request, tmp_path_factory):
+    # 256 is the released models' attention head; the RoPE kernel takes heads wider than 128 with bf16 accumulation.
+    return tiny.make_tiny_checkpoint(tmp_path_factory.mktemp("qwen3_5_tiny"), head_dim=request.param)
 
 
 def test_forward_and_gradients_match_hf(tiny_checkpoint):
