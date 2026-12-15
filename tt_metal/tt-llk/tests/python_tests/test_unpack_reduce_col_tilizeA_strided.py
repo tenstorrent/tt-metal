@@ -139,6 +139,7 @@ def test_unpack_reduce_col_tilizeA_strided(
         raise ValueError("perf_report must be provided when is_perf=True")
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         MATH_OP(mathop=MathOperation.ReduceColumn, pool_type=pool_type),
         MATH_FIDELITY(math_fidelity),
         DEST_SYNC(dest_sync),
@@ -150,7 +151,6 @@ def test_unpack_reduce_col_tilizeA_strided(
         IN_FACE_DIMS(
             face_r_dim, tile_shape.face_c_dim, scaler_face_r_dim, tile_shape.face_c_dim
         ),
-        LOOP_FACTOR(loop_factor),
     ]
     configuration = create_test_or_perf_config(
         is_perf=is_perf,

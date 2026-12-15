@@ -43,6 +43,12 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
            dtype == tt::tt_metal::DataType::UINT32;
 }
 
+// A tilize compute kernel on Quasar needs a 32-bit Dest for an INT32 input, which Quasar unpacks only into Dest,
+// and for a FLOAT32 output, since Quasar's packer can't write a 16-bit Dest into a Float32 tile (#68925).
+inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt_metal::DataType output) {
+    return input == tt::tt_metal::DataType::INT32 || output == tt::tt_metal::DataType::FLOAT32;
+}
+
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
 // which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
 // preserve values; others must go through ttnn.typecast's SFPU kernel.

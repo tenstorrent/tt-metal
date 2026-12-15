@@ -225,25 +225,26 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 2, 1, 32],
+                "shape": [1, 1, 33, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default", "k": "mem"},
+            {
+                "layout": "HEIGHT_SHARDED",
+                "buffer": "L1",
+                "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 64], "orientation": "ROW_MAJOR"},
+                "k": "mem",
+            },
         ],
         "kwargs": {},
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 2, 1, 32],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
-            }
-        ],
-        "notes": "",
-        "id": "05_1x2x1x32_bf16_i-dram_9dd464",
+        "outs": [],
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row) | shrink: shapes reduced, key-preserving (ou"
+            "ts dropped; recompute)"
+        ),
+        "id": "05_1x1x33x64_bf16_i-dram_9dd464",
         "kernel_key": ["ttnn.to_memory_config", "InterleavedToSharded", "I", "HS-L1", "TILE", ""],
         "covers": {
             "models": [
@@ -505,25 +506,25 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 2, 1, 32],
+                "shape": [1, 1, 33, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {
+                    "layout": "HEIGHT_SHARDED",
+                    "buffer": "L1",
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [32, 64], "orientation": "ROW_MAJOR"},
+                },
             },
             {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None, "k": "mem"},
         ],
         "kwargs": {},
-        "outs": [
-            {
-                "k": "t",
-                "shape": [1, 2, 1, 32],
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-                "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
-            }
-        ],
-        "notes": "",
-        "id": "11_1x2x1x32_bf16_hs-l1_ce8a5b",
+        "outs": [],
+        "notes": (
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row) | shrink: shapes reduced, key-preserving (ou"
+            "ts dropped; recompute)"
+        ),
+        "id": "11_1x1x33x64_bf16_hs-l1_ce8a5b",
         "kernel_key": ["ttnn.to_memory_config", "ShardedToInterleaved", "HS-L1", "TILE", ""],
         "covers": {
             "models": [
