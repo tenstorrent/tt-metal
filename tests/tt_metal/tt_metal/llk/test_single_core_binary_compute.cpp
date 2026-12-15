@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -800,40 +801,67 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     }
 }
 
-namespace {
-// With 32-bit Dest the reused operand reaches the source register as Tf32, so HiFi4 runs the low-mantissa
-// phase on it: phase 1 for SrcA, phase 2 for SrcB. The ALU format must be wide for that phase to run.
-void run_mul_with_dest_reuse_fp32_dest(
-    const std::vector<std::shared_ptr<distributed::MeshDevice>>& devices,
-    unit_tests::compute::binary::BinaryDestReuseType reuse_type) {
-    unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
-        .num_tiles = 4,
-        .tile_byte_size = 2 * 32 * 32,
-        .l1_input_data_format = tt::DataFormat::Float16_b,
-        .l1_output_data_format = tt::DataFormat::Float16_b,
-        .core = CoreCoord(0, 0),
-        .binary_op = "mul_with_dest_reuse",
-        .math_fidelity = MathFidelity::HiFi4,
-        .dest_reuse_type = reuse_type,
-        .enable_32_bit_dest = true,
-    };
-    ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(devices.front(), test_config));
-}
-}  // namespace
-
-TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileMulWithDestReuseSrcAFp32Dest) {
-    if (this->arch_ != ARCH::QUASAR) {
-        GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
+// With 32-bit Dest a reused Float16_b operand reaches its source register as Tf32, and SrcB reuse widens SrcA as well,
+// so every op and fidelity runs on those ALU formats. At HiFi4 the low-mantissa phase runs on the reused operand:
+// phase 1 for SrcA, phase 2 for SrcB.
+class LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse
+    : public LLKMeshDeviceFixtureSlowDispatchOnly,
+      public testing::WithParamInterface<std::tuple<unit_tests::compute::binary::BinaryDestReuseType, MathFidelity>> {
+protected:
+    void SetUp() override {
+        if (detail::detect_arch() != ARCH::QUASAR) {
+            GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
+        }
+        LLKMeshDeviceFixtureSlowDispatchOnly::SetUp();
     }
-    run_mul_with_dest_reuse_fp32_dest(this->devices_, unit_tests::compute::binary::BinaryDestReuseType::SrcA);
+
+    void run(const std::string& binary_op) {
+        const auto [reuse_type, math_fidelity] = GetParam();
+        unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
+            .num_tiles = 4,
+            .tile_byte_size = 2 * 32 * 32,
+            .l1_input_data_format = tt::DataFormat::Float16_b,
+            .l1_output_data_format = tt::DataFormat::Float16_b,
+            .core = CoreCoord(0, 0),
+            .binary_op = binary_op,
+            .math_fidelity = math_fidelity,
+            .dest_reuse_type = reuse_type,
+            .enable_32_bit_dest = true,
+        };
+        ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(this->devices_.front(), test_config));
+    }
+};
+
+TEST_P(
+    LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse, TensixBinaryComputeSingleCoreMultiTileAddWithDestReuseFp32Dest) {
+    run("add_with_dest_reuse");
 }
 
-TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileMulWithDestReuseSrcBFp32Dest) {
-    if (this->arch_ != ARCH::QUASAR) {
-        GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
-    }
-    run_mul_with_dest_reuse_fp32_dest(this->devices_, unit_tests::compute::binary::BinaryDestReuseType::SrcB);
+TEST_P(
+    LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse, TensixBinaryComputeSingleCoreMultiTileSubWithDestReuseFp32Dest) {
+    run("sub_with_dest_reuse");
 }
+
+TEST_P(
+    LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse, TensixBinaryComputeSingleCoreMultiTileMulWithDestReuseFp32Dest) {
+    run("mul_with_dest_reuse");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DestReuseFp32Dest,
+    LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse,
+    testing::Combine(
+        testing::Values(
+            unit_tests::compute::binary::BinaryDestReuseType::SrcA,
+            unit_tests::compute::binary::BinaryDestReuseType::SrcB),
+        testing::Values(MathFidelity::LoFi, MathFidelity::HiFi2, MathFidelity::HiFi3, MathFidelity::HiFi4)),
+    [](const testing::TestParamInfo<LLKMeshDeviceFixtureSlowDispatchOnlyFp32DestReuse::ParamType>& info) {
+        const std::string fidelity = fmt::format("{}", std::get<MathFidelity>(info.param));
+        return fmt::format(
+            "{}_{}",
+            std::get<0>(info.param) == unit_tests::compute::binary::BinaryDestReuseType::SrcA ? "SrcA" : "SrcB",
+            fidelity.substr(fidelity.rfind(':') + 1));
+    });
 
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
     for (const auto reuse_type :
