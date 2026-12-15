@@ -313,6 +313,14 @@ Tensor group_norm_impl(
     if (call.sharded_fallback.has_value()) {
         warn_sharded_fallback(*call.sharded_fallback);
         const Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
+        const std::optional<Tensor> no_output;
+        TT_FATAL(
+            !ttnn::core::current_mesh_command_queue(*input_tensor.device()).trace_id().has_value() ||
+                gn::program_cached(
+                    call.params,
+                    gn::GroupNormInputs{.input = interleaved, .gamma = gamma, .beta = beta, .output = no_output}),
+            "group_norm: the sharded input's interleaved fallback has no program in the program cache for this trace "
+            "capture; run the call once outside the capture under the L1 occupancy the capture will see");
         Tensor result = ttnn::prim::group_norm(interleaved, gamma, beta, std::nullopt, call.params);
         const Layout layout =
             output_tensor.has_value() ? output_tensor->layout() : output_layout.value_or(input_tensor.layout());
@@ -533,6 +541,11 @@ std::optional<ResolvedCall> resolve_attempt(
         call.sharded_fallback = ShardedFallback::GroupLanes;
     }
     if (call.sharded_fallback.has_value()) {
+        // The prim below never sees a caller's output_tensor (the result is copied into it), so it is checked here
+        // against the sharded call's own output spec.
+        if (output_tensor.has_value()) {
+            GroupNormDeviceOperation::validate_on_program_cache_miss(call.params, tensors);
+        }
         // The interleaved run on the input's DRAM copy: check_support on that copy passes whatever the sharded input
         // passed. A caller's output_tensor stays live while that run's CBs are placed.
         call.params.in_place = false;
@@ -587,6 +600,10 @@ ResolvedCall resolve_call(
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor) {
+    // Checked again by check_support; here because the capture query below reads the input's device.
+    if (input.storage_type() != StorageType::DEVICE || !input.is_allocated()) {
+        throw std::invalid_argument("group_norm: input must be an allocated device tensor");
+    }
     const bool capturing = trace_capture_active(input);
     // Outside capture the first attempt is the answer. Under capture each rank is another warmed budget, until one
     // has its program cached. With none left the live budget is the last resort: a program cached for it is a hit, as
