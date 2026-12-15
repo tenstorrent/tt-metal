@@ -1,0 +1,157 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-15T22:35:15",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-15T22:35:12",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-15T22:35:15",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-15T22:35:15",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-15T22:35:15",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-15T22:35:15",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-15T22:35:12",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-15T22:35:15",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-15T22:35:12",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-15T22:35:15",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-15T22:35:15",
+   "value": 166.7
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-15T22:35:15",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-15T22:28:33",
+   "value": 1
+  },
+  "mi1_errors_tagentic_cc": {
+   "t": "2026-12-15T22:28:31",
+   "value": 0
+  },
+  "mi1_flat_max_ms_chunk_tagentic_cc": {
+   "t": "2026-12-15T22:28:31",
+   "value": 18.524
+  },
+  "mi1_flat_mean_chip_ms_chunk_tagentic_cc": {
+   "t": "2026-12-15T22:28:31",
+   "value": 12.628
+  },
+  "mi1_rec_ms_chunk_tagentic_cc": {
+   "t": "2026-12-15T22:28:31",
+   "value": 20.127
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1797373944932425667,
+   "pid": 1147627,
+   "t": "2026-12-15T22:32:24",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "MI.1.0",
+   "ns": 1797373596701975517,
+   "pid": 1128924,
+   "t": "2026-12-15T22:26:36",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-15T22:32:24",
+   "value": 0
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-15T22:26:36",
+   "value": 0
+  },
+  "pos_text_tagentic_cc": {
+   "n": 1076193,
+   "repeats": 1,
+   "sha256": "bffdee742ae2d1dffe91f6fde8388d87fc2d47c0cbbbff48a9e4d82d90340eaa",
+   "source": "38 sessions of claudecode_sample.parquet (nvidia/Open-SWE-Traces, CC-BY-4.0), slice 0, chat template",
+   "t": "2026-12-15T22:26:36",
+   "value": "agentic_cc"
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-15T22:35:17",
+   "value": 192.12
+  },
+  "resident_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-15T22:28:32",
+   "value": 124.97
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-15T22:35:17",
+   "value": 1
+  },
+  "resident_model_loaded_tagentic_cc": {
+   "t": "2026-12-15T22:28:33",
+   "value": 1
+  },
+  "resident_model_s": {
+   "t": "2026-12-15T22:35:17",
+   "value": 191.05
+  },
+  "resident_model_s_tagentic_cc": {
+   "t": "2026-12-15T22:28:32",
+   "value": 123.61
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-15T22:35:17",
+   "value": 192.32
+  },
+  "resident_request_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-15T22:28:33",
+   "value": 125.17
+  }
+ },
+ "task": "MI.1"
+}

@@ -3260,6 +3260,9 @@
   "top5_overlap_lf_seg3_long": 1.0,
   "top5_overlap_lf_seg3_long_limit": 0.994286
  },
+ "MI.1": {
+  "determinism_max_abs_diff": 0.0
+ },
  "MW.1": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

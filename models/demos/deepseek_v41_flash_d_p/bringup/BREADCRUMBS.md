@@ -905,3 +905,32 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   to 0.8 ms (DS41-582): judge over cells, not one cell's verdict.
 - Gotcha: the report and the gz record sit in results/ beside CP.2's (the brief names AB.2_report.md; not in the
   allowed-path list). Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none.
+
+## MI.1 (perf role, investigation only): where routed_experts_combine's ~0.94 ms a layer goes
+- Expected (written before the run): no change to model / settings / forks, so no saving of its own. Prior work says
+  the call sits on a ~820 us floor on real text (DS41-303) of which the 12-expert weight stream at 512 GB/s is 467 us
+  (DS41 detail "A light chip finishes its own experts at the DRAM floor"); the question is what the other ~350-450 us
+  are (fixed cost, combine tail, imbalance).
+- Load: needs the executed layers 0-20 under DECODER_SKIP=decode (one load, resident runner) because each MoE layer's
+  routing comes from the real hidden states of the agentic_cc text at the 4x2k steady 131072 cell; the in-chunk op
+  times are WD.6's record of the same cell and code (not re-measured).
+- What was done (test only): tests/perf/test_moe_combine_probe.py. In the real 4x2k steady 131072 chunk, for each of the
+  20 MoE layers it (a) reads back the routing (head.counts per chip), (b) re-calls routed_experts_combine on the same
+  inputs 4x behind an eltwise filler (DS41-248; bit-identical outputs, chunk unchanged), (c) after the layer (arena
+  freed) runs ttnn.bringup.ds41.moe_block.flat_routed_expert alone on the same rows / counts / regions / token index /
+  weights (clamped SiLU, LoFi, down_fp32, y row-major to DRAM), (d) on layer 3 sweeps synthetic counts. Real-time
+  profiler per program and chip. The op has no stamps of its own, and the device profiler needs its own mesh open (the
+  resident runner refuses it), so the op's halves were timed instead.
+- Result (results/MI.1_report.md, MI.1_probe.json, MI.1_probe_raw.json.gz; DS41-583): fused 20.13 ms a chunk
+  (in-chunk WD.6 19.66) = 9.33 weights at DRAM peak + 1.57 stream below peak (438 GB/s) + 1.72 median chip's compute
+  + 5.90 slowest-chip imbalance (87-137 vs 54 mean tiles) + 1.60 combine exposed. Flat op fixed cost 8 us; one expert
+  6.7 us a 32-row tile (gate/up-bound, 85 % of 48-core LoFi peak). 11.1-12 of 12 experts active on every chip and
+  layer. Ranked options (every one needs the owner's MoE word): balance -1..-3 (ideal -5.9), gate/up cores 48 -> ~72
+  -1.5..-2, dispatch/experts overlap -2..-4, combine tail -0.5..-1, main's #69366 / #69365 sync 0..-0.5.
+- Gotcha: the flat op alone cannot run while the block's arena is allocated (its own L1 arena), so the test runs it
+  from a model.layer wrapper after the layer returns; the head's / dispatch's buffers still hold that layer's data
+  until the next layer's head. Gather-hide regions bracket only attention, so no region is open there.
+- Gotcha: the report sits in results/ as MI.1_report.md (a gate output glob, F292: the gate deletes it before it runs).
+  It was written after the gate --check.
+- Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate MI.1 --spec $BRINGUP_SPEC --check` (one load, ~4 min + 2 min).

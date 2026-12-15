@@ -1,0 +1,70 @@
+{
+ "used": [
+  {
+   "id": "DS41-248",
+   "how": "every timed window has ~3-4 ms of eltwise filler queued ahead and drops each variant's first call (a lone combine's time carries the host-dispatch skew at its start barrier)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-303",
+   "how": "the starting hypothesis (an ~820 us floor a layer on real text) the probe took apart: 545 us of it is the 12-expert weight stream (flat alone, 12 x 1 tile)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-299",
+   "how": "LoFi peak 4096 FLOP / cycle a core and the 48 gate/up + 32 down cores for the matmul roofline; the gate/up 5.69 us a tile at peak against the measured 6.7",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-302",
+   "how": "ranked option 1 (balance) as realistic -1..-3 ms, not the ideal -5.9: hot experts follow the text, so a static set misses",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-305",
+   "how": "ranked option 1: static replicas' head remap cost what the combine saved, so replicas are not counted at their ideal",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to take a fused bring-up op apart on the held model when it has no device stamps and the resident runner refuses the device profiler: run its halves (here the fork's standalone flat_routed_expert) on the layer's real inputs inside the chunk under the real-time profiler (added as DS41-583 / repo_map row)",
+  "that the flat op's fixed cost is ~8 us: the 205 / 235 us intercepts of DS41-299's fits absorb pipeline fill, not a fixed cost (DS41-583)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: no kernel, fork or weight change, nothing padded or duplicated"
+  }
+ ],
+ "cited_only": [
+  "DS41-583"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MI.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T22:37:11",
+  "head": "958c89644f5",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MI.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MI.1_probe.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MI.1_probe_raw.json.gz",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MI.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MI.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_combine_probe.py"
+  ]
+ }
+}
