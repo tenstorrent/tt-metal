@@ -1848,7 +1848,6 @@
 - name: TT-DiT Wan2.2-T2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    unset HF_HUB_OFFLINE
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_rope.py
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_attention_wan.py
@@ -1872,7 +1871,6 @@
 - name: TT-DiT Wan2.2-I2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=45
-    unset HF_HUB_OFFLINE
     # The VBench gate is off: the device scorer is not ported to Wormhole.
     export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"

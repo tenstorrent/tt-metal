@@ -756,28 +756,39 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     }
     if (const auto x0 = args.program_config->ccl_row_sdpa_start_x) {
         const CoreCoord grid = args.program_config->compute_with_storage_grid_size;
-        const CoreCoord device_grid = input_tensor_q.device()->compute_with_storage_grid_size();
-        const uint32_t all_gather_cores = args.all_gather_operation_attributes.num_links *
-                                          ttnn::ring_attention_all_gather_async_detail::kRingDirectionCount;
+        const auto& ag = args.all_gather_operation_attributes;
+        auto* const device = input_tensor_q.device();
         TT_FATAL(
             strategy == ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR && args.ccl_core_grid_offset.y == grid.y,
             "ccl_row_sdpa_start_x needs the all-gather on the row right below the SDPA grid (row-major, "
             "ccl_core_grid_offset.y == {}), got offset {}",
             grid.y,
             args.ccl_core_grid_offset);
+        TT_FATAL(*x0 < grid.x, "ccl_row_sdpa_start_x={} needs a start column < grid.x {}", *x0, grid.x);
+        const CoreRangeSet worker_cores = device->worker_cores(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX,
+            ag.sub_device_id.value_or(device->get_sub_device_ids().at(0)));
+        const CoreRange ccl_row_cores({*x0, grid.y}, {grid.x - 1, grid.y});
         TT_FATAL(
-            grid.y < device_grid.y && *x0 < grid.x,
-            "ccl_row_sdpa_start_x={} needs grid.y {} < device grid rows {} and a start column < grid.x {}",
+            worker_cores.contains(ccl_row_cores),
+            "ccl_row_sdpa_start_x={}: the CCL-row cores {} are not all worker cores of the op's sub-device",
             *x0,
-            grid.y,
-            device_grid.y,
-            grid.x);
+            ccl_row_cores);
+        // The fused all-gather's cores, picked as its program factory picks them
+        const CoreRangeSet all_gather_cores = std::get<0>(ttnn::ccl::choose_worker_cores(
+            ag.num_links,
+            ttnn::ring_attention_all_gather_async_detail::kRingDirectionCount,
+            device,
+            ag.sub_device_id,
+            args.ccl_core_grid_offset,
+            std::nullopt,
+            strategy));
         TT_FATAL(
-            *x0 >= args.ccl_core_grid_offset.x + all_gather_cores,
-            "ccl_row_sdpa_start_x={} overlaps the {} all-gather cores starting at column {}",
+            !all_gather_cores.intersects(ccl_row_cores),
+            "ccl_row_sdpa_start_x={}: the CCL-row cores {} overlap the all-gather cores {}",
             *x0,
-            all_gather_cores,
-            args.ccl_core_grid_offset.x);
+            ccl_row_cores,
+            all_gather_cores);
     }
 
     // Validate joint strategy is 'rear'
@@ -794,6 +805,9 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     const uint32_t NVH = tensor_args.v_num_heads(args.v_heads_in_row);
     const uint32_t VDH = tensor_args.v_head_dim(args.latent_v_head_dim, args.v_heads_in_row);
     if (args.program_config->ccl_row_sdpa_start_x.has_value()) {
+        TT_FATAL(
+            !args.is_causal && !args.is_balanced && !has_joint_tensors,
+            "ccl_row_sdpa_start_x supports non-causal, unbalanced attention without joint inputs only");
         const bool gqa_grouped_kv =
             ring_joint::is_gqa_grouped_kv_head_mode(tensor_args.v_shares_k_buffer(), q_shape[1], k_shape[1], NVH);
         TT_FATAL(

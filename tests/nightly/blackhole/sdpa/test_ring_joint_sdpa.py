@@ -472,7 +472,8 @@ DEFAULT_PCC_THRESHOLD = 0.994
 DEFAULT_RMSE_THRESHOLD = 0.05
 # fp32_dest_acc_en=True routes cb_sum_A/B and cb_qk_im through fp32 CBs so the running
 # softmax denominator and QK intermediates keep fp32 precision through the ring loop.
-# The tighter threshold catches regressions that would silently drop those CBs back to bf16.
+# The tighter threshold catches regressions that would silently drop those CBs back to bf16. streaming_fp32_dest keeps
+# both in bf16 CBs and is held to the same threshold.
 DEFAULT_PCC_THRESHOLD_FP32 = 0.997
 NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK = 32
 
@@ -605,6 +606,7 @@ def open_ring_joint_sdpa_runtime(
     full_mesh: bool = False,
     num_global_semaphores: int = 3,
     fabric_config: ttnn.FabricConfig = None,
+    sub_device_skips_last_row: bool = False,
 ):
     if full_mesh:
         # The caller asks for a full-mesh gather; the op resolves whether that route closes.
@@ -642,8 +644,9 @@ def open_ring_joint_sdpa_runtime(
         mesh_device = ttnn.open_mesh_device(**mesh_device_kwargs)
 
         full_compute_grid = mesh_device.compute_with_storage_grid_size()
+        last_row = full_compute_grid.y - (2 if sub_device_skips_last_row else 1)
         ccl_sub_device_crs = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, full_compute_grid.y - 1))}
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, last_row))}
         )
         worker_sub_device = ttnn.SubDevice([ccl_sub_device_crs])
         worker_sub_device_id = ttnn.SubDeviceId(0)
@@ -5848,7 +5851,7 @@ def test_ring_joint_attention_sdpa_ccl_row_cores(expect_error):
         assert runtime.mesh_device.num_program_cache_entries() == entries + 1, "the CCL-row call missed the cache"
         assert_pcc_rmse(new_reference, hit, DEFAULT_PCC_THRESHOLD, DEFAULT_RMSE_THRESHOLD, "CCL-row hit, new inputs")
         assert torch.equal(run(new_inputs), hit), "the CCL-row cache hit differs from the rectangle on its inputs"
-        with expect_error(RuntimeError, "overlaps the"):
+        with expect_error(RuntimeError, "overlap the all-gather cores"):
             run(ccl_row_sdpa_start_x=all_gather_cores - 1)
     finally:
         close_ring_joint_sdpa_runtime(runtime)
@@ -5945,10 +5948,11 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
 # [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
-# "overlap" for the last all-gather core. "d": the head dim, "chunked": Q half as long as K (chunked prefill),
+# "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row; "sub_device_skips_last_row":
+# the worker sub-device leaves out the CCL row. "heads": local heads (one
+# MHA head takes the shared-K chain). "d": the head dim, "chunked": Q half as long as K (chunked prefill),
 # "metadata": pass slot_id and kv_actual_isl_tensor, "sink": an attention sink (its own checks pass: fp32 dest off),
-# "bf8_kv": K, V and their buffers in bf8, "bf8_joint": the replicated joint K and V in bf8 (no other check reads their
-# dtype on the causal path). The latent-V and missing-V refusals are C++-only (no Python call reaches them):
+# "bf8_kv": K, V and their buffers in bf8. The latent-V and missing-V refusals are C++-only (no Python call reaches them):
 # RingJointSdpaCclRowTest covers them. kv_valid_end_tensor never reaches these checks: without the metadata path
 # validate_metadata_tensors refuses it first.
 OPT_IN_REFUSALS = {
@@ -6056,10 +6060,17 @@ OPT_IN_REFUSALS = {
         "streaming_fp32_dest does not support matmul_math_fidelity",
     ),
     "ccl_row_column_major": ({"x0": 4, "column_major": True}, "needs the all-gather on the row right below"),
-    "ccl_row_start_past_grid": ({"x0": "grid"}, "and a start column < grid.x"),
-    "ccl_row_overlap": ({"x0": "overlap"}, "overlaps the"),
+    "ccl_row_start_past_grid": ({"x0": "grid"}, "needs a start column < grid.x"),
+    "ccl_row_overlap": ({"x0": "overlap"}, "overlap the all-gather cores"),
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_k_splits": ({"x0": 4, "k_splits": 2}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_full_height": ({"x0": 4, "full_height": True}, "are not all worker cores of the op's sub-device"),
+    "ccl_row_outside_sub_device": (
+        {"x0": 4, "sub_device_skips_last_row": True},
+        "are not all worker cores of the op's sub-device",
+    ),
+    "ccl_row_shared_k": ({"x0": 4, "heads": 1}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_sliding": ({"x0": 4, "sliding_window_size": 128}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
         {"x0": 4, "dynamic_local_n": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
@@ -6080,18 +6091,23 @@ OPT_IN_REFUSALS = {
         {"x0": 4, "sink": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
     ),
-    "ccl_row_causal_bf8_joint": (
-        {"x0": 4, "is_causal": True, "joint": True, "bf8_joint": True},
-        "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
+    "ccl_row_causal": ({"x0": 4, "is_causal": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
+    "ccl_row_balanced": (
+        {"x0": 4, "is_balanced": True},
+        "ccl_row_sdpa_start_x supports non-causal, unbalanced attention",
     ),
+    "ccl_row_joint": ({"x0": 4, "joint": True}, "ccl_row_sdpa_start_x supports non-causal, unbalanced attention"),
 }
 
 
 @pytest.fixture(scope="class")
 def refusal_runtime(request):
-    """One runtime per fp32_dest_acc_en value (request.param) for the refusal cases, which run no kernels: pytest groups
-    the cases by it and closes one before opening the next, so no mesh outlives the class."""
-    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=request.param)
+    """One runtime per (fp32_dest_acc_en, sub_device_skips_last_row) pair (request.param) for the refusal cases, which run
+    no kernels: pytest groups the cases by it and closes one before opening the next, so no mesh outlives the class."""
+    fp32_dest_acc_en, sub_device_skips_last_row = request.param
+    runtime = open_ring_joint_sdpa_runtime(
+        MESH_CONFIG, fp32_dest_acc_en=fp32_dest_acc_en, sub_device_skips_last_row=sub_device_skips_last_row
+    )
     yield runtime
     close_ring_joint_sdpa_runtime(runtime)
 
@@ -6099,7 +6115,10 @@ def refusal_runtime(request):
 class TestRingJointSdpaOptInRefusals:
     @pytest.mark.parametrize(
         "refusal_runtime, case",
-        [(change.get("fp32", False), case) for case, (change, _) in OPT_IN_REFUSALS.items()],
+        [
+            ((change.get("fp32", False), change.get("sub_device_skips_last_row", False)), case)
+            for case, (change, _) in OPT_IN_REFUSALS.items()
+        ],
         indirect=["refusal_runtime"],
         ids=list(OPT_IN_REFUSALS),
     )
@@ -6109,7 +6128,7 @@ class TestRingJointSdpaOptInRefusals:
         mesh_config = MESH_CONFIG
         runtime = refusal_runtime
         mesh_device = runtime.mesh_device
-        local_heads, d = 2, change.get("d", 128)
+        local_heads, d = change.get("heads", 2), change.get("d", 128)
         sq = 256 * mesh_config.sp_size
         nhq = local_heads * mesh_config.tp_size
         nhkv = nhq // 2 if change.get("gqa") else nhq
@@ -6145,11 +6164,7 @@ class TestRingJointSdpaOptInRefusals:
         joint = [None] * 3
         if change.get("joint"):
             replicate = ttnn.ReplicateTensorToMesh(mesh_device)
-            joint_kv_dtype = ttnn.bfloat8_b if change.get("bf8_joint") else ttnn.bfloat16
-            joint = [
-                to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate, dtype)
-                for nh, dtype in ((nhq, ttnn.bfloat16), (nhkv, joint_kv_dtype), (nhkv, joint_kv_dtype))
-            ]
+            joint = [to_device(fa_rand(BATCH_SIZE, nh, 32, d), None, None, replicate) for nh in (nhq, nhkv, nhkv)]
         logical_n = sq
         if change.get("dynamic_local_n"):
             logical_n = ttnn.from_torch(
@@ -6166,7 +6181,7 @@ class TestRingJointSdpaOptInRefusals:
         grid, ccl_offset, column_major = runtime.sdpa_compute_grid, (runtime.ccl_column, 0), True
         if x0 is not None and not change.get("column_major"):
             full = mesh_device.compute_with_storage_grid_size()
-            grid, column_major = (full.x, full.y - 1), False
+            grid, column_major = (full.x, full.y if change.get("full_height") else full.y - 1), False
             ccl_offset = (0, grid[1])
         program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
