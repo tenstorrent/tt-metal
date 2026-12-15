@@ -36,8 +36,8 @@ void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces,
     }
     else
     {
-        const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
-        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tensor_shape);
+        _llk_unpack_tilize_init_wrapper_(
+            formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
@@ -45,7 +45,7 @@ void unpack_dest_bank_tiles(
     const Operand& buffer_A,
     const FormatConfig& formats,
     std::uint32_t num_tiles,
-    const ckernel::TensorShape tensor_shape,
+    std::uint32_t num_faces,
     std::uint32_t block_rt_dim,
     std::uint32_t block_ct_dim)
 {
@@ -59,6 +59,7 @@ void unpack_dest_bank_tiles(
     }
     else
     {
+        const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
         for (std::uint32_t row = 0; row < block_rt_dim; ++row)
         {
             const std::uint32_t read_offset = row * block_ct_dim;
@@ -88,12 +89,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_tiles           = NUM_TILES_IN_BLOCK * NUM_BLOCKS;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         unpack_dest_bank_init(formats, num_faces, block_ct_dim);
         PROFILER_SYNC();
     }
@@ -115,14 +120,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
-                unpack_dest_bank_tiles(buffer_A, formats, num_tiles, tensor_shape, block_rt_dim, block_ct_dim);
+                unpack_dest_bank_tiles(buffer_A, formats, num_tiles, num_faces, block_rt_dim, block_ct_dim);
             }
         }
         PROFILER_SYNC();
     }
     if constexpr (tilize_en)
     {
-        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
+        _llk_unpack_tilize_uninit_wrapper_(formats.unpack_A_dst, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
     }
 }
 
