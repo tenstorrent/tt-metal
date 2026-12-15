@@ -714,6 +714,7 @@ class SamplingGenerator:
             output = sampled
 
         slot["id"] = trace_id
+        print("CAPTURE_SAMPLING_SHORT",self.tt_sampling.ttnn_sampler.state.short,flush=True)
         slot["input"] = logits
         slot["output"] = output
         slot["kwargs"] = {"tt_out_tok": tt_out_tok}
