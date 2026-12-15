@@ -28,3 +28,4 @@ Measures (fixed with the rule):
   agent's measure for the sweater; my own measure's figure on that clip is the one the 25 % is counted from).
 Baseline condition: arm base must show the aliasing in these measures (sweater and mouth above our LightX2V's)
 before any arm is read.
+Added 12:35 PST 2026-12-15, before any arm clip was rendered or opened (coordinator's update of 12:31 PST, message id 6323): the sweater, mouth and wall figures of the rule are read with the owner's agent's shim.py (/home/smarton/relayer-momo/tools/shim.py, sha256 68b49260...; regflick.py 0b846ced...) at the end pose (frames 215-242); my own windows stand beside them as a second column.
