@@ -793,3 +793,19 @@ def test_round_us_and_stage_us_replay_the_captured_traces(expect_error):
     assert len(per) == 3 and len(m.driver.replays) == 3 * 2 * 2 and {h[2] for h in m.driver.replays} == {4}
     with expect_error(KeyError, "not captured"):
         m.round_us(6)
+
+
+def test_the_in_process_reference_gate_the_narrowest_width_is_the_reference(expect_error):
+    """G1 v2: the zero-draft ids of the narrowest compiled width are the reference; every wider width, with zero drafts and with the oracle-corrupted forced drafts, emits exactly those ids."""
+    g1 = g1_run()
+    B, n = 4, 120
+    m = make_model(B, 8, widths=(4, 8))
+    prompts = prompts_of(B, 16, seed=11)
+    ref = m.generate_wide(prompts, n, width=4).tokens
+    zero = m.generate_wide(prompts, n, width=8).tokens
+    resm = m.generate_wide(prompts, n, width=8, draft_hook=g1.oracle_hook(ref, B, 7, vocab=1000))
+    assert g1.compare_tokens(zero, ref, n)["ok"] and g1.compare_tokens(resm.tokens, ref, n)["ok"]
+    assert all(g1.advance_histogram(resm.rounds, 8))
+    bad = [list(t) for t in zero]
+    bad[1][5] += 1  # one flipped id is a mismatch the gate reports at its position
+    assert g1.compare_tokens(bad, ref, n)["mismatches"][0]["user"] == 1
