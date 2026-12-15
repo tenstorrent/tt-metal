@@ -1,6 +1,6 @@
 ## GSM8K Fine-tune Example (TT-Metal)
 
-This example fine-tunes a TinyLlama-based causal LM on the GSM8K math word problems dataset using the TT-Train Python API for TTML, and provides a Streamlit dashboard for real-time monitoring and control.
+This example fine-tunes GPT-2 small (Hugging Face `gpt2`) on the GSM8K math word problems dataset using the TT-Train Python API for TTML, and provides a Streamlit dashboard for real-time monitoring and control.
 
 ### Directory
 - `gsm8k_finetune.py`: Training script (runs fine-tuning and writes metrics)
@@ -11,7 +11,7 @@ This example fine-tunes a TinyLlama-based causal LM on the GSM8K math word probl
 ### Prerequisites
 - TT-Metal repo checked out and build/runtime set up
 - Environment variable `TT_METAL_HOME` pointing to the repository root (e.g., `/home/ubuntu/tt-metal`)
-- Python 3.10+ and a working internet connection (to download TinyLlama weights and GSM8K via Hugging Face)
+- Python 3.10+ and a working internet connection (to download the `gpt2` weights and GSM8K via Hugging Face)
 - Tenstorrent hardware and tools available if you intend to use multi-device/TT-SMI features
 
 Set the environment variable:
@@ -22,7 +22,7 @@ export TT_METAL_HOME=/home/ubuntu/tt-metal
 
 ### Base training config and overrides
 The training script loads a base YAML config:
-- Base: `tt-train/configs/training_shakespeare_tinyllama.yaml`
+- Base: `tt-train/configs/training_configs/training_gsm8k_gpt2s.yaml`
 
 At runtime, if present, it applies overrides from:
 - `tt-train/configs/training_overrides.yaml`
@@ -48,7 +48,7 @@ streamlit run streamlit_finetune_app.py
 
 ### Using the dashboard
 1. In the sidebar, choose:
-   - Base model (e.g., `TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T`)
+   - Base model (shown in the configuration summary only; `gsm8k_finetune.py` always fine-tunes `gpt2`)
    - Devices/mesh (e.g., `N150`, `LoudBox`, `Galaxy`; enables DDP when mesh has >1 device)
    - Dataset (default: `gsm8k`)
    - Hyperparameters: learning rates, batch sizes, max steps, eval cadence, gradient accumulation, max sequence length
@@ -75,9 +75,9 @@ python3 gsm8k_finetune.py
 ```
 
 What the script does:
-- Loads tokenizer and downloads TinyLlama weights via Hugging Face Hub
+- Loads the `gpt2` tokenizer and weights from Hugging Face Hub
 - Loads GSM8K (`main` split) using `datasets`
-- Builds a TTML Llama-style transformer according to the config
+- Builds the Python NanoGPT model from the config
 - Applies overrides from `${TT_METAL_HOME}/tt-train/configs/training_overrides.yaml` if that file exists
 - Starts training and periodically validates; writes:
   - `output.txt` lines like: `LR: 3e-3, training_loss: 0.97, val_loss: 1.01, step: 120, epoch: 1`
@@ -85,7 +85,7 @@ What the script does:
 - Saves `training_curves.png` at the end
 
 ### Configuration
-- Base config: `tt-train/configs/training_shakespeare_tinyllama.yaml`
+- Base config: `tt-train/configs/training_configs/training_gsm8k_gpt2s.yaml`
 - Dashboard overrides produce YAML with sections:
   - `training_config` (e.g., `batch_size`, `max_steps`, `gradient_accumulation_steps`, `eval_every`, `transformer_config.max_sequence_length`)
   - `scheduler_config` (`min_lr`, `max_lr`, `warmup_steps`, `hold_steps`)
@@ -103,9 +103,9 @@ Multi-device: If `device_config.total_devices() > 1`, the script initializes dev
 - Dashboard does not start: ensure `pip install -r requirements_streamlit.txt` and that `streamlit` is on your PATH
 - No metrics in UI: verify `output.txt` is being written; check `training_stdout.log` and `training_stderr.log`
 - `tt-smi` not found: install Tenstorrent tools and ensure they’re on PATH
-- HF downloads blocked: ensure internet access or pre-cache the TinyLlama model and datasets
+- HF downloads blocked: ensure internet access or pre-cache the `gpt2` model and datasets
 - DDP/multi-device: ensure your `mesh_shape` matches available devices; adjust batch sizes and accumulation if you hit memory limits
 
 ### License/attribution
 - GSM8K: by Cobbe et al., distributed via Hugging Face `datasets`
-- TinyLlama weights: `TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T` via Hugging Face Hub
+- GPT-2 weights: `gpt2` via Hugging Face Hub

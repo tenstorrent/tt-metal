@@ -29,14 +29,15 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import parametrize
+from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DEST_SYNC,
     SDPA_EXP_SCALE,
     SDPA_OP,
     SDPA_SOFTPLUS_PARAMS,
+    TILE_COUNT,
     fp32_bits,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -244,6 +245,18 @@ def _variants():
     precision=list(Precision),
 )
 def test_sfpu_sdpa(variant, precision):
+    _run_sfpu_sdpa(variant, precision)
+
+
+def _run_sfpu_sdpa(
+    variant,
+    precision,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
     op = variant.op
 
     formats = InputOutputFormat(precision.data_format, precision.data_format)
@@ -264,26 +277,35 @@ def test_sfpu_sdpa(variant, precision):
         src_A, TILE_DIMENSIONS, stimuli_format=formats.input_format
     ).flatten()
 
-    configuration = TestConfig(
-        "sources/sfpu_sdpa_test.cpp",
-        formats,
-        templates=_templates(variant),
-        variant_stimuli=StimuliConfig(
-            src_A_tilized,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=1,
-            tile_count_B=1,
-            tile_count_res=1,
-        ),
-        dest_acc=precision.dest_acc,
-        unpack_to_dest=precision.unpack_to_dest,
-        disable_format_inference=True,
-        compile_time_formats=True,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        test_config_kwargs={
+            "test_name": "sources/sfpu_sdpa_test.cpp",
+            "formats": formats,
+            "templates": _templates(variant),
+            "runtimes": [TILE_COUNT(1)],
+            "variant_stimuli": StimuliConfig(
+                src_A_tilized,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=1,
+                tile_count_B=1,
+                tile_count_res=1,
+            ),
+            "dest_acc": precision.dest_acc,
+            "unpack_to_dest": precision.unpack_to_dest,
+            "disable_format_inference": True,
+            "compile_time_formats": True,
+        },
     )
-    res_from_L1 = configuration.run().result
+    if is_perf:
+        return
+    res_from_L1 = outcome.result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
     res_tensor = untilize_block(res_tensor, formats.output_format, TILE_DIMENSIONS)
@@ -332,26 +354,30 @@ def _correction_stimulus_tiles(torch_format):
     return [tiles[name].to(torch_format) for name in CORRECTION_TILE_NAMES]
 
 
-def _dest_configurations():
-    """Cover both the four-tile FP32 half-sync layout and the five-tile layout."""
-    return [
-        (Precision.Bf16Dest, DestSync.Half),
-        (Precision.Bf16Dest, DestSync.Full),
-        (Precision.Fp32Dest, DestSync.Half),
-        (Precision.Fp32Dest, DestSync.Full),
-        (Precision.Fp32E2E, DestSync.Half),
-        (Precision.Fp32E2E, DestSync.Full),
-    ]
+# Precision x DestSync covers both the four-tile FP32 half-sync layout and the five-tile layout.
+CORRECTION_DEST_SYNCS = (DestSync.Half, DestSync.Full)
 
 
 # The correction body reads no APPROX, so it takes the Variant default rather than sweeping.
 @parametrize(
-    dest_config=_dest_configurations(),
+    precision=list(Precision),
+    dest_sync=list(CORRECTION_DEST_SYNCS),
     scale_bf16=list(CORRECTION_SCALE_BF16_VALUES),
 )
-def test_sfpu_sdpa_correction(dest_config, scale_bf16):
-    precision, dest_sync = dest_config
+def test_sfpu_sdpa_correction(precision, dest_sync, scale_bf16):
+    _run_sfpu_sdpa_correction(precision, dest_sync, scale_bf16)
 
+
+def _run_sfpu_sdpa_correction(
+    precision,
+    dest_sync,
+    scale_bf16,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
     formats = InputOutputFormat(precision.data_format, precision.data_format)
     torch_format = format_dict[formats.input_format]
 
@@ -377,28 +403,41 @@ def test_sfpu_sdpa_correction(dest_config, scale_bf16):
         ]
     )
 
-    configuration = TestConfig(
-        "sources/sfpu_sdpa_test.cpp",
-        formats,
-        templates=_templates(
-            Variant(SdpaOp.Correction, exp_scale_bf16=scale_bf16, dest_sync=dest_sync)
-        ),
-        variant_stimuli=StimuliConfig(
-            src_A_tilized,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=num_tiles,
-            tile_count_B=1,
-            tile_count_res=num_tiles,
-        ),
-        dest_acc=precision.dest_acc,
-        unpack_to_dest=precision.unpack_to_dest,
-        disable_format_inference=True,
-        compile_time_formats=True,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        test_config_kwargs={
+            "test_name": "sources/sfpu_sdpa_test.cpp",
+            "formats": formats,
+            "templates": _templates(
+                Variant(
+                    SdpaOp.Correction,
+                    exp_scale_bf16=scale_bf16,
+                    dest_sync=dest_sync,
+                )
+            ),
+            "runtimes": [TILE_COUNT(num_tiles)],
+            "variant_stimuli": StimuliConfig(
+                src_A_tilized,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=num_tiles,
+                tile_count_B=1,
+                tile_count_res=num_tiles,
+            ),
+            "dest_acc": precision.dest_acc,
+            "unpack_to_dest": precision.unpack_to_dest,
+            "disable_format_inference": True,
+            "compile_time_formats": True,
+        },
     )
-    res_from_L1 = configuration.run().result
+    if is_perf:
+        return
+    res_from_L1 = outcome.result
 
     res_flat = result_tensor(res_from_L1, formats.output_format)
     res_tiles = [

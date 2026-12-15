@@ -3,14 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_dtype_policy.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "binary_ng_utils.hpp"
+#include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
+#include "ttnn/operations/eltwise/unary/device/unary_device_operation.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <cmath>
 #include <cstdint>
@@ -24,10 +27,7 @@ namespace utils {
 // only benefit is rounding the bfloat16 result to nearest even. Reject the flag when the result is
 // not bfloat16 rather than silently accepting a request we cannot honour.
 void validate_fast_and_approximate_mode(
-    BinaryOpType binary_op_type,
-    const std::optional<bool>& fast_and_approximate_mode,
-    DataType output_dtype,
-    tt::ARCH arch) {
+    BinaryOpType binary_op_type, const std::optional<bool>& fast_and_approximate_mode, DataType output_dtype) {
     using enum BinaryOpType;
     const bool accurate_mode_requested = fast_and_approximate_mode.has_value() && !*fast_and_approximate_mode;
     if (!accurate_mode_requested) {
@@ -43,27 +43,25 @@ void validate_fast_and_approximate_mode(
         "other output dtypes; leave the flag unset (or pass true) for those.",
         binary_op_type,
         output_dtype);
-    TT_FATAL(
-        !(binary_op_type == RSUB && arch == tt::ARCH::QUASAR),
-        "fast_and_approximate_mode=false is not supported for RSUB on Quasar. "
-        "The RSUB SFPU kernel is not available on this architecture. "
-        "Use ttnn.subtract with swapped operands, or leave fast_and_approximate_mode unset (or pass true).");
 }
 
 bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
     using enum BinaryOpType;
     using enum DataType;
     switch (val) {
-        case ADD:
-        case SUB:
         case RSUB:
             return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+        case ADD:
+        case SUB:
+            return !fast_and_approximate_mode ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case LOGICAL_AND:
         case LOGICAL_OR:
         case LOGICAL_XOR:
         case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
         case MUL:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case DIV: return !fast_and_approximate_mode || (a == FLOAT32 && b == FLOAT32) || (a == INT32 && b == INT32);
         // logaddexp and logaddexp2 are fused SFPU kernels templated on the destination
         // precision, so the 16-bit formats route to them as well as float32. Which body they
@@ -109,6 +107,8 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         case ISCLOSE:
         // Fused SFPU kernel only: there is no FPU form, so every float dtype routes here.
         case SITU_GLU: return true;
+        case SILU_GLU:
+        case GEGLU_TANH: return a == b && (a == BFLOAT16 || a == BFLOAT8_B);
         default: return false;
     }
     return false;
@@ -189,17 +189,6 @@ CoreRangeSet get_worker_grid(
         return device->worker_cores(HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
     }
 
-    // An output config inferred from ND-sharded inputs has no 2D shard spec, so the native path below declines it.
-    if (memory_config_actual.is_sharded() && !memory_config_actual.shard_spec().has_value()) {
-        if (auto workers = get_sub_device_workers(memory_config_actual)) {
-            log_debug(
-                tt::LogOp,
-                "Using ND shard grid of the output memory config for worker grid {}",  // codespell:ignore nd
-                workers->str());
-            return *workers;
-        }
-    }
-
     if (is_native_L1_sharding(
             input_tensor_a.tensor_spec(),
             input_tensor_b ? &input_tensor_b->tensor_spec() : nullptr,
@@ -212,6 +201,16 @@ CoreRangeSet get_worker_grid(
                     return *workers;
                 }
             }
+        }
+    }
+
+    // An output config inferred from a sharded input (ND, or 2D with inputs the native path declines) is written
+    // through the TensorAccessor path, so it runs on the sub-device holding the output shards, as an explicit
+    // sharded memory_config does.
+    if (memory_config_actual.is_sharded()) {
+        if (auto workers = get_sub_device_workers(memory_config_actual)) {
+            log_debug(tt::LogOp, "Using shard grid of the output memory config for worker grid {}", workers->str());
+            return *workers;
         }
     }
     // use all worker cores of the device
@@ -250,6 +249,16 @@ SubtileBroadcastType get_subtile_broadcast_type(
     }
 
     TT_THROW("Invalid subtile broadcast type");  // codespell:ignore subtile
+}
+
+ttsl::SmallVector<unary::EltwiseUnaryWithParam> without_runtime_scalars(
+    ttsl::Span<const unary::EltwiseUnaryWithParam> activations) {
+    ttsl::SmallVector<unary::EltwiseUnaryWithParam> projected;
+    projected.reserve(activations.size());
+    for (const auto& activation : activations) {
+        projected.push_back(unary::utils::without_runtime_scalars(activation));
+    }
+    return projected;
 }
 
 DataType BinaryNgDeviceOperation::operation_attributes_t::get_dtype() const {
@@ -382,7 +391,95 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
             dtype_b);
     }
 
+    const bool is_8bit_wrapping_op =
+        ttnn::operations::binary::utils::is_8bit_wrapping_op(attributes.binary_op_type, input_tensor_a.dtype());
+    if (is_8bit_wrapping_op) {
+        TT_FATAL(
+            input_tensor_a.device()->arch() != tt::ARCH::QUASAR,
+            "8-bit add, subtract and multiply are not supported on Quasar");
+        const auto output_dtype =
+            output_tensor.has_value() ? output_tensor->dtype() : attributes.dtype.value_or(input_tensor_a.dtype());
+        TT_FATAL(
+            output_dtype == input_tensor_a.dtype(),
+            "Output dtype {} must match the input dtype {} for 8-bit add, subtract and multiply",
+            output_dtype,
+            input_tensor_a.dtype());
+        TT_FATAL(
+            attributes.lhs_activations.empty() && attributes.rhs_activations.empty(),
+            "Input activations are not supported for 8-bit add, subtract and multiply (including addalpha and "
+            "subalpha)");
+
+        std::optional<DataType> lane_dtype;
+        for (const auto& activation : attributes.post_activations) {
+            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+                const auto target_dtype = unary::utils::typecast_target_dtype(activation);
+                const bool lane_is_float = lane_dtype.has_value() && tt::tt_metal::is_floating_point(*lane_dtype);
+                const bool to_float = target_dtype == DataType::FLOAT32 || target_dtype == DataType::BFLOAT16;
+                TT_FATAL(
+                    to_float || target_dtype == (lane_is_float ? DataType::INT32 : input_tensor_a.dtype()),
+                    "Post activation cast to {} is not supported for 8-bit add, subtract and multiply. A cast is "
+                    "accepted only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
+                    target_dtype.value_or(DataType::INVALID),
+                    input_tensor_a.dtype());
+                if (target_dtype != input_tensor_a.dtype()) {
+                    const auto source_dtype = unary::utils::typecast_source_dtype(activation);
+                    TT_FATAL(
+                        source_dtype.has_value() &&
+                            (lane_is_float
+                                 ? (*source_dtype == DataType::FLOAT32 || *source_dtype == DataType::BFLOAT16)
+                                 : (*source_dtype == DataType::INT32 || *source_dtype == input_tensor_a.dtype())),
+                        "Post activation cast from {} is not valid here for 8-bit add, subtract and multiply. The "
+                        "value is {} at this point. A cast must read {}.",
+                        source_dtype.value_or(DataType::INVALID),
+                        lane_is_float ? "floating-point" : "an integer",
+                        lane_is_float ? std::string{"FLOAT32 or BFLOAT16"}
+                                      : fmt::format("INT32 or the input dtype {}", input_tensor_a.dtype()));
+                }
+                lane_dtype = target_dtype;
+            } else {
+                TT_FATAL(
+                    !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+                    "Post activation {} cannot run on a {} value of 8-bit add, subtract and multiply. Only casts are "
+                    "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
+                    activation.type(),
+                    lane_dtype.value_or(DataType::INT32));
+                unary::validate_integer_input_dtype({activation}, DataType::INT32);
+            }
+        }
+        TT_FATAL(
+            !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+            "Post activations of 8-bit add, subtract and multiply must end in an integer dtype, but they end in {}. "
+            "A cast to a floating-point dtype is accepted only when a later cast brings the value back to an integer "
+            "dtype.",
+            lane_dtype.value_or(DataType::INT32));
+    }
+
+    // These pairs have no conversion into a UINT8 output yet, so the packer would write DEST's raw bits.
+    const auto output_dtype =
+        output_tensor.has_value() ? output_tensor->dtype() : attributes.dtype.value_or(input_tensor_a.dtype());
+    if (output_dtype == DataType::UINT8) {
+        TT_FATAL(
+            input_tensor_a.dtype() != DataType::UINT16,
+            "A UINT8 output is not supported for UINT16 inputs of binary operation {}",
+            attributes.binary_op_type);
+        TT_FATAL(
+            !(attributes.binary_op_type == BinaryOpType::DIV && input_tensor_a.dtype() == DataType::INT32 &&
+              input_tensor_b.has_value() && input_tensor_b->dtype() == DataType::INT32),
+            "A UINT8 output is not supported for INT32 integer division");
+    }
+
     BinaryNgDeviceOperation::validate_on_program_cache_hit(attributes, tensor_args);
+
+    auto validate_activations = [](const auto& activations, DataType dtype) {
+        unary::validate_integer_input_dtype({activations.begin(), activations.end()}, dtype);
+    };
+    validate_activations(attributes.lhs_activations, input_tensor_a.dtype());
+    if (input_tensor_b.has_value()) {
+        validate_activations(attributes.rhs_activations, input_tensor_b->dtype());
+    }
+    validate_activations(
+        attributes.post_activations,
+        is_8bit_wrapping_op ? DataType::INT32 : attributes.dtype.value_or(input_tensor_a.dtype()));
 
     if (attributes.dtype.has_value() && output_tensor.has_value()) {
         TT_FATAL(
@@ -687,6 +784,35 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
             device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
     }
 
+    // A ROW_MAJOR/TILE pair takes the tile path, whose readers treat the row-major buffer as tiles.
+    // Tile both, as ttnn::detail::invoke_binary_ng_impl does for the public ops.
+    if (input_tensor_a.layout() != input_tensor_b.layout()) {
+        const auto tiled = [&](const Tensor& t) {
+            if (t.layout() == Layout::TILE) {
+                return t;
+            }
+            return ttnn::to_layout(
+                t, Layout::TILE, std::nullopt, std::nullopt, t.is_sharded() ? std::nullopt : resolved_sub_core_grids);
+        };
+        return binary_ng(
+            tiled(input_tensor_a),
+            tiled(input_tensor_b),
+            binary_op_type,
+            output_dtype,
+            memory_config,
+            output_tensor,
+            fast_and_approximate_mode,
+            lhs_activations,
+            rhs_activations,
+            post_activations,
+            scalar_value,
+            sub_core_grids,
+            sub_device_id,
+            rtol,
+            atol,
+            equal_nan);
+    }
+
     auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
         input_tensor_a.logical_shape()[-2],
         input_tensor_a.logical_shape()[-1],
@@ -698,8 +824,7 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     ttnn::operations::binary_ng::utils::validate_fast_and_approximate_mode(
         binary_op_type,
         fast_and_approximate_mode,
-        output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
-        input_tensor_a.device()->arch());
+        output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a));
     bool is_sfpu_op = (ttnn::operations::binary_ng::utils::is_binary_sfpu_op(
         binary_op_type, dtype_a, dtype_b, fast_and_approximate_mode.value_or(false)));
     bool is_quant_op = ttnn::operations::binary::utils::is_quant_op(binary_op_type);
@@ -880,8 +1005,7 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     ttnn::operations::binary_ng::utils::validate_fast_and_approximate_mode(
         binary_op_type,
         fast_and_approximate_mode,
-        output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
-        input_tensor_a.device()->arch());
+        output_tensor ? output_tensor->dtype() : output_dtype.value_or(dtype_a));
     bool is_sfpu_op = (ttnn::operations::binary_ng::utils::is_binary_sfpu_op(
         binary_op_type, dtype_a, dtype_a, fast_and_approximate_mode.value_or(false)));
     bool is_quant_op = ttnn::operations::binary::utils::is_quant_op(binary_op_type);

@@ -43,7 +43,7 @@ void bind_reshape_view_operation(nb::module_& mod) {
             The reshape is a zero-cost view, with no data movement, when all of these hold:
                 * the last dimension does not change
                 * ``memory_config``, if given, matches the input in being sharded or interleaved and in DRAM or L1 placement
-                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape
+                * for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape and the input is not padded past the next multiple of 32 in either of its last two dimensions, as ``ttnn.tilize_with_val_padding`` can give
 
             A view keeps the input's memory configuration. If the shape does not change, a ``memory_config`` that
             differs from the input's is applied with a copy. ND sharded tensors are staged through DRAM instead of
@@ -71,7 +71,7 @@ void bind_reshape_view_operation(nb::module_& mod) {
 
                    * - Dtypes
                      - Layouts
-                   * - BFLOAT16, FLOAT32, INT32, UINT32
+                   * - BFLOAT16, FLOAT32, INT32, UINT32, UINT8
                      - TILE, ROW_MAJOR
                    * - BFLOAT8_B, BFLOAT4_B
                      - TILE
@@ -83,6 +83,10 @@ void bind_reshape_view_operation(nb::module_& mod) {
                 a padded TILE output, and enough L1 for one of the reshape programs.
 
                 ``BFLOAT8_B`` and ``BFLOAT4_B`` reshapes that move data go through a ``BFLOAT16`` typecast.
+
+                ``UINT8`` reshapes run directly, except that an explicit ``pad_value`` on a TILE output with tile padding
+                fills that padding through a ``BFLOAT16`` typecast, which needs a temporary tensor twice the size of the
+                output. A fractional ``pad_value`` is truncated and one above 255 is clamped to 255.
 
             Memory Support:
                 - Interleaved: DRAM and L1
