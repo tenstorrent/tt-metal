@@ -54,23 +54,39 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
 - times: encode median 0.692 s off, 0.133 s on; build 9.3-10.5 s; first encode 1.57 s off, 2.49 s on; 0 kernels
   compiled (1021/1021 hits); queue 249.8 s behind the broker's health gate; host load 32.0 at start, 42.2 at end.
 
-## Open: the serving project's 2+2 difference (not the encoder's maths)
+## Re-aim (coordinator update 00:36 PST; the serving project's note 2e9756c7506b4bea)
 
-- Candidate, from reading (unproven): with the split on `_t_neighbor_pad` (layers/audio_ops.py) exchanges halos through
-  `CCLManager.get_np_ping_pong_buffer` (parallel/manager.py): buffers per shape, allocated on first use and zero-filled
-  once ("neighbor_pad relies on zeroed boundary-pad regions, so this buffer must be zero-initialized."). With the split
-  off it uses fresh `ttnn.zeros` + concat. If those buffers are allocated after a denoise trace was captured, a later
-  trace replay may overwrite them, and the next encode (2+2: a second window after a denoise) reads garbage in the
-  boundary pad. One-pass clips encode once, so they stay equal. The encoder-only job has no traces and cannot show it.
-- Second job (poison, encoder only): in an on build, after normal encodes, fill every ("np", ...) buffer of the audio CCL
-  manager with a non-zero value, encode again, compare with the rows before and with off. Different rows = the buffers'
-  boundary pad is not rewritten per call = the fault is possible; equal rows clear the halo buffers.
+- Its 2+2 = two passes, not two time windows: 2 LCM steps at 2/3 size, learned upscale, 2 full refine steps; one voice
+  encode a job (243 frames, 405 audio latents, voice padded to 604 hops). Keys: MINIMAX_H3_SAMPLER=lcm
+  MINIMAX_H3_LOWRES_SCALE=2/3 MINIMAX_H3_LOWRES_UPSCALE=learned MINIMAX_H3_REFINE_STEPS=2 MINIMAX_H3_LOWRES_STEPS=2
+  (its model: ErosMax ref2va, not run here; serving pins MINIMAX_H3_AUDIO_T_SHARD=0, runs no 2+2 voice job today).
+- Read (c43101b15110, done 00:44 PST): nothing on the low-res stage (`_denoise_lowres`), the hand-off
+  (`lowres_handoff_rows`), the upscale (`_learned_upscale`), the refine (`_denoise_refine`) or `_denoise` reads
+  `audio_t_shard`, `_audio_encoder_t_sharded`, the encoder's t_factor or the audio CCL manager. The split decides only
+  the encoder build (2664-2677) and, in a distributed environment only, the keep policy (2512). The voice is encoded
+  once (3246-3268); a repeated voice reuses kept rows (references.py 333-343); `small` holds only anchored pictures.
+  With dynamic length on (the 4x8 default) the halo buffers are transient (allocated, zero-filled, freed at each
+  encode). With MINIMAX_H3_DYNAMIC_LENGTH=0 (what task 1926's job and the serving-like jobs set) trace_audio is on and
+  the halo buffers stay allocated; the audio decoder shares the same buffer cache (key: shape, dtype). So the only way
+  left for a difference with equal rows: device memory state (kept buffers shift later allocations; an op that reads
+  memory it did not write), or the 2+2 clip not being the same from run to run at all (LCM noise): hence a repeat arm.
+- The earlier candidate (a second encode after a trace replay) does not fit: there is one encode a job.
+- Job two (the update's): base LightX2V voice + first + last, seed 42, 243 frames, 1344x768, the 2+2 keys; arms off,
+  on, off again (each its own python process: the key is read at the pipeline build); hashes of the rows of
+  `encode_references`, the rows into and out of `lowres_handoff_rows`, `_learned_upscale`, the refine's result, frames
+  and sound. Kit copied from the box: `kit/drive1926.py`, `kit/job1926.sh` (task 1926's proof kit, `$T/t1926/bin`).
+  Hooks to wrap (no key exists): module globals `encode_references`, `lowres_handoff_rows`; `pipe._learned_upscale`,
+  `pipe._denoise_refine`, `pipe._decode_video`, `pipe._decode_audio`. Upscaler file:
+  `$T/models/upscaler/upscaler.safetensors` (key MINIMAX_H3_LOWRES_UPSCALER, read at the build). job1926.sh passes a
+  fixed env: the 2+2 keys go in through `T1908_REQENV` or an edit. 1926's lazy arm took 140-153 s a job, all cached.
+- Not sent: the encoder-only poison step in parity1931.py (builds offp, onp; fills the kept halo buffers with 512.0
+  and encodes again). Written and compiled, never run.
 
 ## State
 
-- 00:27 PST: job 485 read, rows and broker state committed (57069037a147).
-- Next: notes `ROWS voice split parity: ...` and `ROWS voice split parity, times: ...`; the poison job if time allows
-  (tag poison, same send.sh path); the reply `ttp note --reply e16d18e49f772bd9`; result.json (cells control-10s,
+- 00:27 PST: job 485 read, rows and broker state committed (57069037a147). 00:36 PST: ROWS notes sent.
+- 00:44 PST: read for the re-aim done (above). Next: write `two1931.py` + `job1931b.sh` from the kit, copy to the box,
+  send with send.sh (tag two), read rows, reply `ttp note --reply 2e9756c7506b4bea`, result.json (cells control-10s,
   short-windows, uneven-length, repeated-encode, answer-sent; `message` = the chat answer; no_push).
-- /dev/shm temp files of the read (.t1931-pipe.py, .t1931-aops.py, .t1931-mgr.py): delete before the hand-off.
+- /dev/shm temp files of the read (.t1931-pipe.py, -aops.py, -mgr.py, -npf.cpp, -refs.py): delete before the hand-off.
 - Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).

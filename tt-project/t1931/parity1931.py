@@ -106,6 +106,62 @@ PAD_TWINS = {
     "h06-long-10s": "c03-long-10s",
 }
 
+# Builds whose name ends with p (offp, onp; a second job): the four cases, then every persistent buffer of the audio CCL
+# manager is filled with POISON in place (as the manager zero-fills it once, at its first use), then the four again.
+POISON = 512.0  # exact in bfloat16
+POISON_CASES = [MAX_CASES[0], MAX_CASES[3], MAX_CASES[2], MAX_CASES[9]]
+POISON_RUN = POISON_CASES + [("POISON", None, 0.0, None)] + [(c + "p", v, sec, pad) for c, v, sec, pad in POISON_CASES]
+
+
+def _buffers(manager):
+    for key, buffers in list(getattr(manager, "_ping_pong_buffer_cache", {}).items()):
+        try:
+            name = [str(key[0]), [int(x) for x in key[1]], str(key[2])]
+        except Exception:  # noqa: BLE001
+            name = [str(key)]
+        yield name, list(buffers)
+
+
+def _poison_fill(manager, build):
+    filled, errors, keys = 0, [], []
+    for name, buffers in _buffers(manager):
+        keys.append(name)
+        for buf in buffers:
+            try:
+                ttnn.fill(buf, POISON, output_tensor=buf)
+                filled += 1
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{type(e).__name__}: {str(e)[:160]}")
+    ttnn.synchronize_device(manager.mesh_device)
+    _row(kind="poison-fill", build=build, value=POISON, keys=len(keys), buffers=filled, errors=errors[:3])
+    _poison_left(manager, build, "after-fill", keys_max=2)
+
+
+def _poison_left(manager, build, when, keys_max=64):
+    """Elements that still hold POISON, per buffer, on the 8 devices of mesh row 0 (the 8 time parts)."""
+    for n, (name, buffers) in enumerate(_buffers(manager)):
+        if n >= keys_max or _left() < 60:
+            break
+        for index, buf in enumerate(buffers):
+            try:
+                parts = ttnn.get_device_tensors(buf)[:8]
+                left, size, first = [], [], []
+                for part in parts:
+                    t = ttnn.to_torch(part).float()
+                    hit = t == POISON
+                    left.append(int(hit.sum()))
+                    size.append(int(t.numel()))
+                    spans = []  # per axis: first and last index with poison left, and how many indices
+                    for axis in range(hit.dim()):
+                        others = [d for d in range(hit.dim()) if d != axis]
+                        along = (hit.sum(dim=others) > 0 if others else hit).nonzero().flatten()
+                        spans.append([int(along[0]), int(along[-1]), int(along.numel())] if along.numel() else None)
+                    first.append(spans if left[-1] else None)
+                _row(kind="poison-left", build=build, when=when, key=name, buffer=index, left=left, size=size, spans=first)
+            except Exception as e:  # noqa: BLE001
+                _row(kind="poison-left", build=build, when=when, key=name, buffer=index, error=f"{type(e).__name__}: {str(e)[:200]}")
+
+
 _MESHES = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")]
 _stop = {"sig": False}
 
@@ -259,17 +315,22 @@ def test_t1931_voice_split_parity(mesh_device):
                 build_s=round(built, 2),
                 first_encode_s=round(first, 2),
             )
-            cases = REBUILD_CASES if build.endswith("2") else MAX_CASES + HOP_CASES
+            cases = REBUILD_CASES if build.endswith("2") else POISON_RUN if build.endswith("p") else MAX_CASES + HOP_CASES
             slowest, ran = first if build.endswith("2") else 5.0, 0
             for case, voice, seconds, pad in cases:
                 if _stop["sig"] or _left() < max(10.0, 3 * slowest):
                     stopped = f"in build {build} before {case}: {round(_left())} s left"
                     break
+                if case == "POISON":
+                    _poison_fill(pipeline.audio_ccl_manager, build)
+                    continue
                 kept, _, facts = _encode(encoder, voices, case, voice, seconds, pad)
                 slowest, ran = max(slowest if ran else 0.0, facts["s"]), ran + 1
                 np.save(ROOT / f"{build}-{case}.npy", kept)
                 rows[(build, case)] = kept
                 _row(kind="encode", build=build, **facts)
+                if build.endswith("p") and case.endswith("p") and (build, case[:-1]) in rows:  # after the fill against before
+                    _compare("poison", case, f"{build}:{case[:-1]}", f"{build}:{case}", rows[(build, case[:-1])], kept)
                 first_case = REPEATS.get(case)
                 if first_case and (build, first_case) in rows:
                     _compare("repeat", case, f"{build}:{first_case}", f"{build}:{case}", rows[(build, first_case)], kept)
@@ -279,13 +340,15 @@ def test_t1931_voice_split_parity(mesh_device):
                 base = build.rstrip("2")
                 if build.endswith("2") and (base, case) in rows:  # the same split, built again after the other one
                     _compare("rebuild", case, f"{base}:{case}", f"{build}:{case}", rows[(base, case)], kept)
-                for other in ("off", "off2") if t_shard else ("on", "on2"):  # split off against on
+                for other in ("off", "off2", "offp") if t_shard else ("on", "on2", "onp"):  # split off against on
                     if (other, case) in rows:
                         a, b = (other, build) if t_shard else (build, other)
                         _compare(
                             "split", case, f"{a}:{case}", f"{b}:{case}", rows[(a, case)], rows[(b, case)],
                             hops=facts["hops"], pad=pad, voice=voice,
                         )
+            if build.endswith("p") and not stopped:
+                _poison_left(pipeline.audio_ccl_manager, build, "after-encodes")
             trunk = encoder.encoder
             masks = sum(len(getattr(m, "_tail_mask_cache", None) or ()) for m in (trunk, *trunk.block))
             _row(kind="build-end", build=build, encodes=ran, tail_masks_left=masks, stopped=bool(stopped))
