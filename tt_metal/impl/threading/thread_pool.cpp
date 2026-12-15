@@ -105,34 +105,42 @@ std::unordered_map<int, std::vector<uint32_t>> get_cpu_cores_per_numa_node(const
     return cpu_cores_per_numa_node;
 }
 
-// NUMA nodes whose CPUs the process may all run on. Only on those may a device take its block of the node's CPUs: a
-// process held to part of a node picks among the CPUs it has instead.
+// NUMA nodes whose online CPUs the process may all run on. Only on those may a device take its block of the node's
+// CPUs: a process held to part of a node picks among the CPUs it has instead.
 std::unordered_set<int> fully_allowed_numa_nodes(const std::vector<uint32_t>& allowed) {
     std::unordered_set<int> nodes;
     if (numa_available() == -1) {
         return nodes;
     }
     const std::unordered_set<uint32_t> allowed_set(allowed.begin(), allowed.end());
-    std::unordered_set<int> partial;
-    for (int cpu = 0; cpu < numa_num_configured_cpus(); ++cpu) {
-        const int node = numa_node_of_cpu(cpu);
-        if (allowed.empty() || allowed_set.contains(cpu)) {
+    // A node's online CPUs: an offline one (SMT off, a CPU taken offline) is in no affinity mask.
+    bitmask* node_cpus = numa_allocate_cpumask();
+    for (int node = 0; node <= numa_max_node(); ++node) {
+        if (numa_node_to_cpus(node, node_cpus) != 0) {
+            continue;
+        }
+        bool any = false;
+        bool all = true;
+        for (unsigned cpu = 0; cpu < node_cpus->size; ++cpu) {
+            if (numa_bitmask_isbitset(node_cpus, cpu)) {
+                any = true;
+                all = all && (allowed.empty() || allowed_set.contains(cpu));
+            }
+        }
+        if (any && all) {
             nodes.insert(node);
-        } else {
-            partial.insert(node);
         }
     }
-    for (const int node : partial) {
-        nodes.erase(node);
-    }
+    numa_free_cpumask(node_cpus);
     return nodes;
 }
 
 // The NUMA node of every Tenstorrent PCIe device on the host, by its /dev/tenstorrent number, including the devices
-// TT_VISIBLE_DEVICES hides from this process: those are the ones the other processes on the host open. -1 where the
-// node cannot be read.
+// TT_VISIBLE_DEVICES hides from this process: those are the ones the other processes on the host open. A host with one
+// node often reports -1 for its devices, which then belong to node 0; elsewhere -1 means the node cannot be read.
 std::map<int, int> host_pcie_device_numa_nodes() {
     std::map<int, int> nodes;
+    const bool one_node = numa_available() != -1 && numa_max_node() == 0;
     for (const int device : tt::umd::PCIDevice::get_all_device_ids()) {
         int node = -1;
         try {
@@ -144,7 +152,7 @@ std::map<int, int> host_pcie_device_numa_nodes() {
         } catch (const std::exception&) {
             node = -1;
         }
-        nodes[device] = node;
+        nodes[device] = (node < 0 && one_node) ? 0 : node;
     }
     return nodes;
 }
