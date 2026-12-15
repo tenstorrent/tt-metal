@@ -430,3 +430,48 @@ Next wake, in this order:
 - 16:18 PST: `probe1895.sh` rc 1, all six author fp32 renders alive. Nothing started, stopped or moved in run 7551.
 - Dates unchanged from 16:09 PST (note `ROWS arm A protocol, times:`; ltx-rt-mac reply f5cd5112a5cf7510).
 - Next wake: the list "Next wake, in this order" of the 16:15 PST section.
+
+## State at 05:05 PST 12-15 (run 7653; this section wins)
+
+Budget: the task had about $27 left at 05:05 PST for this run's end and every later wake. Plan two wakes at most: one
+at the cap (16:00 PST 12-15: dates), one when the watch ends (freeze, case rows, notes, receipt). Keep each cheap.
+
+Done in run 7653:
+- ex4 s45's author clip R exists on yyz2-c21u08 (`$T/ref-ex4-s45`): six forwards (149, 131, 154, 228, 232, 234 min), final
+  latents 03:35 PST (sha256 23b001b5caa7598f), decode 69 min, 243 frames + authors-export.mp4 + record.json + DONE at
+  04:46 PST 12-15, chain rc 0.
+- Decision (differs from the plan of run 7551): the ex2 pair stays on yyz2-d30u08 (14 threads each, about 248 s a block);
+  ex4 s46 gets the 30 cores on yyz2-c21u08 (CPUs 0,3-31) once its forward 2 is saved (about 06:00 PST): detached job
+  `ref-ex4-s46d` (run 7653, `author/swap1895a.sh`, ledger entry 10785 on yyz2-c21u08) wrote our non-empty `$T/stop` at
+  04:47 PST, waits for the old process (pid 2961147) to leave, removes the stop file and execs
+  `CPUS=0,3-31 THREADS=30 WAIT_MIN=20 chain1895a.sh ex4 46`. The job `ref-ex4-s46d` is then the render's job.
+- Dates told 04:50 PST (project note and reply 3bd01431851c0609 to ltx-rt-mac): ex4 s45 05:00-06:45; ex5 pair 10:00-13:00;
+  ex4 s46 14:30-19:30; ex2 pair 15:10-17:40; all six 15:30-20:00 PST 12-15. o937 progress recorded 04:50 PST.
+- `author/calib1895a.sh` (new): the D-R calibration, model-free. `watch "CASE:HOST ..."` runs on the project host as
+  detached job `calib-watch3` of run 7653 (`--step none`, nice 19; log and rc in state/runs/7653/). For each case whose
+  render has DONE + 243 frames + export: sha256 list `R.sha256` in the render's folder, copy of R (frames,
+  authors-export.mp4, record.json) to `yyz2-d30u08:$K/author/<case>/R` (about 0.4 MB/s: 11 min a case from another box),
+  three `acc1895author.py calib` runs + `eps` there (`calib1895a.sh box CASE`, nice 19, 4 threads, started under
+  `ttp lock --cpu yyz2-d30u08` or without it after 5 min; log `box.log`), records pulled to
+  `/home/smarton/fasth3/data/t1895-author/rows/<case>/` (calib1-3.json/.txt, eps.json, eps.txt, SHA256, R.sha256,
+  FACTS.txt), one `ttp note` and one o937 progress line a case. A failure writes `rows/<case>/FAILED` (reason inside;
+  delete it and start the watch again after the fix). About every 2 h it records an o937 progress line from each
+  run.log (`calib1895a.sh status "CASE:HOST ..."` prints the same line by hand, read only). Nothing is written over.
+  `freeze` and `case` are NOT automated.
+- `probe1895.sh <epoch>`: wakes on the watch's end, a FAILED file, a dead render job (detach check rc 4) or the epoch;
+  a render's good end alone does not wake. Cap used: 1797379200 (16:00 PST 12-15).
+
+Next wake:
+1. `tail -n 20 tt-project/state/runs/7653/calib-watch3.log`; `ls /home/smarton/fasth3/data/t1895-author/rows/*/`;
+   `bash tt-project/t1895/author/calib1895a.sh status "ex5-s45:yyz2-c31u02 ex5-s46:yyz2-c31u02 ex2-s45:yyz2-d30u08 ex2-s46:yyz2-d30u08 ex4-s46:yyz2-c21u08"`.
+2. A FAILED file: read it, fix, delete it, start the watch again (same launch line, a new name, and that name in the probe).
+3. A date moved against the 04:50 PST note: a new `ROWS arm A protocol, times:` note under 900 characters and the same
+   by `ttp note --reply ea34e6db1dfd6bb1`.
+4. All six `eps.json` here: read each (`all_values_identical`, `pending`); then on yyz2-d30u08, in `$K/author`,
+   `$PY $K/acc1895author.py freeze ex4-s45/eps.json ex4-s46/eps.json ex2-s45/eps.json ex2-s46/eps.json ex5-s45/eps.json ex5-s46/eps.json $K/RULE-v2-author.json`
+   (once, never written over; check the argument order in the tool first), then per case
+   `case CASE D.yuv A.yuv D.mp4 A.mp4 $K/author/CASE/R/frames $K/author/CASE/R/authors-export.mp4 OUT.json $K/RULE-v2-author.json`
+   (A = the same name with `-d0`), pull the six records, `ROWS a-fl acceptance author:` note + reply (rows and pass or
+   miss by the frozen rule; no verdict of ours), `ttp obligation receipt o937` (six references exist, each with its sha256
+   list), hand-off done with the chat message.
+5. Nothing new on yyz2-c31u02, yyz2-d26u08, yyz2-d35u02; no device job is needed.

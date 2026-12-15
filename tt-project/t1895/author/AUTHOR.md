@@ -374,3 +374,16 @@ yyz2-d26u08 was not used: load 42, its cores held by the renders of tasks 1841 a
   `seed yyz2-d35u02 ex2` come first (text state 56 MB, under the 200 MB copy limit). Our `stop` file there stays
   until then.
 - `../probe1895.sh`: rc 4 of `ttp detach --check` (failed or gone) wakes the task as well as rc 0.
+
+## 13. Run 7653 (12-15): first author clip, the core swap for ex4 s46, the calibration watch
+
+- ex4 s45 (yyz2-c21u08, 24 threads): forwards 149, 131, 154, 228, 232, 234 min; decode of the video latents 69 min;
+  243 frames, `authors-export.mp4` (1153924 bytes), DONE at 04:46 PST 12-15. The box has no /usr/bin/ffmpeg: the frames and
+  the authors' export are the record, as AUTHOR-TOOL-PIN-v2.json names them.
+- `swap1895a.sh` (on the box in `$T/bin/`): launch
+  `tt-project/harness/bin/ttp detach --remote yyz2-c21u08 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex4-s46d -- bash /mnt/raid/smarton/fasth3-t1895/bin/swap1895a.sh`.
+  It never ends a render inside a forward that is past block 30: it writes the rig's own non-empty stop file and waits.
+- `calib1895a.sh`: see NOTES.md, section of run 7653. The copy of R keeps the render's folder as it is; R's path for
+  `calib` and `case` is `yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1895/author/<case>/R/{frames,authors-export.mp4}`
+  for all six, so the calibration receipts and the case rows name the same files.
+- Paces read 04:57 PST: ex5 pair about 305-312 s a block (was 249; yyz2-c31u02's load 47), ex2 pair 246-248 s a block.
