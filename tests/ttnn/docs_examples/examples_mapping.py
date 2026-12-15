@@ -464,7 +464,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     # Embedding
     "ttnn.embedding": embedding.test_embedding,
     # Convolution
-    # "ttnn.conv1d": convolution.test_conv1d, # Lack of example
+    "ttnn.conv1d": convolution.test_conv1d,
     "ttnn.conv2d": convolution.test_conv2d,
     # "ttnn.experimental.conv3d": convolution.test_conv3d, # Lack of example
     # "ttnn.conv_transpose2d": convolution.test_conv_transpose2d, # Lack of example
