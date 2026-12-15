@@ -20,6 +20,7 @@ Tensor softmax(
     int dim = -1,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 
 }  // namespace ttnn::operations::experimental::quasar

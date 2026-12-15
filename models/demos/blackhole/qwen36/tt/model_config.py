@@ -8,13 +8,37 @@ Qwen3.5-specific params (GDN, partial RoPE, layer types) come from HF text confi
 load_state_dict/weight_cache_path override the base meta-key (wq/wk/wv) scheme.
 """
 
+import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from models.tt_transformers.tt.model_config import ModelArgs
 
 # l1_small_size the GDN prefill depthwise ttnn.conv1d requires.
 GDN_CONV1D_L1_SMALL_SIZE = 24576
+
+
+@dataclass
+class Qwen36PrefillOptions:
+    """Prefill options of the tensor-parallel (1, N) path. The defaults are the stock path; set_column_prefill_profile()
+    turns on the set measured for Qwen3.5-9B on one (1, 4) Blackhole column.
+
+    exact_norms: RMSNorms of the prefill path at HiFi4 with fp32 accumulation (HiFi2 biases sum(x^2)).
+    lm_head_cfg: LM-head compute config (tpc.lm_head_compute_config modes); None keeps QWEN36_LMHEAD_CFG.
+    fused_norm_bf8 / gdn_gated_bf8: the fused distributed norm and the GDN gate multiply emit the bf8 their bf8-AGMM
+        consumers gather (prefill_agmm_bf8), instead of bf16 + a cast.
+    mlp_l1_acc: packer L1 accumulation for the TP prefill MLP matmuls.
+    gdn_l1: grouped-prefill GDN in-projection outputs, z and conv outputs in L1.
+    """
+
+    exact_norms: bool = False
+    lm_head_cfg: Optional[str] = None
+    fused_norm_bf8: bool = False
+    gdn_gated_bf8: bool = False
+    mlp_l1_acc: bool = False
+    gdn_l1: bool = False
 
 
 class Qwen36ModelArgs(ModelArgs):
@@ -160,6 +184,10 @@ class Qwen36ModelArgs(ModelArgs):
         # prefill projections at S <= this use all-gather + 1D matmul instead of the fused all-gather-matmul (which has a
         # ~100 µs floor at short S); 0 = off
         self.prefill_small_m_max = 0
+        self.prefill_options = Qwen36PrefillOptions()
+        # Dense-MLP precision (tt/mlp.py); None = BFP4 gate/up and LoFi.
+        self.mlp_gateup_dtype = None
+        self.mlp_math_fidelity = None
         # cap (channels) for the GDN prefill conv's channel_chunk_size (gdn/tp.py kda_channel_chunk_size); smaller chunks
         # spread work over more cores (bit-exact)
         self.kda_conv_chunk_cap = 512
@@ -263,7 +291,10 @@ class Qwen36ModelArgs(ModelArgs):
         # a wide-short grid shortens the in0 multicast column (test_mlp_matmul_sweep wide1d_* vs
         # forced1d_*). Applied to gate/up ONLY (the swept, verified projections); the others below keep
         # the legacy cols<=8 shaping (grid_w default) until their shapes are swept too.
-        self.decode_grid_w = mesh_device.compute_with_storage_grid_size().x
+        grid = mesh_device.compute_with_storage_grid_size()
+        # The worker grid, (x, y): _column_agmm_config drops an entry that does not fit it (a harvested P150 is 11 wide).
+        self.compute_grid_size = (int(grid.x), int(grid.y))
+        self.decode_grid_w = grid.x
         self.mlp_1d_decode = True
         # gate/up: num_cores=44 -> 11x4 on BH, the fastest measured config (wide1d_11x4c, 42.8us vs
         # 43.9us for the old 8x4=forced1d_32c). On WH (decode_grid_w=8) this falls back to 8x6.
@@ -287,13 +318,24 @@ class Qwen36ModelArgs(ModelArgs):
         # Input-projection 1D decode (DEFAULT): same idea for attn QKV+gate and GDN QKVZAB in-projections.
         # Weights load interleaved (prefill AGMM verified bit-identical); tuned grids per test_mlp_matmul_sweep.
         self.proj_1d_decode = True
-        self.attn_qkv_decode_1d_progcfg = tpc.create_matmul_1d_decode_progcfg(
-            M, self.dim, self.attn_qkv_fused_dim_tp, num_cores=64
+        # TP=8 column-parallel outputs are half as wide as TP=4's and want more, wider grids: single-chip trace
+        # microbench on the 12x10 BH grid, BFP8 HiFi2, M=32 (us per matmul): attn qkv 5120x2048 64c 8-wide 39.6 ->
+        # 60c device-wide 30.2; GDN in 5120x2080 44c 31.7 -> 84c 30.9. K and in0_block_w are unchanged, so every
+        # output tile runs the same K loop. TP=4 keeps its tuned grids, and so does a TP=8 grid too narrow for 84
+        # cores (8 wide on Wormhole: 11 rows).
+        grid_rows = mesh_device.compute_with_storage_grid_size().y
+        tp8 = tp == 8 and math.ceil(84 / self.decode_grid_w) <= grid_rows
+        self.attn_qkv_decode_1d_progcfg = (
+            tpc.create_matmul_1d_decode_progcfg(
+                M, self.dim, self.attn_qkv_fused_dim_tp, num_cores=60, grid_w=self.decode_grid_w
+            )
+            if tp8
+            else tpc.create_matmul_1d_decode_progcfg(M, self.dim, self.attn_qkv_fused_dim_tp, num_cores=64)
         )
         # gdn_qkvz: num_cores=44 -> 11x4 on BH, the fastest measured config (wide1d_11x4c, ~59us, +22%
         # vs the old 8x5). On WH (decode_grid_w=8) this falls back to 8x6.
         self.gdn_qkvz_decode_1d_progcfg = tpc.create_matmul_1d_decode_progcfg(
-            M, self.dim, self.gdn_qkvzab_dim_tp, num_cores=44, grid_w=self.decode_grid_w
+            M, self.dim, self.gdn_qkvzab_dim_tp, num_cores=84 if tp8 else 44, grid_w=self.decode_grid_w
         )
         # Output projections (attn wo, GDN o_proj): already interleaved+auto (no weight relayout, not in
         # the prefill AGMM fusion), so this just swaps ttnn-auto for a tuned ~32-core 1D decode grid.
@@ -374,20 +416,75 @@ class Qwen36ModelArgs(ModelArgs):
             return False
         return (layer_idx + 1) % self.moe_decoder_sparse_step == 0
 
+    # Prefill AGMM launch configs of the column profile, (grid_x, grid_y, workers/link, M_block, N_block) per call site
+    # and bucket ("site@S"; rows S = Bg * Tb), measured on a (1, 4) column; a missing site = the qwen36 default.
+    _COLUMN_AGMM = {
+        "mlp_gateup@128": (12, 9, 6, 1, 8),
+        "mlp_gateup@384": (12, 9, 6, 1, 8),
+        "mlp_gateup": (12, 9, 6, 4, 12),
+        "gdn_in@128": (8, 9, 6, 4, 8),
+        "gdn_in@384": (12, 9, 6, 2, 8),
+        "gdn_in": (12, 9, 6, 8, 12),
+        "attn_qkv@128": (12, 9, 6, 2, 16),
+        "attn_qkv@384": (12, 9, 6, 1, 12),
+        "attn_qkv": (12, 9, 6, 8, 12),
+        "gdn_out@1152": (12, 9, 6, 4, 16),
+    }
+
+    def set_column_prefill_profile(self):
+        """Prefill settings measured for Qwen3.5-9B (dense, dim 4096) on one (1, 4) Blackhole column, for requests of up
+        to ~1.2k new tokens (text, or one image up to 1 MP): BFP8 + HiFi2 dense MLP, exact norms, HiFi4 LM head, bf8
+        CCLs, GDN activations in L1, SDPA chunks, small-M projections at 128 rows and per-bucket AGMM launch configs.
+        Call before the layers are built (Qwen36Model.from_pretrained(prefill_profile="column") does)."""
+        assert (
+            self.moe_num_experts <= 0 and self.dim == 4096 and tuple(self.cluster_shape)[0] == 1
+        ), "measured for a dense dim-4096 checkpoint on a (1, N) mesh"
+        import ttnn
+
+        self.prefill_fused_dist_norm = True
+        self.prefill_agmm_bf8 = True
+        self.mlp_gateup_dtype = ttnn.bfloat8_b
+        self.mlp_math_fidelity = ttnn.MathFidelity.HiFi2
+        self.prefill_small_m_max = 128
+        self.prefill_sdpa_config_fn = lambda S: (128, 128, True)
+        self.prefill_agmm_config_fn = self._column_agmm_config
+        self.prefill_options = Qwen36PrefillOptions(
+            exact_norms=True,
+            lm_head_cfg="hifi4_fp32",
+            fused_norm_bf8=True,
+            gdn_gated_bf8=True,
+            mlp_l1_acc=True,
+            gdn_l1=True,
+        )
+
+    def _column_agmm_config(self, S, name):
+        """The measured launch config of AGMM call site `name` at S rows, or None for the qwen36 default: S of 2048 or
+        more, no entry, or an entry that does not fit the device's worker grid (wider than it, or reaching the row the
+        fabric muxes take below it, as agmm_tuned_config checks). Args built without a device check no grid."""
+        if S >= 2048:  # measured below 2048 rows
+            return None
+        for key in (f"{name}@{S}", name):
+            if key in self._COLUMN_AGMM:
+                gx, gy, workers, mb, nb = self._COLUMN_AGMM[key]
+                grid = getattr(self, "compute_grid_size", None)
+                if grid is not None and (gx > grid[0] or gy >= grid[1]):
+                    return None
+                return {"grid_x": gx, "grid_y": gy, "num_workers_per_link": workers, "M_block": mb, "N_block": nb}
+        return None
+
     def is_distributed_norm(self, mode):
-        """Force the distributed-norm path for multi-device MoE prefill.
+        """Multi-device prefill always takes the distributed-norm path.
 
         The prefill norm-all-gather fusion (all_gather_minimal_matmul_async in-proj) needs the norm
         to honor enable_all_gather and leave its output hidden-fractured for the fused matmul to
         gather. The base enables the distributed-norm path only for dim>4096 (an L1 heuristic the
-        dense 27B's 5120 hits but the MoE 35B-A3B's 2048 misses) — on the miss it force-gathers the
-        norm output, so the AGMM in-proj double-gathers (K mismatch). Only the MoE configs need this
-        override (dense variants either hit the dim>4096 heuristic like the 27B, or are validated on
-        the base path), so gate it on moe_num_experts to avoid diverging the dense path from base.
+        dense 27B's 5120 hits but the MoE 35B-A3B's 2048 and the dense 9B's 4096 miss) -- on the miss
+        it force-gathers the norm output, so the AGMM in-proj double-gathers (K mismatch). Decode
+        keeps the base rule.
         """
         from models.tt_transformers.tt.common import Mode
 
-        if self.moe_num_experts > 0 and self.is_multichip and mode == Mode.PREFILL:
+        if self.is_multichip and mode == Mode.PREFILL:
             return True
         return super().is_distributed_norm(mode)
 

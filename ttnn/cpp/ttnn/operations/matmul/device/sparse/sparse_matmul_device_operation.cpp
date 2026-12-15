@@ -5,6 +5,7 @@
 #include "ttnn/operations/matmul/device/sparse/sparse_matmul_device_operation.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
@@ -15,10 +16,11 @@
 
 #include <variant>
 
+#include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace {
 
@@ -88,10 +90,11 @@ namespace ttnn::prim {
 
 namespace {
 
-// in1 over the Tensor prefetcher's PrefetcherPipes (mask mode). The pipes deliver, per worker, one
-// K-block stream per expert the sparsity mask selects, in ascending expert order -- exactly what the
-// in1 reader consumes when it skips the experts the mask zeroes. Everything the dense matmul over pipes
-// checks applies, plus what keeps the prefetcher's and the matmul's views of the mask the same.
+// in1 over the Tensor prefetcher's PrefetcherPipes. The pipes deliver, per worker, one K-block stream per
+// expert the sparsity mask selects, in ascending expert order -- exactly what the in1 reader consumes when
+// it skips the experts the mask zeroes -- or, in indexed mode, one per id in `indices`, in list order, which
+// is the output slot order. Everything the dense matmul over pipes checks applies, plus what keeps the
+// prefetcher's and the matmul's views of the selection the same.
 void validate_sparse_matmul_prefetcher_pipes(
     const SparseMatmulParams& attributes, const SparseMatmulInputs& tensor_args, uint32_t batch_length_A) {
     using namespace operations::matmul::utilities;
@@ -101,9 +104,8 @@ void validate_sparse_matmul_prefetcher_pipes(
         !attributes.global_cb.has_value(),
         "sparse_matmul: global_cb and prefetcher_pipes are alternative in1 transports; supply at most one");
     TT_FATAL(
-        !attributes.use_indices && !attributes.use_bias,
-        "sparse_matmul over prefetcher_pipes supports the sparsity mask mode only: indices and bias read in1 from "
-        "DRAM by expert id, which the pipes cannot deliver");
+        !attributes.use_bias,
+        "sparse_matmul over prefetcher_pipes does not support a per-group bias; add the bias after the matmul");
     TT_FATAL(
         attributes.is_input_b_sparse,
         "sparse_matmul over prefetcher_pipes needs is_input_b_sparse=true: the pipes stream the experts of input B");
@@ -151,12 +153,34 @@ void validate_sparse_matmul_prefetcher_pipes(
         input_tensor_b,
         get_matmul_tile(input_tensor_b, /*transpose=*/false),
         *program_config);
+
+    // With DRAM-sender pipes this op queues the request, and the prefetcher reads its group selector --
+    // `indices` in indexed mode, else `sparsity` -- from one NoC endpoint: a DRAM or L1 interleaved page 0, or
+    // the one L1 core a sharded selector sits on.
+    const ttnn::PrefetcherPipeRefList pipes = ttnn::prefetcher_pipe_refs(attributes.prefetcher_pipes);
+    if (pipes.front().get().sender_core_type() == tt::tt_metal::experimental::SenderCoreType::Dram) {
+        const Tensor* indices = sparse_matmul_indices(attributes, tensor_args);
+        const Tensor& selector = indices != nullptr ? *indices : tensor_args.input_tensors[2];
+        const tt::tt_metal::MemoryConfig& selector_memory_config = selector.memory_config();
+        const tt::tt_metal::BufferType buffer_type = selector_memory_config.buffer_type();
+        const bool interleaved =
+            !selector_memory_config.is_sharded() &&
+            (buffer_type == tt::tt_metal::BufferType::DRAM || buffer_type == tt::tt_metal::BufferType::L1);
+        const bool on_one_l1_core = buffer_type == tt::tt_metal::BufferType::L1 && selector.shard_spec().has_value() &&
+                                    selector.shard_spec()->grid.num_cores() == 1;
+        TT_FATAL(
+            interleaved || on_one_l1_core,
+            "sparse_matmul over prefetcher_pipes: the Tensor prefetcher reads `{}` on device, so it must be DRAM "
+            "interleaved, L1 interleaved or sharded onto a single L1 core, got {}",
+            indices != nullptr ? "indices" : "sparsity",
+            selector_memory_config);
+    }
 }
 
 // Over the Tensor prefetcher's pipes this op queues the request that feeds them. Its own arguments name
-// all of it: the weight, the K-blocking its program config implies, and `sparsity` as the group selector,
-// so the prefetcher streams exactly the experts the in1 reader waits for. A worker-sender pipe's producer
-// is the caller's.
+// all of it: the weight, the K-blocking its program config implies, and the group selector -- `indices` as
+// an index list in indexed mode, else `sparsity` as a mask -- so the prefetcher streams exactly the experts
+// the in1 reader waits for, in the order it waits for them. A worker-sender pipe's producer is the caller's.
 void queue_in1_tensor_prefetcher_request(const SparseMatmulParams& attributes, const SparseMatmulInputs& tensor_args) {
     namespace metal_exp = tt::tt_metal::experimental;
     const ttnn::PrefetcherPipeRefList pipes = ttnn::prefetcher_pipe_refs(attributes.prefetcher_pipes);
@@ -174,12 +198,15 @@ void queue_in1_tensor_prefetcher_request(const SparseMatmulParams& attributes, c
         std::get<operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(attributes.program_config.value());
     const uint32_t block_count = ttnn::global_circular_buffer::tensor_prefetcher_block_count_for_matmul_1d(
         program_config, weight, attributes.prefetcher_pipes);
+    const Tensor* indices = sparse_matmul_indices(attributes, tensor_args);
+    const metal_exp::TensorPrefetcherGroupSelector selector =
+        indices != nullptr
+            ? metal_exp::
+                  TensorPrefetcherGroupSelector{indices->mesh_tensor(), metal_exp::TensorPrefetcherGroupSelectorMode::IndexList}
+            : metal_exp::TensorPrefetcherGroupSelector{sparsity.mesh_tensor()};
     // Rotation-free: mcast_in0 consumes each expert's K-blocks in natural order.
     const std::vector<metal_exp::TensorPrefetcherInput> request = {
-        {weight.mesh_tensor(),
-         block_count,
-         /*rotation=*/{},
-         metal_exp::TensorPrefetcherGroupSelector{sparsity.mesh_tensor()}}};
+        {weight.mesh_tensor(), block_count, /*rotation=*/{}, selector}};
     auto* mesh_device = weight.device();
     // The calling thread's current queue is the one launch dispatches on, so a trace recording there
     // captures the request with the program and re-sends it on every replay.
@@ -236,6 +263,9 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
         is_floating_point(input_tensor_b.dtype()),
         "Input tensor B must be a floating point type, got {}",
         input_tensor_b.dtype());
+    if (operation_attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
+    }
     TT_FATAL(
         sparsity.layout() == ttnn::Layout::ROW_MAJOR,
         "Sparsity tensor must be ROW_MAJOR layout, got {}",
@@ -386,17 +416,40 @@ void SparseMatmulDeviceOperation::validate_on_program_cache_miss(
             indices.device() == input_tensor_a.device(),
             "indices tensor must be on the same device as the other sparse matmul inputs");
         TT_FATAL(
-            indices.layout() == ttnn::Layout::ROW_MAJOR, "indices must be ROW_MAJOR layout, got {}", indices.layout());
-        TT_FATAL(
             indices.dtype() == tt::tt_metal::DataType::UINT16, "indices must be UINT16 dtype, got {}", indices.dtype());
         // The in1 reader fetches the whole id list with a single page-0 read, so every id must live in
-        // one ROW_MAJOR stick. A tensor like [1, 1, 8, 1] has the same volume but eight one-element
-        // pages, of which only the first would be read.
+        // one row. A tensor like [1, 1, 8, 1] has the same volume but puts each id in its own row, of
+        // which only the first would be read.
         const auto& indices_shape = indices.logical_shape();
         TT_FATAL(
             indices_shape[-1] == indices.logical_volume(),
-            "indices must occupy a single ROW_MAJOR stick (all dimensions except the last must be 1), got shape {}",
+            "indices must be a single row (all dimensions except the last must be 1), got shape {}",
             indices_shape);
+        TT_FATAL(indices.logical_volume() >= 1, "indices must list at least one group id, got shape {}", indices_shape);
+        // A TILE row of ids -- e.g. the indices ttnn.topk returns for one token -- keeps ids 0..k-1 in the
+        // first row of tile face 0, at the same offsets as a ROW_MAJOR stick, so page 0 reads the same list as
+        // long as the ids fit in one face row.
+        const bool tile_indices = indices.layout() == ttnn::Layout::TILE;
+        TT_FATAL(
+            tile_indices || indices.layout() == ttnn::Layout::ROW_MAJOR,
+            "indices must be ROW_MAJOR or TILE layout, got {}",
+            indices.layout());
+        if (tile_indices) {
+            const tt::tt_metal::Tile& tile = indices.tensor_spec().tile();
+            // Transposed within its faces, a tile stores face 0's first row down its first column, face height
+            // words apart, so the reader would take padding for every id after the first.
+            TT_FATAL(
+                !tile.get_transpose_within_face(),
+                "TILE indices must not transpose within their faces, which spreads the ids a face height apart; "
+                "use an untransposed tile or ROW_MAJOR indices");
+            const uint32_t face_width = tile.get_face_shape()[1];
+            TT_FATAL(
+                indices.logical_volume() <= face_width,
+                "TILE indices keep their ids in the first row of tile face 0, so they hold at most {} ids, got {}; "
+                "pass ROW_MAJOR indices to name more",
+                face_width,
+                indices.logical_volume());
+        }
         // In indexed mode the loop count comes from num_active, so an nnz would be silently ignored.
         TT_FATAL(
             !operation_attributes.nnz.has_value(),
@@ -603,9 +656,8 @@ SparseMatmulDeviceOperation::spec_return_value_t SparseMatmulDeviceOperation::co
     // Indexed/gather mode -> compact output: the expert axis shrinks from E to num_active (the
     // length of the indices operand carried in optional_input_tensors[0]).
     std::optional<uint32_t> num_active = std::nullopt;
-    if (operation_attributes.use_indices && !tensor_args.optional_input_tensors.empty() &&
-        tensor_args.optional_input_tensors.at(0).has_value()) {
-        num_active = tensor_args.optional_input_tensors.at(0)->logical_volume();
+    if (const Tensor* indices = sparse_matmul_indices(operation_attributes, tensor_args)) {
+        num_active = indices->logical_volume();
     }
 
     const auto output_shape = compute_sparse_matmul_output_shape(
@@ -636,18 +688,56 @@ SparseMatmulDeviceOperation::spec_return_value_t SparseMatmulDeviceOperation::co
             operation_attributes.output_mem_config))};
 }
 
+// Zero-fills `output` in place. The fill must run on the sub-device that holds the matmul's cores: the
+// command queue only orders programs against earlier work on their own sub-device, so a fill on the default
+// (first) sub-device would race with the matmul writing the same buffer when the matmul is on sub-device >= 1
+// (#66852). A program must also sit within a single sub-device, so the fill is restricted to exactly the cores
+// the matmul factory uses: the first num_blocks_x cores (row-major) of the configured rectangle anchored at
+// (0,0) -- not the whole configured grid, which can be larger and straddle a sub-device boundary.
+static Tensor zero_fill_on_matmul_cores(
+    const Tensor& output, const Tensor& in1, const SparseMatmulDeviceOperation::operation_attributes_t& attrs) {
+    if (attrs.program_config.has_value()) {
+        if (const auto* pc = std::get_if<operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(
+                &attrs.program_config.value())) {
+            const bool fill_supported = output.layout() == Layout::TILE &&
+                                        output.storage_type() == StorageType::DEVICE &&
+                                        (output.dtype() == DataType::BFLOAT8_B ||
+                                         output.dtype() == DataType::BFLOAT16 || output.dtype() == DataType::FLOAT32);
+            // Same rectangle the factory derives (see sparse_matmul_multicore_reuse_mcast_1d_optimized.cpp).
+            const CoreCoord grid = pc->allowed_worker_cores.has_value()
+                                       ? pc->allowed_worker_cores->bounding_box().grid_size()
+                                       : pc->compute_with_storage_grid_size;
+            const uint32_t tile_w = in1.tensor_spec().tile().get_width();
+            if (fill_supported && grid.x > 0 && grid.y > 0 && pc->per_core_N > 0 && tile_w > 0) {
+                const uint32_t nt = in1.padded_shape()[-1] / tile_w;
+                const uint32_t num_blocks = ((nt - 1) / pc->per_core_N) + 1;  // num_blocks_y == 1 for sparse 1D
+                const CoreRangeSet rect(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+                if (num_blocks <= rect.num_cores()) {
+                    const CoreRangeSet matmul_cores =
+                        tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids({0, 0}, num_blocks, rect, true);
+                    return ttnn::fill(output, 0.0f, std::nullopt, std::optional<Tensor>(output), matmul_cores);
+                }
+            }
+        }
+    }
+    return ttnn::zeros_like(
+        output, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::optional<Tensor>(output));
+}
+
 SparseMatmulDeviceOperation::tensor_return_value_t SparseMatmulDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     SparseMatmulDeviceOperation::tensor_return_value_t output_tensors;
     const auto& optional_output_tensors = tensor_args.optional_output_tensors;
     const auto& input_tensors = tensor_args.input_tensors;
     // A compact output is fully written by the in1 writer (one block per non-zero sparsity entry),
-    // so it skips the zero-fill below; expanded outputs rely on it to zero the skipped blocks.
-    const bool compact_output = !optional_output_tensors.empty() && optional_output_tensors[0].has_value() &&
-                                operation_attributes.nnz.has_value() &&
-                                optional_output_tensors[0]->logical_shape() ==
-                                    compute_sparse_matmul_compact_output_shape(
-                                        input_tensors.at(0), input_tensors.at(1), operation_attributes.nnz.value());
+    // so it skips the zero-fill below; expanded outputs rely on it to zero the skipped blocks. An indexed
+    // output is compact by construction (one slot per listed id, none skipped), so it skips it too.
+    const bool compact_output = operation_attributes.use_indices ||
+                                (!optional_output_tensors.empty() && optional_output_tensors[0].has_value() &&
+                                 operation_attributes.nnz.has_value() &&
+                                 optional_output_tensors[0]->logical_shape() ==
+                                     compute_sparse_matmul_compact_output_shape(
+                                         input_tensors.at(0), input_tensors.at(1), operation_attributes.nnz.value()));
 
     if (!optional_output_tensors.empty() and optional_output_tensors[0].has_value()) {
         output_tensors.reserve(optional_output_tensors.size());
@@ -659,13 +749,7 @@ SparseMatmulDeviceOperation::tensor_return_value_t SparseMatmulDeviceOperation::
         }
         if (!compact_output) {
             for (auto& output_tensor : output_tensors) {
-                output_tensor = ttnn::zeros_like(
-                    output_tensor,
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                    std::optional<Tensor>(output_tensor));
+                output_tensor = zero_fill_on_matmul_cores(output_tensor, input_tensors.at(1), operation_attributes);
             }
         }
         return output_tensors;
@@ -676,15 +760,12 @@ SparseMatmulDeviceOperation::tensor_return_value_t SparseMatmulDeviceOperation::
     for (const auto& output_spec : output_specs) {
         output_tensors.emplace_back(create_device_tensor(output_spec, device));
     }
-    // Compact output requires a caller-supplied tensor, so this path is never compact.
+    // Compact output requires a caller-supplied tensor, so only an indexed output is compact here.
+    if (compact_output) {
+        return output_tensors;
+    }
     for (auto& output_tensor : output_tensors) {
-        output_tensor = ttnn::zeros_like(
-            output_tensor,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            std::optional<Tensor>(output_tensor));
+        output_tensor = zero_fill_on_matmul_cores(output_tensor, input_tensors.at(1), operation_attributes);
     }
     return output_tensors;
 }

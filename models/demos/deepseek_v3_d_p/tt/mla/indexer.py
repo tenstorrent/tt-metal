@@ -25,6 +25,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtCSACompressor, rope_table_tokens
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk, get_matmul_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import interleaved_perm_matrix
+from models.demos.deepseek_v3_d_p.tt.mla.utils import l1_if_fits
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
@@ -54,6 +55,9 @@ class IndexerSelectionState:
     valid_length_tensor: ttnn.Tensor | None = None
     valid_length_offset: int = 0
     valid_end_tensor: ttnn.Tensor | None = None
+    block_max: ttnn.Tensor | None = None
+    # top-k's two-level cutover (with block_max): the search length from which it selects in two levels
+    two_level_from: int | None = None
 
 
 def _fused_ring_host_timing_enabled() -> bool:
@@ -111,8 +115,7 @@ class TtIndexerBase:
     initialization, key construction, and scoring where their geometry differs.
     """
 
-    # score()/forward() accept qr already reduced to this TP rank's query rows (qr_tp_local=True).
-    accepts_tp_local_qr = True
+    key_only = False  # set per instance by the DSA constructor; variants with their own __init__ keep this
 
     # --- DSA ownership: weight names, config-field detection, host/cache API. ttMLA routes all
     # indexer weight-name / config-field / cache-file / placeholder decisions through these so the
@@ -124,6 +127,8 @@ class TtIndexerBase:
         "indexer.k_norm_bias",
         "indexer.weights_proj",
     )
+    # What a key-only indexer (KV-only layer) loads: the key projection and its norm.
+    KEY_WEIGHT_NAMES = ("indexer.wk", "indexer.k_norm", "indexer.k_norm_bias")
     # Per-weight device dtype, read by both the converter and check_cache_complete. as_tensor stamps
     # dtype.name into the tensorbin filename, so the completeness glob must pin the SAME dtype it will
     # request; a bare-stem glob accepts a stale bf16-only cache for a bf8 request, then silently loads
@@ -161,7 +166,7 @@ class TtIndexerBase:
         return "wq_b_repl" if weight_name == "indexer.wq_b" else weight_name.split(".")[-1]
 
     @classmethod
-    def cache_globs(cls, cache_name_prefix: str) -> tuple[str, ...]:
+    def cache_globs(cls, cache_name_prefix: str, key_only: bool = False) -> tuple[str, ...]:
         """One glob per indexer tensorbin under cache_name_prefix (e.g. 'layer_0.mla'), AT ITS EXPECTED DTYPE.
         The glob pins ``_dtype_{name}_`` (WEIGHT_DTYPES) because as_tensor encodes dtype in the filename: a
         dtype-blind glob would accept a stale bf16-only cache for a now-bf8 weight, report complete, and let
@@ -169,11 +174,11 @@ class TtIndexerBase:
         — a disjoint prefix space from the dense MLA names, so dense and indexer checks never alias."""
         return tuple(
             f"{cache_name_prefix}.indexer_{cls._cache_short_name(name)}_dtype_{cls.WEIGHT_DTYPES[name].name}_*.tensorbin"
-            for name in cls.WEIGHT_NAMES
+            for name in (cls.KEY_WEIGHT_NAMES if key_only else cls.WEIGHT_NAMES)
         )
 
     @classmethod
-    def check_cache_complete(cls, cache_path, cache_name_prefix: str) -> bool:
+    def check_cache_complete(cls, cache_path, cache_name_prefix: str, key_only: bool = False) -> bool:
         """True iff every indexer tensorbin of ``cache_globs`` exists. Lists the directory once with its own
         FastCacheChecker (no `init_checker`/global-state dependency) because this also runs at ttMLA
         construction time — the resolver / __init__ gate — where the global fast-cache checker is not
@@ -181,7 +186,7 @@ class TtIndexerBase:
         if cache_path is None or not Path(cache_path).is_dir():
             return False
         checker = FastCacheChecker(Path(cache_path))
-        for pattern in cls.cache_globs(cache_name_prefix):
+        for pattern in cls.cache_globs(cache_name_prefix, key_only=key_only):
             if not checker.pattern_exists(pattern, "Indexer"):
                 logger.debug(f"TTNN indexer cache missing: {pattern}")
                 return False
@@ -196,7 +201,16 @@ class TtIndexerBase:
 
     @classmethod
     def _convert_and_cache_weights(
-        cls, idx_host, mesh_device, config, layer_idx, sp_axis: int, tp_axis: int, cache_path=None, device=None
+        cls,
+        idx_host,
+        mesh_device,
+        config,
+        layer_idx,
+        sp_axis: int,
+        tp_axis: int,
+        cache_path=None,
+        device=None,
+        key_only: bool = False,
     ):
         """Indexer weights → device (or cache). Mirrors dense MLA's converter:
         - host tensors present: transpose/shard/replicate and (optionally) write the cache;
@@ -224,7 +238,11 @@ class TtIndexerBase:
         # lenient placeholder load (don't block construction) — but, unlike dense which is silent, WARN
         # loudly so the misuse is visible. The layer still stays sparse (binds TtIndexer); it does not
         # fall back to dense. (Build mode, device=None, is gated upstream by ttMLA.build_ttnn_cache.)
-        if not idx_host and device is not None and not cls.check_cache_complete(cache_path, f"layer_{layer_idx}.mla"):
+        if (
+            not idx_host
+            and device is not None
+            and not cls.check_cache_complete(cache_path, f"layer_{layer_idx}.mla", key_only=key_only)
+        ):
             logger.warning(
                 f"Sparse MLA layer {layer_idx}: indexer has neither host weights nor a complete cache at "
                 f"{cache_path!r}; loading from empty placeholders — indexer output will be garbage. "
@@ -232,9 +250,10 @@ class TtIndexerBase:
             )
 
         if idx_host:
-            wq_b = idx_host["indexer.wq_b"]
+            # A key-only load needs only the key side, so host weights may omit the query side.
+            wq_b = idx_host.get("indexer.wq_b") if key_only else idx_host["indexer.wq_b"]
             wk = idx_host["indexer.wk"]
-            wproj = idx_host["indexer.weights_proj"]
+            wproj = idx_host.get("indexer.weights_proj") if key_only else idx_host["indexer.weights_proj"]
             knorm = idx_host["indexer.k_norm"]
             knorm_b = idx_host["indexer.k_norm_bias"]
         else:  # cache-only: placeholders in host (pre-transpose) shapes; as_tensor ignores them on a hit
@@ -286,13 +305,18 @@ class TtIndexerBase:
         # normalizer (RoPE only rotates), but the indexer score drives top-k SELECTION, not a value: the
         # head-summed logit absorbs the rounding without moving the selected keys across the top-k boundary
         # (per-layer PCC gate confirms). weights_proj (per-head gate) stays bf16 — the gate is precision-sensitive.
+        # key_only (a KV-only layer only writes index keys): skip the query-side wq_b and weights_proj.
         result = {
-            "wq_b": repl(
-                wq_b, cls._cache_short_name("indexer.wq_b"), transpose=True, dtype=cls.WEIGHT_DTYPES["indexer.wq_b"]
+            "wq_b": (
+                None
+                if key_only
+                else repl(
+                    wq_b, cls._cache_short_name("indexer.wq_b"), transpose=True, dtype=cls.WEIGHT_DTYPES["indexer.wq_b"]
+                )
             ),  # [q_lora_rank, H_idx*D_idx] replicated (all heads)
             "wk": shard(wk, 0, "wk", dtype=cls.WEIGHT_DTYPES["indexer.wk"]),  # [dim, D_idx] sharded on dim
-            "weights_proj": shard(
-                wproj, 0, "weights_proj", dtype=cls.WEIGHT_DTYPES["indexer.weights_proj"]
+            "weights_proj": (
+                None if key_only else shard(wproj, 0, "weights_proj", dtype=cls.WEIGHT_DTYPES["indexer.weights_proj"])
             ),  # [dim, H_idx] sharded on dim
             "k_norm": repl(knorm, "k_norm", dtype=cls.WEIGHT_DTYPES["indexer.k_norm"]),  # [D_idx]
             "k_norm_bias": repl(knorm_b, "k_norm_bias", dtype=cls.WEIGHT_DTYPES["indexer.k_norm_bias"]),  # [D_idx]
@@ -325,6 +349,7 @@ class TtIndexerBase:
         layer_num: int = 1,
         first_layer_idx: int | None = None,
         output_tp_sequence_sharded: bool = False,
+        key_only: bool = False,
     ):
         """Architecture constants are read from the HF config with no defaults (index_n_heads,
         index_head_dim, index_topk, index_rope_interleave — a sparse config that omits any of them
@@ -335,7 +360,11 @@ class TtIndexerBase:
         compute-kernel configs, weight-cache location, and the CCL handles used by the inlined
         TP collectives and fused SP ring indexer. The indexer derives its own softmax scale
         (index_head_dim**-0.5) — it does NOT reuse MLA's qk_head_dim*mscale scale. The q_a latent
-        (qr) is passed into forward(), not held here — so the indexer holds no MLA weights."""
+        (qr) is passed into forward(), not held here — so the indexer holds no MLA weights.
+
+        key_only: the layer only writes index keys (a KV-only MLA): wq_b and weights_proj are not loaded and
+        score()/forward() must not be called."""
+        self.key_only = key_only
         self.config = config
         self.mesh_device = mesh_device
         self._is_blackhole = mesh_device.arch() == ttnn.Arch.BLACKHOLE
@@ -495,8 +524,44 @@ class TtIndexerBase:
         # the rope. NoPE: wq_b -> per-head split -> Hadamard has nothing nonlinear between, so fold the Hadamard
         # into wq_b once here.
         self._q_hadamard_per_call = self._index_hadamard is not None and self._index_rope_dim != 0
-        if self._index_hadamard is not None and self._index_rope_dim == 0:
+        if self._index_hadamard is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
             self._idx_wq_b = self._fold_q_hadamard(self._idx_wq_b)
+        # Fixed per layer: the stem (write_k, the q projection / heads / RoPE / Hadamard, the head weights). Where the
+        # op covers the configuration, ttnn.experimental.indexer_fused (_fused_stem) is the only stem: a Blackhole TP
+        # group (tp_factor > 1), the NoPE stem without rotation (Kimi-K3.1) and interleaved RoPE + Hadamard (GLM-5.3).
+        # The TTNN chain (_chain_stem) stays only for what the op does not take: non-Blackhole, TP = 1, key-only
+        # layers (the MTP kv-only layers write k and nothing else), DS-V3.2's half-split RoPE (_rope_perm), RoPE
+        # without the Hadamard rotation, or a Hadamard without RoPE. Do not add callers or features to the chain for
+        # Kimi / GLM; once the op covers the rest, the chain goes. Same weights as the chain: no extra memory.
+        rope = self._index_rope_dim != 0
+        self._use_fused_stem = (
+            self._is_blackhole
+            and self.tp_factor > 1
+            and not key_only
+            and self._rope_perm is None
+            and rope == (self._index_hadamard is not None)
+        )
+        if self._use_fused_stem:
+            # The op's shape limits a layer fixes at build, so a configuration that breaks them fails here rather than on
+            # its first forward (no fallback by design). S: the TP-local tile-row check above (the runners pad every
+            # chunk to the full slab, so S is the same on every call). H: up to 64 heads (NoPE) / 128 (RoPE), whole
+            # tiles. L1: the op picks the row blocks itself.
+            heads = self.index_args.index_n_heads
+            assert heads % ttnn.TILE_SIZE == 0 and heads <= (128 if rope else 64), (
+                f"indexer_fused takes index_n_heads <= {128 if rope else 64} in whole tiles ({'RoPE' if rope else 'NoPE'})"
+                f", got {heads}"
+            )
+            # The ready_semaphore (kept for the model's life and shared by every layer) is made here: made on a first
+            # call mid-forward it would land in a gap below the live tensors.
+            self._fused_args = dict(
+                ready_semaphore=tt_ccl.get_indexer_fused_semaphore(),
+                num_layers=self._index_cache_layers,
+                sp_axis=sp_axis,
+                tp_axis=tp_axis,
+                epsilon=self._index_k_norm_eps,
+                rotation=self._index_hadamard if rope else None,
+                num_links=ccl_num_links,
+            )
 
     @property
     def tp_shard_kv_axis(self):
@@ -612,15 +677,18 @@ class TtIndexerBase:
             self.tp_axis,
             cache_path=self.weight_cache_path,
             device=self.mesh_device,
+            key_only=self.key_only,
         )
         self._idx_wq_b = w["wq_b"]
         self._idx_wk = w["wk"]
-        # Apply the static indexer scale to the persistent projection weight.
-        wproj = w["weights_proj"]
-        self._idx_wproj = ttnn.multiply(
-            wproj, self.index_args.index_n_heads**-0.5 * self.index_args.index_head_dim**-0.5
-        )
-        ttnn.deallocate(wproj)
+        self._idx_wproj = None
+        if not self.key_only:
+            # Apply the static indexer scale to the persistent projection weight.
+            wproj = w["weights_proj"]
+            self._idx_wproj = ttnn.multiply(
+                wproj, self.index_args.index_n_heads**-0.5 * self.index_args.index_head_dim**-0.5
+            )
+            ttnn.deallocate(wproj)
         self._idx_knorm_w = w["k_norm"]
         self._idx_knorm_b = w["k_norm_bias"]
 
@@ -756,13 +824,17 @@ class TtIndexerBase:
                 memory_config=wk_cfg["out_mem_config"] if wk_cfg is not None else ttnn.DRAM_MEMORY_CONFIG,
                 **({"program_config": wk_cfg["program_config"]} if wk_cfg is not None else {}),
             )  # [1, 1, S/sp, D_idx]
+        # With no rope or Hadamard after it, the norm writes the cache dtype itself (no typecast op).
+        norm_dtype = index_kbuf.dtype if self._index_rope_dim == 0 and self._index_hadamard is None else None
         k = ttnn.layer_norm(
             k,
             weight=self._idx_knorm_w,
             bias=self._idx_knorm_b,
             epsilon=self._index_k_norm_eps,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            # The norm, RoPE and Hadamard outputs live for one op each until the cache write: L1 when small.
+            memory_config=(k_mem := l1_if_fits(k.shape, 2, 4 << 20)),
             compute_kernel_config=self.default_compute_kernel_config,
+            dtype=norm_dtype,
         )
 
         # Rope the per-chip shard at its block-cyclic positions (kv_actual_global=start_pos), then write it
@@ -779,13 +851,16 @@ class TtIndexerBase:
                 k,
                 self._index_hadamard,
                 dtype=index_kbuf.dtype,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=k_mem,
                 compute_kernel_config=self.default_compute_kernel_config,
                 **({"program_config": k_hadamard_cfg["program_config"]} if k_hadamard_cfg is not None else {}),
             )
-        else:
+        elif k.dtype != index_kbuf.dtype:
             k_cache = ttnn.typecast(k, index_kbuf.dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(k)
+        else:
+            k_cache = k
+        if k_cache is not k:
+            ttnn.deallocate(k)
         k = k_cache
         if metadata is not None:
             # Trace-safe: slot_idx (metadata[0]) + kv_actual_global (metadata[1]) read on-device. num_layers
@@ -822,58 +897,24 @@ class TtIndexerBase:
             )
         ttnn.deallocate(k)
 
-    def score(
+    def _chain_stem(
         self,
-        hidden_states: ttnn.Tensor,
-        qr: ttnn.Tensor,
-        seq_len: int,
-        start_pos: int = 0,
-        rope_tensors: dict = None,
-        cache_user_id: int = 0,
-        cache_layer_idx: int = 0,
-        index_kv_cache: ttnn.Tensor = None,
-        actual_end: int = None,
-        metadata=None,
-        qr_tp_local: bool = False,
-    ) -> IndexerSelectionState:
-        """Run indexer stems and scoring, returning device logits plus selection metadata.
-
-        The score is SP-sharded on the query axis (each chip scores its own S/(sp*tp) rows; no Q/W
-        all-gather). Selection and optional TP redistribution are deliberately separate stages so a
-        caller can schedule another independent subdevice program beside local top-k.
-
-        ``index_kv_cache``: the persistent per-user key cache, allocated by the caller and passed in every
-        call — the same ownership as ttMLA's KVPE ``kvpe_cache``. ALWAYS required (the indexer never
-        self-allocates it): the indexer is always block-cyclic, and single-shot is folded onto that path as
-        one full-seq chunk at offset 0, so there is no natural path that skips the cache.
-
-        ``qr`` is the shared q_a latent (q_a_proj + TP all-reduce + q_a_layernorm) — ttMLA computes it once
-        and passes it in, or with ``qr_tp_local`` only this TP rank's normalized query rows; the indexer applies wq_b to it (no q_a stem of its own). ``qr`` is NOT deallocated
-        here — ttMLA's _q_stem consumes it afterwards. ``hidden_states`` is still needed for the K stem
-        (write_k) and the per-head weights (weights_proj). (write_k is called internally here; ttMLA.forward
-        only ever calls self._indexer.forward — it never calls write_k directly.)
-
-        ``rope_tensors`` (the MLA's block-cyclic indexed cos/sin/trans) and ``cache_user_id`` (per-user slot)
-        drive the per-user block-cyclic key cache + block-cyclic scoring. Scoring and transport are bounded
-        by the written prefix, rounded to complete block-cyclic slabs for the fixed-size ring protocol."""
+        hidden_states,
+        qr,
+        qr_tp_local,
+        seq_len,
+        start_pos,
+        rope_tensors,
+        cache_user_id,
+        cache_layer_idx,
+        index_kv_cache,
+        actual_end,
+        metadata,
+    ):
+        """The unfused stem: write_k, then the q projection / heads / RoPE / Hadamard, then the head weights. Kept only
+        for the configurations indexer_fused does not take (see _use_fused_stem in __init__); Kimi-K3.1 and GLM-5.3
+        run _fused_stem."""
         a = self.index_args
-        cache_layer_idx = self._cache_slot(cache_layer_idx)
-        glob = seq_len * self.sp_factor  # global query/key count this chunk
-        end_pos = start_pos + glob
-        # Read bound matching write_k's clamp, on the 32-row write grid: scoring and transport follow the
-        # POPULATED prefix, not the padded window. Real query rows all sit below actual_end so their top-k
-        # is unchanged; the pad rows past it have no keys, which indexer_score allows.
-        valid_pos = end_pos if actual_end is None else min(end_pos, -(-actual_end // ttnn.TILE_SIZE) * ttnn.TILE_SIZE)
-        # Block-cyclic key cache is caller-owned (like the KVPE cache) — required, never self-allocated.
-        assert index_kv_cache is not None, (
-            "block-cyclic indexer requires an externally-allocated index_kv_cache passed to forward() "
-            "(same ownership as the MLA KVPE cache); none was provided"
-        )
-        # Flat user-major slot into the shared [num_users*_index_cache_layers, 1, T, D_idx] cache — same
-        # formula as ttMLA._cache_batch_idx for the KVPE cache (cache_layer_idx is the LOCAL per-rank cache
-        # slot, compacted to the full-layer rank above for GLM-5.3 cross-layer reuse). Written by write_k
-        # and selected in-kernel by the fused ring indexer.
-        cache_batch_idx = cache_user_id * self._index_cache_layers + cache_layer_idx
         self.write_k(
             hidden_states,
             seq_len,
@@ -888,7 +929,7 @@ class TtIndexerBase:
 
         # Select the indexer's query rows BEFORE the replicated Q projection/RoPE/Hadamard.
         # Keep the original shared latent alive: the main MLA Q stem consumes it after this forward.
-        # qr_tp_local: the caller already reduced the q_a latent to these rows (see ttMLA._q_a_latent_tp_rows).
+        # qr_tp_local: the caller already reduced the q_a latent to these rows (see ttMLA._qkv_a_latent_tp_rows).
         tpsp = self.tp_factor > 1
         qr_local = ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis) if tpsp and not qr_tp_local else qr
         sq_local = seq_len // self.tp_factor
@@ -905,21 +946,29 @@ class TtIndexerBase:
         )  # [1,1,S/(sp*tp),H_idx*D_idx] — all heads, only this TP rank's query rows
         if qr_local is not qr:
             ttnn.deallocate(qr_local)
+        # The heads and their RoPE go to L1 when the per-call Hadamard writes the scored query to DRAM after them:
+        # ring_indexer_score_dsa writes its logits where q is.
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            q, num_heads=a.index_n_heads, num_kv_heads=0, transpose_k_heads=False, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            q,
+            num_heads=a.index_n_heads,
+            num_kv_heads=0,
+            transpose_k_heads=False,
+            memory_config=l1_if_fits(q.shape, 2, 8 << 20) if self._q_hadamard_per_call else ttnn.DRAM_MEMORY_CONFIG,
         )  # [1,H_idx,S/(sp*tp),D_idx] — all heads resident
         # Reuse the SP-sharded tables. The op preserves their original slab stride and adds this TP
         # query window after deriving the rotated start, including metadata-driven trace replays.
         q_dev = self._bc_rope_pe(
             q, rope_tensors, start_pos, metadata=metadata, seq_subshard_axis=self.tp_axis if tpsp else None
         )
+        if q_dev is not q:  # a NoPE indexer returns q itself
+            ttnn.deallocate(q)
         if self._q_hadamard_per_call:
             q_hadamard_cfg = self._resolve_mm_cfg("indexer.q_hadamard", sq_local)
             q_h = ttnn.matmul(
                 q_dev,
                 self._index_hadamard,
                 dtype=ttnn.bfloat8_b,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,  # ring_indexer_score_dsa writes its logits where q is
                 compute_kernel_config=self.default_compute_kernel_config,
                 **({"program_config": q_hadamard_cfg["program_config"]} if q_hadamard_cfg is not None else {}),
             )
@@ -947,6 +996,137 @@ class TtIndexerBase:
                 memory_config=wproj_cfg["out_mem_config"] if wproj_cfg is not None else ttnn.DRAM_MEMORY_CONFIG,
                 **({"program_config": wproj_cfg["program_config"]} if wproj_cfg is not None else {}),
             )
+        return q_dev, weights
+
+    def _fused_stem(
+        self,
+        hidden_states,
+        qr,
+        qr_tp_local,
+        seq_len,
+        start_pos,
+        rope_tensors,
+        cache_user_id,
+        cache_layer_idx,
+        index_kv_cache,
+        actual_end,
+        metadata,
+    ):
+        # cache_layer_idx arrives mapped (score() applies _cache_slot).
+        # Positions: the runtime's persistent metadata tensors (read on device, rewritten between trace replays), else
+        # host ints, which allocate nothing and are baked into a trace at capture, as the chain's are.
+        if metadata is not None:
+            slot, kv, valid = metadata[0], metadata[1], metadata[2]
+        else:
+            end_pos = start_pos + seq_len * self.sp_factor
+            slot, kv, valid = int(cache_user_id), int(start_pos), int(end_pos if actual_end is None else actual_end)
+        # The op takes hidden_states interleaved in DRAM or L1 (GLM-5.3's chunked attn_norm writes L1, Kimi-K3.1's
+        # DRAM: both go in as they are) and qr DRAM interleaved. From ttMLA, qr always arrives so (_q_a_norm_rows
+        # writes DRAM, TP-local: qr_tp_local=True), so the mesh_partition below is dead there, as in _chain_stem. The
+        # conversions only serve other callers (e.g. a sharded input).
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        h_mc = hidden_states.memory_config()
+        h_as_is = h_mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED and h_mc.buffer_type in (
+            ttnn.BufferType.DRAM,
+            ttnn.BufferType.L1,
+        )
+        h = hidden_states if h_as_is else ttnn.to_memory_config(hidden_states, dram)
+        q_in = qr if qr_tp_local else ttnn.mesh_partition(qr, dim=2, cluster_axis=self.tp_axis)
+        if q_in.memory_config() != dram:
+            q_in = ttnn.to_memory_config(q_in, dram)
+        q, weights = ttnn.experimental.indexer_fused(
+            h,
+            q_in,
+            self._idx_wk,
+            self._idx_knorm_w,
+            self._idx_knorm_b,
+            self._idx_wq_b,
+            self._idx_wproj,
+            index_kv_cache,
+            slot,
+            kv,
+            valid,
+            layer_idx=cache_layer_idx,
+            rope_tensors=rope_tensors if self._index_rope_dim != 0 else None,
+            **self._fused_args,
+        )
+        if h is not hidden_states:
+            ttnn.deallocate(h)
+        if q_in is not qr:
+            ttnn.deallocate(q_in)
+        return q, weights
+
+    def score(
+        self,
+        hidden_states: ttnn.Tensor,
+        qr: ttnn.Tensor,
+        seq_len: int,
+        start_pos: int = 0,
+        rope_tensors: dict = None,
+        cache_user_id: int = 0,
+        cache_layer_idx: int = 0,
+        index_kv_cache: ttnn.Tensor = None,
+        actual_end: int = None,
+        metadata=None,
+        qr_tp_local: bool = False,
+        two_level_from: int | None = None,
+    ) -> IndexerSelectionState:
+        """Run indexer stems and scoring, returning device logits plus selection metadata.
+
+        The score is SP-sharded on the query axis (each chip scores its own S/(sp*tp) rows; no Q/W
+        all-gather). Selection and optional TP redistribution are deliberately separate stages so a
+        caller can schedule another independent subdevice program beside local top-k.
+
+        ``index_kv_cache``: the persistent per-user key cache, allocated by the caller and passed in every
+        call — the same ownership as ttMLA's KVPE ``kvpe_cache``. ALWAYS required (the indexer never
+        self-allocates it): the indexer is always block-cyclic, and single-shot is folded onto that path as
+        one full-seq chunk at offset 0, so there is no natural path that skips the cache.
+
+        ``qr`` is the shared q_a latent (q_a_proj + TP all-reduce + q_a_layernorm) — ttMLA computes it once
+        and passes it in, or with ``qr_tp_local`` only this TP rank's normalized query rows; the indexer applies wq_b to it (no q_a stem of its own). ``qr`` is NOT deallocated
+        here — ttMLA's _q_stem consumes it afterwards. ``hidden_states`` is still needed for the K stem
+        (write_k) and the per-head weights (weights_proj). (write_k is called internally here; ttMLA.forward
+        only ever calls self._indexer.forward — it never calls write_k directly.)
+
+        ``rope_tensors`` (the MLA's block-cyclic indexed cos/sin/trans) and ``cache_user_id`` (per-user slot)
+        drive the per-user block-cyclic key cache + block-cyclic scoring. Scoring and transport are bounded
+        by the written prefix, rounded to complete block-cyclic slabs for the fixed-size ring protocol."""
+        assert not self.key_only, "a key-only indexer (KV-only layer) has no query weights; it only runs write_k"
+        a = self.index_args
+        cache_layer_idx = self._cache_slot(cache_layer_idx)
+        glob = seq_len * self.sp_factor  # global query/key count this chunk
+        end_pos = start_pos + glob
+        # Read bound matching write_k's clamp, on the 32-row write grid: scoring and transport follow the
+        # POPULATED prefix, not the padded window. Real query rows all sit below actual_end so their top-k
+        # is unchanged; the pad rows past it have no keys, which indexer_score allows.
+        valid_pos = end_pos if actual_end is None else min(end_pos, -(-actual_end // ttnn.TILE_SIZE) * ttnn.TILE_SIZE)
+        # Block-cyclic key cache is caller-owned (like the KVPE cache) — required, never self-allocated.
+        assert index_kv_cache is not None, (
+            "block-cyclic indexer requires an externally-allocated index_kv_cache passed to forward() "
+            "(same ownership as the MLA KVPE cache); none was provided"
+        )
+        # Flat user-major slot into the shared [num_users*_index_cache_layers, 1, T, D_idx] cache — same
+        # formula as ttMLA._cache_batch_idx for the KVPE cache (cache_layer_idx is the LOCAL per-rank cache
+        # slot, compacted to the full-layer rank above for GLM-5.3 cross-layer reuse). Written by write_k
+        # and selected in-kernel by the fused ring indexer.
+        cache_batch_idx = cache_user_id * self._index_cache_layers + cache_layer_idx
+        tpsp = self.tp_factor > 1
+        sq_local = seq_len // self.tp_factor
+        stem = self._fused_stem if self._use_fused_stem else self._chain_stem
+        q_dev, weights = stem(
+            hidden_states,
+            qr,
+            qr_tp_local,
+            seq_len,
+            start_pos,
+            rope_tensors,
+            cache_user_id,
+            cache_layer_idx,
+            index_kv_cache,
+            actual_end,
+            metadata,
+        )
+
         # Q and gate weights now have the same TP×SP query ownership. Scoring still uses the original
         # full-SP cache geometry below; only the input query count and its TP sub-offset are smaller.
         qc = (64 if sq_local % 64 == 0 else 32) if tpsp else 64
@@ -980,6 +1160,26 @@ class TtIndexerBase:
         # the host scalars a captured program would freeze at their capture-time values.
         traced = metadata is not None
         host_start = time.perf_counter() if _fused_ring_host_timing_enabled() else None
+        # two_level_from: the score also writes each row's 32-key block maxima for search lengths from it, from which
+        # top-k then selects in two levels (shorter searches run single-level); None: single-level. Two-level pays when
+        # top-k runs alone, not beside the KV gather, so full layers start it at the full-layer dispatch cutoff.
+        width = k_full.shape[2]
+        block_max = None
+        if (
+            two_level_from is not None
+            and self.index_topk_capacity == 2048
+            # more than 2048 blocks, at most 2M keys: topk_large_indices' two-level widths
+            and 65536 < width <= 2097152
+            and width % 32 == 0
+            and (traced or valid_pos % 32 == 0)
+        ):
+            block_max = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, q_dev.shape[2], width // 32]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                q_dev.device(),
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
         logits = ttnn.experimental.ring_indexer_score_dsa(
             q_dev,
             k_full,
@@ -1014,6 +1214,9 @@ class TtIndexerBase:
             block_cyclic_sp_axis=None,
             # The per-device slab is this chip's Q rows.
             block_cyclic_chunk_local=q_dev.shape[2],
+            block_max_output=block_max,
+            # top-k's two-level cutover: below it top-k runs single-level and never reads them.
+            block_max_from_length=two_level_from or 0,
             # The full mesh stripes the key cache over every device already.
             block_cyclic_cache_tp_sharded=False,
             # Q rows and the index cache are SP-major (sp_coord*tp + tp_coord): row-major on the mesh at
@@ -1052,6 +1255,8 @@ class TtIndexerBase:
             valid_end_tensor=metadata[2] if metadata is not None else None,
             valid_length_offset=glob if metadata is not None else 0,
             requires_tp_redistribution=tpsp and not self.output_tp_sequence_sharded,
+            block_max=block_max,
+            two_level_from=two_level_from,
         )
 
     def select_local(
@@ -1073,6 +1278,8 @@ class TtIndexerBase:
                 valid_length_offset=state.valid_length_offset,
                 valid_end_tensor=state.valid_end_tensor,
             )
+        if state.block_max is not None:
+            metadata_kwargs.update(block_max_tensor=state.block_max, two_level_cutover=state.two_level_from)
         return ttnn.experimental.topk_large_indices(
             state.logits,
             k=self.index_topk_capacity,
@@ -1153,8 +1360,6 @@ class TtCsaIndexer(TtIndexerBase):
     ``index_entries`` are compressed-entry counts, while ``active_seq_len_local`` and forward's
     ``seq_len`` remain token counts.
     """
-
-    accepts_tp_local_qr = False  # forward() takes the full q_a latent
 
     WEIGHT_NAMES = (
         "compressor.indexer.q_b_proj",

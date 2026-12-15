@@ -4,11 +4,12 @@
 
 #include "softmax_device_operation.hpp"
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
@@ -61,23 +62,25 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(!a.is_sharded(), "Quasar softmax does not support sharded input.");
     TT_FATAL(!operation_attributes.output_mem_config.is_sharded(), "Quasar softmax does not support sharded output.");
     TT_FATAL(
-        a.dtype() == DataType::BFLOAT16,
-        "Quasar softmax: input must be BFLOAT16 (no BFLOAT8_B on Quasar; FLOAT32 not implemented), got: {}",
+        a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32 || is_mx(a.dtype()),
+        "Quasar softmax: input must be BFLOAT16, FLOAT32 or an MX format (no BFLOAT8_B on Quasar), got: {}",
         a.dtype());
+    TT_FATAL(
+        a.dtype() != DataType::FLOAT32 || ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config),
+        "Quasar softmax: FLOAT32 input requires fp32_dest_acc_en in the compute kernel config");
+    // The padded-column mask runs on the FPU through a bf16 ring; the FLOAT32 SFPU path has no mask step.
+    TT_FATAL(
+        a.dtype() != DataType::FLOAT32 || a.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0,
+        "Quasar softmax: FLOAT32 input requires the last dimension ({}) to be a multiple of {}",
+        a.logical_shape()[-1],
+        tt::constants::TILE_WIDTH);
     TT_FATAL(
         a.tensor_spec().tile() == Tile{},
         "Quasar softmax requires standard 32x32 tiles, got {}x{}",
         a.tensor_spec().tile().get_height(),
         a.tensor_spec().tile().get_width());
-    // Both reductions run over every physical tile of the row (no padding mask yet), so the softmax dimension
-    // must be tile-aligned with no padded columns; the factory schedules the input's physical rows, so the
-    // other dims must not be padded beyond the last logical tile either.
-    TT_FATAL(
-        a.logical_shape()[-1] % tt::constants::TILE_WIDTH == 0 && a.padded_shape()[-1] == a.logical_shape()[-1],
-        "Quasar softmax: the last dimension ({}) must be a multiple of {} with no padded columns (padded {})",
-        a.logical_shape()[-1],
-        tt::constants::TILE_WIDTH,
-        a.padded_shape()[-1]);
+    // The factory schedules the input's physical tiles, so no dim may be padded beyond its last logical tile.
+    // Padded columns in the last tile of a row are masked to -inf by the kernels.
     TT_FATAL(
         softmax_is_minimally_tile_padded(a),
         "Quasar softmax does not support padding beyond the last logical tile (logical {}, padded {})",
@@ -109,12 +112,14 @@ Tensor softmax(
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool numeric_stable,
+    bool fast_and_approximate_mode,
     const ThreadPlan& threads) {
     return ttnn::device_operation::launch<SoftmaxDeviceOperation>(
         SoftmaxParams{
             .output_mem_config = output_mem_config,
             .compute_kernel_config = compute_kernel_config,
             .numeric_stable = numeric_stable,
+            .fast_and_approximate_mode = fast_and_approximate_mode,
             .threads = threads,
         },
         SoftmaxInputs{.input = input_tensor});

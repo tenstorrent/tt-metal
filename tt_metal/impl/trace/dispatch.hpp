@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include <device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <cstdint>
 #include <cstddef>
 #include <unordered_map>
@@ -13,12 +13,12 @@
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/worker_config_buffer.hpp"
 #include "impl/context/context_types.hpp"
-#include "sub_device_types.hpp"
+#include "tt-metalium/mesh/sub_device_types.hpp"
 #include "trace_buffer.hpp"
 
 namespace tt::tt_metal {
 class LaunchMessageRingBufferState;
-class SystemMemoryManager;
+class HostCq;
 class WorkerConfigBufferMgr;
 namespace distributed {
 class MeshDevice;
@@ -52,9 +52,8 @@ struct TraceDispatchMetadata {
 
 void issue_trace_commands(
     distributed::MeshDevice* mesh_device,
-    SystemMemoryManager& sysmem_manager,
+    HostCq& cq,
     const TraceDispatchMetadata& dispatch_md,
-    uint8_t cq_id,
     const DispatchArray<uint32_t>& expected_num_workers_completed,
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state);
 

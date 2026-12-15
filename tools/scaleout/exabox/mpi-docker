@@ -346,9 +346,9 @@ default() {
 
         # Single segment without per-rank args
         if [[ "$tag_host" == true ]]; then
-            mpirun_segments+=("bash -c $(sq_wrap "set -o pipefail; $docker_cmd 2>&1 | $host_tag_pipe")")
+            mpirun_segments+=("bash -c $(sq_wrap "exec $docker_cmd > >($host_tag_pipe) 2>&1")")
         else
-            mpirun_segments+=("bash -c $(sq_wrap "$docker_cmd")")
+            mpirun_segments+=("bash -c $(sq_wrap "exec $docker_cmd")")
         fi
     else
         # Multi-executable mode with per-rank specifications
@@ -423,9 +423,9 @@ default() {
 
             # Combine this group's MPI args with docker command
             if [[ "$tag_host" == true ]]; then
-                mpirun_segments+=("${mpi_args[*]} bash -c $(sq_wrap "set -o pipefail; $docker_cmd 2>&1 | $host_tag_pipe")")
+                mpirun_segments+=("${mpi_args[*]} bash -c $(sq_wrap "exec $docker_cmd > >($host_tag_pipe) 2>&1")")
             else
-                mpirun_segments+=("${mpi_args[*]} bash -c $(sq_wrap "$docker_cmd")")
+                mpirun_segments+=("${mpi_args[*]} bash -c $(sq_wrap "exec $docker_cmd")")
             fi
         done
     fi
