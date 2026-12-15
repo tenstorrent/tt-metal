@@ -381,6 +381,8 @@ ProgramDescriptor router_fused_descriptor(
     reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer(), rest_buffer});
 
     auto writer = kernel("writer_moe_router_fused.cpp", grid, named, WriterConfigDescriptor{});
+    // the top-k scan is the program's critical path (profile: ~20 cycles per value at the default -Os)
+    writer.opt_level = KernelBuildOptLevel::O3;
     Buffer* counts_buffer = ranks ? counts.buffer() : routing.buffer();  // (no ranks: not written)
     TensorAccessorArgs(routing.buffer()).append_to(writer.compile_time_args);
     TensorAccessorArgs(counts_buffer).append_to(writer.compile_time_args);
@@ -859,6 +861,7 @@ ProgramDescriptor routing_index_merge_descriptor(
         named.back().second = risc;
         auto index = risc == 0 ? kernel("moe_routing_index_merge.cpp", grid, named, ReaderConfigDescriptor{})
                                : kernel("moe_routing_index_merge.cpp", grid, named, WriterConfigDescriptor{});
+        index.opt_level = KernelBuildOptLevel::O3;  // per-pair loops on the data-movement RISCs
         for (auto* b : buffers) {
             TensorAccessorArgs(b).append_to(index.compile_time_args);
         }
