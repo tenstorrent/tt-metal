@@ -37,10 +37,18 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     // the next reduction without waiting for a relay. Order both port RISCs
     // identically, preserving each producer's packet order and credit chain.
     if (reduce_scatter.kind == ReduceScatterKind::RingBalanced && units.size() > 1) {
-        std::stable_partition(cores.begin(), cores.end(), [&](const auto& core) {
+        const auto relays = std::stable_partition(cores.begin(), cores.end(), [&](const auto& core) {
             const auto half = reduce_scatter.half(reduce_scatter.core_index(core.first, core.second));
             return !(units.front().mask & (1u << half));
         });
+        // A row that straddles two destinations has fewer tiles left to reduce.
+        // Send full rows first so their longer final adds overlap the remaining traffic.
+        if (reduce_scatter.scatter == -2 && reduce_scatter.block_row_tiles % reduce_scatter.row_tiles_per_core != 0) {
+            std::stable_partition(relays, cores.end(), [&](const auto& core) {
+                return reduce_scatter.rows_in(core.second, units.back().block).second ==
+                       reduce_scatter.row_tiles_per_core;
+            });
+        }
     }
     namespace words = moe_head_reduce_scatter_words;  // (the unit / core words' fields, shared with the kernels)
     Args out = {u32(units.size())};
