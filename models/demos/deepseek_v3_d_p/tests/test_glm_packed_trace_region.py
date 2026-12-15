@@ -10,6 +10,7 @@ import pytest
 
 from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as runtime_module
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 MB = 2**20
 
@@ -126,6 +127,27 @@ def test_bounded_gather_is_read_from_this_models_full_layers(monkeypatch):
     kimi = SimpleNamespace(attention=SimpleNamespace(mla=layer(4).attention))
     rt.model.layers = [layer(8), kimi]
     assert rt._full_layer_gather_buffer_bounded()
+
+
+def test_dispatch_capture_required_when_only_mtp_has_a_full_indexer(expect_error):
+    """A GLM-5.3 last rank can have only shared trunk layers and a full MTP block."""
+    rt = object.__new__(TtPrefillRuntime)
+    rt._full_layers_planner = lambda: SimpleNamespace(full_layers_from=2)
+    rt.model = object.__new__(TtPrefillTransformer)
+    rt.model.layers = [SimpleNamespace(mla=SimpleNamespace(_full_layers_from=None))]
+    mtp_mla = SimpleNamespace(
+        _full_layers_from=2,
+        _sparse_kv_gather_buffer=SimpleNamespace(shape=(1, 1, 4, 1)),
+        _sparse_kv_gather_spec={"seq_len": 8},
+    )
+    rt.mtp_predictor = SimpleNamespace(module=SimpleNamespace(layer=SimpleNamespace(mla=mtp_mla)))
+    rt.model.mtp_predictor = rt.mtp_predictor
+    rt._trace_output = rt._trace_indices_out = None
+    rt._trace_room = lambda: 0
+
+    rt._full_layer_gathers_bounded = rt._full_layer_gather_buffer_bounded()
+    with expect_error(RuntimeError, "PREFILL_TRACE_REGION_SIZE"):
+        rt._dispatch_capture_possible(MB)
 
 
 @pytest.mark.parametrize(

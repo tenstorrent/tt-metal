@@ -1447,7 +1447,10 @@ class TtPrefillRuntime:
         cache: then a forward with a chunk past the cutoff must replay the dispatching capture."""
         if self._full_layers_planner() is None:
             return False
-        for block in getattr(self.model, "layers", ()):
+        # The MTP predictor can be the only full indexer on the last rank.
+        trace_blocks = getattr(self.model, "_trace_blocks", None)
+        blocks = trace_blocks() if trace_blocks is not None else getattr(self.model, "layers", ())
+        for block in blocks:
             mla = getattr(block, "mla", None) or getattr(block, "attention", None)  # (Kimi K3 blocks: attention)
             mla = getattr(mla, "mla", mla)  # (Kimi K3's TtK3MlaAttention wraps the ttMLA)
             if getattr(mla, "_full_layers_from", None) is None:
