@@ -1566,7 +1566,7 @@ after a hang send no second job.
   the broker keeps it alive on storage IO. Expected end about 19:44 PST.
 - result.json of run 7583 written: `waiting` on `ttp detach --check .../runs/7583/t1926-chain3.rc`.
 
-## Run 7588 (task #1926): the proof read, the push refused twice (written 20:30 PST 12-14, after compaction 2)
+## Run 7588 (task #1926): the proof read, the push refused twice (written 20:27 PST 12-14, after compaction 2)
 
 - Proof on tree c17e9ede81bb (the landing head), all jobs exit 0 and ended by themselves, all four arms EQUAL to
   frames cb3e5994dbb07653 / sound 6de36759eb4e705f:
