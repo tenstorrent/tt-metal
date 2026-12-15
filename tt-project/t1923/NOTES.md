@@ -48,3 +48,15 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
    /home/smarton/fasth3/private/erosmax-fast-aliasing/index.html; FIRST: note; ROWS notes; reply 29b59f3e15810926.
 3. Point 3 ROWS note (voice in the small stage) from the code read (facts in the run's summary; lines of
    pipeline_minimax_h3.py at 03e000630779: 3203-3208, 4746-4750, 1378, 5113, 438-440; packing_ref2va 192-207).
+
+## 17:25 PST: job kit written
+- `box/drive1923.py` (compiled) and `box/job1923.sh` (bash -n, killscan clean) written. Send form:
+  `ttp detach --step none t1923-j1 --idle-ok "waits on the yyz2-d30u08 broker" -- env BROKER_BOX_QUIET=1
+  tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1923 main 570 "<what>" -- bash
+  /mnt/raid/smarton/fasth3-d30u08/t1923/job1923.sh /mnt/raid/smarton/fasth3-d30u08/t1916/tree-03e000630779
+  03e000630779 /mnt/raid/smarton/fasth3-d30u08/build-91b739f8f40b`; rc 7 = send again with the same tag.
+- Out folder on the box: `/mnt/raid/smarton/fasth3-d30u08/t1923/out/main` (rows.jsonl, frames-<arm>-s<seed>.npy,
+  done-<arm>-s<seed>.json, job.log, run-*.log).
+- Still open: box read-only checks, staging (bin/drive1923.py, job1923.sh, job.env) with a ledger entry,
+  device-lint, the send; then export1923.py (numpy hqdn3d checked against ffmpeg on the project host), fetch,
+  measures, page, ROWS notes (point 3 from the code read), reply to serving, receipt for o944.
