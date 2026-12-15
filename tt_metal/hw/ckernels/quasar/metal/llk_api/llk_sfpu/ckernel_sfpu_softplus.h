@@ -318,13 +318,13 @@ sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_recip
         if (beta == 0x3F800000u && beta_reciprocal == 0x3F800000u) {
 #pragma GCC unroll 4
             for (int d = 0; d < ITERATIONS / 2; d++) {
-                softplus_bf16_two_rows<true>(beta_f, beta_reciprocal_f, threshold_f);
+                softplus_bf16_two_rows<true /*UNIT_BETA*/>(beta_f, beta_reciprocal_f, threshold_f);
                 sfpi::dst_reg += 2;
             }
         } else {
 #pragma GCC unroll 4
             for (int d = 0; d < ITERATIONS / 2; d++) {
-                softplus_bf16_two_rows<false>(beta_f, beta_reciprocal_f, threshold_f);
+                softplus_bf16_two_rows<false /*UNIT_BETA*/>(beta_f, beta_reciprocal_f, threshold_f);
                 sfpi::dst_reg += 2;
             }
         }
