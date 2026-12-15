@@ -194,18 +194,15 @@ def test_audio_decode_time(mesh_device, low_precision):
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
 def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
-    """The production run: 10 s clip, preview 896x512 x 100 steps, refiner 1920x1088 x 5, video and audio decoders.
-    Called twice; the second call (programs compiled) gives the run's time without loads, and its frames' CLIP score
-    must clear the floor."""
+    """The production run: 10 s clip, preview 896x512 x 100 steps, refiner 1920x1088 x 5, video and audio decoders,
+    in one call. Logs the stages' times (loads apart); the frames' CLIP score must clear the floor."""
     tag = "low_precision" if low_precision else "lossless"
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
                          refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
-    pipe(PROMPT, seed=SEED)
-    first = dict(pipe.timings)
     result = pipe(PROMPT, seed=SEED)
     run_s = sum(pipe.timings[k] for k in RUN_PARTS)
-    logger.info(f"FULL RUN {tag} {json.dumps({'run_s': run_s, 'first_call': first, 'second_call': pipe.timings})}")
+    logger.info(f"FULL RUN {tag} {json.dumps({'run_s': run_s, **pipe.timings})}")
     frames = result["video"]
     assert frames.shape == (249, 1088, 1920, 3), frames.shape
     out_dir = output_dir(tmp_path, f"full_size_{tag}")
