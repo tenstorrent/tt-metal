@@ -826,3 +826,6 @@ Next steps, in order:
 3. As before: calibration per case (the watch), `finalwait` (run 7675) freezes RULE-v2-author at six `eps.json`, rows
    notes to ltx-rt-mac under 900 characters via `--reply`, o937 receipt, release the d26u08 hold entry when the pair
    has ended (entry runs to 17:54 PST 12-16).
+- 12:50 PST: both copies of ex5 s46 have ended. Project host: 243 frames, LOCAL.sha256, all 245 rows of the box's
+  R.sha256 equal (job pull-ex5-s46 rc 0 at 12:49). Rows rig on yyz2-c21u08: 243 frames, COPIED; the watch started the
+  calibration box run of ex5-s46 at 12:50. From then on no process of this task is on yyz2-c31u02.
