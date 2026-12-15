@@ -148,3 +148,30 @@ device-lint; launch chain detached; 4. measures + sheet; ROWS notes.
    /home/smarton/fasth3/data/t1936/chain-steps.log and out/arms/rows.jsonl as step 1 above.
 2. Clips there: start measure1936.sh detached (above); read clips/table.txt; teeth 3x crops (t1923/crops1923.py form).
 3. Steps 4-6 above. A ROWS note before 14:30 PST if the first rows slip (blx04 held by a stream since 11:42 PST).
+
+## State of 12:09 PST (run 7679 hand-off, true clock; the labels 12:10-12:14 above ran a few minutes ahead)
+
+- chain1936 still waits by itself on blx04 (a real user's stream holds it since 11:42 PST); no job sent yet.
+- New: sheet1936.sh (per arm and seed the 2x2 mp4 base left / arm right with each difference video x8 under it, 3x
+  crop videos and stills of teeth and sweater, from the k25 exports; tested on two reference clips: 2688x1536 at
+  24 fps, about 13 MB per 48 frames, about 55 s a full pair) and follow1936.sh (detached as `follow1936`: after new
+  clips are on disk and once after the chain's end it runs measure1936.sh and sheet1936.sh through fasth3-cpu;
+  log and rc in state/runs/7679/follow1936.{log,rc}; its last pass in data/t1936/follow.pass).
+- probe1936.sh is the hand-off's retry_when: the chain ended, or table.txt has samp-lcm on three seeds, or 13:45 PST.
+- Update of 12:04 PST (order o949, message 6316) is for task 1895 (its ex2 pair on yyz2-d26u08); this task uses
+  blx04 only, nothing changed for it.
+
+## Exact next step (after the wake)
+
+1. `bash tt-project/t1936/probe1936.sh`; `tail -5 state/runs/7679/follow1936.log`; data/t1936/chain-steps.log;
+   data/t1936/clips/table.txt; out/arms/rows.jsonl (clips per arm and seed, base sha against the records' hashes,
+   the repeat row; samp-euler-lcm against base and samp-lcm-euler against samp-lcm as max frame difference).
+2. If the wake is the 13:45 PST one with no rows: a ROWS note with the new first-rows time (box free time + about
+   50 min: jobs of 600 s, 30 clips, then measures of about 2 min a clip), before 14:30 PST; hand off waiting again
+   with a probe without the time line (or a later time).
+3. Rows there: ROWS note to the chat (my measure, calibration, box blx04, tree c43101b15110, sheet path) and to
+   sulphur's thread c2bc2c99e45f7164 (under 860 characters, `[Authored by AI]`); the page (index.html in
+   /home/smarton/fasth3/private/t1936-erosmax-aliasing/ in page1927.py's form: rows table, v/ and c/ files, stamp
+   with render date, box, commit; not written yet); teeth look at 3x on c/*-teeth.png for rule item 2.
+4. An arm that passes, and refine3: one blx04 job with base and the arm for device seconds with the 1-minute load;
+   `fasth3-score --device` first read; keys to sulphur; `ttp obligation receipt o948` when the deliverable is checked.
