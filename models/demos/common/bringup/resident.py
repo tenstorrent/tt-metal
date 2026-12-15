@@ -240,6 +240,26 @@ def start(d: Path, spec_path: str, wait: float = 900.0, echo=print) -> dict:
     return i
 
 
+def rearm(d: Path, echo=print) -> bool:
+    """F358 (owner 2026-12-15, "units share one load"): a runner stopped by hand (``stop``: a pause, a hand-off) is
+    meant to serve the spec again once the run goes on. ``orchestrator run / resume`` calls this: a stopped runner
+    with no supervisor becomes ``yielded``, so the next gate submit starts it (``for_env``, one device open) and every
+    unit after shares its model, instead of each unit loading its own (LF.1, 2026-12-15: stopped at 13:19, every unit
+    of the next task loaded the 40-layer model again). Opens no device itself. True when it re-armed one."""
+    d = Path(d)
+    if supervisor_pid(d) or not (d / "status.json").exists() or info(d)["phase"] != "stopped":
+        return False
+    (d / "stop").unlink(missing_ok=True)
+    st = _read(d / "status.json") or {}
+    _write(
+        d / "status.json", dict(st, phase="yielded", why="re-armed at orchestrator run / resume (F358)", t=time.time())
+    )
+    echo(
+        "resident (F358): the stopped runner is re-armed; the next gate unit starts it and later units share its model"
+    )
+    return True
+
+
 def stop(d: Path, flag: str = "stop", wait: float = 600.0) -> bool:
     """Ask the runner to end after its current request (``yield``: for another device run); True when it ended."""
     d = Path(d)

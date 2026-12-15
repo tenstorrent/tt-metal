@@ -520,6 +520,14 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   chip may run matmul AT THE SAME TIME; nothing else is capped (110 cores on matmuls while the others run CCL / data
   movement is fine). Never cap non-matmul work or a whole fused op; a fused op caps only its matmul cores. Brief it in
   every task that adds or changes an op (agents/bringup-engineer.md rule 18).
+- DeepSeek-V4.1 long-history paths are standing gate units (owner, 2026-12-15: "not a one-off thing ... a default part
+  of the suite"; LF.1): tests/packed/test_long_paths_forced_reference.py (a packed chunk from the golden at 51k with
+  every long-history path forced on: block top-k, the gather engine, long hiding; vs the CPU golden within the e2e
+  limits) and tests/packed/test_long_paths_consistency.py (real 262144 and 1024000 histories, each long path off vs on,
+  every layer and served write compared byte for byte; only top-k score ties may differ, and every forced path must
+  have run). Every gate that touches device programs, served data or numerics on the long-history paths (indexer,
+  top-k, gather engine, gather hiding, history all-gather) carries both, beside the existing accuracy / isolation
+  units; their one extra load is ~4-6 min. The model's TESTS.md lists them.
 - Every fork of a main op is latest main plus a thin diff (owner, 2026-12-14, binding; DeepSeek-V4.1: "needs to be latest
   main + our changes clearly applicable on top, so we can mainline those ops one by one"; "it can't be two separate ops").
   A fork may live for a while, but its files are main's at the branch's merged main plus small separable deltas, each model

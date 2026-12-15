@@ -95,6 +95,31 @@ def test_for_env_serves_a_healthy_runner_restarts_a_yielded_one_and_never_a_stop
     assert resident.for_env(dict(env, BRINGUP_RESIDENT_DIR=str(d))) is None  # (inside the runner itself)
 
 
+def test_a_stopped_runner_is_rearmed_at_resume_and_the_next_gate_unit_starts_it(tmp_path, monkeypatch):
+    """F358 (owner 2026-12-15): a runner stopped by hand serves the run again after run / resume, so a task's units
+    share one load instead of each loading its own; a live runner, a dead one and none are left as they are."""
+    d = tmp_path / "res"
+    monkeypatch.setattr(resident, "state_dir", lambda spec: d)
+    assert resident.rearm(d, echo=lambda t: None) is False  # nothing there
+    resident._write(d / "status.json", {"phase": "dead"})
+    assert resident.rearm(d, echo=lambda t: None) is False  # a dead runner stays dead (its why is the owner's)
+    resident._write(d / "status.json", {"phase": "stopped"})
+    (d / "stop").write_text("1")
+    env = {"BRINGUP_SPEC": "s.yaml"}
+    assert resident.wanted_dir(env) is None  # before: units load their own model
+    assert resident.rearm(d, echo=lambda t: None) is True
+    assert not (d / "stop").exists() and resident.info(d)["phase"] == "yielded"
+    assert resident.wanted_dir(env) == d  # the gate routes its units to the runner
+    started = []
+    monkeypatch.setattr(resident, "start", lambda dd, spec, echo=None: started.append(spec))
+    with pytest.raises(resident.Refused):  # (the fake start opens nothing)
+        resident.for_env(env, echo=lambda t: None)
+    assert started == ["s.yaml"]  # the next unit starts it: one device open
+    resident._write(d / "supervisor.json", {"pid": os.getpid()})
+    resident._write(d / "status.json", {"phase": "stopped"})
+    assert resident.rearm(d, echo=lambda t: None) is False  # a runner with a live supervisor is not touched
+
+
 # ---------------------------------------------------------------- F283: one model load a gate
 def test_one_load_a_gate_counts_process_groups_of_shared_model_runs(call_hooks):
     """F283 / F285: one full-model load (the accuracy units with the determinism check) and one executed-layers load

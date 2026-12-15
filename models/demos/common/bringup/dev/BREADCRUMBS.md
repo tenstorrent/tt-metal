@@ -3553,3 +3553,26 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   so a replaced docstring line always looked like code. Removed lines now match the text of HEAD's docstring lines
   (_old_docstring_texts / _gone_text_only). Selftest: test_isolation_reach.py::
   test_a_docstring_only_change_of_an_unreached_function_passes (a real change of the same function still fails).
+
+## F358: a stopped resident runner stayed stopped; every unit of the next task loaded its own model (2026-12-15, DeepSeek-V4.1 LF.1)
+- The overseer stopped the resident runner at a hand-off (13:19, `resident stop`); `wanted_dir` treats "stopped" as no
+  runner, so after `orchestrator resume` every LF.1 gate unit ran in a process of its own (~4-5 min load each; owner:
+  "units share one load"). `resident.rearm`: at `orchestrator run / resume` (Orchestrator.rearm_resident) a stopped
+  runner with no supervisor becomes "yielded", so the next gate submit starts it (for_env, one device open) and later
+  units share its model; opens no device itself; BRINGUP_RESIDENT=off keeps the old path. Selftest:
+  test_resident_gate.py::test_a_stopped_runner_is_rearmed_at_resume_and_the_next_gate_unit_starts_it.
+
+## F359: a text-tagged limit was gated as a metric (2026-12-15, DeepSeek-V4.1 LF.1)
+- metrics.suffixed appends F276's text tag (BRINGUP_POS_TOKENS) after the whole name, so a test's `<m>_limit` is
+  recorded as `<m>_limit_t<text>` beside `<m>_t<text>`. The gate glob `top5_overlap_lf_seg*` matched the limits too and
+  failed them ("no ..._limit recorded"): a unit whose test passed (pytest rc 0, 504 checks within limits) was FAIL.
+  check_metrics now skips `_limit` / `_limit_t<text>` names and takes `<m>_limit_t<text>` as `<m>_t<text>`'s limit.
+  Selftest: test_noise_floor.py::test_a_text_tagged_limit_is_a_limit_not_a_gated_metric.
+
+## Open (2026-12-15, LF.1)
+- F355 (per-unit test keys): adding or editing one test file stales every unit of the gate (LF.1 re-ran determinism
+  twice, ~6.5 min each, on unchanged model code). Each unit's under-test key should cover the model code plus its own
+  test file; touches run_units' keep / record sites, gate --status, the commit-hook key aliases and --adopt-cut.
+- One load for mixed model sizes: LF.1's off-vs-on unit (1M tables) was refused in the shared process sized for the
+  51k units ("needs another model") and ran in a second load. A gate whose units need different max seqs should
+  size its one load for the largest.

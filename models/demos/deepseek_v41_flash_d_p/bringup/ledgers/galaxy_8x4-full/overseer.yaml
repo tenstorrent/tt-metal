@@ -1407,6 +1407,77 @@ notes:
   text: 'The overseer stopped attempt 3 (perf): Overseer: attempt 2''s gate passed every unit; it failed only on the isolation-reach
     rule (no isolation test in the reduced gate). The overseer adds the fast isolation tier to the gate; no agent work is
     needed.'
+- id: OV-137
+  tasks:
+  - IX.4
+  status: closed
+  t: '2026-12-14T20:26:18'
+  text: 'SP.1 left two documentation items for review: ttnn/ttnn/bringup/ds41/sparse_sdpa/README.md lacks the sections ''##
+    How to call'' and ''## Used by'' (add them, as the other ds41 forks have); known_issues.md entry DS41-562 is 619 chars
+    (max 600: move the detail to known_issues_detail.md). Fix both in this step.'
+  closed: '2026-12-14T22:04:43'
+  why_closed: moved into SP.2's brief (the sparse_sdpa fork's README and DS41-562)
+- id: OV-138
+  tasks:
+  - IX.4
+  status: open
+  t: '2026-12-15T02:13:36'
+  text: 'The overseer stopped attempt 3 (perf): Overseer: the gate needs attempt 2''s isolation test in its command (tasks.yaml,
+    the overseer''s); no agent work is needed.'
+- id: OV-139
+  tasks:
+  - TK.1
+  status: open
+  t: '2026-12-15T13:17:09'
+  text: 'The overseer stopped attempt 2 (perf): Overseer: every gate unit passed; only the isolation-reach check fails on
+    indexer.py:block_topk_mode (a settings read the isolation test patches). Do not edit tests or code: that would re-run
+    the whole gate (F355). The overseer handles it.'
+- id: OV-140
+  tasks:
+  - LF.1
+  status: open
+  t: '2026-12-15T13:43:08'
+  text: 'The overseer stopped attempt 1 (perf): Owner 2026-12-15: LF.1 gets a second standing test in the same gate and
+    model load (brief updated): the long-history self-consistency check at real 262k and 1M histories. Keep test_long_paths_forced_reference.py
+    as written so far and continue.'
+- id: OV-141
+  tasks:
+  - LF.1
+  status: closed
+  t: '2026-12-15T14:10:55'
+  text: 'The overseer stopped attempt 2 (perf): Overseer 14:15: your wait loop greps /tmp/safe-pytest-stdout-3002949.log,
+    which is gone; the unit finished at 14:06 rc 1 (gate --status; full log runs/.../logs/LF.1.units.log). Result: 1M single
+    and 4x2k: block top-k + gather engine forced on match off up to ties (pass). FAIL only lc_4x2k_p262144: side b with
+    the long plan (PACKED_LONG_HIDE) changes 36 records, layers 10-15 out, max abs 28.5. PACKED_LONG_HIDE is default OFF
+    (settings.py), so the shipped path never reaches it. Do: (1) take PACKED_LONG_HIDE out of the forced set of both tests
+    (force only paths the shipped settings can reach: block top-k, gather engine, single gather engine) and record the long-hide
+    mismatch in known_issues.md with this evidence (do not fix it in this task); (2) at 262k your forcing turned nothing
+    on (block 0 of 3 decisions, engine 0 on every side): make the on side really force block top-k and the engine at 262k,
+    and make the test FAIL when a forced path did not run; (3) rerun only the failed unit with gate --check --unit, then
+    the forced-reference unit, wait on the devjob rc file (generated/devjobs/<name>/rc), never on a /tmp log.'
+  closed: '2026-12-15T14:14:48'
+  why_closed: 'superseded: its premise (long hiding off in serving) was wrong; see the next note'
+- id: OV-142
+  tasks:
+  - LF.1
+  status: closed
+  t: '2026-12-15T14:14:48'
+  text: 'The overseer stopped attempt 3 (perf): Overseer 14:25, CORRECTION of OV-141 (it was wrong): PACKED_LONG_HIDE=on
+    is in the env of 38 of 63 tasks'' gates and ladders (every packed gate: MG.1..TK.1), so the measured serving configuration
+    RUNS long hiding; settings.py''s ''off'' is not the served value (the whole packed stack is off there). Long hiding
+    engages below GATHER_ENGINE_MIN_HIST (393216) when an item is longer than one attention phase: the 4x2k 262k ladder
+    cell ran it. Your failing case lc_4x2k_p262144 (long plan on: 36 records differ, layers 10-15 out, max abs 28.5) is
+    therefore a REAL BUG ON THE SERVED PATH. Do: (1) side ''a'' (shipped) must be the gates'' env (the packed stack incl.
+    PACKED_LONG_HIDE=on), not settings.py defaults; keep long hiding in the forced set; (2) make the forcing real at 262k
+    single (nothing turned on there) and fail when a forced path did not run; (3) do NOT loosen or drop the failing check:
+    the gate must stay red until long hiding is fixed; (4) locate the difference: piece plan (_long_plan) vs whole-grid
+    decode (index_keys DECODE_WIDE_ROWS): run 4x2k 262k with each part alone, find the first layer / tensor that differs,
+    and write the finding (with the reproducer) to known_issues.md and your report. Do not fix it in this task; the fix
+    is queued separately. Rerun only the failed unit (gate --check --unit), wait on generated/devjobs/<name>/rc, never on
+    a /tmp log.'
+  closed: '2026-12-15T15:47:02'
+  why_closed: 'agent''s (3) accepted: the 262k difference is plain top-k core-count ties (ag == fla byte for byte, 124/8192
+    rows all 512th-value ties, 0 mismatches); data movement exact; the unit stays strict on anything ties do not explain'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
@@ -2490,3 +2561,11 @@ classified:
     kind: infra
     why: ''
     t: '2026-12-14T14:52:33'
+  IX.4:
+    kind: framework
+    why: ''
+    t: '2026-12-15T02:15:20'
+  TK.1:
+    kind: framework
+    why: ''
+    t: '2026-12-15T13:18:24'

@@ -87,6 +87,22 @@ def measured_only(spec: dict[str, str], got: dict) -> dict[str, str]:
     return {g: c for g, c in (spec or {}).items() if any(fnmatch.fnmatchcase(k, g) for k in got)}
 
 
+# F359 (DeepSeek-V4.1 LF.1, 2026-12-15): metrics.suffixed appends F276's text tag after the whole name, so a test's
+# ``<m>_limit`` on a named text is recorded as ``<m>_limit_t<text>`` beside ``<m>_t<text>``: a limit, never a metric to
+# gate, and the limit of ``<m>_t<text>`` (a gate glob ``..._seg*`` matched both and failed on "no limit recorded").
+_LIMIT_NAME = re.compile(r"_limit(_t[^_]\S*)?$")
+_TEXT_TAG = re.compile(r"(_t[^_]\S*)$")
+
+
+def _limit_of(got: dict, k: str):
+    """The recorded limit of metric ``k``: ``<k>_limit``, or for a text-tagged ``<m>_t<text>`` also ``<m>_limit_t<text>``."""
+    v = (got.get(f"{k}_limit") or {}).get("value")
+    m = _TEXT_TAG.search(k)
+    if v is None and m:
+        v = (got.get(f"{k[: m.start()]}_limit{m.group(1)}") or {}).get("value")
+    return v
+
+
 def check_metrics(spec: dict[str, str], got: dict) -> tuple[bool, list[str]]:
     ok, lines = True, []
     for glob, cond in (spec or {}).items():
@@ -96,7 +112,7 @@ def check_metrics(spec: dict[str, str], got: dict) -> tuple[bool, list[str]]:
         matched = {
             k: v["value"]
             for k, v in got.items()
-            if fnmatch.fnmatchcase(k, glob) and not (from_test and k.endswith("_limit"))
+            if fnmatch.fnmatchcase(k, glob) and not (from_test and _LIMIT_NAME.search(k))
         }
         if not matched:
             ok = False
@@ -106,7 +122,7 @@ def check_metrics(spec: dict[str, str], got: dict) -> tuple[bool, list[str]]:
             if (got.get(f"{k}_waived") or {}).get("value"):  # F85: the owner waived this step's noise-floor checks
                 lines.append(f"  WAIVED   {k} = {v} (need {cond}; owner waiver, see the log)")
                 continue
-            want = (got.get(f"{k}_limit") or {}).get("value") if from_test else float(val_s)
+            want = _limit_of(got, k) if from_test else float(val_s)
             try:
                 good = v is not None and want is not None and OPS[op_s](float(v), float(want))
             except (TypeError, ValueError):

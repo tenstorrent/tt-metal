@@ -499,3 +499,23 @@ def test_an_official_step_that_rounds_inside_is_its_margin_not_an_error(gspec, m
     doc = OF.generate(s, write=False)
     assert not doc["errors"]
     assert any(v[str(doc["chunk"])]["check"].get("in_step_rounding") for v in doc["steps"].values())
+
+
+def test_a_text_tagged_limit_is_a_limit_not_a_gated_metric():
+    """F359 (DeepSeek-V4.1 LF.1): with BRINGUP_POS_TOKENS set, a test's <m>_limit is recorded as <m>_limit_t<text>
+    beside <m>_t<text>; a gate glob matching both gates the metric against that limit and never the limit itself."""
+    from models.demos.common.bringup.core.gate import check_metrics
+
+    got = {
+        "top5_overlap_lf_seg0_tagentic_cc": {"value": 1.0},
+        "top5_overlap_lf_seg0_limit_tagentic_cc": {"value": 0.99},
+        "err_lf_seg0_layer_L00_tagentic_cc": {"value": 0.02},
+        "err_lf_seg0_layer_L00_limit_tagentic_cc": {"value": 0.05},
+    }
+    ok, lines = check_metrics({"top5_overlap_lf_seg*": ">= limit", "err_lf_seg*_layer_L*": "<= limit"}, got)
+    assert ok, lines
+    assert len([ln for ln in lines if ln.strip().startswith("ok")]) == 2  # the two metrics, not their limits
+    got["err_lf_seg0_layer_L00_tagentic_cc"] = {"value": 0.06}
+    assert not check_metrics({"err_lf_seg*_layer_L*": "<= limit"}, got)[0]  # over its tagged limit: fails
+    ok, lines = check_metrics({"x_*": "<= limit"}, {"x_a": {"value": 1.0}, "x_a_limit": {"value": 2.0}})
+    assert ok and len(lines) == 1  # the untagged form as before

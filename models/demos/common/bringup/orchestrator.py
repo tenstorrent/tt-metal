@@ -2839,6 +2839,17 @@ class Orchestrator:
         except Exception as e:  # noqa: BLE001 -- the mirror is an optimisation; the shared copy is always there
             self.echo(f"goldens mirror: sync failed ({type(e).__name__}: {e}); tests read the shared copy")
 
+    def rearm_resident(self) -> None:
+        """F358: a resident runner stopped by hand serves the run again (resident.rearm); BRINGUP_RESIDENT=off keeps
+        the old path (a process per plan). Never stops the run: a failure is one line."""
+        try:
+            from models.demos.common.bringup import resident
+
+            if os.environ.get(resident.OFF_ENV) != "off":
+                resident.rearm(resident.state_dir(self.spec), echo=self.echo)
+        except Exception as e:  # noqa: BLE001 -- an optimisation; without it each plan loads its own model
+            self.echo(f"resident (F358): re-arm failed ({type(e).__name__}: {e}); each unit loads its own model")
+
     def sync_weight_cache(self, pull: bool = True) -> None:
         """F261: the weight cache's node-local mirror (core/weight_cache.py). pull: copy what the shared master has
         that the local cache lacks, now (run / resume start, before any device task: a pull beats a rebuild). Then,
@@ -3376,6 +3387,7 @@ def main(argv=None) -> int:
         if a.command in ("run", "resume"):  # F260 / F261: before any device task, goldens and weights node-local
             orch.sync_goldens()
             orch.sync_weight_cache()
+            orch.rearm_resident()
         rc = orch.run(until=a.until, only=a.only)
         return rc
     finally:
