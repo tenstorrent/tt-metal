@@ -1345,13 +1345,13 @@ def register_matmul_configs(configs: dict) -> None:
         "12x9": grid_12_9_configs,
         "13x9": grid_13_9_configs,
     }
+    unknown = [grid_key for grid_key in configs if grid_key not in grid_map]
+    if unknown:  # before any table changes, so a refused call leaves the tables and the caches as they were
+        msg = f"Unknown grid key {unknown[0]!r}, expected one of {list(grid_map)}"
+        raise ValueError(msg)
     changed = False
     for grid_key, entries in configs.items():
-        target = grid_map.get(grid_key)
-        if target is None:
-            msg = f"Unknown grid key {grid_key!r}, expected one of {list(grid_map)}"
-            raise ValueError(msg)
-        changed |= _update_table(target, entries)
+        changed |= _update_table(grid_map[grid_key], entries)
     if changed:
         _clear_config_caches()
 
