@@ -345,36 +345,6 @@ tt::tt_metal::MemoryConfig padgrid_output_memory_config(const Plan& plan, const 
         tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, tt::tt_metal::BufferType::L1, shard};
 }
 
-i64 row_pieces(const Plan& plan) {
-    const Geometry& g = plan.geo;
-    i64 most = 1;
-    for (i64 p = 0; p < plan.m_pad_t(); ++p) {
-        const i64 n = p * kTile / plan.img_out();
-        const i64 q0 = p * kTile - n * plan.img_out();
-        i64 r = 0;
-        i64 count = 0;
-        while (r < kTile) {
-            const i64 row = (q0 + r) / plan.wp;
-            const i64 j = (q0 + r) % plan.wp;
-            if (j >= g.w_out) {
-                r += plan.wp - j;
-                continue;
-            }
-            i64 length = std::min(g.w_out - j, kTile - r);
-            i64 o = n * g.h_out * g.w_out + row * g.w_out + j;
-            while (length) {
-                const i64 piece = std::min({length, 16 - r % 16, 16 - o % 16});
-                ++count;
-                r += piece;
-                o += piece;
-                length -= piece;
-            }
-        }
-        most = std::max(most, count);
-    }
-    return most;
-}
-
 bool padgrid_head_wave(const Plan& plan, tt::tt_metal::distributed::MeshDevice& device) {
     const auto grid = device.compute_with_storage_grid_size();
     return plan.head_wave(wave_rects_of(plan, device, padgrid_slots(plan, grid)));
@@ -537,6 +507,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         "conv2d codegen: {} STAIR passes a NEO, the compute kernel's table holds {}",
         plan.stair_passes(),
         cg::kPadgridStairMaxPasses);
+    TT_FATAL(
+        !stair || plan.row_pieces() <= cg::kPadgridStairRowPieces,
+        "conv2d codegen: {} pieces a tile-row, the STAIR writer's table holds {}",
+        plan.row_pieces(),
+        cg::kPadgridStairRowPieces);
 
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
     dfbs.push_back(pad_ring("cb_band", plan.band_entries(), in_dtype));
@@ -795,9 +770,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
              {"out_w", geo.w_out},
              {"shard_pages", plan.out_shard_rows() / cg::kTile * geo.n_t()},
              {"tile_bytes", pad_tile_bytes(out_dtype)},
-             {"row_pieces", cg::row_pieces(plan)}});
+             {"row_pieces", plan.row_pieces()}});
         if (stair) {
-            pad_set_args(writer.compile_time_args, {{"stair_len", plan.stair_len()}});
+            pad_set_args(
+                writer.compile_time_args,
+                {{"stair_len", plan.stair_len()}, {"stair_row_pieces", cg::kPadgridStairRowPieces}});
         }
         writer.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "col_start"};
         return writer;
