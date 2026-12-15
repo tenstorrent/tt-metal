@@ -265,12 +265,14 @@ Ctrl-C at mpirun uses PRRTE's shutdown behavior. For the peer-event protocol and
 
 ## Per-rank CPU binding
 
-tt-metal pins each device worker thread to one CPU the process may run on, taking the lowest ones first. Ranks that
-share a host with the same CPU mask therefore pin their workers onto the same cores: four ranks of eight devices each
-put 32 slow-dispatch write threads on CPUs 0-7.
+Ranks run unbound by default. tt-metal pins each device worker thread into its device's own block of CPUs on the
+device's NUMA node, the node's CPUs split evenly among the host's devices there in PCIe order, so ranks that share a
+host keep their workers apart without being bound. Binding a rank to a share of the host's cores also squeezes its
+host-side work onto that share, for example the fabric kernel compile each rank does before the fabric handshake, and
+ranks then reach the handshake too far apart and time out.
 
-With `--mesh-graph-descriptor`, Phase 1 gives each rank its own cores in the rankfile it writes, and Open MPI binds
-the rank to them in Phase 2. Every Phase 1 process reports the cores it may use on its host; each host's cores are
+`--rank-cpu-binding auto` or `cores` binds them anyway: with `--mesh-graph-descriptor`, Phase 1 gives each rank its
+own cores in the rankfile it writes, and Open MPI binds the rank to them in Phase 2. Every Phase 1 process reports the cores it may use on its host; each host's cores are
 split into one equal, contiguous run per rank on that host, so a rank's threads stay together:
 
 ```
@@ -281,7 +283,7 @@ rank 1=host-a slot=8-15
 A host with one rank gets all its cores. Slots are hwloc logical core indexes (`lstopo -l`), the numbering Open MPI
 rankfiles use.
 
-tt-run cannot bind every rank when:
+With binding asked for, tt-run cannot bind every rank when:
 - a host has fewer than two usable cores per rank (the Phase 1 log names the host), as in mock runs that put many
   ranks on one machine;
 - `--mpi-args` overrides the binding: `--bind-to`, `--oversubscribe` (which turns it off), `--map-by`, `--rankfile`,
@@ -289,15 +291,15 @@ tt-run cannot bind every rank when:
 - `TT_METAL_NUMA_BASED_AFFINITY=1`, which binds device worker threads across every host CPU.
 
 `--rank-cpu-binding` decides what happens then:
-- `auto` (default): warn, saying why, and run the ranks unbound.
+- `auto`: warn, saying why, and run the ranks unbound.
 - `cores`: fail before any rank starts.
-- `none`: always run the ranks unbound.
+- `none` (default): always run the ranks unbound.
 
 Phase 1 itself always runs unbound, whatever `--mpi-args` binds Phase 2 to, so it sees every core of its host.
 
 - `--rank-cpu-exclude 1,2` leaves the listed CPUs and the rest of their cores out of every rank's share on every
   host, for example cores a storage client keeps busy. Takes a Linux CPU list (`1,2`, `0-3`). Naming a CPU a host
-  does not have is an error, as is combining it with `--rank-cpu-binding none`.
+  does not have is an error. It needs `--rank-cpu-binding auto` or `cores`.
 
 Each host's usable cores are the ones its cgroup allows, not the CPU affinity tt-run was launched with. The Phase 1
 cache key does not include them, so if a host's cgroup changes, for example in a new Slurm job, pass
