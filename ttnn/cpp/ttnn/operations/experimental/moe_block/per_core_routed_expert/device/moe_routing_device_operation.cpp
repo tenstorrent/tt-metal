@@ -1426,12 +1426,14 @@ ttnn::Tensor moe_routed_combine(
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads, bool first_only) {
     using Op = pc::MoePackRowsDeviceOperation;
-    const char* noc = std::getenv("MOE_PACK_NOC");  // read per call; an op attribute (in the program hash)
+    // NoC-write reorder by default; MOE_PACK_NOC=0 restores the RISC copies (read per call; an op attribute, in the
+    // program hash)
+    const char* noc = std::getenv("MOE_PACK_NOC");
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
             .split_heads = split_heads,
             .first_only = first_only,
-            .noc_copy = noc != nullptr && std::string_view(noc) == "1"},
+            .noc_copy = noc == nullptr || std::string_view(noc) != "0"},
         Op::tensor_args_t{.x = x});
 }
 
