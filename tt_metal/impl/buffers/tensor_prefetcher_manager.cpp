@@ -1031,6 +1031,13 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
         start_on_dispatch_engine();
         return;
     }
+    if (on_x280_service()) {
+        start_on_x280_service(mpfe_policy);
+        if (benchmark_enabled) {
+            active_lifetime_timer_.emplace(std::string(kBenchmarkTimerName));
+        }
+        return;
+    }
 
     // DRISC L1 layout: the kernel working region (above the arena's sender-state zone) holds the
     // CQ signal slots, the request socket and the ping-pong stage ring. Each pipe's NOC XY table,
@@ -1666,7 +1673,13 @@ std::vector<TensorPrefetcherManager::Request> TensorPrefetcherManager::build_dra
 
 void TensorPrefetcherManager::validate_request_pages(const std::vector<std::vector<uint8_t>>& sender_pages) const {
     // allocate_sockets gives every socket the same page size; a dispatch-engine FIFO lane holds one page.
-    const uint32_t socket_page_bytes = on_dispatch_engine() ? kRequestPageBytes : sockets_.front()->get_page_size();
+    uint32_t socket_page_bytes = kRequestPageBytes;
+    if (on_x280_service()) {
+        const uint32_t pcie_alignment = mesh_device_->impl().metal_env().get_hal().get_alignment(HalMemType::HOST);
+        socket_page_bytes = align_up(kRequestPageBytes, pcie_alignment);
+    } else if (!on_dispatch_engine()) {
+        socket_page_bytes = sockets_.front()->get_page_size();
+    }
     for (const auto& page : sender_pages) {
         TT_FATAL(
             page.size() == socket_page_bytes,
@@ -2102,6 +2115,8 @@ void TensorPrefetcherManager::stop() {
         // The kernels outlive this run (fast dispatch owns them); wait until they have served every
         // request, the drains included, so no receiver is still acking into this run's pipes.
         wait_for_fifo_idle();
+    } else if (on_x280_service()) {
+        stop_on_x280_service();
     } else {
         for (uint32_t d = 0; d < devices_.size(); ++d) {
             ::tt::tt_metal::slow_dispatch::WaitProgramDone(*devices_[d], *programs_[d]);

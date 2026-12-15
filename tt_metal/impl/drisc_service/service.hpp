@@ -44,9 +44,11 @@ struct Seat {
     tt::umd::CoreCoord translated;
     SeatId id;
     uint8_t noc2axi_mask;  // NIUs DRISC firmware leaves in NOC2AXI mode; the kernel never drives these
-    uint8_t own_mpfe_port = 0;
-    uint8_t ordinary_mpfe_port = 0;
-    uint64_t bank_size;    // NoC-addressable bytes of the bank (dram_view_size)
+    // GDDR6 MC MPFE ports (1..3, mirrored on channels 4..7) managed by this seat:
+    // [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+    // Only the bank's free seat (NoC1) writes MC registers (SYSIP-400); NoC0 seat carries {0, 0, 0}.
+    std::array<uint8_t, num_mpfe_ports> mpfe_ports{};
+    uint64_t bank_size;                                          // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     uint32_t bank_endpoint;  // the bank's endpoint for `noc`, packed as abi::noc_xy() packs it
 };
@@ -86,7 +88,9 @@ public:
         tt::umd::Cluster& cluster,
         const Seat& seat,
         const ll_api::ElfFile& image,
-        IssuePath issue_path = IssuePath::Window);
+        IssuePath issue_path = IssuePath::Window,
+        MpfeWeights mpfe_weights = {},
+        std::optional<DeviceControlPage> device_page = std::nullopt);
 
     ~SeatClientImpl();
 
@@ -133,7 +137,11 @@ public:
     // counter in L1 (l1_heartbeat()), which the client reads only before attach and in describe_state().
     uint32_t heartbeat() const;
 
-    // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
+    // abi::MPFE_STATUS_* words [0..2] from L1 over PCIe.
+    std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
+
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
+    // messages.
     std::string describe_state() const;
     std::pair<uint32_t, uint32_t> translated_xy() const { return {seat_.translated.x, seat_.translated.y}; }
 
@@ -149,6 +157,8 @@ public:
     uint32_t gen() const { return gen_; }
     // True when this client booted the kernel rather than joining it.
     bool launched() const { return launched_; }
+
+    DeviceSeat device_seat() const;
 
 private:
     friend class Client;
@@ -190,6 +200,8 @@ private:
     bool launched_ = false;
     uint64_t issued_ = 0;
     IssuePath issue_path_;
+    MpfeWeights mpfe_weights_{};
+    std::optional<DeviceControlPage> device_page_;
     bool window_tried_ = false;
     // IssuePath::Window's mapping, made on the first post(); null on Shared, past the cap, or when no TLB was free.
     std::unique_ptr<tt::umd::IoWindow> window_;

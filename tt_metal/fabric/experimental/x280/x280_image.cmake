@@ -25,6 +25,7 @@ set(X280_IMAGE_DIR "${PROJECT_BINARY_DIR}/x280")
 # SFPI defaults to an RV32 ABI and refuses to compile without -mcpu, so every invocation names
 # the X280 core; -march still selects the ISA it compiles for.
 set(_x280_target_flags
+    -B${_x280_sfpi_bin}
     -mcpu=sifive-x280
     -march=rv64gc
     -mabi=lp64d

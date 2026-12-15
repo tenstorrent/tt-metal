@@ -28,19 +28,35 @@ constexpr uint32_t WINDOW_SIZE = 2 * WINDOW_HALF_SIZE;
 constexpr uint32_t BATCH_WINDOWS_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * WINDOW_SIZE;
 constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
-// Stream job mailbox (1 KB right below BATCH_WINDOWS_START):
-//   +0x000: StreamCallCommon (up to 288 B, Tensix leader writes 32 + ceil16(2*n_loads) B per call)
-//   +0x140: StreamSeatReceivers (16 B, Tensix leader writes per seat per call)
-//   +0x180: uint32_t doorbell (Tensix atomic_inc per call)
-//   +0x1C0: grant_scratch (4 x 16 B strided, DRISC async grant read targets)
-//   +0x200: data_scratch (4 x 16 B strided, DRISC DATA publish sources)
-constexpr uint32_t STREAM_AREA_START = (BATCH_WINDOWS_START - 1024) & ~(PCIE_ALIGNMENT - 1);
-constexpr uint32_t STREAM_CALL_ADDR = STREAM_AREA_START + 0x000;
-constexpr uint32_t STREAM_RECV_ADDR = STREAM_AREA_START + 0x140;
-constexpr uint32_t STREAM_DOORBELL_ADDR = STREAM_AREA_START + 0x180;
-constexpr uint32_t STREAM_GRANT_SCRATCH = STREAM_AREA_START + 0x1C0;
-constexpr uint32_t STREAM_CALL2_ADDR = STREAM_AREA_START + 0x240;
-constexpr uint32_t STREAM_RECV2_ADDR = STREAM_AREA_START + 0x380;
+// Per-client CMD_STREAM state in unused firmware window below BATCH_WINDOWS_START (leaves 96 KB BounceArena
+// untouched!). Per slot (512 B): [0..255]   4x64B StreamDesc ring (supports pipelining up to 4 queued CMD_STREAMs),
+//                   [256..383] 8x16B receiver ACK slots,
+//                   [384..511] 32x4B MoE indirect loads[] array.
+constexpr uint32_t STREAM_DESC_SLOTS = 4;
+constexpr uint32_t STREAM_DESC_STRIDE = 64;
+constexpr uint32_t STREAM_LOADS_BYTES = tt::tt_metal::internal::drisc_service::abi::STREAM_MAX_LOADS * sizeof(uint32_t);
+constexpr uint32_t STREAM_SLOT_SIZE = STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u + STREAM_LOADS_BYTES;
+constexpr uint32_t STREAM_STATE_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * STREAM_SLOT_SIZE;
+constexpr uint32_t STREAM_STATE_START = (BATCH_WINDOWS_START - STREAM_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
+
+// Tensor Prefetcher X280/drisc_service sidecar state below STREAM_STATE_START (disjoint from .text and STREAM_STATE):
+//   [TP_SENDER_STATE_START, TP_SIGNAL_SLOTS_START) — 1 KB DriscL1Arena sender-state zone
+//   [TP_SIGNAL_SLOTS_START, STREAM_STATE_START)    — 256 B CQ/op WAIT_SIGNAL slot table
+constexpr uint32_t TP_SIGNAL_SLOTS_SIZE = 256u;
+constexpr uint32_t TP_SIGNAL_SLOTS_START = (STREAM_STATE_START - TP_SIGNAL_SLOTS_SIZE) & ~(PCIE_ALIGNMENT - 1);
+constexpr uint32_t TP_SENDER_STATE_SIZE = 1024u;
+constexpr uint32_t TP_SENDER_STATE_START = (TP_SIGNAL_SLOTS_START - TP_SENDER_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
+constexpr uint32_t FIRMWARE_TEXT_END = TP_SENDER_STATE_START;
+constexpr uint32_t stream_desc_addr(uint32_t slot, uint32_t desc_idx = 0) {
+    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + (desc_idx & (STREAM_DESC_SLOTS - 1u)) * STREAM_DESC_STRIDE;
+}
+constexpr uint32_t stream_ack_addr(uint32_t slot, uint32_t r) {
+    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + r * 16u;
+}
+constexpr uint32_t stream_loads_addr(uint32_t slot) {
+    return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + STREAM_DESC_SLOTS * STREAM_DESC_STRIDE + 128u;
+}
+constexpr uint32_t stream_sent_scratch_addr(uint32_t /*slot*/, uint32_t /*r*/) { return SCRATCH + 16u; }
 
 // Bounce arena for the DRAM <-> host streaming pipe: a byte ring of variably
 // sized extents (one per in-flight transaction), each capped at CHUNK_SIZE.
@@ -50,7 +66,12 @@ constexpr uint32_t BOUNCE_BUFFER_SIZE = 4 * tt::tt_metal::internal::drisc_servic
 static_assert(SCRATCH % PCIE_ALIGNMENT == 0);
 static_assert(SCRATCH + SCRATCH_SIZE <= MEM_DRISC_FIRMWARE_BASE);
 static_assert(WINDOW_HALF_SIZE % PCIE_ALIGNMENT == 0);
-static_assert(BATCH_WINDOWS_START >= MEM_DRISC_FIRMWARE_BASE);
+static_assert(FIRMWARE_TEXT_END >= MEM_DRISC_FIRMWARE_BASE);
+static_assert(TP_SENDER_STATE_START % PCIE_ALIGNMENT == 0);
+static_assert(TP_SIGNAL_SLOTS_START % PCIE_ALIGNMENT == 0);
+static_assert(TP_SENDER_STATE_START + TP_SENDER_STATE_SIZE <= TP_SIGNAL_SLOTS_START);
+static_assert(TP_SIGNAL_SLOTS_START + TP_SIGNAL_SLOTS_SIZE <= STREAM_STATE_START);
+static_assert(STREAM_STATE_START >= MEM_DRISC_FIRMWARE_BASE);
 static_assert(BOUNCE_BUFFER_START + BOUNCE_BUFFER_SIZE <= MEM_DRISC_L1_SIZE);
 
 }  // namespace l1

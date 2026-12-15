@@ -1282,6 +1282,11 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         tensor_prefetcher_.reset();
     }
 
+    for (auto it = close_hooks_.rbegin(); it != close_hooks_.rend(); ++it) {
+        (*it)();
+    }
+    close_hooks_.clear();
+
     // DRISC L1 arena is torn down after the prefetcher manager so any pipe-owned
     // allocation handles have already been released (pipes are user-owned and the
     // user's invariant is to destroy them before close).

@@ -301,6 +301,17 @@ private:
     // Waits until every kernel on every device has retired every slot written to it.
     void wait_for_fifo_idle() const;
 
+    // Opt-in Blackhole X280 control plane driving drisc_service CMD_STREAM (TT_METAL_TP_X280_SERVICE=1).
+    // Defined in tensor_prefetcher_manager_x280.cpp.
+    struct X280ServiceState;
+    struct X280ServiceStateDeleter {
+        void operator()(X280ServiceState* ptr) const;
+    };
+    bool on_x280_service() const;
+    void start_on_x280_service(const std::optional<MpfePolicy>& mpfe_policy);
+    void worker_loop_x280_service();
+    void stop_on_x280_service();
+
     MeshDevice* mesh_device_;
     // Grabs the owning MeshDevice's api_mutex_ for the duration of an API call.
     std::function<std::lock_guard<std::mutex>()> lock_api_function_;
@@ -402,6 +413,8 @@ private:
     // In benchmark mode, created only after kernels and the worker are live and
     // destroyed immediately after shutdown/drain so setup and cleanup are excluded.
     std::optional<tt::ScopedTimer<std::chrono::microseconds>> active_lifetime_timer_;
+
+    std::unique_ptr<X280ServiceState, X280ServiceStateDeleter> x280_state_;
 };
 
 }  // namespace distributed

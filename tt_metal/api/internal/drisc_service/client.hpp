@@ -13,15 +13,20 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #include <utility>
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
+namespace tt::tt_metal::distributed {
+class MeshDevice;
+}
 namespace tt::umd {
 class Cluster;
 struct CoreCoord;
@@ -36,8 +41,20 @@ inline constexpr uint32_t max_clients_per_seat = 8;
 inline constexpr uint32_t queue_capacity = 8;
 // Most copies one issue_batch() carries.
 inline constexpr uint32_t max_batch_copies = 64;
+// CMD_STREAM limits (matched against abi::STREAM_MAX_RECV / abi::STREAM_MAX_LOADS / l1::BOUNCE_BUFFER_SIZE).
+inline constexpr uint32_t stream_max_recv = 8;
+inline constexpr uint32_t stream_max_loads = 32;
+// Largest single CMD_STREAM DMA transaction guaranteed never to wrap-deadlock BounceArena (BOUNCE_BUFFER_SIZE / 2).
+inline constexpr uint32_t stream_max_txn_bytes = 48 * 1024;
+inline constexpr uint32_t stream_dram_alignment = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
+// GDDR6 MC MPFE ports per DRAM bank: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+inline constexpr uint32_t num_mpfe_ports = 3;
+// Highest GDDR6 MC MPFE round-robin weight a client may request; 0 is the hardware default.
+inline constexpr uint32_t max_mpfe_weight = 7;
+// Per-port GDDR6 MC MPFE round-robin weight: [0] NoC0 seat, [1] NoC1 seat, [2] ordinary (worker_endpoint[0]).
+using MpfeWeights = std::array<uint32_t, num_mpfe_ports>;
 
 // Host memory on `chip` the service can copy to or from, zeroed. Sets `device_addr` to its IOVA, which Client::host()
 // takes for its first byte. Throws when the chip has no sysmem manager or the IOVA lies at or above 1 << 58, which the
@@ -98,6 +115,34 @@ inline constexpr uint32_t max_windows_per_chip = 16;
 
 class SeatClientImpl;
 
+// Bench-branch device-seat helpers (needed by svc_gu).
+struct DeviceControlPage {
+    uint64_t local_addr = 0;
+    uint32_t noc_xy_addr = 0;
+};
+
+struct DeviceSeat {
+    uint32_t drisc_x = 0, drisc_y = 0;
+    uint32_t noc = 0;
+    uint32_t slot = 0, gen = 0;
+    uint32_t command_queue_addr = 0;
+    uint32_t doorbell_addr = 0;
+    uint32_t bank_noc_xy_addr = 0;
+    uint64_t bank_size = 0;
+    uint32_t stream_desc_addr = 0;
+    uint32_t stream_ack_base = 0;
+    uint32_t stream_loads_addr = 0;
+};
+
+tt::umd::Cluster& metal_umd_cluster();
+void at_mesh_close(tt::tt_metal::distributed::MeshDevice& mesh_device, std::function<void()> hook);
+std::array<std::pair<uint32_t, uint32_t>, num_nocs> bank_seat_noc0_xy(ChipId chip, uint32_t bank);
+std::pair<uint32_t, uint32_t> worker_noc0_xy(ChipId chip, uint32_t logical_x, uint32_t logical_y);
+// True when client locks and a free client slot can be acquired on both DRISC seats of banks [0, num_banks) on every
+// local chip of `mesh_device` (Blackhole MMIO-capable silicon, Watcher disabled, ABI-matching service ELFs present, no
+// seat held exclusively or exhausted). Releases every probe lock before returning and never boots or mutates a DRISC.
+bool seats_acquirable(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t num_banks);
+
 // One client's attachment to the service on one seat, made by a Client. Attaching launches the kernel when none runs;
 // destruction detaches. If the process dies first, the KMD detaches on its behalf and the OS drops its seat lock. Not
 // copyable or movable. One submitting thread per instance; other threads may call only done_count(), heartbeat(),
@@ -153,9 +198,17 @@ public:
     // first publish. Costs no PCIe read and stays readable when the chip hangs.
     uint32_t heartbeat() const;
 
-    // The seat's state, L1 heartbeat and slot words, and the control page's done_count, for error messages.
+    // The kernel's MPFE status words from L1 over PCIe (abi::MPFE_STATUS_*, [0] NoC0, [1] NoC1, [2] ordinary).
+    // Only the bank's NoC1 (free) seat accesses MC registers; NoC0 seat always reports {0, 0, 0}.
+    std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
+
+    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
+    // messages.
     std::string describe_state() const;
     std::pair<uint32_t, uint32_t> translated_xy() const;
+
+    // Bench-branch: device-driven seat coordinates and L1 addresses (valid when attached with a device control page).
+    DeviceSeat device_seat() const;
 
 private:
     friend class Client;
@@ -177,13 +230,16 @@ public:
     // its gate stays taken, all max_clients_per_seat slots stay attached, a hung kernel serves other clients, or the
     // kernel does not ack the attach in time (the message carries the seat's state, heartbeat and slot words). The ELFs
     // are built with tt-metal, not by the JIT, so TT_METAL_DISABLE_PRECOMPILED_FW=1 does not rebuild them; the first
-    // Client in a process logs a warning when it is set. Every seat issues through `issue_path`. `cluster` must outlive
-    // the Client.
+    // Client in a process logs a warning when it is set. Every seat issues through `issue_path` and requests
+    // `mpfe_weights[noc]` on its own GDDR6 MC MPFE port (0..max_mpfe_weight; effective weight across concurrent
+    // clients on a seat is the max). `cluster` must outlive the Client.
     Client(
         tt::umd::Cluster& cluster,
         ChipId chip,
         std::vector<uint32_t> banks,
-        IssuePath issue_path = IssuePath::Window);
+        IssuePath issue_path = IssuePath::Window,
+        MpfeWeights mpfe_weights = {},
+        std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page = {});
     ~Client();
 
     Client(const Client&) = delete;
