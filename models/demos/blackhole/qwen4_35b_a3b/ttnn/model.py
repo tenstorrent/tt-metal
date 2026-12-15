@@ -51,7 +51,7 @@ import torch
 from models.demos.blackhole.qwen4_35b_a3b.config import LINEAR, Qwen4Config
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import page_cache, reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan, wide_plan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 
 USERS = 32  # one tile row of decode users
@@ -153,6 +153,9 @@ def apply_lever_defaults(live: int | None = None, v2: bool = False, ring: bool =
     wide_plan.apply_env(
         env
     )  # K-H: QWEN4_WIDE / QWEN4_DFL_K -> QWEN4_WIDE + QWEN4_QSA_INDEX_K2=1 (K-D audit F1); {} and no change without the flag
+    chunk_plan.apply_env(
+        env
+    )  # K-A (D-722): QWEN4_WIDE_GDN=chunk -> the chunked kernel's environment contract (DEPTH_OUT 1, packed taps, OPT 127, F1 ...); {} and no change without the flag
     k1 = env.get("QWEN4_MTP_K", "1") == "1" and not wide_plan.active(env)
     for name, value in LEVER_DEFAULTS:
         if (name in K1_LEVERS and not k1) or (name == "QWEN4_GDN_TAPS_PACKED" and env.get("QWEN4_GDN_P3", "1") != "1"):

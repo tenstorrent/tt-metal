@@ -48,6 +48,7 @@ ap.add_argument("--seed", type=int, default=5)
 args = ap.parse_args()
 B, R = args.rows, args.reps
 PR = B * R
+S = gs.rec_stride() or R  # the page stride of one item's pending records (QWEN4_GDN_REC_STRIDE; the wide model: 8)
 MODES = [tuple(int(x) for x in (m.split(":") + ["0", "0"])[:3]) for m in args.modes.split(",")]
 assert PR <= 32 and MODES[0][:2] in (
     (1, 0),
@@ -158,10 +159,10 @@ def chunked_oracle(seed=77):
     k_r = k_r * torch.rsqrt(k_r.square().sum(-1, keepdim=True))
     u_r = 0.1 * torch.randn(B, D.HEADS, D.HEAD_DIM, generator=gen)
     g_r = 0.7 + 0.25 * torch.rand(B, D.HEADS, generator=gen)
-    prefill = torch.zeros(B * D.HEADS * R, gs.REC_PAGE_ELEMS)
+    prefill = torch.zeros(B * D.HEADS * S, gs.REC_PAGE_ELEMS)
     for lane in range(B):
         for head in range(D.HEADS):
-            page = prefill[(head * B + lane) * R]
+            page = prefill[(head * B + lane) * S]
             page[:128], page[128:256], page[256] = k_r[lane, head], u_r[lane, head], g_r[lane, head]
     s0p = g_r[..., None, None] * s0 + torch.einsum("lhk,lhv->lhkv", k_r, u_r)
     state_j, gated = s0p.clone(), torch.zeros(PR, D.VALUE_WIDTH, dtype=torch.bfloat16)
@@ -197,8 +198,8 @@ for full, replay, chunked in MODES:
     rec = None
     if full & 2 or replay:
         rec = up(
-            (chunk[0] if chunked else torch.zeros(B * D.HEADS * R, gs.REC_PAGE_ELEMS)).reshape(
-                B * D.HEADS * R, 1, 1, gs.REC_PAGE_ELEMS
+            (chunk[0] if chunked else torch.zeros(B * D.HEADS * S, gs.REC_PAGE_ELEMS)).reshape(
+                B * D.HEADS * S, 1, 1, gs.REC_PAGE_ELEMS
             ),
             ttnn.float32,
             DRAM,
@@ -225,12 +226,12 @@ for full, replay, chunked in MODES:
     )
     ok = ok and checks["state_pcc"] >= 0.9999 and checks["gated_pcc"] >= 0.999 and checks["ring_exact"]
     if rec is not None and full & 2:
-        pages = down(rec).reshape(B * D.HEADS * R, gs.REC_PAGE_ELEMS)
+        pages = down(rec).reshape(B * D.HEADS * S, gs.REC_PAGE_ELEMS)
         kk, uu, gg = [], [], []
         for lane in range(B):
             for head in range(D.HEADS):
                 for j in range(R):
-                    page, row = pages[(head * B + lane) * R + j], lane * R + j
+                    page, row = pages[(head * B + lane) * S + j], lane * R + j
                     kk.append((page[:128], host_k[row, head]))
                     uu.append((page[128:256], host_u[row, head]))
                     gg.append((page[256], host_g[row, head]))

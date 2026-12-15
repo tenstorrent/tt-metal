@@ -65,6 +65,11 @@ namespace {
 constexpr bool pr = GDN_ROWS_STUB > 1 && (GDN_ROWS_FULL & 1), rec_on = pr && (GDN_ROWS_FULL & 2),
                snap_on = pr && (GDN_ROWS_FULL & 4);
 constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, cb_rec = 37, rec_tiles = 9;
+// the page stride of one item's pending records (reader.cpp: GDN_REC_STRIDE, default 0 = R)
+#ifndef GDN_REC_STRIDE
+#define GDN_REC_STRIDE 0
+#endif
+constexpr uint32_t rec_stride = GDN_REC_STRIDE ? GDN_REC_STRIDE : pr_rows;
 // G-A0c (compute.cpp): ONE o / record set per item with all R rows, not one per repetition
 #ifndef GDN_ROWS_CHUNKED
 #define GDN_ROWS_CHUNKED 0
@@ -262,7 +267,7 @@ void kernel_main() {
                     const uint32_t rk_l1 = rk.get_write_ptr(), ru_l1 = ru.get_write_ptr(), dec_l1 = dec.get_write_ptr();
                     fill_words(rk_l1, head_tiles * fp32_tile_bytes / 4, 0);
                     fill_words(ru_l1, head_tiles * fp32_tile_bytes / 4, 0);
-                    const uint32_t rec_page = item_page(lane, head, rows) * pr_rows;
+                    const uint32_t rec_page = item_page(lane, head, rows) * rec_stride;
                     for (uint32_t t = 0; t < head_tiles; ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             const uint32_t dst = t * fp32_tile_bytes + half * 1024, src = (2 * t + half) * 64;
@@ -330,7 +335,7 @@ void kernel_main() {
                 }
                 for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 4096 ? 0 : pr_rows); ++j) {
                     const uint32_t row = lane * pr_rows + j;
-                    const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
+                    const uint32_t page = item_page(lane, head, rows) * rec_stride + j;
                     const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
                     for (uint32_t t = 0; t < 8; ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {
@@ -415,7 +420,7 @@ void kernel_main() {
                         CoreLocalMem<volatile uint32_t> g(rc.get_read_ptr() + 8 * fp32_tile_bytes);
                         g[0] = g[((row >> 4) * 2 + (head >> 4)) * 256 + (row & 15) * 16 + (head & 15)];
                     }
-                    const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
+                    const uint32_t page = item_page(lane, head, rows) * rec_stride + j;
                     const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
                     for (uint32_t t = 0; t < (GDN_CHUNK_ABL & 4096 ? 0 : 8); ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {

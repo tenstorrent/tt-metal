@@ -557,13 +557,13 @@ class ConverterLayer:
         return self.mix.mixer_v2(block) if self.kind == "gdn" else self.mix.mixer_lanes(block)
 
     # ---- WP6 (MTP k >= 2): k + 1 rows per user (``mtp_vk.VkCtx``) ----------------------------------------------------------------------------
-    def enable_vk(self, vk):
+    def enable_vk(self, vk, chunk=False):
         if hasattr(
             vk, "live_rows"
         ):  # K-H (``WideCtx``): the round's B W rows (the k = 2 / 3 ``VkCtx`` leaves the build's B, byte for byte)
             self.set_hc_live_rows(vk.live_rows)
         if self.kind == "gdn":
-            self.mix.enable_vk(vk)
+            self.mix.enable_chunk(vk) if chunk else self.mix.enable_vk(vk)  # K-A (D-722): QWEN4_WIDE_GDN=chunk
         elif hasattr(
             vk, "lane_perms"
         ):  # K-H (``mtp_wide.WideCtx``): the QSA lanes chain at rows_per_user = W (K-D: K2 index program, ``qsa_wide``)
@@ -577,6 +577,10 @@ class ConverterLayer:
         if self.kind != "gdn":
             return self.mix.mixer_lanes(block)
         return self.mix.mixer_vk(block) if k is None else self.mix.mixer_vk(block, k=k)
+
+    def mixer_chunk(self, block, ctx, k):
+        """K-A (D-722, ``QWEN4_WIDE_GDN=chunk``): the GDN mixer of a round of ``k + 1`` rows per user in ONE launch (``GdnShard.mixer_chunk``)."""
+        return self.mix.mixer_chunk(block, k + 1)
 
     def commit_vk(self, k=None):
         if self.kind == "gdn":

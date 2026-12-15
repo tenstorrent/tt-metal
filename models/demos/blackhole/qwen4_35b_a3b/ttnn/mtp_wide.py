@@ -11,7 +11,8 @@ What each merged track contributes, and what is a stand-in (the stand-ins are th
 * trunk rows      compact row ``j B + u`` (iface I1); the 32-row carrier holds B W live rows, the padded rows replicate compact row 0 in the host-built ids (``iface.pack_ids``).
 * GDN             STAND-IN: today's SERIAL ``gdn_step`` (``GdnShard.mixer_vk``: W calls per layer on the row groups moved to lanes 0..B-1) + dense snapshots (W - 1 per lane) + the interim where-chain commit
                   (``GdnShard.commit_vk``, advance index 1..W).  The seam for K-A's V2 chunked kernel + K-B1's one-program ``GdnCommitWide`` is ``MtpWideModel._make_committer`` (K-B1: needs ``ring_stack`` / the dense ``snaps`` slab,
-                  which today's per-tensor allocations do not provide) and ``WideMixers.gdn`` (K-A: replaces ``mixer_vk``); both refuse their flags loudly until they exist.
+                  which today's per-tensor allocations do not provide) and ``WideMixers.gdn`` (K-A: replaces ``mixer_vk``).  ``QWEN4_WIDE_GDN=chunk`` (D-722, default off, ``dfl/chunk_plan.py``) wires K-A's chunked
+                  kernel there (ONE launch per layer, V2 pending records, stacked ring) with K-B1's PENDING-mode commit: TIMING path while ``gdn_step.KERNEL_REAL`` is False (needs ``QWEN4_WIDE_TIMING_ONLY=1``).
 * QSA             K-D: ``rows_per_user`` = W lanes per user, lane row ``16 pair + W i + j`` (canonical ``W i + j`` on the 1x4 mesh), the K2 position-keyed index program (``QWEN4_QSA_INDEX_K2=1``, set together with the width flag and
                   REQUIRED at build: K-D audit F1), ``enable_lanes`` / ``mixer_lanes`` of the layer.
 * MoE             K-C: B W rows through the stock ``moe_compute`` block (``QWEN4_MOE_STREAM`` forced off: ``stream_rows`` refuses 20 / 24 rows), padded rows routed like compact row 0 (``fold_dead``: ``set_dead_live(B W)`` per width,
@@ -40,6 +41,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import hc_taps, moe_front_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan as CP
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
@@ -230,25 +232,29 @@ class NoDraft:
 
 
 class WideMixers:
-    """The GDN seam: ``gdn(layer, block, k)`` is the serial ``gdn_step`` stand-in (``k + 1`` calls on the row groups); K-A's V2 chunked kernel replaces this one function.  ``QWEN4_GDN_CHUNK`` is K-A's flag:
-    set before the kernel is wired here, the build refuses (a silent serial fallback would hide a missing kernel in a timing window).
+    """The GDN seam: ``gdn(layer, block, lc, k)`` is the serial ``gdn_step`` stand-in (``k + 1`` calls on the row groups; the default, ``QWEN4_WIDE_GDN`` unset / ``serial``) or, under ``QWEN4_WIDE_GDN=chunk`` (K-A, D-722,
+    ``dfl/chunk_plan.py``), ONE chunked launch per layer (``GdnShard.mixer_chunk``; the layers were built with ``enable_vk(vk, chunk=True)``).  ``QWEN4_GDN_CHUNK`` is K-H's placeholder name, never wired: set, the build refuses
+    (a silent serial fallback would hide a missing kernel in a timing window).
     """
 
     ENV_CHUNK = "QWEN4_GDN_CHUNK"
-    chunked = None  # K-A: ``callable(layer, block, k) -> partial`` once its kernel is integrated
 
     @classmethod
     def check(cls, env=None):
         env = os.environ if env is None else env
-        if env.get(cls.ENV_CHUNK, "0") == "1" and cls.chunked is None:
+        if env.get(cls.ENV_CHUNK, "0") == "1":
             raise NotImplementedError(
-                f"{cls.ENV_CHUNK}=1: K-A's chunked GDN kernel is not wired into the wide round yet (K-H ships the serial gdn_step stand-in; WideMixers.chunked is the seam)"
+                f"{cls.ENV_CHUNK}=1: K-A's chunked GDN kernel is wired behind {CP.ENV_GDN}=chunk (D-722), not under this name"
             )
+        if CP.active(env):
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step
+
+            CP.check_flags(env, kernel_real=gdn_step.KERNEL_REAL)
 
     @classmethod
     def gdn(cls, layer, block, lc, k):
-        if cls.chunked is not None and os.environ.get(cls.ENV_CHUNK, "0") == "1":
-            return cls.chunked(layer, block, k)
+        if CP.active():
+            return layer.mixer_chunk(block, lc, k)
         return layer.mixer_vk(block, lc, k=k)
 
 
@@ -338,15 +344,24 @@ class MtpWideModel(MtpVkModel):
         self.v2 = self.vk = WideCtx(
             self.mesh, self.wcfg, self.build.shared, widths=self.widths, dead_rows=o.v2_dead_rows, pairs=pairs
         )
+        self.chunk = CP.active()
+        if (
+            self.chunk
+        ):  # K-A (D-722): the contract + L1 check of the chunked kernel BEFORE the persistent buffers (stack, records) are allocated
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step
+
+            phase("wide_gdn_chunk", W=w, B=B, **CP.check_build(gdn_step, B, w), **CP.buffer_bytes(B, w))
         for layer in self.layers:
-            layer.enable_vk(self.vk)
+            layer.enable_vk(self.vk, chunk=True) if self.chunk else layer.enable_vk(self.vk)
         phase(
             "wide_enabled",
             W=w,
             B=B,
             widths=list(self.widths),
             dead_rows=self.vk.dead_rows,
-            snapshots_mb=round(WP.rounds_snapshots_bytes(self.wcfg) / 2**20, 1),
+            snapshots_mb=0.0
+            if self.chunk
+            else round(WP.rounds_snapshots_bytes(self.wcfg) / 2**20, 1),  # V2: no dense slab
         )
         self.committer = self._make_committer()
         self.no_draft = True
@@ -380,8 +395,9 @@ class MtpWideModel(MtpVkModel):
 
     # ---- seams ------------------------------------------------------------------------------------------------------------------------------------------
     def _make_committer(self):
-        """K-B1's one-program ``GdnCommitWide`` (``QWEN4_GDN_COMMIT_WIDE=1``) needs the per-layer ``ring_stack`` (one [1, 1, 32 (W + 3), 2048] tensor) and the dense ``snaps`` slab K-A's row kernel will provide; today's
-        ``GdnShard.enable_vk`` allocates separate per-page tensors, so the flag is refused until then.  ``None`` = the interim where-chain commit (``commit_vk``, per layer).
+        """K-B1's one-program ``GdnCommitWide`` (``QWEN4_GDN_COMMIT_WIDE=1``) needs the per-layer ``ring_stack`` (one [1, 1, 32 (W + 3), 2048] tensor) and, in SNAPSHOT mode, the dense ``snaps`` slab; the serial path's
+        ``GdnShard.enable_vk`` allocates separate per-page tensors, so the flag is refused there.  ``QWEN4_WIDE_GDN=chunk`` (K-A, ``GdnShard.enable_chunk``) provides the stack and no slab: the committer is built in PENDING
+        mode (V2: the commit moves the conv ring only, the next round's GDN replays the pending records by the lane word ``adv``).  ``None`` = the interim where-chain commit (``commit_vk``, per layer).
         """
         if os.environ.get("QWEN4_GDN_COMMIT_WIDE", "0") != "1":
             if gdn_commit.enabled():  # the server catalog lists the k = 1 levers: not an error, not this round's commit
@@ -394,9 +410,12 @@ class MtpWideModel(MtpVkModel):
             raise NotImplementedError(
                 "QWEN4_GDN_COMMIT_WIDE=1: GdnCommitWide needs shards with ring_stack + a dense snaps slab (K-A's row kernel layout); GdnShard.enable_vk allocates per-page tensors"
             )
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import commit as C
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit.wide import GdnCommitWide
 
-        return GdnCommitWide(gdn, self.mesh, self.W)
+        if CP.active():
+            return GdnCommitWide(gdn, self.mesh, self.W, mode=C.PENDING)
+        return GdnCommitWide(gdn, self.mesh, self.W)  # flags off: the call is K-H's, argument for argument
 
     @property
     def wide_widths(self) -> tuple:
@@ -571,8 +590,10 @@ class MtpWideModel(MtpVkModel):
         if self.ple_lane is not None:
             self.ple_lane.commit(w)
 
-    def commit_wide(self, pos, adv):
-        """Per lane commit of the pending round: ``adv`` [B] in 1 .. w (an idle lane 1).  Callable between rounds (K-F folds it into the next ``launch_wide``)."""
+    def commit_wide(self, pos, adv, live=None):
+        """Per lane commit of the pending round: ``adv`` [B] in 1 .. w (an idle lane 1).  Callable between rounds (K-F folds it into the next ``launch_wide``).  ``live`` [B] bool (default all live): the idle lanes' table word is
+        0 (K-A's V2 prologue replays nothing on them: an admitted lane's state must not see a stale record); only the PENDING committer uses it.
+        """
         tp = time.perf_counter()
         if not self._pending:
             raise RuntimeError("MtpWideModel.commit: no uncommitted round (a commit is not idempotent)")
@@ -584,7 +605,7 @@ class MtpWideModel(MtpVkModel):
         self._pending = False
         self.vk.set_adv(adv)
         if self.committer is not None:
-            self.committer.set_adv(adv)
+            self.committer.set_adv(adv) if live is None else self.committer.set_adv(adv, live=live)
         if self.ple_lane is not None:
             if self._write0_pos is None or not np.array_equal(self._write0_pos, pos):
                 self.ple_lane.set_write0(pos)
@@ -652,6 +673,10 @@ class MtpWideModel(MtpVkModel):
     def reset_state(self):
         Qwen4Model.reset_state(self)
         self._pending = False
+        if (
+            getattr(self, "chunk", False) and self.committer is not None
+        ):  # a fresh sequence: no lane replays a record of the previous one
+            self.committer.set_adv(np.zeros(self.B, dtype=np.int64), live=np.zeros(self.B, dtype=bool))
         if self.ple_lane is not None:
             self.ple_lane.reset()
 
@@ -663,9 +688,14 @@ class MtpWideModel(MtpVkModel):
         Qwen4Model.close(self)
 
     # ---- prefill + rounds (the in-process demo) -------------------------------------------------------------------------------------------------------------
-    def generate_wide(self, prompts, new_tokens: int, *, width=None, draft_hook=None, on_round=None) -> WideResult:
+    def generate_wide(
+        self, prompts, new_tokens: int, *, width=None, draft_hook=None, on_round=None, force=None
+    ) -> WideResult:
         """Greedy decode of B equal-length prompts, per-user advance 1 .. w.  ``draft_hook(round, emitted, d [B, w - 1]) -> d`` gives the drafts (zeros without a hook: every round advances 1, the plain greedy ids).
         The emitted ids equal the plain greedy ids of the same build whatever the drafts are (the gate: tokens bit-equal to the production W = 2 path).
+        ``force`` (default None = the loop above, unchanged; K-A's token-identity A/B, ``tests/perf/gdn/ti_ab.py``): TEACHER FORCING, an object with ``first(x [B]) -> x`` (called once with the prefill's first token) and
+        ``verdict(round, emitted, v, d, y) -> v`` (called with each round's ``iface.Verdict`` before it is committed; may replace ``emitted`` / ``x_next`` but not ``adv``): the committed stream is the reference's, the
+        mismatches are the harness's to record.
         """
         w = self.W if width is None else int(width)
         B, host, k = self.B, (self.parts.ple_host if self.uses_ple else None), w - 1
@@ -702,6 +732,8 @@ class MtpWideModel(MtpVkModel):
         else:
             x = torch.as_tensor(ro.y[:, k]).clone()
         d = torch.zeros(B, k, dtype=torch.int64)
+        if force is not None:
+            x = torch.as_tensor(force.first(x)).clone()
         emitted = [[int(x[u])] for u in range(B)]
         prefill_s, tr = time.perf_counter() - tp, time.perf_counter()
         self.opts.use_trace = traced
@@ -711,6 +743,8 @@ class MtpWideModel(MtpVkModel):
                 d = torch.as_tensor(draft_hook(len(rounds), emitted, d)).reshape(B, k)
             ro, ctx_after = self.round(x, d, pos, width=w)
             v = I.verdict(cfg, ro.y, d.numpy(), pos)
+            if force is not None:
+                v = force.verdict(len(rounds), emitted, v, d.numpy(), ro.y)
             self.commit_wide(pos, v.adv)
             for u in range(B):
                 emitted[u].extend(v.emitted[u])

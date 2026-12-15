@@ -49,6 +49,13 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #endif
 constexpr bool pr = GDN_ROWS_STUB > 1 && (GDN_ROWS_FULL & 1);
 constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, replay_n = pr ? GDN_ROWS_REPLAY : 0;
+// QWEN4_GDN_REC_STRIDE (G-A0c, wide model): the page stride of one item's pending records (default 0 = R =
+// GDN_ROWS_STUB, as before).  A round of another width must find its predecessor's records at the same pages, so the
+// wide model fixes it at MAX_W = 8 (KA_DESIGN.md section 1).
+#ifndef GDN_REC_STRIDE
+#define GDN_REC_STRIDE 0
+#endif
+constexpr uint32_t rec_stride = GDN_REC_STRIDE ? GDN_REC_STRIDE : pr_rows;
 // Perf ablation only (QWEN4_GDN_ABLATE bitmask, results are garbage): 1 skip tap reads, 2 skip older-slot reads, 4 skip
 // state reads, 8 skip the newest-slot write, 16 skip the state write (writer), 256 skip the a/b and z reads, 1024 skip
 // the projection q/k/v reads of the conv.
@@ -717,7 +724,7 @@ void kernel_main() {
                         fill_words(rk_l1, head_tiles * fp32_tile_bytes / 4, 0);
                         fill_words(ru_l1, head_tiles * fp32_tile_bytes / 4, 0);
                     }
-                    const uint32_t page = item_page(lane, head, rows) * pr_rows + p;
+                    const uint32_t page = item_page(lane, head, rows) * rec_stride + p;
                     for (uint32_t t = 0; t < head_tiles; ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             const uint32_t dst = t * fp32_tile_bytes + half * 1024, src = (2 * t + half) * 64;

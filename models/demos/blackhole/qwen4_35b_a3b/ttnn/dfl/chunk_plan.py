@@ -1,0 +1,208 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""K-A (D-722): the host plan of the CHUNKED GDN round inside the wide model (``mtp_wide.WideMixers.gdn``), behind ``QWEN4_WIDE_GDN=chunk``, default OFF (``serial`` = today's W serial ``gdn_step`` calls).  Pure python +
+numpy, NO ttnn import: the flag and its refusals, the kernel's environment contract, the buffer shapes of one GDN layer, the row maps between the trunk's carrier rows and the kernel's tile rows, and the static L1 check
+are shared by the device classes (``layer.GdnShard.enable_chunk`` / ``mixer_chunk``, ``mtp_wide``) and the host tests.
+
+What ``chunk`` is today: the G-A0c census stub (``QWEN4_GDN_ROWS_CHUNKED_STUB``, ``QWEN4_GDN_CHUNK_OPT`` = 127, Neumann solve) driven through ``gdn_step.chunk_round(W)`` on the layer's projection, with K-B1's ``GdnCommitWide`` in
+PENDING mode (V2: the commit moves no state, only the conv ring roles) launched once per round after the last layer from the host's accepted counts.  The stub is a REAL chunk on real data for ONE replayed record and the
+old per-row conv histories (ttsim PASS against the serial chain), but it is not the final round: ``gdn_step.KERNEL_REAL`` is False and ``chunk`` then needs ``QWEN4_WIDE_TIMING_ONLY=1`` (the tokens are not the serial
+path's).  KA_DESIGN.md section 13 lists exactly what is missing (the G-A1 list).
+
+Shapes per GDN layer and chip (B users, W rows per user, 8 value heads per chip):
+
+* ``ring_stack``  bf16 TILE ``[1, 1, 32 (W + 3), 2048]``: page r = the conv input rows of role r (A, B, C = history t-3 .. t-1, W1 .. W_W = the conv row of round row j - 1), lane = tile row (K-B1's table: role stride 64 pages).
+* ``rec``         fp32 ROW_MAJOR ``[B 8 MAX_W, 1, 1, 272]``: the pending records (k fp32[128] | u fp32[128] | g segment 64 B = 1,088 B) of item (lane, head) at pages ``(lane 8 + head) MAX_W + j``; the stride is MAX_W
+                  whatever the round's width (``QWEN4_GDN_REC_STRIDE``) so a round of another width replays its predecessor.
+* ``state``       the layer's head-major sharded fp32 state ``[8, B, 128, 128]`` (``gdn_p3``), in place; holds S_0 of the NEXT round after each round (V2).
+* no snapshot slab: PENDING mode has none (the V1 slab ``snaps`` is the serial path's, W - 1 state-sized tensors per layer).
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+from . import iface as I
+
+ENV_GDN = "QWEN4_WIDE_GDN"
+ENV_COMMIT_WIDE = "QWEN4_GDN_COMMIT_WIDE"  # K-B1 (gdn_commit/wide.py ENV)
+ENV_TIMING_ONLY = "QWEN4_WIDE_TIMING_ONLY"  # mtp_wide.ENV_TIMING_ONLY
+ENV_ABLATE = "QWEN4_WIDE_ABLATE"  # mtp_wide.ENV_ABLATE
+MODES = ("serial", "chunk")
+
+TILE_ROWS = I.TILE_ROWS
+HEADS = I.GDN_HEADS_PER_CHIP
+REC_STRIDE = I.MAX_W  # page stride of one item's pending records (gdn_step.MAX_W)
+REC_PAGE_BYTES = 1088  # k 512 | u 512 | g 64 (gdn_step.REC_PAGE_BYTES)
+REC_PAGE_ELEMS = REC_PAGE_BYTES // 4
+QKV_WIDTH = 2048
+BF16_TILE = 2048
+L1_BUDGET = (
+    882688 - 112576
+)  # gdn_step2.MODEL_L1_BUDGET: the L1 the 40-layer model leaves the static CBs of a GDN program (a test pins the equality; gdn_step2 imports ttnn)
+
+# The kernel's environment contract.  REQUIRED: the value the chunked stub needs (gdn_step.check_rows_stub: one item per core, one-deep state CBs; the 786 KB of the plain taps do not fit the model's L1, the packed taps do);
+# an explicit other value is refused, an unset one is set by ``apply_env``.  DEFAULTS: setdefault only (a measured configuration, G-A0c: OPT 127 = the cut of the fixed chunk overhead, F1 = the reader fill unroll, OUTLINE >= 1
+# because the TRISC text of the chunked build does not fit the kernel config buffer otherwise).
+REQUIRED = {"QWEN4_GDN_DEPTH_OUT": "1", "QWEN4_GDN_DEPTH_IN_ITEMS": "1", "QWEN4_GDN_TAPS_PACKED": "1"}
+DEFAULTS = {"QWEN4_GDN_CHUNK_OPT": "127", "QWEN4_GDN_FILL_UNROLL": "1", "QWEN4_GDN_OUTLINE": "1"}
+OWNED = (
+    "QWEN4_GDN_ROWS_STUB",
+    "QWEN4_GDN_ROWS_CHUNKED_STUB",
+    "QWEN4_GDN_ROWS_FULL",
+    "QWEN4_GDN_ROWS_REPLAY",
+    "QWEN4_GDN_REC_STRIDE",
+)  # set per launch by ``gdn_step.chunk_round``: a process-wide value would turn every other gdn_step program into a stub
+
+
+# ---- the flag -----------------------------------------------------------------------------------------------------------------------------------------------
+def mode(env=None) -> str:
+    """``serial`` (default: unset / empty / ``serial``) or ``chunk``; anything else is a typo and raises."""
+    env = os.environ if env is None else env
+    raw = str(env.get(ENV_GDN, "")).strip().lower()
+    if raw in ("", "serial"):
+        return "serial"
+    if raw == "chunk":
+        return "chunk"
+    raise ValueError(f"{ENV_GDN}={raw!r}: one of {MODES} (unset = serial)")
+
+
+def active(env=None) -> bool:
+    return mode(env) == "chunk"
+
+
+def apply_env(env=None) -> dict:
+    """The chunked round's environment (``model.apply_lever_defaults``; {} and no change unless ``QWEN4_WIDE_GDN=chunk`` AND the width flag): ``REQUIRED`` unset -> set (an explicit conflicting value raises), ``DEFAULTS`` setdefault.
+    Must run before ``gdn_step`` is imported (DEPTH_OUT / TAPS_PACKED are read at import).  Returns what was set."""
+    from . import wide_plan
+
+    env = os.environ if env is None else env
+    if not active(env) or not wide_plan.active(
+        env
+    ):  # the flag is the wide model's: the production k = 1 path never changes
+        return {}
+    out = {}
+    for name, value in REQUIRED.items():
+        if name in env and env[name] != value:
+            raise ValueError(f"{ENV_GDN}=chunk needs {name}={value} (the chunked kernel's contract), got {env[name]!r}")
+        if env.get(name) != value:
+            env[name] = value
+            out[name] = value
+    for name, value in DEFAULTS.items():
+        if name not in env:
+            env[name] = value
+            out[name] = value
+    return out
+
+
+def check_flags(env=None, kernel_real: bool = False) -> None:
+    """Build-time refusals of ``QWEN4_WIDE_GDN=chunk`` (before the multi-minute build): the pending-mode commit, the timing acknowledgement while the kernel is the census stub, the kernel's environment contract,
+    no GDN ablation, no process-wide row-stub flags.  A no-op for ``serial``."""
+    env = os.environ if env is None else env
+    if not active(env):
+        return
+    if env.get(ENV_COMMIT_WIDE, "0") != "1":
+        raise ValueError(
+            f"{ENV_GDN}=chunk needs {ENV_COMMIT_WIDE}=1: the V2 round leaves its state to the next round's replay and moves only the conv ring, which is K-B1's GdnCommitWide in PENDING mode"
+        )
+    if not kernel_real and env.get(ENV_TIMING_ONLY) != "1":
+        raise ValueError(
+            f"{ENV_GDN}=chunk runs the G-A0c census stub (conv histories of the old tap path, one replayed record): its tokens are not the serial path's.  Set {ENV_TIMING_ONLY}=1 to acknowledge a timing-only run (KA_DESIGN.md section 13)"
+        )
+    if "gdn" in {t.strip() for t in str(env.get(ENV_ABLATE, "")).split(",")}:
+        raise ValueError(f"{ENV_ABLATE}=gdn runs the serial 1-row kernel: not combinable with {ENV_GDN}=chunk")
+    for name, value in REQUIRED.items():
+        if env.get(name) != value:
+            raise ValueError(
+                f"{ENV_GDN}=chunk needs {name}={value}, got {env.get(name)!r} (model.apply_lever_defaults sets it; it is read when gdn_step is imported)"
+            )
+    ol = env.get("QWEN4_GDN_OUTLINE", "0")
+    if not ol.isdigit() or int(ol) < 1:
+        raise ValueError(
+            f"{ENV_GDN}=chunk needs QWEN4_GDN_OUTLINE >= 1 (the TRISC text of the chunked build does not fit at 0), got {ol!r}"
+        )
+    opt = env.get("QWEN4_GDN_CHUNK_OPT", "0")
+    if not opt.isdigit() or not 0 <= int(opt) <= 127:
+        raise ValueError(f"QWEN4_GDN_CHUNK_OPT is the bitmask 0..127, got {opt!r}")
+    for name in OWNED:
+        if name in env:
+            raise ValueError(f"{name} is set per launch by gdn_step.chunk_round: unset it under {ENV_GDN}=chunk")
+
+
+def check_shape(B: int, W: int) -> None:
+    """The chunked kernel's shape: one item per core (B 8 <= 110 cores) and the B W rows of the round in one projection tile (the stub's lane x row blocks)."""
+    I.check_w(W)
+    if W < 2 or B < 1 or B * W > TILE_ROWS or B * HEADS > 110:
+        raise ValueError(
+            f"the chunked GDN round needs 2 <= W <= {I.MAX_W}, B W <= {TILE_ROWS} and B 8 <= 110 items, got B = {B}, W = {W}"
+        )
+
+
+# ---- buffers --------------------------------------------------------------------------------------------------------------------------------------------------
+def ring_stack_shape(W: int) -> tuple:
+    return (1, 1, TILE_ROWS * (I.check_w(W) + 3), QKV_WIDTH)
+
+
+def rec_shape(B: int) -> tuple:
+    return (B * HEADS * REC_STRIDE, 1, 1, REC_PAGE_ELEMS)
+
+
+def buffer_bytes(B: int, W: int, layers: int = I.GDN_LAYERS) -> dict:
+    """DRAM bytes of the persistent chunked-round buffers per chip: per layer and over ``layers`` (the serial path's snapshot slab would add ``(W - 1) B 8 64 KB`` per layer)."""
+    ring = int(np.prod(ring_stack_shape(W))) * 2
+    rec = B * HEADS * REC_STRIDE * REC_PAGE_BYTES
+    return {"ring_stack": ring, "rec": rec, "layer": ring + rec, "total": layers * (ring + rec)}
+
+
+# ---- row maps: the trunk's carrier rows <-> the kernel's tile rows ---------------------------------------------------------------------------------------------
+def chunk_row(lane: int, j: int, R: int) -> int:
+    """The kernel's tile row of (lane, round row j): the R rows of a lane are contiguous (the G-A0b / G-A0c layout ``lane R + j``)."""
+    return lane * R + j
+
+
+def compact_row(B: int, u: int, j: int) -> int:
+    """The carrier row of (user u, round row j) in the trunk (``iface.compact_row``, I1): ``j B + u``."""
+    return j * B + u
+
+
+def row_perm(B: int, W: int) -> np.ndarray:
+    """int64 [32]: the carrier row each KERNEL tile row takes (``-1`` = an unused tile row ``>= B W``).  ``P @ carrier`` = the kernel's projection; the output goes back through ``P^T``."""
+    check_shape(B, W)
+    perm = np.full(TILE_ROWS, -1, np.int64)
+    for u in range(B):
+        for j in range(W):
+            perm[chunk_row(u, j, W)] = compact_row(B, u, j)
+    return perm
+
+
+def perm_matrix(B: int, W: int) -> np.ndarray:
+    """float32 [32, 32] 0/1 with ``P[kernel row, carrier row] = 1``; rows >= B W are zero (``P^T`` zeroes the carrier rows >= B W: the padded rows of the carrier come back as zeros, like the serial GDN's dead rows)."""
+    perm = row_perm(B, W)
+    P = np.zeros((TILE_ROWS, TILE_ROWS), np.float32)
+    for r, c in enumerate(perm):
+        if c >= 0:
+            P[r, c] = 1.0
+    return P
+
+
+# ---- the build check -------------------------------------------------------------------------------------------------------------------------------------------
+def check_build(gs, B: int, W: int, env=None) -> dict:
+    """Facts + refusals of the chunked build against the ``gdn_step`` module ``gs``: its import-time constants must be the contract's (``apply_env`` ran before the import), the static CBs of one core must fit the model's L1
+    (``L1_BUDGET``).  Returns {cb_bytes, budget, margin, kernel_real} for the phase log."""
+    check_shape(B, W)
+    if gs.DEPTH_OUT != 1:
+        raise ValueError(
+            f"{ENV_GDN}=chunk needs gdn_step.DEPTH_OUT == 1 (QWEN4_GDN_DEPTH_OUT is read at import: set it before gdn_step is imported), got {gs.DEPTH_OUT}"
+        )
+    if not gs.taps_packed_enabled():
+        raise ValueError(
+            f"{ENV_GDN}=chunk needs the packed taps (QWEN4_GDN_TAPS_PACKED=1 and the p3 preset): the plain taps' CBs ({gs.chunk_l1_bytes(1, False)} B) exceed the model's L1 budget {L1_BUDGET} B"
+        )
+    need = gs.chunk_l1_bytes(1, True)
+    if need > L1_BUDGET:
+        raise ValueError(
+            f"the chunked round's static CBs need {need} B per core, over the model's L1 budget {L1_BUDGET} B by {need - L1_BUDGET} B"
+        )
+    return {"cb_bytes": need, "budget": L1_BUDGET, "margin": L1_BUDGET - need, "kernel_real": bool(gs.KERNEL_REAL)}

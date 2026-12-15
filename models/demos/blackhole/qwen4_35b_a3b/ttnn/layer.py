@@ -242,6 +242,7 @@ class GdnShard:
             reset_fast.zero_(self.state)
             for slot in self.ring:
                 reset_fast.zero_(slot)
+            self._zero_chunk()
             return
         rows = self.rows
         state = torch.zeros(rows, D.HEADS, D.HEAD_DIM, D.HEAD_DIM) if init_state is None else init_state
@@ -254,6 +255,18 @@ class GdnShard:
         zero = ttnn.from_torch(torch.zeros(1, 1, rows, D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
         for slot in self.ring:
             ttnn.copy_host_to_device_tensor(zero, slot)
+        self._zero_chunk()
+
+    def _zero_chunk(self):
+        """``QWEN4_WIDE_GDN=chunk`` (``enable_chunk``): a fresh sequence starts from a zero conv history in the stacked ring (the pending records need no reset: the commit table's lane word 0 means no replay)."""
+        t = getattr(self, "ring_stack", None)
+        if t is None:
+            return
+        if reset_fast.device():
+            reset_fast.zero_(t)
+            return
+        zero = ttnn.from_torch(torch.zeros(tuple(t.shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        ttnn.copy_host_to_device_tensor(zero, t)
 
     def state_host(self) -> torch.Tensor:
         """The recurrent state on the host, lane-major ``[rows, 8, 128, 128]`` fp32 (either layout)."""
@@ -562,6 +575,43 @@ class GdnShard:
                 ttnn.where(vk.ge[m], seq[base + m - 1], dst, output_tensor=dst)
         for m in range(1, k + 1):
             ttnn.where(vk.eq[m], self.snaps[m - 1], self.state, output_tensor=self.state)
+
+    # ---- K-A (D-722): the chunked round (``QWEN4_WIDE_GDN=chunk``, ``ttnn/dfl/chunk_plan.py``): ONE ``gdn_step`` launch per layer for all W rows, V2 pending records, K-B1's PENDING commit -----------------
+    def enable_chunk(self, vk):
+        """``vk`` = ``mtp_wide.WideCtx``.  Allocates, BEFORE any trace capture (D-177 / D-315), what the chunked round and ``GdnCommitWide`` (PENDING mode) share: ``ring_stack`` (bf16 tile ``[1, 1, 32 (W + 3), 2048]``, DRAM, roles
+        A B C W1 .. W_W) and ``rec`` (the pending records, fp32 row-major ``[B 8 MAX_W, 1, 1, 272]``, DRAM).  No per-page roles / snapshot slab (``enable_vk``'s ``wk`` / ``snaps``): ``snaps`` is None (V2 moves no state).
+        ``ring[0 .. 3]`` stay the operands of the census stub's conv (the old tap path); the real kernel reads / writes ``ring_stack`` instead (KA_DESIGN.md section 13).
+        """
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import chunk_plan as CP
+
+        CP.check_shape(self.rows, vk.W)
+        self.vk, self.k, self.W = vk, vk.k, vk.W
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        z = lambda shape, dtype, layout: ttnn.from_torch(  # noqa: E731
+            torch.zeros(*shape), dtype=dtype, layout=layout, device=self.mesh, memory_config=DRAM, mesh_mapper=rep
+        )
+        self.ring_stack = z(CP.ring_stack_shape(vk.W), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+        self.rec = z(CP.rec_shape(self.rows), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+        self.snaps = None
+
+    def mixer_chunk(self, block, w):
+        """``w`` rows per user in ONE launch: in-projection -> the chunked ``gdn_step`` (``gs.chunk_round(w)``: R = w rows per lane at tile row ``lane w + j``, the stub's layout) -> out-projection.  The projection of the trunk's
+        carrier rows ``j B + u`` is read as that layout WITHOUT a permutation (timing path: the row map of the real kernel is ``chunk_plan.row_perm``, folded into its conv selection matrices).
+        """
+        a, b, c, w1 = self.ring
+        proj = self.project(block)
+        view = ttnn.reshape(
+            proj, ttnn.Shape([1, 1, self.rows * w, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
+        )
+        kw = dict(rec=self.rec)
+        if (
+            self.packed_taps is not None
+        ):  # E1 (QWEN4_GDN_TAPS_PACKED): the chunked round needs it (chunk_plan.check_build)
+            kw["packed_taps"] = self.packed_taps
+        with gs.chunk_round(w):
+            gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+        ttnn.deallocate(proj)
+        return self.out_project()
 
     def commit(self):
         """Per lane: advanced 1 (mask ``m_adv2`` = 0): roles (t-3, t-2, t-1) <- (B, C, W1), state S1; advanced 2: (C, W1, W2), state S2 (stays)."""

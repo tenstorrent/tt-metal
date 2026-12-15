@@ -16,6 +16,7 @@ kernel's arithmetic in torch.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 
@@ -221,6 +222,62 @@ def rows_chunked() -> int:
     return n
 
 
+REC_STRIDE_ENV = "QWEN4_GDN_REC_STRIDE"
+CHUNK_OPT_ENV = (
+    "QWEN4_GDN_CHUNK_OPT"  # the real variants of the chunked stub (kernels/compute.cpp: GDN_CHUNK_OPT), 0 .. 127
+)
+MAX_W = (
+    8  # rows per user of the wide round (iface.MAX_W): the page stride of one item's pending records in the wide model
+)
+KERNEL_REAL = False  # True once the chunked kernel is the REAL round (conv from the stacked ring, ADV-driven replay, round-row layout j B + u): until then ``QWEN4_WIDE_GDN=chunk`` is a TIMING path (KA_DESIGN.md section 13)
+
+
+def rec_stride() -> int:
+    """``QWEN4_GDN_REC_STRIDE`` (default 0 = off: the pending records of item i are pages ``i R .. i R + R - 1``, R = ``QWEN4_GDN_ROWS_STUB``, the G-A0b / G-A0c layout, byte-identical kernels).  ``S`` (R <= S <= 8):
+    pages ``i S + j``: a round of another width finds the previous round's records at the same pages (the wide model sets 8, see ``chunk_round``).
+    """
+    n = int(os.environ.get(REC_STRIDE_ENV, "0"))
+    if n and not 2 <= n <= MAX_W:
+        raise ValueError(f"{REC_STRIDE_ENV} is 0 (off) or the record page stride 2..{MAX_W}, got {n}")
+    return n
+
+
+@contextlib.contextmanager
+def chunk_round(width: int, opt: int | None = None, solve: int = 1):
+    """The environment of ONE ``width``-row chunked launch (``run`` reads it at call time, also inside a trace capture): R = ``width`` rows per lane, the Neumann (``solve`` 1) or SFPU (2) solve, the record page stride 8,
+    ``opt`` = the ``CHUNK_OPT_ENV`` bitmask (None: the environment's value).  ``QWEN4_GDN_ROWS_FULL`` / ``_REPLAY`` are implied by the chunked flag and dropped for the call; everything is restored on exit.
+    """
+    if not 2 <= int(width) <= MAX_W:
+        raise ValueError(f"chunk_round: a width of 2..{MAX_W} rows per lane, got {width}")
+    if solve not in (1, 2):
+        raise ValueError(f"chunk_round: solve is 1 (Neumann) or 2 (SFPU), got {solve}")
+    want = {ROWS_STUB_ENV: str(int(width)), ROWS_CHUNKED_ENV: str(solve), REC_STRIDE_ENV: str(MAX_W)}
+    if opt is not None:
+        want[CHUNK_OPT_ENV] = str(int(opt))
+    drop = (ROWS_FULL_ENV, ROWS_REPLAY_ENV)
+    saved = {k: os.environ.get(k) for k in (*want, *drop)}
+    try:
+        os.environ.update(want)
+        for k in drop:
+            os.environ.pop(k, None)
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def chunk_l1_bytes(depth_in: int = 1, taps_packed: bool | None = None) -> int:
+    """Static CB bytes of one core of the chunked round (G-A0c): the 1-row kernel's CBs (``l1_bytes``) + the replay row tiles (2 x 4 fp32) + the record out CB (9 fp32) + the 22 chunk CBs.  Compare with
+    ``gdn_step2.MODEL_L1_BUDGET`` (770,112 B = the L1 the 40-layer model leaves the static CBs): 786,432 B with the plain taps does NOT fit, 693,312 B with the packed taps (``QWEN4_GDN_TAPS_PACKED=1``) does.
+    """
+    packed = taps_packed_enabled() if taps_packed is None else taps_packed
+    tile = fp.TILE_BYTES[FP32]
+    return l1_bytes(depth_in, 0, packed) + 2 * 4 * tile + REC_TILES * tile + sum(p * tile for _, p in CHUNK_CBS)
+
+
 def rows_full() -> tuple[int, int]:
     """G-A0b (default (0, 0) = off, the kernels are compiled exactly as before).  ``QWEN4_GDN_ROWS_FULL`` bits (all need ``QWEN4_GDN_ROWS_STUB=R`` >= 2, R rows per lane at projection tile row
     lane * R + j): 1 = per-row work (the reader builds R decay / beta / mask tiles per item from the all-row gate tiles, the writer merges the R o rows and writes the B * R gated rows),
@@ -244,7 +301,16 @@ def rows_full() -> tuple[int, int]:
 
 
 def check_rows_full(
-    stub: int, full: int, replay: int, lanes: int, projection_rows: int, max_items: int, rec, snaps, recurrent
+    stub: int,
+    full: int,
+    replay: int,
+    lanes: int,
+    projection_rows: int,
+    max_items: int,
+    rec,
+    snaps,
+    recurrent,
+    stride: int = 0,
 ) -> None:
     """The G-A0b host contract: R >= 2, B * R rows in one tile, one item per core, the replay reads records that an earlier round wrote (P < R), the tensors the bits need."""
     if not full:
@@ -266,11 +332,13 @@ def check_rows_full(
             rec is None
             or rec.dtype != FP32
             or tuple(rec.shape)[-1] != REC_PAGE_ELEMS
-            or math.prod(tuple(rec.shape)[:-1]) < lanes * HEADS * stub
+            or math.prod(tuple(rec.shape)[:-1]) < lanes * HEADS * (stride or stub)
         ):
             raise ValueError(
-                f"G-A0b records: a [>= {lanes * HEADS * stub}, 1, 1, {REC_PAGE_ELEMS}] fp32 ROW_MAJOR tensor (rec) is required"
+                f"G-A0b records: a [>= {lanes * HEADS * (stride or stub)}, 1, 1, {REC_PAGE_ELEMS}] fp32 ROW_MAJOR tensor (rec) is required"
             )
+        if stride and stride < stub:
+            raise ValueError(f"{REC_STRIDE_ENV}={stride} < R = {stub}: the records of one item would overlap")
     if full & FULL_SNAP:
         if snaps is None or len(snaps) != stub - 1:
             raise ValueError(f"G-A0b snapshots: {stub - 1} state-shaped tensors (snaps) are required")
@@ -733,12 +801,14 @@ def run(
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
     check_rows_stub(stub, max(w.count for w in work), snap_only=bool(full & FULL_SNAP) and not replay)
-    check_rows_full(stub, full, replay, rows, projection_rows, max(w.count for w in work), rec, snaps, recurrent)
+    check_rows_full(
+        stub, full, replay, rows, projection_rows, max(w.count for w in work), rec, snaps, recurrent, rec_stride()
+    )
     if stub > 1:  # G-A0 timing stub: the compute kernel only reads it (G-A0b: the reader and writer too)
         head_defines.append(("GDN_ROWS_STUB", str(stub)))
     if rows_chunked():
         head_defines.append(("GDN_ROWS_CHUNKED", str(rows_chunked())))
-        for env, define in (("QWEN4_GDN_CHUNK_ABL", "GDN_CHUNK_ABL"), ("QWEN4_GDN_CHUNK_OPT", "GDN_CHUNK_OPT")):
+        for env, define in (("QWEN4_GDN_CHUNK_ABL", "GDN_CHUNK_ABL"), (CHUNK_OPT_ENV, "GDN_CHUNK_OPT")):
             if int(
                 os.environ.get(env, "0")
             ):  # ABL: perf ablation only (garbage results); OPT: real variants, see compute.cpp
@@ -749,6 +819,8 @@ def run(
         head_defines.append(("GDN_ROWS_REPLAY", str(replay)))
     if use_rec:
         head_defines.append(("GDN_ROWS_REC", "1"))
+        if rec_stride():
+            head_defines.append(("GDN_REC_STRIDE", str(rec_stride())))
     if full & FULL_SNAP:
         head_defines.append(("GDN_ROWS_SNAP", "1"))
     cbs = [
