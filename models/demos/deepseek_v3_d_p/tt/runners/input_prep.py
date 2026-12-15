@@ -109,6 +109,48 @@ def prepare_prefill_mtp_tokens(
     return _upload_ids(rows, mesh_device, mesh_shape, sp_axis)
 
 
+def embedded_rows_host(rows: torch.Tensor, sp_factor: int, *, chunk_start: int = 0) -> torch.Tensor:
+    """One chunk's layer-0 input rows ``[chunk, hidden]`` (natural position order at ``chunk_start``) -> the
+    ``[sp_factor, 1, chunk / sp_factor, hidden]`` block whose row ``c`` is what chip ``c`` of the SP axis holds:
+    the rows of the positions it owns, as :func:`prepare_prefill_input_tensor` places their ids (block-cyclic,
+    rotated for a chunk that resumes off a chunk boundary)."""
+    n, hidden = rows.shape
+    isl_per_chip = n // sp_factor
+    assert n == sp_factor * isl_per_chip, f"got {n} rows, not divisible by sp_factor={sp_factor}"
+    if chunk_start % n != 0:
+        rows = rows[_rotation_index(chunk_start, sp_factor, isl_per_chip)]
+    return rows.reshape(sp_factor, 1, isl_per_chip, hidden)
+
+
+def prepare_prefill_embedded_input(
+    rows: torch.Tensor,
+    mesh_device: ttnn.MeshDevice,
+    sp_factor: int,
+    mesh_shape: tuple,
+    sp_axis: int,
+    *,
+    chunk_start: int = 0,
+    dtype=ttnn.bfloat16,
+) -> ttnn.Tensor:
+    """Upload one chunk's layer-0 input rows ``[chunk, hidden]`` in the layout of the first rank's embedding output
+    (``TtParallelEmbedding.forward``: ``[1, 1, chunk / sp, hidden / tp]`` per chip, the sequence over ``sp_axis``
+    block-cyclic, the hidden over the other axis, TILE, DRAM): the input of ``prefill_chunk(input_is_embedded=True)``
+    for a chunk whose rows are not all token embeddings (Hy4 image rows, #68940). The rows are rounded to ``dtype``
+    (the embedding table's, BF16) on the host."""
+    block = embedded_rows_host(rows, sp_factor, chunk_start=chunk_start).to(torch.bfloat16)
+    dims = [None, None]
+    dims[sp_axis] = 0
+    dims[1 - sp_axis] = 3
+    return ttnn.from_torch(
+        block.contiguous(),
+        device=mesh_device,
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=tuple(dims)),
+    )
+
+
 def _upload_ids(rows: torch.Tensor, mesh_device: ttnn.MeshDevice, mesh_shape: tuple, sp_axis: int) -> ttnn.Tensor:
     """Upload a host ``[sp_factor, 1, row_len]`` id block, one row per SP chip."""
     return ttnn.from_torch(

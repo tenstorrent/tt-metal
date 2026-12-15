@@ -107,6 +107,11 @@ class Hy4Config(GLM53Config):
     # The value without a config.json and for an HYV4ForCausalLM checkpoint; the eps of a checkpoint is
     # checkpoint_values(config.json).low_rank_norm_eps (tencent/Hy4, HYV4VLForConditionalGeneration: rms_norm_eps).
     LOW_RANK_NORM_EPS = 1e-6
+    # The indexer's k_norm (LayerNorm) eps on the prefill device for an HYV4ForCausalLM checkpoint: 1e-6, what
+    # tt/mla/indexer.py always used (vLLM hy_v4 nvidia/attention.py:132 has the same). For tencent/Hy4
+    # (HYV4VLForConditionalGeneration) the prefill device takes the text config's rms_norm_eps (1e-5, transformers
+    # hy_v4_vl; checkpoint.py INDEX_KEY_EPS is the decode engine's, 1e-5 for both): index_k_norm_eps.
+    INDEX_K_NORM_EPS = 1e-6
 
     # --- iHC hyper-connections (#65891; tt/hy4/ihc.py, gated by ENABLE_IHC in the prefill block) ----
     ENABLE_IHC = True
@@ -258,6 +263,20 @@ def _low_rank_norm_eps(cfg: Mapping[str, Any], view: Mapping[str, Any], model_cf
     return float(eps)
 
 
+def index_k_norm_eps(config_dict: Optional[Mapping[str, Any]] = None, model_cfg: type = Hy4Config) -> float:
+    """The prefill indexer's key LayerNorm eps (``INDEX_K_NORM_EPS``): the class constant without a config.json and for
+    an ``ARCH_CAUSAL_LM`` checkpoint; the text config's ``rms_norm_eps`` for ``ARCH_VL`` (tencent/Hy4: transformers
+    hy_v4_vl). The class is told as ``checkpoint_values`` tells it (``_low_rank_norm_eps``, which raises on neither
+    or both)."""
+    if config_dict is None:
+        return float(model_cfg.INDEX_K_NORM_EPS)
+    view = text_view(config_dict)
+    _low_rank_norm_eps(config_dict, view, model_cfg)  # (the same refusals)
+    if ARCH_VL in (config_dict.get("architectures") or []):
+        return float(view["rms_norm_eps"])
+    return float(model_cfg.INDEX_K_NORM_EPS)
+
+
 def checkpoint_values(
     config_dict: Optional[Mapping[str, Any]] = None, model_cfg: type = Hy4Config
 ) -> Hy4CheckpointValues:
@@ -372,10 +391,12 @@ def hy4_hf_config(
         rope_theta = rope_theta_from_config(view)
         values = checkpoint_values(config_dict, model_cfg)
         num_mtp_layers, low_rank_norm_eps = values.num_mtp_layers, values.low_rank_norm_eps
+        index_k_eps = index_k_norm_eps(config_dict, model_cfg)
     else:
         indexer_types = model_cfg.indexer_types()
         rope_theta = float(model_cfg.ROPE_THETA)
         num_mtp_layers, low_rank_norm_eps = model_cfg.NUM_MTP_LAYERS, model_cfg.LOW_RANK_NORM_EPS
+        index_k_eps = float(model_cfg.INDEX_K_NORM_EPS)
 
     return types.SimpleNamespace(
         model_type=HF_MODEL_TYPE,
@@ -429,6 +450,8 @@ def hy4_hf_config(
         mla_learnable_sink=bool(model_cfg.USE_LEARNABLE_SINK),
         # Read by ttMLA (ttMLA.low_rank_norm_eps): the q_a / kv_a layernorm eps (the checkpoint's: checkpoint_values).
         mla_low_rank_norm_eps=low_rank_norm_eps,
+        # Read by TtIndexer.write_k: the index key's LayerNorm eps (index_k_norm_eps; absent = 1e-6).
+        index_k_norm_eps=index_k_eps,
         # --- iHC (#65891); not read by the prefill stack yet ---
         enable_ihc=bool(model_cfg.ENABLE_IHC),
         hc_mult=model_cfg.HC_MULT,

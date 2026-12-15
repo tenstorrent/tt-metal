@@ -782,7 +782,8 @@ class TtIndexerBase:
             k,
             weight=self._idx_knorm_w,
             bias=self._idx_knorm_b,
-            epsilon=1e-6,
+            # 1e-6 unless the config names another (Hy4: 1e-5, transformers hy_v4_vl's rms_norm_eps; hy4_config.py)
+            epsilon=float(getattr(self.config, "index_k_norm_eps", 1e-6)),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             compute_kernel_config=self.default_compute_kernel_config,
         )

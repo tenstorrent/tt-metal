@@ -244,6 +244,16 @@ def _check_text_deltas(text: Mapping[str, Any], model_cfg: type) -> list[str]:
     return problems
 
 
+def backbone_dict(text: Mapping[str, Any]) -> dict:
+    """Hy4's text_config without the keys only Hy4 has (checked by ``_check_text_deltas``): what
+    ``validate_hy4_vl_config_dict`` hands ``hy4_config.validate_hy4_config_dict`` (as a hy_v4_vl file)."""
+    backbone = {k: v for k, v in text.items() if k not in _TEXT_ONLY_KEYS}
+    backbone["rope_parameters"] = {
+        k: v for k, v in (text.get("rope_parameters") or {}).items() if k in ("rope_type", "rope_theta")
+    }
+    return backbone
+
+
 def validate_hy4_vl_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4VLTextConfig) -> list[str]:
     """Every problem with a Hy4 config.json, as messages (empty when it is the configuration the plan assumes).
 
@@ -255,12 +265,8 @@ def validate_hy4_vl_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4VLT
         return ["config.json has no text_config"]
     problems += _check_text_deltas(text, model_cfg)
     # The rest of the backbone against the preview's constants, without the keys checked above.
-    backbone = {k: v for k, v in text.items() if k not in _TEXT_ONLY_KEYS}
-    backbone["rope_parameters"] = {
-        k: v for k, v in (text.get("rope_parameters") or {}).items() if k in ("rope_type", "rope_theta")
-    }
     # (as a hy_v4_vl file: hy4_config reads it through its text view, the latent eps from ``architectures``)
-    as_vl = {"architectures": HF_ARCHITECTURES, "text_config": backbone}
+    as_vl = {"architectures": HF_ARCHITECTURES, "text_config": backbone_dict(text)}
     problems += [f"text_config: {p}" for p in validate_hy4_config_dict(as_vl, model_cfg)]
     for key, value in cfg.items():
         if key in _TOP_VS_TEXT_EXEMPT or key.startswith("dfly_") or key in _TOP_LEVEL_TOKEN_IDS:
