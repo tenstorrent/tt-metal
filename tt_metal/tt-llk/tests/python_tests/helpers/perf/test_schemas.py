@@ -468,11 +468,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_datacopy": {
-        "version": 2,
+        "version": 3,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "dest_acc",
+            "dest_sync",
             "dst_index",
             "formats.input_A",
             "formats.input_B",
@@ -494,6 +495,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_tile",
             "tile_cnt",
             "tilize",
             "unpack_to_dest",
@@ -501,6 +503,10 @@ PERF_TEST_SCHEMAS = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
             "perf_eltwise_unary_datacopy": "perf_eltwise_unary_datacopy"
+        },
+        "column_defaults": {
+            "dest_sync": "DestSync.Half",
+            "reinit_per_tile": False,
         },
     },
     "perf_eltwise_unary_datacopy_custom": {
