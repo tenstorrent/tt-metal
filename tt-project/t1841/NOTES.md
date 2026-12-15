@@ -784,3 +784,52 @@ a run; the task was requeued. Order: no clock check-in before the save, at most 
   after 7320)": judge the forward-6 row, `probe1841.sh c 7`, `finish1841.sh` detached, frames and transcript, the
   final `ROWS flash voice authors:` note (plain picture + voice route, one seed, the codec control), the reply to
   the serving thread af2bdeceeab2b38a if it needs the final row, ROWS.md, receipts on o893 and o900, clean-up.
+
+## State at 04:35 PST 12-15 (run 7649): the final row is delivered; nothing is left to wait for
+
+- Route: the boxes answered from 04:18 PST. Every step ran in one window of about 10 min (about 3 min of route
+  use); no waiter was started. The old wait (`beat1841.sh`, `pass1841.sh`, `probe1841.sh`) is over: nothing of it
+  is armed, and `free1841` of run 7614 was stopped by its pid in this run.
+- Arm A (the authors' code as released, CPU fp32, yyz2-d26u08, plain picture + voice, seed 42, our start noise,
+  243 frames 1344x768, 6 forwards) ended at 02:20 PST 12-15 after 1,537.9 min. Its 23 files are on the project
+  host under `/home/smarton/fasth3/data/flash-voice-authors/full/`, sha256-checked against the box (`SHA256.box`).
+- What ran where (own jobs, all ended, each with `.rc` 0 and a `.done` sha256 file):
+  yyz2-d30u08 `/mnt/raid/smarton/fasth3-t1841/early/` the audio decode of the final latents (`final-dec`);
+  yyz2-c21u08 `/mnt/raid/smarton/fasth3-t1841/snd/work/` the measure (`final-codec`, `final-meas`) and the span
+  rows on fixed seconds (`final-span`, `bin/span1841.py`). CPU only, no device job. yyz2-d26u08: nothing started
+  after the render; its folder `/home/smarton/fasth3-t1841/` is left as it is.
+- Rows (ECAPA cosine against the reference voice; line 0.68, equal within 0.03):
+
+  | track | line's seconds 5.08-9.96 s | first 5 s | whole | words |
+  | --- | --- | --- | --- | --- |
+  | authors, final latents decoded | 0.557 | 0.511 | 0.589 | 11 of 11 |
+  | authors, their exported clip (AAC) | 0.568 | 0.502 | 0.585 | 11 of 11 |
+  | ours, device latents decoded | 0.519 | 0.414 | 0.524 | 11 of 11 |
+  | ours through AAC at their bit rate | 0.521 | 0.412 | 0.530 | 11 of 11 |
+
+  Ours as served (task 1808 arm a2 seed 42): 0.518. Early rows stand: forward 4 authors 0.544 | ours 0.528;
+  forward 5 authors 0.559 | ours 0.523.
+  `ROWS flash voice vs authors: authors 0.557 | ours 0.518 | higher by 0.04: missing 0.68 is the model's limit on
+  this route; the 0.04 is a port difference to find`
+- The measure's own "on the line" number for the authors' track (0.585 / 0.588) used the span [0.0, 9.98] (the
+  transcriber put the first words at 0.0 s), so it is the whole-clip number; the same-seconds rows are the
+  like-for-like ones.
+- Outside the line both tracks talk: garbled speech in the first 5 s, the line once at 5.1-9.8 s (the last six
+  word times equal ours within 0.04 s), nothing after it (the clip ends at 10.125 s).
+- Sound: authors -15.6 dB rms whole (-15.2 on the line), ours -15.2 (-14.5); clipped samples 59 against 89 of
+  648,000; left/right correlation 0.95 / 0.93. First pass ours against theirs: log-spectrogram PCC 0.883 whole,
+  0.875 on the line, waveform PCC 0.555 (`scratch/speccos.py` in the data folder). Frames 0, 8, 24, 120, 242
+  looked at (`look/authors-frames.png`): clean, mouth open while speaking, closed at 242.
+- Limits of the reading: one seed; arm A has the authors' larger reference picture (a quality arm, not a numeric
+  port comparison); our clip was rendered at 02:22 PST 12-14, before the voice-encode repair 0ef5cfaa8ead
+  (task 1886); the Flash audio drift over forwards 2-4 (task 1843) is open. No verdict for first + last + voice:
+  the authors' code refuses it.
+- Sent: the free note to Quad 04:22 PST (215cb8401327e78f); the times note `ROWS flash voice authors, times
+  (04:29 PST 12-15)`; the final note `ROWS flash voice authors: final, forward 6` with the verdict line; the reply
+  on the serving thread af2bdeceeab2b38a (filed as afec827ca0e6d1d3: nothing changes for serving); progress lines
+  on o893 and o900 at 04:31 PST, receipts at the hand-off.
+- Rows page: `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`, section "Final row" with
+  `voice/final-authors-a2-s42.{wav,mp4}` and the frame sheet.
+- Next step of this task: none. Follow-up named in the hand-off: our Flash a2 clips (plain picture + voice, seeds
+  42-44, same noise) rendered again on the ltx-rt tip with the voice-encode repair, measured on the same seconds
+  against the authors' 0.557, to say whether the 0.04 closes.
