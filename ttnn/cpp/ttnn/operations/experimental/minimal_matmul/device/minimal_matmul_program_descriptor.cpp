@@ -258,7 +258,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     const auto& fused_activation = operation_attributes.fused_activation;
     const auto& config = operation_attributes.config;
     const auto& compute_kernel_config = operation_attributes.compute_kernel_config;
-    const bool fuse_swiglu = operation_attributes.fuse_swiglu;
+    const bool fuse_swiglu = operation_attributes.swiglu_mode != SwigluMode::Off;
     const uint32_t N_chunks = static_cast<uint32_t>(operation_attributes.chunks);
 
     auto* device = input_tensor.device();
@@ -419,7 +419,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         // tiles so a pair is never split across cores or blocks.
         TT_FATAL(
             N_tiles % 2 == 0 && N_tiles_per_core % 2 == 0 && N_block_tiles % 2 == 0,
-            "minimal_matmul fuse_swiglu requires N_tiles ({}), N_tiles_per_core ({}) and N_block_tiles ({}) all even",
+            "minimal_matmul swiglu_mode requires N_tiles ({}), N_tiles_per_core ({}) and N_block_tiles ({}) all even",
             N_tiles,
             N_tiles_per_core,
             N_block_tiles);
@@ -579,7 +579,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     if (fuse_swiglu) {
         defines["FUSE_SWIGLU"] = "1";
     }
-    if (operation_attributes.swiglu_oai) {
+    if (operation_attributes.swiglu_mode == SwigluMode::Oai) {
         TT_FATAL(!is_quasar, "minimal_matmul swiglu_oai is not supported on Quasar");
         defines["SWIGLU_OAI"] = "1";
     }

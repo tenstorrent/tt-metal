@@ -539,7 +539,9 @@ class ColParallelLinear(Module):
                     compute_kernel_config=compute_kernel_config or self.compute_config,
                     config=matmul_config,
                     dtype=dtype,
-                    fuse_swiglu=self.fuse_swiglu,
+                    swiglu_mode=ttnn.experimental.SwigluMode.Silu
+                    if self.fuse_swiglu
+                    else ttnn.experimental.SwigluMode.Off,
                 )
                 return [_apply_activation_fn(o, self.activation_fn) for o in outputs]
             if addcmul_a is not None:
@@ -876,7 +878,7 @@ def _linear(
         fused_activation=fused_activation,
         compute_kernel_config=compute_kernel_config,
         dtype=dtype,
-        fuse_swiglu=fuse_swiglu,
+        swiglu_mode=ttnn.experimental.SwigluMode.Silu if fuse_swiglu else ttnn.experimental.SwigluMode.Off,
     )
 
 

@@ -22,6 +22,9 @@ struct MinimalMatmulConfig {
     tt::tt_metal::CoreCoord compute_with_storage_grid_size = {0, 0};
 };
 
+// Fused SwiGLU on a tile-pair-interleaved [gate|up] weight of width 2N; the output has width N.
+enum class SwigluMode { Off, Silu, Oai };
+
 struct MinimalMatmulParams {
     std::optional<MinimalMatmulConfig> config;
     std::optional<operations::unary::UnaryWithParam> fused_activation;
@@ -35,12 +38,7 @@ struct MinimalMatmulParams {
     int32_t chunks = 1;  // Number of output tensors to split into (default 1 for backward compat)
     int32_t dim = -1;    // Dimension to split along (default -1)
 
-    // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N.
-    // The op emits silu(gate) * up of width N (half the weight width) in a single matmul.
-    bool fuse_swiglu = false;
-    // With fuse_swiglu: the clamped SwiGLU of gpt-oss instead of silu(gate) * up:
-    // g = min(gate, 7), u = clamp(up, -7, 7), out = g * sigmoid(1.702 * g) * (u + 1).
-    bool swiglu_oai = false;
+    SwigluMode swiglu_mode = SwigluMode::Off;
 };
 
 struct MinimalMatmulInputs {
