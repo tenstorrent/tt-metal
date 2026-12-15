@@ -19,6 +19,7 @@ the plan. _PLAN_OVERRIDES pins any knob per case for the perf rounds.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 from dataclasses import dataclass, field
@@ -106,6 +107,13 @@ MAX_ROUND_TILES = 255  # NOC_MAX_TRANSACTION_ID_COUNT: outstanding reads one tri
 L1_HEADROOM = 64 * 1024
 CHUNK_CANDIDATES = (1, 2, 4)
 CHUNK_TIE = 0.03
+# Ties go to the largest C whose pieces still give a core at least MIN_PIECE_TILES output tiles (P); with none that
+# large, to the C with the largest P. Each core's share of a piece is one fabric packet of min(7, P) tiles, so a
+# small P means many tiny packets: glm53_q_a_proj_rows took C = 4 (P = 1) at 92.9 us, C = 1 (P = 4) runs 53.1 us;
+# deepseek_v3_q_a_proj / kimi_k3_q_a_proj C = 2 (P = 2) 56.4 / 86.0 us, C = 1 (P = 3) 44.9 / 63.0 us. With a large P the
+# larger C still wins (the first send starts earlier): kimi_k31_o_proj C = 2 (P = 6) 146.0 us, C = 1 (P = 12) 183.4 us
+# (eval/ccl_perf, fastest chip, a05u24, 2026-12-14).
+MIN_PIECE_TILES = 4
 # ranking constants for choose_chunks (Blackhole p150; the rule only ranks C, it is not a perf claim)
 _CLK_HZ = 1.35e9
 _TILE_K_CYCLES = {  # cycles per 32x32x32 tile-multiply step per fidelity
@@ -141,6 +149,8 @@ RING, LINE = "RING", "LINE"
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows", "port_noc",
 # "line_order", "dest_sync", "line_rotate".
 _PLAN_OVERRIDES: dict = {}
+# perf work only: TT_MRS_OVERRIDES='{"C": 1}' pins knobs from the environment (merged in at import)
+_PLAN_OVERRIDES.update(json.loads(os.environ.get("TT_MRS_OVERRIDES") or "{}"))
 
 
 def _ablations():
@@ -575,8 +585,14 @@ def make_plan(mesh, a_shape, w_shape, *, G, scatter_dim, schedule, fidelity, a_d
         if not scored:
             scored = [(0.0, 1, *_plan_for_C(base, 1, schedule, budget))]
         best_t = min(s[0] for s in scored)
-        # ties (within CHUNK_TIE) go to the larger C: the first send starts earlier
-        _, C, plan, fits = max((s for s in scored if s[0] <= best_t * (1 + CHUNK_TIE)), key=lambda s: s[1])
+        # ties (within CHUNK_TIE) go to the larger C (the first send starts earlier) while its pieces keep
+        # P >= MIN_PIECE_TILES per core; below that, to the largest P (fewer, fuller packets)
+        tied = [s for s in scored if s[0] <= best_t * (1 + CHUNK_TIE)]
+        full = [s for s in tied if s[2].P >= MIN_PIECE_TILES]
+        if full:
+            _, C, plan, fits = max(full, key=lambda s: s[1])
+        else:
+            _, C, plan, fits = max(tied, key=lambda s: (s[2].P, -s[1]))
         # clamp up: the smallest C >= C* whose per-core footprint fits L1 (C_L1)
         while not fits and HALVES * (C + 1) <= long:
             C += 1
