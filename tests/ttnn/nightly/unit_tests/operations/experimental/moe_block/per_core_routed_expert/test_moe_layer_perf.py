@@ -466,8 +466,25 @@ VARIANTS = {
     "split_fuse_ft": with_env(
         FUSED_TOPK, lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True)
     ),
+    # split_fuse_ft with the selection on both data-movement RISCs
+    "split_fuse_ss": with_env(
+        {**FUSED_TOPK, "MOE_ROUTER_SPLIT_SELECT": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # the kept switches together: fused top-k with split selection, NoC packing
+    "split_fuse_sspn": with_env(
+        {**FUSED_TOPK, "MOE_ROUTER_SPLIT_SELECT": "1", "MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # split selection, the routing's all-gather and x[1:]'s packing in the router's program, NoC packing of x[:1]
+    "split_fuse_ss_pr": with_env(
+        {"MOE_ROUTER_SPLIT_SELECT": "1", "MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(
+            x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True
+        ),
+    ),
     # split_fuse_ft with the routing's all-gather in the router's program (gather_routing)
-    "split_fuse_rg": lambda layer, x: layer.layer_split_front(
+    "split_fuse_rg":lambda layer, x: layer.layer_split_front(
         x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True
     ),
     # split_fuse_rg with x's rest packed by the router's reader
@@ -531,8 +548,21 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_ft,split_fuse_rg",
         "split_fuse,split_fuse_ft,split_fuse_rg,split_fuse_pr",
         "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_ix,split_fuse_w6,split_fuse_pn,split_fuse_best",
+        "split_fuse,split_fuse_pn,split_fuse_ft,split_fuse_ss,split_fuse_ss_pr,split_fuse_best",
+        "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg", "front_pr", "frontab"],
+    ids=[
+        "baseline_stages",
+        "variants",
+        "opt",
+        "split_sweep",
+        "front",
+        "front_rg",
+        "front_pr",
+        "frontab",
+        "frontss",
+        "frontkeep",
+    ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -570,7 +600,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     if variants == "base":
         stages = layer.stage_times()
-    elif "split_fuse_best" in names:  # an A/B of layer times only (rounds interleaved by the job)
+    elif "split_fuse_best" in names or "split_fuse_sspn" in names:  # layer times only (rounds interleaved by the job)
         stages = {}
     elif "split_fuse_ft" in names:
         stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)
@@ -784,7 +814,7 @@ def test_moe_front_profile(mesh_device, device_params, rows):
     layer = Layer(mesh_device, rows)
     x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, rows, D])
     x_packed = ops.moe_pack_rows(layer.x)
-    for name in ("split_fuse", "split_fuse_ft", "split_fuse_best"):
+    for name in ("split_fuse", "split_fuse_ft", "split_fuse_ss", "split_fuse_best"):
         for _ in range(3):
             VARIANTS[name](layer, layer.x)
             ttnn.synchronize_device(mesh_device)

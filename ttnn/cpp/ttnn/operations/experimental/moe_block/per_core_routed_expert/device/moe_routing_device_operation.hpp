@@ -32,10 +32,14 @@ struct MoeRouterScoresDeviceOperation {
         // columns [3 top_k, 4 top_k) and the device's pairs per global expert in the second output (u32 words in
         // 2 KB pages of a UINT16 TILE [1, 32, 32 * pages]): moe_routing_index_all_gather merges these
         bool index_ranks = false;
+        // with top_k > 0: both data-movement RISCs select (rows 0-15 / 16-31 of each unit); MOE_ROUTER_SPLIT_SELECT=1
+        bool split_select = false;
 
         static constexpr auto attribute_names =
-            std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "index_ranks");
-        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks); }
+            std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "index_ranks", "split_select");
+        auto attribute_values() const {
+            return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks, split_select);
+        }
     };
     struct tensor_args_t {
         Tensor x;
@@ -60,6 +64,10 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     CoreCoord grid_size,
     const std::optional<Tensor>& pack_rest = std::nullopt,
     uint32_t pack_rest_units = 0);
+
+// MOE_ROUTER_SPLIT_SELECT=1 (read per call; an op attribute, in the hash): the fused router's selection on both
+// data-movement RISCs.
+bool router_split_select_requested();
 
 // Whether the fused router (scores + top-k + weights in one program) runs this shape on grid_size's cores: sigmoid
 // scores, top_k <= 16, its CBs (the whole head's gate pieces resident) within L1.
