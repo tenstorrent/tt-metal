@@ -24,6 +24,7 @@ constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 
                    cb_stateb = 20;
 constexpr uint32_t cb_mask = 8, cb_scaler = 9;
 constexpr uint32_t cb_beta = 18, cb_decay = 19, cb_gall = 29, cb_rk = 35, cb_ru = 36;  // G-A0b: the V2 replay row tiles
+constexpr uint32_t cb_cm = 38;  // G-A0c: 5 fp32 mask tiles per item
 #if !defined(GDN_VALUE_HEADS) || !defined(GDN_QK_HEADS)
 #error "gdn_step reader needs -DGDN_VALUE_HEADS and -DGDN_QK_HEADS"
 #endif
@@ -41,6 +42,10 @@ constexpr uint32_t gqa = value_heads / qk_heads;
 #endif
 #ifndef GDN_ROWS_REPLAY
 #define GDN_ROWS_REPLAY 0
+#endif
+// G-A0c (compute.cpp): the lane's masks (cb_cm) replace the per-row decay / beta / mask sets
+#ifndef GDN_ROWS_CHUNKED
+#define GDN_ROWS_CHUNKED 0
 #endif
 constexpr bool pr = GDN_ROWS_STUB > 1 && (GDN_ROWS_FULL & 1);
 constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, replay_n = pr ? GDN_ROWS_REPLAY : 0;
@@ -735,6 +740,35 @@ void kernel_main() {
                 }
             }
 #endif
+#if GDN_ROWS_CHUNKED
+            {
+                // G-A0c: the lane's masks, fp32 tiles of cb_cm: 0 strictly lower, 1 lower with the diagonal (both on
+                // the lane's R x R block, rows lane * R + a), 2 the head's one-hot column select (element (head, 0)),
+                // 3 identity, 4 ones.  The compute never needs the gate tiles from this RISC.
+                constexpr uint32_t one = 0x3F800000u, tile_words = fp32_tile_bytes / 4;
+                CircularBuffer cm(cb_cm);
+                cm.reserve_back(5);
+                const uint32_t cm_l1 = cm.get_write_ptr();
+                fill_words(cm_l1, 4 * tile_words, 0);
+                fill_words(cm_l1 + 4 * fp32_tile_bytes, tile_words, one);
+                CoreLocalMem<volatile uint32_t> words(cm_l1);
+                for (uint32_t a = 0; a < pr_rows; ++a) {
+                    const uint32_t r = lane * pr_rows + a;
+                    for (uint32_t b = 0; b <= a; ++b) {
+                        const uint32_t e = face_element(r, lane * pr_rows + b);
+                        words[tile_words + e] = one;
+                        if (b < a) {
+                            words[e] = one;
+                        }
+                    }
+                }
+                words[2 * tile_words + face_element(head, 0)] = one;
+                for (uint32_t i = 0; i < 32; ++i) {
+                    words[3 * tile_words + face_element(i, i)] = one;
+                }
+                cm.push_back(5);
+            }
+#else
             // the item's R rows: decay and beta (element (lane * R + j, head) of the compute's all-row gate tiles -> a
             // full tile each) and the row mask, one set per repetition
             CircularBuffer gall(cb_gall);
@@ -808,6 +842,7 @@ void kernel_main() {
             if (item + 1 == items) {
                 gall.pop_front(2);
             }
+#endif
         } else {
             {
                 // the item's decay and beta: element (lane, head) of the compute's all-lane gate tiles -> a full tile

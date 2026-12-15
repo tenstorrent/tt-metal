@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""G-A0b variant of rows_stub_mock_compile.py: ``--variants rows:R:full:replay,...`` (rows = lanes B; R rows per lane; ``QWEN4_GDN_ROWS_FULL`` bits; replay passes), e.g. ``4:8:1:0,4:8:3:0,4:8:5:0,4:8:3:3``.
+"""G-A0b variant of rows_stub_mock_compile.py: ``--variants rows:R:full:replay[:chunked],...`` (rows = lanes B; R rows per lane; ``QWEN4_GDN_ROWS_FULL`` bits; replay passes; the optional
+``QWEN4_GDN_ROWS_CHUNKED_STUB`` value of G-A0c, which implies full 3 / replay 1), e.g. ``4:8:1:0,4:8:3:0,4:8:5:0,4:8:3:3,4:8:0:0:1,4:4:0:0:2``.
 ``gdn_step`` with ``QWEN4_GDN_ROWS_STUB`` on the MOCK device: JIT-compiles the three kernels of every (rows, R) variant (no hardware, no /dev/tenstorrent open).
 
 ``python rows_stub_mock_compile.py [--rows 4,8] [--reps 1,2,4,8] [--cache DIR]``: the mock cluster descriptor is put in the environment BEFORE ``import ttnn`` and ``TT_VISIBLE_DEVICES`` is
@@ -81,7 +82,12 @@ def main():
     cache = Path(os.environ["TT_METAL_CACHE"])
     seen, report = set(), {}
     for variant in args.variants.split(","):
-        rows, R, full, replay = (int(x) for x in variant.split(":"))
+        rows, R, full, replay, chunked = (int(x) for x in (variant.split(":") + ["0"])[:5])
+        if chunked:
+            full, replay = 3, 1
+            os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked)
+        else:
+            os.environ.pop("QWEN4_GDN_ROWS_CHUNKED_STUB", None)
         pr_rows = rows * R
         ring = [up(torch.zeros(1, 1, pr_rows, D.QKV_WIDTH), ttnn.bfloat16, L1) for _ in range(3)]
         newest = up(torch.zeros(1, 1, pr_rows, D.QKV_WIDTH), ttnn.bfloat16, L1)
@@ -116,10 +122,10 @@ def main():
             rec=rec if (full & 2 or replay) else None,
             snaps=snaps,
         )
-        print(f"COMPILED rows={rows} R={R} full={full} replay={replay}", flush=True)
+        print(f"COMPILED rows={rows} R={R} full={full} replay={replay} chunked={chunked}", flush=True)
         if args.elfs:
             now = elf_hashes(cache)
-            report[f"rows{rows}_R{R}_f{full}_p{replay}"] = {k: v for k, v in now.items() if k not in seen}
+            report[f"rows{rows}_R{R}_f{full}_p{replay}_c{chunked}"] = {k: v for k, v in now.items() if k not in seen}
             seen |= set(now)
     if args.elfs:
         print("ELFS " + json.dumps(report), flush=True)
