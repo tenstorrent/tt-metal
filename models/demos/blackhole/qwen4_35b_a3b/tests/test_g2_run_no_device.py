@@ -350,7 +350,12 @@ def test_tokens_out_and_ref_compare_by_prompt(tmp_path):
 
 
 def test_plan_env_defaults_and_flags():
-    assert dict(g2.PLAN_ENV) == {"QWEN4_WIDE_PLE_BATCH": "1", "QWEN4_WIDE_FEED": "dev", "QWEN4_V2_READ0": "8"}
+    assert dict(g2.PLAN_ENV) == {
+        "QWEN4_WIDE_PLE_BATCH": "1",
+        "QWEN4_WIDE_COMMIT_BATCH": "1",
+        "QWEN4_WIDE_FEED": "dev",
+        "QWEN4_V2_READ0": "8",
+    }
     a = g2.parse(["--token-gate", "info", "--tokens-out", "o.json", "--tokens-ref", "r.json"])
     assert (a.token_gate, a.tokens_out, a.tokens_ref) == ("info", "o.json", "r.json") and g2.parse(
         []

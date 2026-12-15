@@ -13,7 +13,7 @@
     ``--no-quiesce`` turns it off) runs at the two hand-offs (after the commit before the taps are read, after the proposals are read) and once before the mesh closes; ``sync_ms`` per round is reported. NOT measured on silicon yet:
     the window's smoke cell is the first test (rounds of parent writes -> submesh steps -> parent writes; a hang there = the op timeout, exit 7).
 
-D-733 PLAN OF RECORD OF THIS TREE (wt/qwen4_wide_g2b = K-H h5 line + K-E): the verify loop runs with QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8 and the real chunked GDN kernel (``run`` sets these three with
+D-733 PLAN OF RECORD OF THIS TREE (wt/qwen4_wide_g2b = K-H h5 line + K-E): the verify loop runs with QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_COMMIT_BATCH=1 (D-737), QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8 and the real chunked GDN kernel (``run`` sets these with
 ``setdefault`` before the model is built: anything exported wins), the drafter is the LOCKSTEP drafter below. READ THE NUMBERS RIGHT: G-E2b's 3.315 ms is ONE tp rank (one quarter of the draft: 4 q heads, 1 KV head, 1/4 of the MLP and of the
 lm_head), which on its own does not produce proposals (the 12 partial sums need the ring all-reduce). The lockstep drafter runs the 4 ranks one after the other on chip 0, so its measured ``draft_ms`` is ~4 x 3.3 = ~13 ms [E] (+ the
 taps hop, + the host merge) and the loop wall / tok/s/user measured here are NOT the production figures: the verdict carries ``projection`` = tok/s/user at D = 3.315 (the one-rank bound, no CCL, no merge: unreachable) and D = 5.04 (the
@@ -61,6 +61,10 @@ PROMPTS_SHA = "3abd7d70fcb184958a787d2d5a1cc0389999c3b560112c0d5192434b8317df99"
 SKIP = 4  # first decode rounds capture the verify traces / warm the programs: left out of the steady figures (g1_run.SKIP_ROUNDS)
 PLAN_ENV = (
     ("QWEN4_WIDE_PLE_BATCH", "1"),
+    (
+        "QWEN4_WIDE_COMMIT_BATCH",
+        "1",
+    ),  # D-737 (K-H h5 33b192f7159): the commit trace's ring write as one gather matmul + one where; needs the batched PLE pass
     ("QWEN4_WIDE_FEED", "dev"),
     ("QWEN4_V2_READ0", "8"),
 )  # D-733: batched PLE pass, device feed, device-0 verdict reads (K-H h5 line)

@@ -1,8 +1,8 @@
 #!/bin/bash
-# G2 chip window v2 (D-733; K-H h5 line + K-E): the REAL Dflash2 drafter in the K-H wide verify loop of the PLAN OF RECORD: chunked GDN kernel (real), QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8, B = 4, W = 8 (K = 7),
+# G2 chip window v2 (D-733; K-H h5 line + K-E): the REAL Dflash2 drafter in the K-H wide verify loop of the PLAN OF RECORD: chunked GDN kernel (real), QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_COMMIT_BATCH=1 (D-737), QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8, B = 4, W = 8 (K = 7),
 # real text (g0/ti_prompts_v1.json, AgentX quartets), the LOCKSTEP drafter on a 1 x 1 submesh of chip 0 (the other three chips idle during D).  NOT RUN by the builder; the coordinator schedules it.  4 chips (claim kh-g2v2 on 0 1 2 3).
 #   bash g2_window_v2.sh              cells: smoke (3 min) -> smoke_trace (3 min, informational) -> main (model boot + 15 AgentX quartets x 128 tokens + 4 cold-ring re-runs) -> [main_eager: only if main's AL is below the gate with the traced drafter]
-#                                                              -> ref (PLE_BATCH=0 on REFQ quartets: ids of the batched PLE pass vs the per-call one, informational)
+#                                                              -> ref (PLE_BATCH=0 + COMMIT_BATCH=0 on REFQ quartets: ids of the batched PLE pass vs the per-call one, informational)
 #   TREE=/home/ttuser/ssinghal/wt/qwen4_wide_g2b bash $TREE/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_window_v2.sh        (queue: demo_runs/queue_g2v2.sh)
 # WHAT IS MEASURED, AND WHAT IS NOT (read before quoting a number): the lockstep drafter runs its tp = 4 ranks ONE AFTER THE OTHER on chip 0 (G-E2b's 3.315 ms is ONE tp rank, which does not make proposals on its own: the 12 partial sums need the
 #   ring all-reduce).  So the measured ``draft_ms`` is ~4 x 3.3 = ~13 ms [E] (+ the taps hop chip 0 -> host -> submesh ~0.6 ms + the host merge) with TRACE_DRAFT=1, ~45 ms eager, and the loop wall / tok/s/user of this window are the IN-LOOP numbers of THAT drafter,
@@ -12,7 +12,7 @@
 #         smoke_trace  g2_smoke.py --trace-draft (traced drafter == eager): a failure only turns TRACE_DRAFT off (the main cell then runs eager: D ~45 ms, AL / ids still valid).
 #         main         g2_run.py (ONE process, one model boot): the plan env above, ring prefill, 15 AgentX quartets, the cold-ring re-run of COLD (4) of them; --token-gate info (TI arm A = serial AR decode: ids vs serial are REPORTED, not gated), --tokens-out.
 #         main_eager   (only when main ran with the traced drafter and its pooled AL is below the gate (rc 1)): the first EQ (4) quartets with the eager drafter: separates "the traced drafter is wrong" from "the loop is wrong".
-#         ref          g2_run.py with QWEN4_WIDE_PLE_BATCH=0 (everything else equal, same drafter mode) on the first REFQ (2) quartets, --tokens-ref main's ids: the batched PLE pass must commit the SAME ids (K-H: bit-identical): informational.
+#         ref          g2_run.py with QWEN4_WIDE_PLE_BATCH=0 QWEN4_WIDE_COMMIT_BATCH=0 (the per-call PLE pass + the where chain; everything else equal, same drafter mode) on the first REFQ (2) quartets, --tokens-ref main's ids: the batched PLE pass must commit the SAME ids (K-H: bit-identical): informational.
 # env:  TREE (default wt/qwen4_wide_g2b), BUILT, KH_CACHE=<warm TT_METAL_CACHE: a cold chunked boot is 47-75 min>, QUARTETS (default all 15), KINDS (agentx), NEW (128), COLD (4), TRACE_DRAFT=1|0 (default 1), TRACE_MB (1024 traced / 768 eager),
 #       REF=1|0, REFQ=2, EQ=4, READ0=8, XENV="A=1 B=0" (extra env of every cell), TI_DIR (default dfl_ka/ti), TIME_CPUS=0-3 (the CPU rule), LOAD_MAX=4.5, RERUN=1, QUIET_WAIT=600, CLAIM_MIN=180, FORCE=1 (start at load1 > LOAD_MAX).
 # Load guard: preflight load1 <= LOAD_MAX (else exit 3); every cell samples load1 every 5 s: a cell that COMPLETED (rc 0 / 1) with max load1 > LOAD_MAX is rerun ONCE when the box is quiet (<= 4, up to QUIET_WAIT s); still contaminated -> exit 5.
@@ -30,7 +30,7 @@ for f in tests/perf/wide/g2_run.py tests/perf/wide/g2_report_v2.py tests/g2_smok
   [ -f "$TREE/$T/$f" ] || { say "PREFLIGHT: $TREE/$T/$f missing (wrong TREE: needs the h5 line (qwen4-wide-ple-batch-v5) merged with qwen4-dfl-ke = ssinghal/qwen4-wide-g2b)"; exit 3; }
 done
 grep -q "QWEN4_WIDE_GDN" "$TREE/$T/ttnn/mtp_wide.py" && grep -q "QWEN4_GDN_CHUNK_REAL" "$TREE/$T/ttnn/dfl/chunk_plan.py" || { say "PREFLIGHT: $TREE has no K-A chunk wiring / real kernel (QWEN4_WIDE_GDN in mtp_wide.py, QWEN4_GDN_CHUNK_REAL in dfl/chunk_plan.py)"; exit 3; }
-grep -q "QWEN4_WIDE_PLE_BATCH" "$TREE/$T/ttnn/wide_feed.py" && grep -q "def wide_read0" "$TREE/$T/ttnn/mtp_wide.py" || { say "PREFLIGHT: $TREE has no QWEN4_WIDE_PLE_BATCH (wide_feed.py) / wide_read0 (mtp_wide.py): not the h5 line"; exit 3; }
+grep -q "QWEN4_WIDE_PLE_BATCH" "$TREE/$T/ttnn/wide_feed.py" && grep -q "QWEN4_WIDE_COMMIT_BATCH" "$TREE/$T/ttnn/wide_feed.py" && grep -q "def wide_read0" "$TREE/$T/ttnn/mtp_wide.py" || { say "PREFLIGHT: $TREE has no QWEN4_WIDE_PLE_BATCH (wide_feed.py) / wide_read0 (mtp_wide.py): not the h5 line"; exit 3; }
 grep -q "PLAN_ENV" "$TREE/$T/tests/perf/wide/g2_run.py" || { say "PREFLIGHT: $TREE/g2_run.py has no PLAN_ENV (D-733 defaults)"; exit 3; }
 [ -s "$P/g0/ti_prompts_v1.json" ] && (cd "$P/g0" && sha256sum -c ti_prompts_v1.sha256 >/dev/null 2>&1) || { say "PREFLIGHT: g0/ti_prompts_v1.json missing or its sha256 differs (K-A D-726)"; exit 3; }
 [ -d "$BUILT/build" ] || { say "PREFLIGHT: $BUILT has no build/ (BUILT is the built tree)"; exit 3; }
@@ -81,19 +81,19 @@ args() { # args <jsonl> <rounds jsonl> <quartets> <cold> <extra...>
 }
 TD=""; [ "$TRACE_DRAFT" = 1 ] && TD="--trace-draft"
 JL=$OUT/g2v2_${STAMP}_main.jsonl; RL=$OUT/g2v2_${STAMP}_main_rounds.jsonl; rm -f "$RL"
-cell main 7200 "$GREP" "$JL" $W QWEN4_WIDE_PLE_BATCH=1 -- $G $(args "$JL" "$RL" "${QUARTETS:-}" "$COLD" --tokens-out "$IDS" $TD)
+cell main 7200 "$GREP" "$JL" $W QWEN4_WIDE_PLE_BATCH=1 QWEN4_WIDE_COMMIT_BATCH=1 -- $G $(args "$JL" "$RL" "${QUARTETS:-}" "$COLD" --tokens-out "$IDS" $TD)
 rc=$?; CM=$CONTAM
 say "main rc=$rc (traced drafter: $TRACE_DRAFT)"; $PY $TREE/$T/tests/perf/wide/g2_report_v2.py main "$JL" 2>&1 | tee -a "$LOG"
 if [ $rc -eq 1 ] && [ "$TRACE_DRAFT" = 1 ]; then
   JE=$OUT/g2v2_${STAMP}_main_eager.jsonl
   say "main: pooled AL below the gate with the TRACED drafter: running the eager drafter on $EQ quartets to tell a wrong trace from a wrong loop"
-  cell main_eager 5400 "$GREP" "$JE" $W QWEN4_WIDE_PLE_BATCH=1 -- $G $(args "$JE" "$OUT/g2v2_${STAMP}_main_eager_rounds.jsonl" "$EQ" 0)
+  cell main_eager 5400 "$GREP" "$JE" $W QWEN4_WIDE_PLE_BATCH=1 QWEN4_WIDE_COMMIT_BATCH=1 -- $G $(args "$JE" "$OUT/g2v2_${STAMP}_main_eager_rounds.jsonl" "$EQ" 0)
   say "main_eager rc=$?"; $PY $TREE/$T/tests/perf/wide/g2_report_v2.py main_eager "$JE" 2>&1 | tee -a "$LOG"
 fi
 if [ "$REF" = 1 ] && { [ $rc -eq 0 ] || [ $rc -eq 1 ]; } && [ -s "$IDS" ]; then
   JR=$OUT/g2v2_${STAMP}_ref.jsonl
-  cell ref 5400 "$GREP" "$JR" $W QWEN4_WIDE_PLE_BATCH=0 -- $G $(args "$JR" "$OUT/g2v2_${STAMP}_ref_rounds.jsonl" "$REFQ" 0 --tokens-ref "$IDS" $TD)
-  say "ref (PLE_BATCH=0) rc=$? (informational)"; $PY $TREE/$T/tests/perf/wide/g2_report_v2.py ref "$JR" 2>&1 | tee -a "$LOG"
+  cell ref 5400 "$GREP" "$JR" $W QWEN4_WIDE_PLE_BATCH=0 QWEN4_WIDE_COMMIT_BATCH=0 -- $G $(args "$JR" "$OUT/g2v2_${STAMP}_ref_rounds.jsonl" "$REFQ" 0 --tokens-ref "$IDS" $TD)
+  say "ref (PLE_BATCH=0, COMMIT_BATCH=0) rc=$? (informational)"; $PY $TREE/$T/tests/perf/wide/g2_report_v2.py ref "$JR" 2>&1 | tee -a "$LOG"
 fi
 [ "$CM" = true ] && [ $rc -eq 0 ] && { say "main: timing CONTAMINATED after the rerun (max load1 > $LOAD_MAX): AL / ids stand, the loop wall does not"; rc=5; }
 say "G2 v2 done rc=$rc (main jsonl $JL; ids $IDS)"
