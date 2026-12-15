@@ -10,9 +10,8 @@ family that says its type. A string metric is a ``1`` whose text sits in a
 ``value`` label appended after the series' own labels.
 
 The text has no paths, so ``collector_path`` rebuilds each series' path from its
-labels the way the collector lays paths out, which makes a polled recording
-read like one from ``/events``. ``Differ`` turns successive bodies into what
-changed between them.
+labels the way the collector lays paths out. ``Differ`` turns successive bodies
+into what changed between them.
 """
 from __future__ import annotations
 

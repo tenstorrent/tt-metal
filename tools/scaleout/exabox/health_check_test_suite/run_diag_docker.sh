@@ -146,9 +146,8 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
       --tt-smi-path PATH     In-container tt-smi binary or repo path
       --snapshot-out PATH    In-container path for the raw tt-smi snapshot
                              (default: <output-dir>/diag_snapshot.json)
-      --no-telemetry-record  Do not record tt-telemetry. By default the deployed
-                             collector (localhost:18080) is recorded for the
-                             length of the run into <output-dir>/telemetry/
+      --no-telemetry-record  Do not record tt-telemetry into
+                             <output-dir>/telemetry/
       --telemetry-source NAME=HOST:PORT
                              A collector to record in place of the deployed one;
                              repeatable
@@ -363,11 +362,9 @@ add_volume /lib/modules ro \
     "tt-kmd module metadata is not visible; triage cannot report the driver version"
 add_volume /sys/kernel/debug ro \
     "debugfs is unavailable; the triage device mappings section will be empty"
-# Reset notices and chip locks, for the telemetry recording. tt-smi warns every
-# process listening in /tmp/tt_umd_listeners before it resets the chips, and UMD
-# serialises access to each chip through locks in /dev/shm. With private copies
-# of both, the host's collector hears of none of the suite's resets and cannot
-# see the suite holding a chip.
+# Reset notices go to the listeners in /tmp/tt_umd_listeners and UMD's chip
+# locks live in /dev/shm: with private copies, the host's collector hears of none
+# of the suite's resets and cannot see it holding a chip.
 if ${TELEMETRY_RECORD}; then
     add_volume /tmp/tt_umd_listeners "" \
         "nothing on this host listens for reset notices"

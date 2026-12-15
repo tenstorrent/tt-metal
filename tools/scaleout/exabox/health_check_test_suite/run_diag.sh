@@ -89,11 +89,9 @@ status read. It decodes through eth_init-vX.Y.Z.elf for the ETH FW each chip run
 --erisc-elf-dir; a chip whose ELF is not there is not inspected, and the phase names the
 ELF it needs. It never gates the run.
 
-Every run also records tt-telemetry for its whole length into <output dir>/telemetry/: the
-deployed collector's /metrics, polled once per collection cycle under a 100 ms collection-rate
-lease (tt-telemetry 0.9.0 and later), with phase, reset and test markers. It never gates the
-run, and a host without a collector reports SKIP. From this directory,
-\`python3 -m diag.telemetry_files <output dir>/telemetry\` builds the CSV files to read.
+Every run also records tt-telemetry into <output dir>/telemetry/ under a 100 ms collection-rate
+lease, with phase, reset and test markers; it never gates. To build CSVs from it, run
+\`python3 -m diag.telemetry_files <output dir>/telemetry\` from this directory.
 
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps

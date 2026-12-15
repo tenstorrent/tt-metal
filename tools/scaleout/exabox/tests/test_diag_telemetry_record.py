@@ -116,7 +116,7 @@ class PollTest(_Recording):
             [r["type"] for r in data[:7]], ["initial", "update", "update", "removals", "update", "new", "update"]
         )
         removals = next(r for r in data if r["type"] == "removals")
-        self.assertEqual(removals["data"], {"hostnames": [], "paths": [TEMP]})
+        self.assertEqual(removals["data"], {"paths": [TEMP]})
         info = next(leaf for r in data if r["type"] == "update" for leaf in r["data"] if leaf["path"] == INFO)
         self.assertEqual(info["value"], "0.7.7")
         new = next(r for r in data if r["type"] == "new")
