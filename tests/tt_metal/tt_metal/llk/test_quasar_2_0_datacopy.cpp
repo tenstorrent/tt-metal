@@ -95,7 +95,8 @@ std::vector<CopyCase> copy_cases() {
     cases.push_back({2, false, true, false, true});
     cases.push_back({2, false, true, true, true});
     // Readers + writers <= 6 DM threads, ALL consumers <= 4.
-    constexpr std::uint8_t TOPOS[][3] = {{1, 2, 1}, {1, 4, 1}, {2, 1, 2}, {4, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
+    constexpr std::uint8_t TOPOS[][3] = {
+        {1, 2, 1}, {1, 4, 1}, {2, 1, 1}, {2, 1, 2}, {4, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
     for (int f = 0; f < static_cast<int>(std::size(FAMILIES)); ++f) {
         for (const auto& t : TOPOS) {
             cases.push_back({.s = 0, .full_sync = false, .fp32 = false, .family = f, .r = t[0], .c = t[1], .w = t[2]});
