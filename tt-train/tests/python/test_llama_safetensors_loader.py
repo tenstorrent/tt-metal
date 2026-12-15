@@ -1556,6 +1556,16 @@ class TestWrite:
         assert hf_both["rope_parameters"] == {"rope_type": "default", "rope_theta": 10000.0}
         assert hf_both["rope_scaling"] is None
 
+        # v5 config with explicit rope_scaling=None must NOT be populated with a v4 rope_scaling dict.
+        hf_v5_null = {
+            "model_type": "llama",
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "rope_scaling": None,
+        }
+        cfg_v5.patch_hf_config(hf_v5_null)
+        assert hf_v5_null["rope_parameters"]["factor"] == 8.0
+        assert hf_v5_null["rope_scaling"] is None
+
         # hf_spec() reuses the bound config.patch_hf_config method so chain_config_patchers deduplicates it.
         assert cfg_v5.hf_spec().patch_hf_config == cfg_v5.patch_hf_config
 
@@ -1954,6 +1964,19 @@ class TestWrite:
         got_spec = json.loads((out_spec / "config.json").read_text(encoding="utf-8"))
         assert got_spec["tie_word_embeddings"] is True
         assert got_spec["tag"] == ["model", "spec"]
+
+        # Live export when only model.config defines patch_hf_config (like Llama) still inherits it for spec=<mapping>.
+        class ConfigOnlyStubModel:
+            def __init__(self, cfg):
+                self.config = cfg
+
+            def hf_layout(self, names=None):
+                return layout
+
+        out_cfg_only = hf_format.export(
+            ConfigOnlyStubModel(cfg), tmp_path / "live_cfg_only", hf_source_dir=src, spec=layout
+        )
+        assert json.loads((out_cfg_only / "config.json").read_text(encoding="utf-8"))["tie_word_embeddings"] is True
 
         # Offline export_from_checkpoint with hf_source_dir and no patcher warns rather than silently skipping.
         from ttml.distributed_checkpointing._index import Entry, Index

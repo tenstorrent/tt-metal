@@ -473,7 +473,7 @@ def _write(
                     f"prior files are preserved in {backup_path}"
                 )
                 if isinstance(restore_err, KeyboardInterrupt):
-                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    warnings.warn(msg, RuntimeWarning, stacklevel=warn_stacklevel - 1)
                     raise
                 raise RuntimeError(msg) from restore_err
             raise
@@ -500,7 +500,7 @@ def _write(
                     warnings.warn(
                         f"export succeeded, but could not remove staging directory {staging_path}: {err}",
                         RuntimeWarning,
-                        stacklevel=2,
+                        stacklevel=warn_stacklevel - 1,
                     )
                 else:
                     shutil.rmtree(staging_path, ignore_errors=True)
