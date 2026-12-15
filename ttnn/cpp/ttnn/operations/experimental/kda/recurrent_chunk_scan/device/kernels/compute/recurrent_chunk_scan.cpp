@@ -340,22 +340,31 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
     for (uint32_t chunk = 0; chunk < num_chunks; chunk++) {
         kd.wait_front(chunk_key_tiles);
         v_beta.wait_front(chunk_value_tiles);
-        t_inv.wait_front(chunk_chunk_tiles);
-        k_decay_transposed.wait_front(key_chunk_tiles);
-        final_decay.wait_front(Kt);
         state_ring.wait_front(key_pair_tiles);
         combine_matrix_product<Ct, Kt, pair_columns, Vt>(kd, state_ring, v_beta, value_new);  // v_beta - kd S
+        v_beta.pop_front(chunk_value_tiles);
+        kd.pop_front(chunk_key_tiles);
+
+        // Produce v_new first. The independent query projection can run while v_new is packed to scratch.
+        t_inv.wait_front(chunk_chunk_tiles);
+        value_new.wait_front(Ct * pair_columns);
+        matrix_multiply<Ct, Ct, pair_columns>(t_inv, value_new, scratch);  // v_new
+        t_inv.pop_front(chunk_chunk_tiles);
+        value_new.pop_front(Ct * pair_columns);
         if constexpr (EmitOutputs) {
             // Reads the incoming state, so before the in-place update below.
             q_decay.wait_front(chunk_key_tiles);
             matrix_multiply<Ct, Kt, pair_columns>(q_decay, state_ring, query_projection);  // q_decay S
+            q_decay.pop_front(chunk_key_tiles);
         }
-        value_new.wait_front(Ct * pair_columns);
-        matrix_multiply<Ct, Ct, pair_columns>(t_inv, value_new, scratch);  // v_new
+
+        k_decay_transposed.wait_front(key_chunk_tiles);
+        final_decay.wait_front(Kt);
         scratch.wait_front(Ct * pair_columns);
-        value_new.pop_front(Ct * pair_columns);
         update_state<Ct, Kt, pair_columns>(
             state_ring, state_carry, k_decay_transposed, final_decay, scratch);  // S += dl S + k_dec_t v_new
+        k_decay_transposed.pop_front(key_chunk_tiles);
+        final_decay.pop_front(Kt);
         if constexpr (EmitOutputs) {
             // q_decay S + intra v_new on both paths, [F(0) | F(I)], straight to the writer in FP32.
             intra.wait_front(chunk_chunk_tiles);
@@ -364,7 +373,6 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
                 intra, scratch, query_projection, chunk_base);
             query_projection.pop_front(chunk_pair_tiles);
             intra.pop_front(chunk_chunk_tiles);
-            q_decay.pop_front(chunk_key_tiles);
         }
         scratch.pop_front(Ct * pair_columns);
         if (split_chunk != 0 && chunk + 1 == split_chunk) {
@@ -376,11 +384,6 @@ FORCE_INLINE void compute_summary(uint32_t num_chunks, uint32_t split_chunk, uin
             // of the head transition just saved above.
             reseed_state<key_pair_tiles, dfb::state, dfb::state_ring, dfb::state_carry>(state, state_ring, state_carry);
         }
-        kd.pop_front(chunk_key_tiles);
-        v_beta.pop_front(chunk_value_tiles);
-        t_inv.pop_front(chunk_chunk_tiles);
-        k_decay_transposed.pop_front(key_chunk_tiles);
-        final_decay.pop_front(Kt);
     }
     state_ring.wait_front(key_pair_tiles);
     state_carry.wait_front(key_pair_tiles);
