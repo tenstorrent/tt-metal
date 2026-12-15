@@ -1,8 +1,8 @@
 #!/bin/bash
 # t1931 collect.sh: once the route to yyz2-d30u08 answers, read broker job 494 (tag two) into the task folder:
 # the job's code (send.sh collect, which books the box-hours row), the job log's tail, the compare of the arms and
-# rows.jsonl. Run model-free as the wait's on_pass_cmd from the project root; safe to run twice (collect runs only
-# while broker/two.job is there). Reads only; sends no job. Always exits 3, so the task wakes and reads the rows.
+# rows.jsonl. Run by the wake itself (`bash tt-project/t1931/collect.sh`), not as an on_pass_cmd (it writes no hand-off); safe
+# to run twice (collect runs only while broker/two.job is there). Reads only; sends no job. Always exits 3.
 R=/home/smarton/fasth3/tt-metal; Q=$R/tt-project/t1931; H=$R/tt-project/harness
 T=/mnt/raid/smarton/fasth3-d30u08; O=$T/t1931/out/two; PY=$T/venv/bin/python; C=$T/t1931/bin/cmp1931.py
 cd $R || exit 3

@@ -122,7 +122,9 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
   Coordinator update 01:56 PST: no retry loop, no route of my own; one times note, then wait on
   `timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d30u08 true || exit 1`. Times note sent 02:00 PST.
   Job 494 is unread; `broker/two.job` is still there (no collect yet, no box-hours row yet).
-- `collect.sh` (the wait's on_pass_cmd, model-free, read-only, safe to run twice): `send.sh collect` for tag two,
+- Run 7637 (02:01 PST): the hand-off with collect.sh as on_pass_cmd was refused (an on_pass_cmd must write a done
+  hand-off itself); the wait now has only the ssh probe, and the wake runs `bash tt-project/t1931/collect.sh` itself.
+- `collect.sh` (run by the wake, read-only, safe to run twice): `send.sh collect` for tag two,
   then the rc file, the job log's tail and `cmp1931.py` for off/on, off/off2, on/off2 into `collect-two.txt`, and
   `rows.jsonl` into `rows-two.jsonl`; commits them; exits 3 so the task wakes. On the wake read `collect-two.txt`
   first (if it is missing or its ssh failed, run the read lines of "Job two" by hand).
