@@ -853,3 +853,44 @@ def test_pipeline_reorg_yamls_have_unique_names():
                 offenders.append(f"{path.name}:{key[0]}")
             seen.add(key)
     assert offenders == []
+
+
+def test_deprecated_legs_are_dropped(tmp_path: Path):
+    path = tmp_path / "tests.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """\
+            - name: mixed tiers
+              cmd: echo ok
+              skus:
+                wh_n150_civ2:
+                  timeout: 10
+                  tier: 3
+                bh_p150b_civ2_viommu:
+                  timeout: 10
+                  tier: deprecated
+              team: models
+            """
+        )
+    )
+    matrix = run_matrix(path, "ALL_SKUS_IN_TESTS")
+    assert concrete_skus(matrix) == {"wh_n150_civ2"}
+    assert matrix[0]["tier"] == 3
+
+
+def test_only_deprecated_legs_yield_empty_matrix(tmp_path: Path):
+    path = tmp_path / "tests.yaml"
+    path.write_text(
+        textwrap.dedent(
+            """\
+            - name: deprecated only
+              cmd: echo ok
+              skus:
+                wh_n150_civ2:
+                  timeout: 10
+                  tier: deprecated
+              team: models
+            """
+        )
+    )
+    assert run_matrix(path, "wh_n150_civ2") == []

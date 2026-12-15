@@ -82,6 +82,9 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     // Quasar has no narrow-row pack, so it always stages: compute packs whole tiles and the writer copies
     // each output row out of the padded tile rows.
     const bool stage_output = ht > 8 || input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // The output shard keeps each row at its buffer's aligned page size. The Quasar writer writes at it.
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
 
     // Reader/writer geometry (CTAs), verbatim from legacy.
     const uint32_t H_per_tile = H > TILE_HEIGHT ? TILE_HEIGHT : H % TILE_HEIGHT;
@@ -246,7 +249,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
                  {"Wt", wt},
                  {"W_per_tile", W_per_tile},
                  {"W_per_tile_last", W_per_tile_last},
-                 {"H_size_bytes", H * output_tensor.element_size()},
+                 {"H_size_bytes", output_row_bytes},
+                 {"output_row_pitch_bytes", output_row_pitch},
                  {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
             .hw_config = ttnn::create_writer_datamovement_config(),
         };

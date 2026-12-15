@@ -79,7 +79,15 @@ target_sources(
 )
 
 target_include_directories(ttnn_op_experimental_ccl PRIVATE ${FixmeOpIncDirs})
-target_link_libraries(ttnn_op_experimental_ccl PUBLIC TTNN::Core PRIVATE TT::Metalium)
+# (all_gather_minimal_matmul_async's fused GLU takes the MoE experts' activation args: moe_block_config)
+target_link_libraries(
+    ttnn_op_experimental_ccl
+    PUBLIC
+        TTNN::Core
+    PRIVATE
+        TT::Metalium
+        TTNN::Ops::Experimental::MoEBlock
+)
 
 install(TARGETS ttnn_op_experimental_ccl LIBRARY COMPONENT tar)
 

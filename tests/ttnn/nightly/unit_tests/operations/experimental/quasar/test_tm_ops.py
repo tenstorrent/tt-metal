@@ -1053,6 +1053,89 @@ def test_quasar_tilize_l1_output_reserved_in_budget(device):
     assert_with_ulp(expected_result=x, actual_result=got, ulp_threshold=0)
 
 
+# On Quasar a tilize needs a 32-bit Dest for a FLOAT32 output, since its packer can't write a 16-bit Dest into a Float32
+# tile (#68925), and for an INT32 input, which it unpacks only into Dest.
+_QUASAR_32_BIT_DEST_DTYPES = {
+    "bfloat16_to_float32": (ttnn.bfloat16, ttnn.float32),
+    "int32": (ttnn.int32, ttnn.int32),
+}
+_TORCH_32_BIT_DEST_OUTPUT = {ttnn.float32: torch.float32, ttnn.int32: torch.int32}
+
+
+def _quasar_32_bit_dest_input(shape, input_dtype):
+    torch.manual_seed(0)
+    if input_dtype == ttnn.int32:
+        return torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+    return torch.randn(shape, dtype=torch.bfloat16)
+
+
+# One case per factory the Quasar tilize selects: (shape, use_multicore, shard layout, shard shape). The sharded cases
+# shard the input and the output in L1 on cores (0, 0) and (1, 0); a WIDTH_SHARDED one takes the width-sharded factory
+# only with one tile row per shard.
+_QUASAR_TILIZE_FACTORY_CASES = {
+    "default": ((2, 3, 64, 96), True, None, None),
+    "single_core": ((2, 3, 64, 96), False, None, None),
+    "height_sharded": ((1, 1, 128, 64), True, ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, 64)),
+    "width_sharded": ((1, 1, 32, 128), True, ttnn.TensorMemoryLayout.WIDTH_SHARDED, (32, 64)),
+}
+
+
+@pytest.mark.parametrize("dtypes", list(_QUASAR_32_BIT_DEST_DTYPES))
+@pytest.mark.parametrize("case", list(_QUASAR_TILIZE_FACTORY_CASES))
+def test_quasar_tilize_32_bit_dest_each_factory(device, case, dtypes):
+    """A tilize that needs a 32-bit Dest on Quasar, through each factory."""
+    shape, use_multicore, shard_layout, shard_shape = _QUASAR_TILIZE_FACTORY_CASES[case]
+    input_dtype, output_dtype = _QUASAR_32_BIT_DEST_DTYPES[dtypes]
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if shard_layout is not None:
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+        memory_config = ttnn.MemoryConfig(
+            shard_layout, ttnn.BufferType.L1, ttnn.ShardSpec(cores, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+        )
+    torch_input = _quasar_32_bit_dest_input(shape, input_dtype)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=input_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.experimental.quasar.tilize(
+        input_tensor, memory_config=memory_config, dtype=output_dtype, use_multicore=use_multicore
+    )
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert torch.equal(ttnn.to_torch(output), torch_input.to(_TORCH_32_BIT_DEST_OUTPUT[output_dtype]))
+
+
+# One case per factory the Quasar tilize_with_val_padding selects: (input shape, output padded shape, use_multicore).
+_QUASAR_TILIZE_WITH_VAL_PADDING_FACTORY_CASES = {
+    "default": ((2, 3, 50, 70), (2, 3, 64, 96), True),
+    "single_core": ((2, 3, 50, 70), (2, 3, 64, 96), False),
+}
+
+
+@pytest.mark.parametrize("dtypes", list(_QUASAR_32_BIT_DEST_DTYPES))
+@pytest.mark.parametrize("case", list(_QUASAR_TILIZE_WITH_VAL_PADDING_FACTORY_CASES))
+def test_quasar_tilize_with_val_padding_32_bit_dest_each_factory(device, case, dtypes):
+    """A tilize_with_val_padding that needs a 32-bit Dest on Quasar, through each factory, with pad_value in the
+    padding."""
+    input_shape, padded_shape, use_multicore = _QUASAR_TILIZE_WITH_VAL_PADDING_FACTORY_CASES[case]
+    input_dtype, output_dtype = _QUASAR_32_BIT_DEST_DTYPES[dtypes]
+    torch_input = _quasar_32_bit_dest_input(input_shape, input_dtype)
+    input_tensor = ttnn.from_torch(torch_input, dtype=input_dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    pad_value = 7.0
+
+    output = ttnn.experimental.quasar.tilize_with_val_padding(
+        input_tensor, padded_shape, pad_value, dtype=output_dtype, use_multicore=use_multicore
+    )
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    torch_output_dtype = _TORCH_32_BIT_DEST_OUTPUT[output_dtype]
+    expected = torch.full(padded_shape, pad_value, dtype=torch_output_dtype)
+    expected[tuple(slice(0, size) for size in input_shape)] = torch_input.to(torch_output_dtype)
+    assert torch.equal(ttnn.from_device(output).to_torch_with_padded_shape(), expected)
+
+
 @pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bf16", "int32"])
 @pytest.mark.parametrize("shard_orient", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_quasar_pad_rm_sharded_height_only_non_contiguous_grid(device, shard_orient, dtype):
@@ -2140,3 +2223,29 @@ def test_quasar_reshape_interleaved(device, layout, input_shape, output_shape):
     tt_input = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     tt_output = ttnn.experimental.quasar.reshape(tt_input, output_shape)
     assert torch.equal(ttnn.to_torch(tt_output), torch_input.reshape(output_shape))
+
+
+# On Quasar the row-major height-sharded WH transpose always stages its output, and the writer copies each output
+# row into the shard with iDMA. A row that isn't a multiple of the 16 B L1 alignment goes at the shard's aligned row
+# pitch: 8 B rows at 16 B, 24 B rows at 32 B with W % 32 != 0, and 34 B rows at 48 B with H above one face. Each
+# shard holds whole HxW planes, and each of the two cores holds several, so the writer crosses W tiles and planes.
+@pytest.mark.skipif(not is_quasar(), reason="Quasar's iDMA staging writer")
+@pytest.mark.parametrize(
+    "op", [ttnn.transpose, ttnn.experimental.quasar.transpose], ids=["transpose", "quasar_transpose"]
+)
+@pytest.mark.parametrize("h, w, planes_per_shard", [(4, 32, 8), (12, 40, 32), (17, 32, 32)])
+def test_quasar_transpose_wh_sharded_rm_unaligned_output_rows(op, h, w, planes_per_shard, device):
+    torch.manual_seed(0)
+    x = torch.randn((1, 2 * planes_per_shard, h, w), dtype=torch.float32).to(torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    in_mc = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, (planes_per_shard * h, w), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=in_mc)
+
+    out = op(tt_in, 2, 3)
+
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert_equal(x.transpose(2, 3), ttnn.to_torch(out.cpu()))
