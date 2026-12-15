@@ -1166,6 +1166,42 @@ def test_moe_front_profile(mesh_device, device_params, rows):
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(900)
+def test_moe_front_profile_opts(mesh_device, device_params, rows):
+    """Untraced calls for a device profile of the front's switches, in this order (2 calls each): the fused router
+    + x[:1] all-gather with MOE_ROUTER_SELECT_OPTS 0 then 3; the index alone with MOE_INDEX_OPTS 0 then 1; the
+    experts alone; the experts with x[1:]'s all-gather (moe_experts_all_gather)."""
+    layer = Layer(mesh_device, rows)
+    x = layer.x
+    x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+    routing, x_first_all = layer.router_gather_rows(x, x_first, 2)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, rows, 3 * TOP_K]))
+    index, x_rest_all = layer.index_gather_rows(routing_all, x_rest)
+    ttnn.synchronize_device(mesh_device)
+    for opts in ("0", "3"):
+        for _ in range(2):
+            with_env({"MOE_ROUTER_SELECT_OPTS": opts}, lambda: layer.router_gather_rows(x, x_first, 2))()
+            ttnn.synchronize_device(mesh_device)
+    for opts in ("0", "1"):
+        for _ in range(2):
+            with_env({"MOE_INDEX_OPTS": opts}, lambda: layer.index(routing_all))()
+            ttnn.synchronize_device(mesh_device)
+    for _ in range(2):
+        layer.experts(x_first_all, index, x_tail=x_rest_all)
+        ttnn.synchronize_device(mesh_device)
+    for _ in range(2):
+        layer.experts_gather_rest(x_first_all, index, x_rest)
+        ttnn.synchronize_device(mesh_device)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize("rows", [14528], ids=["rows14528"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
 def test_x_all_gather_links(mesh_device, device_params, rows):
     """Fabric links per neighbour pair on each mesh axis, and the packed x all-gather's time and rate per
     link-direction for 1-4 links and 2-8 workers a link."""
