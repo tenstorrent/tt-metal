@@ -133,16 +133,11 @@ def test_mode_blocks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_sh
         def forward(self, x, **kwargs):
             return x
 
-    monkeypatch.setattr(transformer_flux3_klein, "Flux3KleinTransformerBlock", Block)
     monkeypatch.setattr(ttnn, "clone", lambda x: ("clone", x))
-    stacks = transformer_flux3_klein.Flux3KleinModeBlocks(
-        device=None,
-        ccl_manager=ccl(mesh_shape, tp_axis),
-        parallel_config=_parallel(mesh_shape, tp_axis),
-        is_fsdp=False,
-        fuse_qkv_mlp_in=False,
-    )
-    assert stacks.forward("image", "x") == (("clone", "x") if fused else "x")
+    block = Block(ccl_manager=ccl(mesh_shape, tp_axis), parallel_config=_parallel(mesh_shape, tp_axis))
+    transformer = SimpleNamespace(early=SimpleNamespace(image=[block] * transformer_flux3_klein.EARLY_DEPTH))
+    out = transformer_flux3_klein.Flux3KleinTransformer._run_early(transformer, "image", "x")
+    assert out == (("clone", "x") if fused else "x")
 
 
 def test_dp4_mlp_rows_are_the_served_layouts() -> None:
