@@ -2068,7 +2068,7 @@
  },
  "LD.2": {
   "attempts": 0,
-  "duration_s": 4.1,
+  "duration_s": 1541.3,
   "history": [
    {
     "reused": [
@@ -2077,21 +2077,24 @@
     "s": 4.1,
     "status": "PASS",
     "t": "2026-12-15T20:35:43"
+   },
+   {
+    "s": 1541.3,
+    "status": "PASS",
+    "t": "2026-12-15T21:05:32"
    }
   ],
-  "last_run": "2026-12-15T20:35:41",
+  "last_run": "2026-12-15T21:05:29",
   "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/LD.2.log",
   "rc": 0,
   "reason": [],
   "stamp": {
-   "reused": [
-    "LD.2"
-   ],
+   "reused": [],
    "units": {
     "LD.2": "89d3df09847386d8"
    }
   },
-  "started": "2026-12-15T20:35:37",
+  "started": "2026-12-15T20:39:47",
   "status": "PASS",
   "units": {
    "LD.2": "PASS"
