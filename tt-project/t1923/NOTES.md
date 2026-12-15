@@ -109,3 +109,48 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
 - The ack note for order 6143 (for task 1925, nothing changes here) is sent.
 - Next wake: as in the block above (table by RULE.txt from `measures.jsonl`, crops, difference videos, page,
   ROWS notes for points 1 and 2, reply to serving, o944 receipt, final result.json, free the raw frames on the box).
+
+## Run 7573 (12-14, from 17:44 PST): table, part comparisons, sharpen rounding, crops
+
+Scripts new in this run: table1923.py (RULE.txt applied to measures.jsonl -> clips/table.json), sharp1923.py (second-
+generation sharpen check -> data/t1923/sharp/sharp.jsonl), pick1923.py (low-motion frames -> crops/pick.json),
+crops1923.py (3x crops, sheets, crop videos -> data/t1923/crops/), region1923.py (the shimmer form in the knit and mouth
+boxes, luma of frames 0/8/24/120 -> clips/regions.jsonl), diff1923.sh (difference videos -> the page's diff/ folder).
+
+Rows (S wall shimmer / F still-area flicker / F23, mean of seeds 42-44; per seed in clips/table.json):
+  a  u25 0.140/0.084/0.036   u10 0.140/0.084/0.037   u00 0.096/0.067/0.036
+  a0 u25 0.144/0.085/0.036                            u00 0.097/0.069/0.035
+  b  u25 0.143/0.084/0.035                            u00 0.094/0.067/0.034
+  c  u25 0.122/0.076/0.035                            u00 0.082/0.061/0.034
+  d  u25 0.125/0.077/0.036                            u00 0.086/0.062/0.035
+  e  u25 0.137/0.085/0.045                            u00 0.097/0.071/0.044
+Parts, by RULE.txt (S drop per seed 42/43/44; share of the gap a u25 -> d u00 = 0.0541):
+  export sharpen 0.25 -> 0, arm a: 32/33/29 %  much calmer, 82 % of the gap (d: 27/33/32 %; e: 28/23.5/36 %)
+  export sharpen 0.25 -> 0.10: 0.4/1.8/-0.2 %  no difference
+  colour keep off (a -> a0): no difference; sampler Euler -> LCM (a0 -> b; c -> d): no difference
+  second forward (a0 -> c): 10.0/9.7/27.3 %, 28 % of the gap, 'no difference' by the rule (seed 43 just under 10 %)
+  second forward with LCM (b -> d): -1.8/10.8/16.0 %; small forwards 2 -> 3 (e -> d): 6.7/24.5/-2.3 %
+Look test, numbers (ratio to the higher of d and e at u00, limit 1.10): a u00 passes seeds 42, 43, fails 44
+(1.28/1.10/1.07); a0 u00 and b u00 fail seed 44 (S 1.24, 1.19); c u00 passes all seeds but costs +2.1 s; every arm with
+sharpen fails every seed. So no arm at the fast recipe's time passes on every seed.
+Comparable to the agent's rows: a u25 yes; d mostly; e no (my F 0.073/0.077/0.062 and F23 0.047/0.051/0.035 against
+its 0.064-0.065 and 0.030-0.032): conclusions only inside my own set.
+
+Sharpen rounding (sharp1923.py; ffmpeg 4.4.2 vf_unsharp: res = src + (((src - blur) * amount) >> 16), the shift
+floors): in flat still areas 0.10 and 0.25 both push about 15 % of the pixels down by one grey level (+1 on 0-0.5 %),
+mean shift -0.15, a pattern that changes every frame. Second generation from the crf 17 u00 export, arm a, S seed 42 /
+44: no filter 0.100 / 0.111; 8-bit 0.25 0.134 / 0.155; 8-bit 0.10 0.134 / 0.149; unsharp on 10-bit frames 0.111 /
+0.127 (takes about two thirds of the lift). Not tried: 16-bit, another filter.
+
+Low-motion frames (pick1923.py): seed 42 f230, seed 43 f220, seed 44 f230. Mouth is closed there at seed 42, so the
+teeth crops use the frame with the most teeth pixels in every arm: seed 42 f165, seed 43 f46, seed 44 f42.
+Crops, my look (sheet-mouth-s4?.png, sheet-knit-s4?.png): teeth of the Euler 3+1 arm are ragged on all three seeds
+(dark specks and a coloured fringe between and under the teeth), with and without sharpen; 3+2 Euler is a little
+ragged at seed 42, even at 43 and 44; the three LCM arms (b 3+1, d 3+2, e 2+2) are even. So for teeth the sampler
+is the part, not the sharpen. The LCM arms have another mouth shape at the same frame (other trajectory). Knit stills
+differ little: sharpen makes stitches harder; the difference shows in time (difference videos, regions.jsonl).
+By the rule's crop clause a u00 fails at seed 42 (ragged edge d does not show); b u00 passes the crop and fails the
+numbers at seed 44. Verdict for every arm at the fast recipe's time: not shown.
+
+Next: read regions.jsonl, build the page /home/smarton/fasth3/private/erosmax-fast-aliasing/index.html, the point-2
+note, the reply to serving, the o944 receipt, free the raw frames on the box, result.json.
