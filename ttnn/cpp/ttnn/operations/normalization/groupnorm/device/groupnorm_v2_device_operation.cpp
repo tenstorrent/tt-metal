@@ -213,17 +213,16 @@ GroupNormParams check_support(
     if (shape[1] != 1) {
         throw std::invalid_argument(fmt::format("{}: input shape[1] must be 1, got shape {}", kOp, shape));
     }
-    // The interleaved kernels address rows by the logical shape: a TILE tensor holds only the padding to whole tiles, a
-    // ROW_MAJOR one none. A sharded tensor's shard padding is part of its shard spec, which the planner reads.
+    // The planner and the kernels address rows and images by the logical shape: a TILE tensor holds only the padding
+    // to whole tiles, a ROW_MAJOR one none. A sharded tensor may also pad its width to the shard grid (ragged shard
+    // columns), which the shard spec describes.
     auto check_padding = [](std::string_view name, const Tensor& t) {
-        if (t.is_sharded()) {
-            return;
-        }
         const auto& logical = t.logical_shape();
         const auto& padded = t.padded_shape();
         const bool tile = t.layout() == Layout::TILE;
         bool minimal = logical.rank() == padded.rank();
-        for (int i = 0; minimal && i < static_cast<int>(logical.rank()); ++i) {
+        const int checked_dims = static_cast<int>(logical.rank()) - (t.is_sharded() ? 1 : 0);
+        for (int i = 0; minimal && i < checked_dims; ++i) {
             const bool tiled_dim = tile && i >= static_cast<int>(logical.rank()) - 2;
             const uint32_t want = tiled_dim ? tt::round_up(logical[i], tt::constants::TILE_HEIGHT) : logical[i];
             minimal = padded[i] == want;
