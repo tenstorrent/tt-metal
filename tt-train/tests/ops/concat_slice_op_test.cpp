@@ -7,12 +7,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <utility>
 #include <vector>
 #include <xtensor/containers/xarray.hpp>
@@ -22,8 +24,12 @@
 
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "ops/binary_ops.hpp"
+#include "ops/unary_ops.hpp"
 #include "test_utils/random_data.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/tensor/host_buffer/functions.hpp"
 
 namespace ttml::ops::tests {
 
@@ -87,6 +93,19 @@ xt::xarray<float> slice_ref(const xt::xarray<float>& x, std::size_t dim, std::si
     xt::xstrided_slice_vector sv(x.dimension(), xt::all());
     sv[dim] = xt::range(start, end);
     return xt::strided_view(x, sv);
+}
+
+std::size_t count_nonzero(const xt::xarray<float>& x) {
+    return static_cast<std::size_t>(std::count_if(x.begin(), x.end(), [](float v) { return v != 0.0F; }));
+}
+
+// Nonzero elements of a BF16 device tensor's whole buffer, tile padding included (`to_xtensor` drops the padding), so
+// comparing it with `count_nonzero` of the logical values shows whether the padding is zero.
+std::size_t count_nonzero_with_padding(const ttnn::Tensor& t) {
+    const auto host = t.cpu(/*blocking=*/true);
+    const auto values = tt::tt_metal::host_buffer::get_as<const bfloat16>(host);
+    return static_cast<std::size_t>(
+        std::count_if(values.begin(), values.end(), [](bfloat16 v) { return static_cast<float>(v) != 0.0F; }));
 }
 
 }  // namespace
@@ -383,6 +402,302 @@ TEST_F(ConcatSliceOpTest, SliceBackwardWithShardedUpstreamGradient) {
     }
 }
 
+struct SplitCase {
+    int32_t dim = 0;
+    ShapeVec shape;
+    std::vector<int32_t> sizes;
+    ttnn::Layout layout = ttnn::Layout::TILE;
+};
+
+class SplitAutogradTest : public ConcatSliceOpTest, public ::testing::WithParamInterface<SplitCase> {};
+
+// Forward splits into contiguous chunks; backward concatenates the chunk gradients back into one input gradient, whose
+// tile padding is zero.
+TEST_P(SplitAutogradTest, ForwardAndBackwardMatchReference) {
+    const auto& p = GetParam();
+    const auto rank = static_cast<int32_t>(p.shape.size());
+    const std::size_t d = p.dim < 0 ? static_cast<std::size_t>(p.dim + rank) : static_cast<std::size_t>(p.dim);
+
+    auto x = make_input(p.shape, /*seed=*/5U, /*requires_grad=*/true, p.layout);
+    const auto ref_x = core::to_xtensor(x->get_value());
+
+    auto outs = split(x, p.sizes, p.dim);
+    ASSERT_EQ(outs.size(), p.sizes.size());
+
+    std::size_t offset = 0U;
+    std::vector<xt::xarray<float>> ref_upstreams;
+    for (std::size_t i = 0; i < outs.size(); ++i) {
+        const auto len = static_cast<std::size_t>(p.sizes[i]);
+        expect_equal(core::to_xtensor(outs[i]->get_value()), slice_ref(ref_x, d, offset, offset + len), "forward");
+        offset += len;
+
+        ShapeVec chunk_shape = p.shape;
+        chunk_shape[d] = len;
+        const auto up = make_device_tensor(chunk_shape, /*seed=*/31U + static_cast<uint32_t>(i), p.layout);
+        ref_upstreams.push_back(core::to_xtensor(up));
+        outs[i]->set_grad(up);
+    }
+
+    // Trigger backward from the last chunk: sync nodes must ensure all chunks' gradients are ready before concat runs.
+    outs.back()->backward();
+
+    xt::xarray<float> want_grad = ref_upstreams.front();
+    for (std::size_t i = 1; i < ref_upstreams.size(); ++i) {
+        xt::xarray<float> next = xt::concatenate(xt::xtuple(want_grad, ref_upstreams[i]), d);
+        want_grad = std::move(next);
+    }
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().layout(), p.layout);
+    EXPECT_EQ(x->get_grad().memory_config(), outs.front()->get_grad().memory_config());
+    expect_equal(core::to_xtensor(x->get_grad()), want_grad, "grad");
+    if (p.layout == ttnn::Layout::TILE) {
+        EXPECT_EQ(count_nonzero_with_padding(x->get_grad()), count_nonzero(want_grad)) << "nonzero tile padding";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Dims,
+    SplitAutogradTest,
+    ::testing::Values(
+        SplitCase{0, {4, 2, 32, 64}, {1, 2, 1}},
+        SplitCase{1, {2, 6, 32, 64}, {1, 3, 2}},
+        SplitCase{2, {2, 2, 128, 64}, {32, 64, 32}},
+        SplitCase{3, {2, 1, 32, 192}, {64, 32, 96}},
+        SplitCase{-1, {1, 1, 64, 128}, {32, 32, 64}},
+        SplitCase{2, {1, 2, 64, 64}, {5, 32, 27}},  // not tile-aligned
+        SplitCase{3, {2, 1, 32, 64}, {16, 48}},     // not tile-aligned (e.g. kv_down 2-way split)
+        SplitCase{3, {2, 1, 32, 64}, {5, 11, 48}},  // multiple non-tile-aligned chunks
+        // Unaligned total extent: the input gradient has tile padding along the split dim.
+        SplitCase{3, {1, 1, 32, 40}, {17, 23}},
+        SplitCase{2, {1, 1, 40, 32}, {17, 23}},
+        SplitCase{3, {1, 1, 32, 64}, {64}},  // single-chunk pass-through
+        SplitCase{3, {2, 1, 32, 64}, {16, 48}, ttnn::Layout::ROW_MAJOR},
+        SplitCase{2, {2, 32, 64}, {16, 48}},  // rank 3
+        SplitCase{1, {32, 64}, {16, 48}},     // rank 2
+        SplitCase{0, {64, 32}, {32, 32}},     // rank 2, along the tile height
+        SplitCase{0, {64}, {16, 48}},         // rank 1
+        SplitCase{0, {40}, {17, 23}}),        // rank 1, unaligned total extent
+    [](const ::testing::TestParamInfo<SplitCase>& info) {
+        std::string name;
+        if (info.param.shape.size() != 4U) {
+            name += "Rank" + std::to_string(info.param.shape.size());
+        }
+        name += dim_label(info.param.dim) + "Sizes";
+        for (const int32_t s : info.param.sizes) {
+            name += "_" + std::to_string(s);
+        }
+        name += layout_name(info.param.layout);
+        return name;
+    });
+
+// When only a subset of output chunks reaches the loss, unused chunks contribute zeros to the input gradient.
+TEST_F(ConcatSliceOpTest, SplitPartialOutputBackwardZeroFillsUnusedChunks) {
+    for (const std::size_t active : {std::size_t{0}, std::size_t{1}, std::size_t{2}}) {
+        auto x = make_input({1, 1, 32, 96}, /*seed=*/7U, /*requires_grad=*/true);
+        auto outs = split(x, {32, 32, 32}, /*dim=*/3);
+
+        const auto upstream = make_device_tensor({1, 1, 32, 32}, /*seed=*/17U);
+        const auto ref_upstream = core::to_xtensor(upstream);
+        outs[active]->set_grad(upstream);
+        outs[active]->backward();
+
+        xt::xarray<float> want_grad = xt::zeros<float>({1U, 1U, 32U, 96U});
+        xt::xstrided_slice_vector sv(4, xt::all());
+        sv[3] = xt::range(active * 32U, (active + 1U) * 32U);
+        xt::strided_view(want_grad, sv) = ref_upstream;
+
+        ASSERT_TRUE(x->is_grad_initialized());
+        expect_equal(core::to_xtensor(x->get_grad()), want_grad, "partial grad active=" + std::to_string(active));
+        autograd::ctx().reset_graph();
+    }
+}
+
+// Splitting a no-grad tensor marks every output chunk as requires_grad=false and leaves the input grad unset.
+TEST_F(ConcatSliceOpTest, SplitOfNoGradInputLeavesGradUnset) {
+    auto frozen = make_input({1, 1, 32, 96}, /*seed=*/1U, /*requires_grad=*/false);
+    auto outs = split(frozen, {32, 64}, /*dim=*/3);
+    ASSERT_EQ(outs.size(), 2U);
+    EXPECT_FALSE(outs[0]->get_requires_grad());
+    EXPECT_FALSE(outs[1]->get_requires_grad());
+    EXPECT_FALSE(frozen->is_grad_initialized());
+}
+
+// L1-interleaved upstream gradients must stay in L1 after split backward's concat.
+TEST_F(ConcatSliceOpTest, SplitBackwardPreservesL1MemoryConfig) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/11U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+
+    const auto up0_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/13U);
+    const auto up1_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/14U);
+    const auto ref0 = core::to_xtensor(up0_dram);
+    const auto ref1 = core::to_xtensor(up1_dram);
+
+    outs[0]->set_grad(ttnn::to_memory_config(up0_dram, ttnn::L1_MEMORY_CONFIG));
+    outs[1]->set_grad(ttnn::to_memory_config(up1_dram, ttnn::L1_MEMORY_CONFIG));
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().memory_config(), ttnn::L1_MEMORY_CONFIG);
+    const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 3U);
+    expect_equal(core::to_xtensor(x->get_grad()), want, "L1 split grad");
+}
+
+// Mixed non-sharded chunk memory configs (e.g. L1 + DRAM) normalize to the first active chunk's config before concat.
+TEST_F(ConcatSliceOpTest, SplitBackwardWithMixedL1AndDramChunkGrads) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/15U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+
+    const auto up0_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/16U);
+    const auto up1_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/18U);
+    const auto ref0 = core::to_xtensor(up0_dram);
+    const auto ref1 = core::to_xtensor(up1_dram);
+
+    outs[0]->set_grad(ttnn::to_memory_config(up0_dram, ttnn::L1_MEMORY_CONFIG));
+    outs[1]->set_grad(up1_dram);
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().memory_config(), ttnn::L1_MEMORY_CONFIG);
+    const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 3U);
+    expect_equal(core::to_xtensor(x->get_grad()), want, "mixed L1/DRAM split grad");
+}
+
+// Chunk gradients in different layouts are converted to the first chunk gradient's layout before the concat.
+TEST_F(ConcatSliceOpTest, SplitBackwardConvertsChunkGradsToFirstGradLayout) {
+    for (const auto first_layout : {ttnn::Layout::TILE, ttnn::Layout::ROW_MAJOR}) {
+        const auto other_layout = first_layout == ttnn::Layout::TILE ? ttnn::Layout::ROW_MAJOR : ttnn::Layout::TILE;
+        auto x = make_input({1, 1, 32, 64}, /*seed=*/19U, /*requires_grad=*/true);
+        auto outs = split(x, {16, 48}, /*dim=*/3);
+
+        const auto up0 = make_device_tensor({1, 1, 32, 16}, /*seed=*/20U, first_layout);
+        const auto up1 = make_device_tensor({1, 1, 32, 48}, /*seed=*/21U, other_layout);
+        const auto ref0 = core::to_xtensor(up0);
+        const auto ref1 = core::to_xtensor(up1);
+
+        outs[0]->set_grad(up0);
+        outs[1]->set_grad(up1);
+        outs[1]->backward();
+
+        const std::string what = "split grad, chunk 0 in " + layout_name(first_layout);
+        ASSERT_TRUE(x->is_grad_initialized()) << what;
+        EXPECT_EQ(x->get_grad().layout(), first_layout) << what;
+        const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 3U);
+        expect_equal(core::to_xtensor(x->get_grad()), want, what);
+        autograd::ctx().reset_graph();
+    }
+}
+
+// Splitting the same input twice must accumulate both split backward gradients into x->get_grad().
+TEST_F(ConcatSliceOpTest, SplitAccumulatesGradAcrossMultipleSplits) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/61U, /*requires_grad=*/true);
+    auto s0 = split(x, {32, 32}, /*dim=*/3);
+    auto s1 = split(x, {32, 32}, /*dim=*/3);
+    auto loss = mean(add(add(s0[0], s0[1]), add(s1[0], s1[1])));
+    loss->backward();
+
+    // Mean backward scales by 1/1024 = 2^-10, so every value here is exact in BF16.
+    ASSERT_TRUE(x->is_grad_initialized());
+    const float inv_n = 1.0F / static_cast<float>(32U * 32U);
+    const xt::xarray<float> want = xt::ones<float>({1U, 1U, 32U, 64U}) * (2.0F * inv_n);
+    expect_equal(core::to_xtensor(x->get_grad()), want, "accumulated split grad");
+}
+
+// A BFLOAT16 first chunk gradient and a FLOAT32 second one (plus an unused chunk) must promote to FLOAT32 before the
+// concat, rather than take the first gradient's dtype.
+TEST_F(ConcatSliceOpTest, SplitBackwardPromotesMixedDtypeChunkGradsToFp32) {
+    auto* device = &autograd::ctx().get_device();
+    auto x = make_input({1, 1, 32, 96}, /*seed=*/71U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32, 32}, /*dim=*/3);
+
+    const auto up0_bf16 = make_device_tensor({1, 1, 32, 32}, /*seed=*/72U);
+    const auto up1_host = test_utils::make_uniform_xarray<float>(ShapeVec{1U, 1U, 32U, 32U}, -1.0F, 1.0F, 73U);
+    const auto up1_fp32 = core::from_xtensor<float, ttnn::DataType::FLOAT32>(up1_host, device, ttnn::Layout::TILE);
+    const auto ref0 = core::to_xtensor(up0_bf16);
+    const auto ref1 = core::to_xtensor(up1_fp32);
+
+    outs[0]->set_grad(up0_bf16);
+    outs[1]->set_grad(up1_fp32);
+    // outs[2] left uninitialized -> zero-filled in FLOAT32.
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().dtype(), ttnn::DataType::FLOAT32);
+    xt::xarray<float> want = xt::zeros<float>({1U, 1U, 32U, 96U});
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(0, 32)) = ref0;
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(32, 64)) = ref1;
+    expect_equal(core::to_xtensor(x->get_grad()), want, "mixed dtype split grad");
+}
+
+// Chunk gradients outside BFLOAT16 and FLOAT32 have no promotion rule, so split backward refuses them.
+TEST_F(ConcatSliceOpTest, SplitBackwardRejectsChunkGradsOutsideBf16AndFp32) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/75U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+
+    outs[0]->set_grad(make_device_tensor({1, 1, 32, 32}, /*seed=*/76U));
+    outs[1]->set_grad(ttnn::typecast(make_device_tensor({1, 1, 32, 32}, /*seed=*/77U), ttnn::DataType::BFLOAT8_B));
+    EXPECT_THAT(
+        [&]() { outs[1]->backward(); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("BFLOAT16 or FLOAT32 chunk gradients")));
+}
+
+// Under GradMode::DISABLED, split must not attach backward nodes while keeping requires_grad consistent on all chunks.
+TEST_F(ConcatSliceOpTest, SplitUnderNoGradKeepsRequiresGradConsistentAcrossChunks) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/81U, /*requires_grad=*/true);
+    autograd::ctx().set_gradient_mode(autograd::GradMode::DISABLED);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+    autograd::ctx().set_gradient_mode(autograd::GradMode::ENABLED);
+
+    ASSERT_EQ(outs.size(), 2U);
+    EXPECT_FALSE(outs[0]->get_node().has_value());
+    EXPECT_FALSE(outs[1]->get_node().has_value());
+    EXPECT_EQ(outs[0]->get_requires_grad(), outs[1]->get_requires_grad());
+    EXPECT_TRUE(outs[0]->get_requires_grad());
+}
+
+// A height-sharded chunk gradient is sized for its chunk, so split backward must fall back to DRAM interleaved even
+// when only a later chunk is sharded and the first is L1-interleaved.
+TEST_F(ConcatSliceOpTest, SplitBackwardWithShardedChunkGradientFallsBackToDram) {
+    auto x = make_input({1, 1, 64, 32}, /*seed=*/41U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/2);
+
+    auto core_range = ttnn::CoreRangeSet({ttnn::CoreRange({0, 0}, {0, 0})});
+    auto shard_spec = tt::tt_metal::ShardSpec(core_range, {32, 32}, tt::tt_metal::ShardOrientation::ROW_MAJOR);
+    auto sharded_mc =
+        ttnn::MemoryConfig{tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED, ttnn::BufferType::L1, shard_spec};
+
+    const auto up0_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/53U);
+    const auto up1_dram = make_device_tensor({1, 1, 32, 32}, /*seed=*/54U);
+    const auto ref0 = core::to_xtensor(up0_dram);
+    const auto ref1 = core::to_xtensor(up1_dram);
+
+    outs[0]->set_grad(ttnn::to_memory_config(up0_dram, ttnn::L1_MEMORY_CONFIG));
+    outs[1]->set_grad(ttnn::to_memory_config(up1_dram, sharded_mc));
+    outs[1]->backward();
+
+    ASSERT_TRUE(x->is_grad_initialized());
+    EXPECT_EQ(x->get_grad().memory_config(), ttnn::DRAM_MEMORY_CONFIG);
+    const xt::xarray<float> want = xt::concatenate(xt::xtuple(ref0, ref1), 2U);
+    expect_equal(core::to_xtensor(x->get_grad()), want, "sharded fallback split grad");
+}
+
+// Downstream graph consuming both split outputs through distinct ops must populate both grads before split backward.
+TEST_F(ConcatSliceOpTest, SplitDownstreamGraphCombiningAllChunksBackward) {
+    auto x = make_input({1, 1, 32, 64}, /*seed=*/3U, /*requires_grad=*/true);
+    auto outs = split(x, {32, 32}, /*dim=*/3);
+    auto sum = add(mul(outs[0], 2.0F), mul(outs[1], 3.0F));
+    auto loss = mean(sum);
+    loss->backward();
+
+    // Mean backward scales by 2^-10, so 2 * 2^-10 and 3 * 2^-10 are exact in BF16.
+    ASSERT_TRUE(x->is_grad_initialized());
+    const float inv_n = 1.0F / static_cast<float>(32U * 32U);
+    xt::xarray<float> want = xt::zeros<float>({1U, 1U, 32U, 64U});
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(0, 32)) = 2.0F * inv_n;
+    xt::view(want, xt::all(), xt::all(), xt::all(), xt::range(32, 64)) = 3.0F * inv_n;
+    expect_equal(core::to_xtensor(x->get_grad()), want, "downstream split grad");
+}
+
 TEST_F(ConcatSliceOpTest, RejectsBadArguments) {
     auto a = make_input({1, 1, 32, 32}, /*seed=*/1U, /*requires_grad=*/true);
     auto b = make_input({1, 1, 32, 64}, /*seed=*/2U, /*requires_grad=*/true);
@@ -408,6 +723,22 @@ TEST_F(ConcatSliceOpTest, RejectsBadArguments) {
         [&]() { (void)slice(a, 2, 0, 64); }, ThrowsMessage<std::invalid_argument>(HasSubstr("empty or out of range")));
     EXPECT_THAT(
         [&]() { (void)slice(a, -5, 0, 1); }, ThrowsMessage<std::invalid_argument>(HasSubstr("dim -5 is out of range")));
+
+    EXPECT_THAT([&]() { (void)split(b, {}, 3); }, ThrowsMessage<std::invalid_argument>(HasSubstr("must not be empty")));
+    EXPECT_THAT(
+        [&]() { (void)split(b, {0, 64}, 3); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be positive, got sizes [0, 64]")));
+    EXPECT_THAT(
+        [&]() { (void)split(b, {-16, 80}, 3); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("must be positive, got sizes [-16, 80]")));
+    EXPECT_THAT(
+        [&]() { (void)split(b, {32, 64}, 3); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("sizes [32, 64] exceed extent 64")));
+    EXPECT_THAT(
+        [&]() { (void)split(b, {16, 16}, 3); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("sizes [16, 16] must sum to extent 64")));
+    EXPECT_THAT([&]() { (void)split(b, {64}, 4); }, ThrowsMessage<std::invalid_argument>(HasSubstr("out of range")));
+    EXPECT_THAT([&]() { (void)split(b, {64}, -5); }, ThrowsMessage<std::invalid_argument>(HasSubstr("out of range")));
 }
 
 }  // namespace ttml::ops::tests
