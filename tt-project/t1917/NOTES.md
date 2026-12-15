@@ -452,3 +452,21 @@ Open (in order): R3 forward-1 row and the reading; the text-encoder rows of upda
 64 and the ten rows; the authors' encoder alone in bf16 against fp32 and the device; note `ROWS per-forward read, text
 encoder:` to the coordinator and ltx-rt-mac); the wake probe `wake1917b.sh`; R4 fed-in device job once fp32 forwards 1-4
 exist (about 23:20 PST); fl243; R5 sizing; R3 pixels; table and sheet; o942 receipt.
+
+## 18:20 PST 12-14: run 7574, after R3 forward 1 (state saved at the 5th compaction)
+
+- R3 forward 1 row is in (posted 18:10 PST by `t1917-r3row`; `/home/smarton/fasth3/private/t1917/r3-forward1.txt`): the authors'
+  bf16 transformer against their fp32 run, video model output 0.8530/0.545 (spans 0.9999, 0.8915, 0.7317, 0.9613, 0.9997);
+  the device against fp32 0.8459/0.557; the device against the authors' bf16 0.9167/0.408. Sound: bf16 0.9923, device 0.9725,
+  device against bf16 0.9707. Reading sent 18:14 PST (coordinator and ltx-rt-mac 9a96a2d22cecfba5): the rows fit reading (c) for
+  forward 1; two rows stand apart (device against bf16 0.9167; the device's sound).
+- Token rows (update 7575.8 item 2a): `tokrows1917.py`, output `/home/smarton/fasth3/private/t1917/j2/token-rows.txt`. Embedding row i
+  is token i (no chat template, no special tokens added). 2288 rows = 268 text + 2020 picture rows; the tags built from the
+  tokenizer equal `text_token_tags` of the fp32 run. Row 0 = id 21604 '<P', the first token of the label "<Picture 1>: "
+  (6 tokens). Rows 34, 62, 58, 64 = id 151655 `<|image_pad|>`, picture 1 patches 27, 55, 51, 57 (grid row 0 column 27; row 1
+  columns 13, 9, 15 of 24 x 42). Rows 1275, 1965, 1334, 1117, 1081 (and 1281, 1417) = `<|image_pad|>` of picture 2; 814 of picture 1.
+- Text encoder: the device runs it in bf16 on the device (HiFi4, fp32 accumulate; `model_qwen3vl.py:215-221`,
+  `loader_minimax_h3.py:163`); the authors' rig ran it in fp32 (116 s, rss 125.7 GB, peak 187 GB on a free box). Its weights are
+  only on yyz2-c21u08 (`/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder`). A bf16 pass needs a small variant of
+  `ref1917.py --stage text` (`conditioner.text_encoder.to(torch.bfloat16)` after load_components, then `--stage embeds`).
+- Still to do in this run: the text-encoder note, the re-pointed wake probe (`wake1917b.sh`), result.json (waiting).
