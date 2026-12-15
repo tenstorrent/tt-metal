@@ -5,7 +5,7 @@
 import torch
 import pytest
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar
 from tests.ttnn.utils_for_testing import (
     assert_equal,
     assert_with_ulp,
@@ -367,6 +367,18 @@ def test_trig_ops_all_bf16_bitpatterns(device, ttnn_op, golden_fn, ulp_threshold
 
     # allow_nonfinite requires NaN and signed inf at the same positions as the golden.
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ulp_threshold, allow_nonfinite=True)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Overflow boundary of the Quasar sinh kernel")
+def test_sinh_overflow_boundary(device):
+    """float32 inputs around +-129 ln2 (0x42B2D4FC is the largest below it): finite or signed inf as torch, never NaN."""
+    bits = torch.arange(0x42B2D4FC - 64, 0x42B2D4FC + 64, dtype=torch.int32)
+    input_tensor = torch.cat([bits.view(torch.float32), -bits.view(torch.float32)]).reshape(8, 32)
+
+    result = ttnn.to_torch(ttnn.sinh(to_float32_tt_tensor(input_tensor, device)))
+    golden = torch.sinh(input_tensor.double()).to(torch.float32)
+
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2, allow_nonfinite=True)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

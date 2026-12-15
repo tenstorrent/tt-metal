@@ -304,6 +304,23 @@ def test_atan_all_bitpatterns(device):
     ), "atan(+-0) must keep the input's sign"
 
 
+@pytest.mark.skipif(not is_quasar(), reason="Bounds of the Quasar asin/acos kernels")
+@pytest.mark.parametrize("ttnn_op, golden_fn", [(ttnn.asin, torch.asin), (ttnn.acos, torch.acos)], ids=["asin", "acos"])
+def test_asin_acos_all_bitpatterns(device, ttnn_op, golden_fn):
+    """asin and acos on every bf16 value: correctly rounded, |x| > 1 and NaN -> NaN."""
+    input_tensor = generate_bfloat16_bits(include_spl_values=True)
+
+    result = ttnn.to_torch(ttnn_op(to_tt_tensor(input_tensor, device)))
+    golden = golden_fn(input_tensor.double()).to(torch.bfloat16)
+
+    assert_with_ulp(
+        expected_result=flush_to_zero(golden),
+        actual_result=flush_to_zero(result),
+        ulp_threshold=0,
+        allow_nonfinite=True,
+    )
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # atanh - uses PCC due to inherently higher SFPU error
 # ─────────────────────────────────────────────────────────────────────────────
