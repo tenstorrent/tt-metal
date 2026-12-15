@@ -503,21 +503,13 @@ class Conv2d(Module):
 
     def _weight_split(self, parts: int) -> list[tuple[ttnn.Tensor, ttnn.Tensor | None]]:
         if parts not in self._weight_parts:
-
-            def cut(t: ttnn.Tensor, dim: int) -> list[ttnn.Tensor]:
-                full = ttnn.to_torch(ttnn.get_device_tensors(t)[0])
-                return [
-                    ttnn.from_torch(
-                        piece.contiguous(),
-                        dtype=t.dtype,
-                        layout=ttnn.ROW_MAJOR_LAYOUT,
-                        mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                    )
-                    for piece in full.chunk(parts, dim)
-                ]
-
-            biases = cut(self.bias.data, 3) if self.bias is not None else [None] * parts
-            self._weight_parts[parts] = list(zip(cut(self.weight.data, 0), biases))
+            weights = _replicated_chunks(self.weight.data, parts, 0, self.mesh_device)
+            biases = (
+                _replicated_chunks(self.bias.data, parts, 3, self.mesh_device)
+                if self.bias is not None
+                else [None] * parts
+            )
+            self._weight_parts[parts] = list(zip(weights, biases))
         return self._weight_parts[parts]
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -625,10 +617,10 @@ class Conv2d(Module):
         # set serves every size, unless the conv folds its stride (stride equal
         # to the kernel), gets a sharded input, whose shard spec follows the
         # size, or has a per-shape config or output-channel slices, which can
-        # differ by size. Fixed slices span the batch, so the batch stays in the key. The
-        # input layout and dtype also reach prepare_conv_weights but are not in
-        # the key, which assumes each Conv2d instance always gets inputs with the
-        # same memory config, layout and dtype.
+        # differ by size. Fixed slices span the batch, so the batch stays in
+        # the key. The input layout and dtype also reach prepare_conv_weights
+        # but are not in the key, which assumes each Conv2d instance always
+        # gets inputs with the same memory config, layout and dtype.
         may_fold = self.stride == self.kernel_size and self.stride != (1, 1)
         size_free = fixed and not may_fold and not x.is_sharded() and not shape_config and parts == 1
         key_slices = ("fixed", *self.fixed_slice_hw) if fixed else num_slices
@@ -639,22 +631,9 @@ class Conv2d(Module):
                 x, self.weight.data, bias, out_channels, prepared_key, conv_config, slice_config
             )
         else:
-            if self.in_mesh_axis is not None or self.out_mesh_axis is not None or out_channels % parts:
-                msg = f"{parts} output-channel slices need replicated weights and divisible out_channels {out_channels}"
-                raise ValueError(msg)
-            outputs = []
-            for part, (weight, bias) in enumerate(self._weight_split(parts)):
-                out, out_height, out_width = self._conv(
-                    x, weight, bias, out_channels // parts, (*prepared_key, part, parts), conv_config, slice_config
-                )
-                if out.is_sharded():
-                    interleaved = ttnn.sharded_to_interleaved(out, ttnn.DRAM_MEMORY_CONFIG)
-                    ttnn.deallocate(out)
-                    out = interleaved
-                outputs.append(out)
-            x = ttnn.concat(outputs, dim=-1)
-            for out in outputs:
-                ttnn.deallocate(out)
+            x, out_height, out_width = self._conv_out_channel_slices(
+                x, parts, out_channels, prepared_key, conv_config, slice_config
+            )
 
         if flat_output:
             # conv2d returns (1, 1, batch * out_height * out_width,
@@ -669,6 +648,34 @@ class Conv2d(Module):
             )
 
         return x
+
+    def _conv_out_channel_slices(
+        self,
+        x: ttnn.Tensor,
+        parts: int,
+        out_channels: int,
+        prepared_key: tuple,
+        conv_config: ttnn.Conv2dConfig,
+        slice_config: ttnn.Conv2dSliceConfig | None,
+    ) -> tuple[ttnn.Tensor, int, int]:
+        """The conv as `parts` convs on equal slices of the output channels, concatenated on the channels."""
+        if self.in_mesh_axis is not None or self.out_mesh_axis is not None or out_channels % parts:
+            msg = f"{parts} output-channel slices need replicated weights and divisible out_channels {out_channels}"
+            raise ValueError(msg)
+        outputs = []
+        for part, (weight, bias) in enumerate(self._weight_split(parts)):
+            out, out_height, out_width = self._conv(
+                x, weight, bias, out_channels // parts, (*prepared_key, part, parts), conv_config, slice_config
+            )
+            if out.is_sharded():
+                interleaved = ttnn.sharded_to_interleaved(out, ttnn.DRAM_MEMORY_CONFIG)
+                ttnn.deallocate(out)
+                out = interleaved
+            outputs.append(out)
+        x = ttnn.concat(outputs, dim=-1)
+        for out in outputs:
+            ttnn.deallocate(out)
+        return x, out_height, out_width
 
     def _conv(
         self,
@@ -829,3 +836,17 @@ def configure_conv2d(
             conv_config_params=conv_config_params,
             out_channel_split_params=out_channel_split_params,
         )
+
+
+def _replicated_chunks(t: ttnn.Tensor, parts: int, dim: int, mesh_device: ttnn.MeshDevice) -> list[ttnn.Tensor]:
+    """`t`'s first device copy cut into `parts` equal chunks along `dim`, each a host tensor to replicate."""
+    full = ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+    return [
+        ttnn.from_torch(
+            piece.contiguous(),
+            dtype=t.dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        for piece in full.chunk(parts, dim)
+    ]
