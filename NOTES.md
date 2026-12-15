@@ -1597,3 +1597,8 @@ tests, restage the tree, one job on the exact head (chain kit), the opus ponytai
 origin/ltx-rt` again, a new tell-first note to ltx-rt-mac, then the push. After the landing: `ttp note "landed: <sha>
 <one line>"`, the rows to the serving project (`ttp note --reply 94150c248a888034`) and to ltx-rt-mac (`ttp note
 --reply aeee52ee9f426306`), each under 900 characters, ending `[Authored by AI]`.
+- 20:29 PST: result.json of run 7588 written: `waiting`, probe = the spec has "Land on ltx-rt with" (or ltx-rt moved
+  off 5b8e5dee0004). Drafts of the two after-landing notes: `tt-project/t1926/drafts/` (826 and 801 bytes, links to
+  6e3ab229be9b and c17e9ede81bb: correct them if a rebase changes the commits). The hand-off script:
+  `tmp/handoff/mk_waiting.py` (not tracked). No `upstream:` follow-up filed yet for the spec form the push tool does
+  not read: put it in the final hand-off.
