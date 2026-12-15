@@ -315,12 +315,16 @@ void kernel_main() {
             invalidate_l1_cache();
         }
 
-        DeviceZoneScopedN("CR-ROWS");  // to the end of the tile: its rows (the zones' sum: CR-TILE)
+        {
+        DeviceZoneScopedN("CR-ROWS");  // the tile's rows (with CR-ROUTE and the W build: CR-TILE)
         for (uint32_t b = 0; b < DT / DB; ++b) {
             for (uint32_t s = 0; s < S; ++s) {
                 const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(2 + s), DT * 32 * 2);
                 for (uint32_t tq = 0; tq < kq; ++tq) {
-                    cbrows.reserve_back(DB);
+                    {
+                        DeviceZoneScopedN("CR-RESERVE");
+                        cbrows.reserve_back(DB);
+                    }
                     const uint32_t dst = cbrows.get_write_ptr();
                     for (uint32_t i = 0; i < 32; ++i) {
                         const uint32_t p = tq * 32 + i;
@@ -339,6 +343,7 @@ void kernel_main() {
                     cbrows.push_back(DB);
                 }
             }
+        }
         }
         if constexpr (PIPE) {
             asm volatile("fence" ::: "memory");  // the next tile's routing landed with the barriers above
