@@ -8,7 +8,9 @@ import torch
 
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_REPO_ID,
     FLASH_SIGMA_GRIDS,
+    FLASH_SNAPSHOT,
     MiniMaxH3FlashLayout,
     MiniMaxH3FlashPipeline,
     MiniMaxH3FlashTimeEmbedding,
@@ -17,6 +19,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     flash_state_to_base,
     pad_time_embed_dim,
 )
+from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 
 FL2VA_CONFIG = {
     "num_attention_heads": 56,
@@ -246,3 +249,38 @@ def test_timestep_rows_hand_over_temb(expect_error):
     torch.testing.assert_close(rows, ns.time_embedding(levels, levels + 0.05))
     with expect_error(ValueError, "single-time"):
         MiniMaxH3FlashPipeline._timestep_rows(ns, levels, None)
+
+
+def _flash_cache(tmp_path, monkeypatch, partitions):
+    """An HF cache holding one Flash snapshot with the given partitions (name -> files it holds)."""
+    snapshot = tmp_path / "hub" / f"models--{FLASH_REPO_ID.replace('/', '--')}" / "snapshots" / "abc"
+    for name, files in partitions.items():
+        (snapshot / name).mkdir(parents=True)
+        for file in files:
+            (snapshot / name / file).write_text("{}")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.delenv("TT_DIT_LOCAL_WEIGHTS_ROOT", raising=False)
+    monkeypatch.delenv("MINIMAX_H3_FLASH_PATH", raising=False)
+    return snapshot
+
+
+def test_a_cached_snapshot_missing_the_requested_partition_is_not_returned(tmp_path, monkeypatch, expect_error):
+    snapshot = _flash_cache(tmp_path, monkeypatch, {"fl2va_bf16": ["config.json"]})
+    assert resolve_snapshot(FLASH_REPO_ID, "fl2va_bf16", allow_download=False, **FLASH_SNAPSHOT) == snapshot
+    with expect_error(WeightsNotFoundError, "ref2va_bf16"):
+        resolve_snapshot(FLASH_REPO_ID, "ref2va_bf16", allow_download=False, **FLASH_SNAPSHOT)
+
+
+def test_a_cached_partition_without_its_config_is_not_a_partition(tmp_path, monkeypatch, expect_error):
+    _flash_cache(tmp_path, monkeypatch, {"fl2va_bf16": []})
+    with expect_error(WeightsNotFoundError, "fl2va_bf16"):
+        resolve_snapshot(FLASH_REPO_ID, "fl2va_bf16", allow_download=False, **FLASH_SNAPSHOT)
+
+
+def test_an_explicit_flash_path_is_checked_for_the_partition(tmp_path, monkeypatch, expect_error):
+    clone = _flash_cache(tmp_path, monkeypatch, {"fl2va_bf16": ["config.json"]})
+    assert resolve_snapshot(FLASH_REPO_ID, "fl2va_bf16", weights_dir=clone, **FLASH_SNAPSHOT) == clone
+    with expect_error(WeightsNotFoundError, "ref2va_bf16"):
+        resolve_snapshot(FLASH_REPO_ID, "ref2va_bf16", weights_dir=clone, **FLASH_SNAPSHOT)
+    with expect_error(WeightsNotFoundError, "not a directory"):
+        resolve_snapshot(FLASH_REPO_ID, "fl2va_bf16", weights_dir=tmp_path / "absent", **FLASH_SNAPSHOT)

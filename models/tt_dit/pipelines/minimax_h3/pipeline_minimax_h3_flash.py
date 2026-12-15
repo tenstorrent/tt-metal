@@ -8,7 +8,6 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 from loguru import logger
@@ -19,12 +18,19 @@ import ttnn
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
-from .weights_minimax_h3 import ALLOW_DOWNLOAD_ENV, WeightsNotFoundError
+from .weights_minimax_h3 import resolve_snapshot
 
 FLASH_REPO_ID = "VideoRebirthAI/hyperflow-h3-flash"
 FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 
 FLASH_SUBFOLDERS = {"t2va": "fl2va_bf16", "ref2va": "ref2va_bf16"}
+
+# `resolve_snapshot` arguments of the Flash repo: a partition is a directory holding its config.
+FLASH_SNAPSHOT = {
+    "path_env": FLASH_PATH_ENV,
+    "marker": "config.json",
+    "partition_gb": dict.fromkeys(FLASH_SUBFOLDERS.values(), 28.0),
+}
 
 FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
     4: (1.0, 0.681872, 0.205019, 0.036496, 0.0),
@@ -163,41 +169,13 @@ def flash_state_to_base(
     return state, endpoint
 
 
-def resolve_flash_dir(
-    subfolder: str, *, flash_path: str | os.PathLike | None = None, allow_download: bool | None = None
-) -> Path:
-    explicit = flash_path or os.environ.get(FLASH_PATH_ENV)
-    if explicit:
-        directory = Path(explicit)
-        if not (directory / subfolder / "config.json").is_file():
-            raise WeightsNotFoundError(f"{directory} holds no Flash partition {subfolder}/")
-        return directory
-
-    from huggingface_hub import snapshot_download
-
-    patterns = [f"{subfolder}/*"]
-    try:
-        return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns, local_files_only=True))
-    except Exception:
-        pass
-    if allow_download is None:
-        allow_download = os.environ.get(ALLOW_DOWNLOAD_ENV) == "1"
-    if not allow_download:
-        raise WeightsNotFoundError(
-            f"HyperFlow H3 Flash partition {subfolder}/ not found. Point {FLASH_PATH_ENV} at a clone of "
-            f"{FLASH_REPO_ID}, or re-run with {ALLOW_DOWNLOAD_ENV}=1."
-        )
-    logger.info(f"Downloading {FLASH_REPO_ID} {subfolder}/ (~28 GB)")
-    return Path(snapshot_download(repo_id=FLASH_REPO_ID, allow_patterns=patterns))
-
-
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         task = kwargs.get("task", "t2va")
         if task not in FLASH_SUBFOLDERS:
             raise ValueError(f"task must be one of {sorted(FLASH_SUBFOLDERS)}, got {task!r}")
         self.flash_subfolder = FLASH_SUBFOLDERS[task]
-        self.flash_dir = resolve_flash_dir(self.flash_subfolder, flash_path=flash_path)
+        self.flash_dir = resolve_snapshot(FLASH_REPO_ID, self.flash_subfolder, weights_dir=flash_path, **FLASH_SNAPSHOT)
         directory = self.flash_dir / self.flash_subfolder
         self._flash_config = json.loads((directory / "config.json").read_text())
         self.flash_layout = MiniMaxH3FlashLayout.from_config(self._flash_config)
@@ -326,6 +304,7 @@ __all__ = [
     "FLASH_DEFAULT_FORWARDS",
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",
+    "FLASH_SNAPSHOT",
     "FLASH_SUBFOLDERS",
     "MiniMaxH3FlashLayout",
     "MiniMaxH3FlashPipeline",
@@ -334,5 +313,4 @@ __all__ = [
     "densify_lowrank",
     "flash_state_to_base",
     "pad_time_embed_dim",
-    "resolve_flash_dir",
 ]

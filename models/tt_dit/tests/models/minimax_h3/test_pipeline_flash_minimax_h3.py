@@ -17,13 +17,14 @@ from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3Reference
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_DEFAULT_FORWARDS,
     FLASH_PATH_ENV,
+    FLASH_REPO_ID,
     FLASH_SIGMA_GRIDS,
+    FLASH_SNAPSHOT,
     FLASH_SUBFOLDERS,
     MiniMaxH3FlashPipeline,
-    resolve_flash_dir,
 )
 from ....pipelines.minimax_h3.policy import align_num_frames
-from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError
+from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 from ....utils.video import Audio, export_video_audio_yuv
 from .common import GALAXY_MESHES, create_fractal_image
 from .common_av import (
@@ -59,7 +60,7 @@ def test_flash_end_to_end(mesh_device, reset_seeds, duration_s):
     is_ref2va = TASK == "ref2va"
     pipeline_task = "ref2va" if is_ref2va else "t2va"
     try:
-        flash_dir = resolve_flash_dir(FLASH_SUBFOLDERS[pipeline_task])
+        flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS[pipeline_task], **FLASH_SNAPSHOT)
     except WeightsNotFoundError as error:
         pytest.skip(f"{error} ({FLASH_PATH_ENV})")
     keyframe_path = os.environ.get("MINIMAX_H3_FLASH_KEYFRAME")

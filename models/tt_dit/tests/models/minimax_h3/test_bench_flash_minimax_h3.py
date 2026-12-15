@@ -25,13 +25,14 @@ from ....pipelines.minimax_h3.packing_ref2va import (
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_DEFAULT_FORWARDS,
     FLASH_PATH_ENV,
+    FLASH_REPO_ID,
     FLASH_SIGMA_GRIDS,
+    FLASH_SNAPSHOT,
     FLASH_SUBFOLDERS,
     MiniMaxH3FlashPipeline,
-    resolve_flash_dir,
 )
 from ....pipelines.minimax_h3.policy import align_num_frames
-from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError
+from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_snapshot
 from ....utils.video import Audio, export_video_audio_yuv
 from .common import GALAXY_MESHES
 from .common_av import assert_warm, is_host, warm_quietly, weights_dir
@@ -181,7 +182,7 @@ def test_flash_bench(mesh_device, reset_seeds):
         raise ValueError(f"MINIMAX_H3_FLASH_TASK must be fl2va or ref2va for the bench, got {TASK!r}")
     pipeline_task = "ref2va" if TASK == "ref2va" else "t2va"
     try:
-        flash_dir = resolve_flash_dir(FLASH_SUBFOLDERS[pipeline_task])
+        flash_dir = resolve_snapshot(FLASH_REPO_ID, FLASH_SUBFOLDERS[pipeline_task], **FLASH_SNAPSHOT)
     except WeightsNotFoundError as error:
         pytest.skip(f"{error} ({FLASH_PATH_ENV})")
     assets, cases = _assets(), _cases()
