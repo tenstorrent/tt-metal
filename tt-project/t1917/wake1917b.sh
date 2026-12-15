@@ -19,7 +19,7 @@ for s in r3 r4 twin; do
 done
 [ -e $P/note-fw-twin-forward1.txt ] && ev twin1 && { echo "task 1917: the half-precision bar of R4 has its forward-1 row"; exit 0; }
 [ -e $R/7547/t1917-mir-r3b3.rc ] && ev mir-r3 && { echo "task 1917: the copy job of R3's state ended with $(cat $R/7547/t1917-mir-r3b3.rc)"; exit 0; }
-te=$R/7574/t1917-te-bf16  # the authors' text encoder alone in bfloat16 (te1917.sh, order of 18:35 PST 12-14)
+te=$R/7574/t1917-te-bf16b  # watcher started again 18:55 PST (the first one took the launch ssh timeout for a failed launch); the authors' text encoder alone in bfloat16 (te1917.sh, order of 18:35 PST 12-14)
 if [ -e $te.rc ]; then
   ev te && { echo "task 1917: the text encoder's half-precision run ended with $(tr -dc 0-9 < $te.rc) (0: embeds.pt is on the project host and its rows are due; 76: stopped by its slice timer, times note sent)"; exit 0; }
 elif [ -s $te.started ] && [ ! -d /proc/$(tr -dc 0-9 < $te.started) ]; then
