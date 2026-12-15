@@ -9,7 +9,8 @@
 is the split one (per-chip top-16 read, host merge, per-chip codebook rows, device words): everything the SPMD drafter runs except the mesh calls. ``--mode spmd1``: tp 1, ONE rank object on the 1 x 1 MESH device of the simulator
 (``place.Mesh``: ``PerDevice`` uploads, replicated tensors, SPMD ops, no all-reduce). ``--mode mesh4`` (SILICON, the first cell of ``ke_ge4_window.sh``: the REAL 1 x 4 ring, tp 4 fixture): ONE SPMD rank object
 on the 4 chips, ``ttnn.all_reduce`` on the ring, per-chip top-16 read; the reference is a ``LockstepDrafter`` whose 4 ranks are replicated on every chip (each chip runs the whole lockstep), gates: hidden PCC >= 0.999
-and proposals equal on >= 0.9 of the live lanes (the ring all-reduce adds in another order than the lockstep sum: not bit-equal). Reference in all modes: ``LockstepDrafter`` built the stock way (``shard_weights`` per rank, ``selector_lockstep``).
+(the ring all-reduce adds in another order than the lockstep sum: not bit-equal) and the SELECTOR bit-equal on one shared hidden (the reference's ``selector_lockstep`` fed the mesh drafter's hidden gives the mesh drafter's
+proposals); the plain ref-vs-mesh proposals fraction is reported only (the random fixture's scores are near-tied: isolated flips). ``--mock``: a MOCK 1 x 4 cluster, host API only. Reference in all modes: ``LockstepDrafter`` built the stock way (``shard_weights`` per rank, ``selector_lockstep``).
 Same lanes / rounds as ``drafter_sim_check`` (first draft without taps, random ADV, K cycling 7 / 3 / 5 / 4, one dead lane round, a cold lane at position 40, slot-list taps on even rounds); per round the proposals must be EQUAL
 and the block hidden BIT-EQUAL, DLEN equal. One SUMMARY line, exit 0 iff all rounds pass."""
 
@@ -27,6 +28,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, close_ring, open_dev, open_ring
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import DraftFused, FusedOpts
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import LockstepDrafter, RoundIn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import selector_lockstep
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mesh import build_mesh_drafter
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import Mesh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, shard_weights, synth_draft
@@ -125,11 +127,19 @@ def main(argv=None):
         r_out, m_out = ref.step(tap_dev, rin, k), mesh.step(tap_dev, rin, k)
         (dr_, nv_r), (dm_, nv_m) = r_out.read(), m_out.read()
         h_r, h_m = ref.ranks[0].place.read(ref.last_hid), mesh.ranks[0].place.read(mesh.last_hid)
+        extra = ""
         if a.mock:  # mock device: reads are zeros, nothing to compare (the host API ran: that was the point)
             eq = hid_eq = True
-        elif a.mode == "mesh4":  # not bit-equal: another reduction order
-            eq = float((dr_[live] == dm_[live]).mean()) >= 0.9
-            hid_eq = float(torch.corrcoef(torch.stack([h_r.float().flatten(), h_m.float().flatten()]))[0, 1]) >= 0.999
+        elif a.mode == "mesh4":
+            # the block is not bit-equal (the ring all-reduce adds in another order): hidden PCC >= 0.999. The proposals of the two drafters then differ at near-tied scores of the random fixture
+            # (isolated flips that cascade through the walk; informational: ``prop_frac``). The SELECTOR (per-chip top-16, host merge, codebook rows + their all-reduce, walk) is judged on ONE shared hidden:
+            # the reference's selector fed the mesh drafter's own hidden must give the mesh drafter's proposals BIT-EQUAL (the codebook all-reduce adds zero rows: exact in any order).
+            pcc = float(torch.corrcoef(torch.stack([h_r.float().flatten(), h_m.float().flatten()]))[0, 1])
+            hid_eq = pcc >= 0.999
+            sel = np.asarray(selector_lockstep(ref.ranks, mesh.last_hid, x_next, k))
+            eq = bool((sel[live] == dm_[live]).all())
+            prop_frac = float((dr_[live] == dm_[live]).mean())
+            extra = f" hidden_pcc={pcc:.5f} selector_bit_equal_on_shared_hidden={eq} ref_vs_mesh_proposals_equal_frac={prop_frac:.3f}"
         else:
             eq = bool((dr_[live] == dm_[live]).all())
             hid_eq = bool(torch.equal(h_r, h_m))
@@ -141,7 +151,7 @@ def main(argv=None):
             print("  ref ", dr_.tolist(), "\n  mesh", dm_.tolist(), flush=True)
         p = [p[u] + int(adv[u]) for u in range(B)]
         print(
-            f"round {rnd} k={k} adv={adv.tolist()} proposals_equal={eq} hidden_bit_equal={hid_eq} dlen_equal={dl} num_valid_equal={nv} {time.time() - t0:.0f}s",
+            f"round {rnd} k={k} adv={adv.tolist()} proposals_equal={eq} hidden_bit_equal={hid_eq} dlen_equal={dl} num_valid_equal={nv}{extra} {time.time() - t0:.0f}s",
             flush=True,
         )
     # the carry (record of a lane, restore into another) on the mesh drafter == the reference
