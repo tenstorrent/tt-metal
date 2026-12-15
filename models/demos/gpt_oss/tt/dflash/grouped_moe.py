@@ -151,6 +151,16 @@ class GroupedMoE:
         # per layer: 32-row bias tiles and the relaid weights
         self.layers = []
         for W in moe:
+            lazy = hasattr(W["gate"], "load")
+            if lazy:
+
+                def _il(w):
+                    t = w.load()
+                    c = ttnn.to_memory_config(t, ttnn.DRAM_MEMORY_CONFIG)
+                    t.deallocate(True)
+                    return c
+
+                W = dict(W, gate=_il(W["gate"]), up=_il(W["up"]), down=_il(W["down"]))
 
             def rows32(b):
                 rm = ttnn.to_layout(ttnn.slice(b, [0, 0, 0, 0], [1, 1, 1, b.shape[-1]]), ttnn.ROW_MAJOR_LAYOUT)
@@ -168,6 +178,9 @@ class GroupedMoE:
                     down_bias8=ttnn.typecast(W["down_bias"], ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG),
                 )
             )
+            if lazy:
+                for k_ in ("gate", "up", "down"):
+                    W[k_].deallocate(True)
         self.ck_hifi2 = ttnn.init_device_compute_kernel_config(
             mesh.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False,
             packer_l1_acc=True,

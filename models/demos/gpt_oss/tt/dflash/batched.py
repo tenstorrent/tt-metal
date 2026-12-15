@@ -2459,11 +2459,17 @@ class BatchedVerify:
                 continue
             dw = layer.mlp.experts.dense_decode_weights
             n_act = dw.gate.shape[-1]
+
+            def il_copy(w):  # (DFLASH_KVX: a DeferredDense stays one; GroupedMoE loads it with its layer)
+                if hasattr(w, "load"):
+                    return w
+                return ttnn.to_memory_config(w, ttnn.DRAM_MEMORY_CONFIG)
+
             self.moe.append(
                 dict(
-                    gate=ttnn.to_memory_config(dw.gate, ttnn.DRAM_MEMORY_CONFIG),
-                    up=ttnn.to_memory_config(dw.up, ttnn.DRAM_MEMORY_CONFIG),
-                    down=ttnn.to_memory_config(dw.down, ttnn.DRAM_MEMORY_CONFIG),
+                    gate=il_copy(dw.gate),
+                    up=il_copy(dw.up),
+                    down=il_copy(dw.down),
                     gate_bias=ttnn.slice(dw.gate_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     up_bias=ttnn.slice(dw.up_bias, [0, 0, 0, 0], [1, 1, 1, n_act]),
                     down_bias=dw.down_bias,

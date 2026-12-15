@@ -144,6 +144,12 @@ DEV_LOOK = _dl.DEV_LOOK
 # the KV cache's token budget over all users (the plugin's default is one 131K user, ~14 users at 8K + 1K: the rest
 # queue for blocks and wait seconds for their first token)
 KV_TOKENS = int(os.environ.get("DFLASH_KV_TOKENS", "0"))
+# DFLASH_KVX=1: the batch-32 model holds no dense decode expert gate / up / down (experts/weights.py DeferredDense):
+# its routed prefill reads the batch-1 model's GPTQ weights instead (the same tile values), so the KV cache gets their
+# 2.75 GB per device. DFLASH_KVX_CHECK=1: at boot, every layer's routed prefill MoE on a random 1024-row input through
+# both weight sources, bit-compared.
+KVX = os.environ.get("DFLASH_KVX", "0") == "1"
+KVX_CHECK = os.environ.get("DFLASH_KVX_CHECK", "0") == "1"
 # prompt lookup for batch-1 rounds: when the request's tokens (prompt + output) end in a suffix seen earlier, at least
 # LOOKUP_MIN tokens long, the round verifies the 7 tokens after that earlier occurrence instead of the drafter's
 LOOKUP = os.environ.get("DFLASH_LOOKUP", "0") == "1"
@@ -1138,6 +1144,64 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             f"gpt-oss batched DFlash: drafter loaded and compiled ({USERS} users, K={K}, window {DRAFT_WINDOW}, ring "
             f"{RING} blocks, page table width {self._dflash_pt_width}, lanes {sorted(self._lanes)})"
         )
+        if KVX:
+            self._kvx_retarget(model)
+
+    def _kvx_retarget(self, model):
+        """(DFLASH_KVX) every layer's routed prefill experts (dense TP mode) read the batch-1 model's gate|up stream and
+        the batch-1 verify's balanced down copy (prefill_routed.py retarget_b1_kwargs); with DFLASH_KVX_CHECK each
+        layer's MoE output on a random input is first bit-compared against the dense weights (loaded for the check)."""
+        from ..experts.prefill_routed import decode_stream_kinds
+
+        assert self._b1 is not None, "DFLASH_KVX needs the batch-1 runner (DFLASH_B1=1): prefill reads its weights"
+        m1, v1 = self._b1_model, self._b1.verify
+        mesh = model.mesh_device
+        bad = 0
+        for li, L in enumerate(model.layers):
+            rp = L.mlp.routed_prefill
+            dw = L.mlp.experts.dense_decode_weights
+            dw1 = m1.layers[li].mlp.experts.decode_weights
+            kinds = decode_stream_kinds(li)
+            assert rp is not None and rp.tp_dense and kinds is not None and dw1 is not None, li
+            kw = rp.retarget_b1_kwargs(dw1.gate_up_stream, kinds[0], dw1.intermediate_padded, v1.down_bal[li],
+                                       v1.w_split[li], v1._bal_plan)  # fmt: skip
+            if KVX_CHECK:
+                ws = [w.load() if hasattr(w, "load") else w for w in (dw.gate, dw.up, dw.down)]
+                g = torch.Generator().manual_seed(1234 + li)
+                S, H = 1024, model.hf_config.hidden_size
+                x = ttnn.from_torch(torch.randn(1, 1, S, H, generator=g), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                    device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+                idx, w = L.mlp.routed_router(x, True, 1)
+                outs = []
+                own = rp._table_kwargs
+                for k_ in (rp.dense_kwargs(*ws), kw):
+                    rp._table_kwargs = k_
+                    o = rp(x, idx, w, batch_size=1)
+                    outs.append(torch.cat([ttnn.to_torch(t).float() for t in ttnn.get_device_tensors(o)]))
+                    ttnn.deallocate(o)
+                rp._table_kwargs = own
+                ttnn.deallocate(idx)
+                ttnn.deallocate(w)
+                ttnn.deallocate(x)
+                for w_, d_ in zip(ws, (dw.gate, dw.up, dw.down)):
+                    if w_ is not d_:
+                        w_.deallocate(True)
+                same = torch.equal(outs[0], outs[1])
+                bad += not same
+                logger.info(f"DFLASH_KVX_CHECK layer {li}: dense vs batch-1 weights {'IDENTICAL' if same else 'DIFFER'} "
+                            f"(max abs diff {(outs[0] - outs[1]).abs().max().item():.3g}, mean abs {outs[0].abs().mean().item():.3g}, "
+                            f"split {v1.w_split[li]}, gate|up {kinds[0]})")  # fmt: skip
+            old_pages = rp._table_kwargs["weight_pages"]
+            rp._table_kwargs = kw
+            rp.weight_pages = kw["weight_pages"]
+            rp._dense_sources = None
+            ttnn.deallocate(old_pages)
+        ttnn.synchronize_device(mesh)
+        logger.info(f"gpt-oss batched DFlash: DFLASH_KVX: the batch-32 routed prefill reads the batch-1 weights "
+                    f"({len(model.layers)} layers{f', check: {bad} layers differ' if KVX_CHECK else ''})")  # fmt: skip
+        if KVX_CHECK and bad and os.environ.get("DFLASH_KVX_CHECK_STRICT", "1") == "1":
+            raise RuntimeError(f"DFLASH_KVX_CHECK: {bad} layers differ")
 
     def _blockbench(self, model, kv, r):
         """DFLASH_BLOCKBENCH=POS[,POS2..]: per (block, users) a fresh lane (the drafter shared), traced, its round timed
@@ -1641,11 +1705,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                         setattr(m, name, None)
 
     def warmup_model_decode(self, *args, enable_trace=True, **kwargs):
+        held = []  # (DFLASH_KVX: dense weights loaded for the plain decode, dropped after the round traces)
         if MAX_USERS < USERS:
             # vLLM's decode batch (--max-num-seqs) is narrower than the batch-32 model's: the plain decode cannot run,
             # and is never used (every decode step is answered from the rounds); only the round traces are captured
             out = None
         else:
+            held = self._kvx_hold_dense() if KVX else []
             out = GptOssForCausalLM.warmup_model_decode(self, *args, enable_trace=enable_trace, **kwargs)
         if enable_trace and self._dflash is not None:
             if SWR and RELSNAP:  # (compile the release snapshot's copy before any trace is recorded: block 0 to 0)
@@ -1661,7 +1727,29 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             logger.info(f"gpt-oss batched DFlash: round traces captured (lanes {sorted(self._lanes)})")
             if PFT and getattr(self, "_pft", None):
                 self._pft_record()
+        for dw, name, ph in held:  # (DFLASH_KVX: back to the cache)
+            getattr(dw, name).deallocate(True)
+            object.__setattr__(dw, name, ph)
+        if held:
+            ttnn.synchronize_device(self.model[0].mesh_device)
         return out
+
+    def _kvx_hold_dense(self):
+        """(DFLASH_KVX) the plain batched decode (warmup only) reads the dense down (and gate / up without the grouped
+        MoE's relaid gate|up): load them from the tensor cache for it. Returns [(weights, field, placeholder)]."""
+        held = []
+        for L in self.model[0].layers:
+            e = L.mlp.experts
+            dw = e.dense_decode_weights
+            if dw is None:
+                continue
+            names = ("down",) if getattr(e, "gu_relaid", None) is not None else ("gate", "up", "down")
+            for name in names:
+                ph = getattr(dw, name)
+                if hasattr(ph, "load"):
+                    object.__setattr__(dw, name, ph.load())
+                    held.append((dw, name, ph))
+        return held
 
     # -- rounds ------------------------------------------------------------------------------------------------------
     def _upload_tables(self, live, r, order=None):

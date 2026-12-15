@@ -461,6 +461,14 @@ def _bias_dims(num_experts, hidden_size, intermediate_size, state_dict):
     return {"gate": gate, "up": up, "down": down}
 
 
+# DFLASH_KVX=1: the per-chunk-length constants that depend only on (C, top-k, rows, groups) (row_init / pair_token and
+# their split-scatter fp32 copies: zeros and arange, only read by ttnn.scatter) are one copy per mesh shared by every
+# layer instead of one per layer (row_init_g alone is 32 x 4C fp32 = 16.8 MB per device at C = 32768: ~3.6 GB per
+# device over 24 layers and the warmup's chunk lengths). Same values: bit-identical.
+KVX_SHARED_CONSTS = os.environ.get("DFLASH_KVX", "0") == "1"
+_SHARED_CHUNK_CONSTS = {}
+
+
 class RoutedPrefillExperts:
     """Top-k routed prefill experts over the columns of a 1xN mesh: local expert parallelism with weights of their own
     (EP mode), or every expert's TP shard read from the fused decode's expert streams (TP mode, decode_weights) or from
@@ -897,6 +905,76 @@ class RoutedPrefillExperts:
         self.cache_dir = None
         self.gate_biases, self.up_biases, self.down_biases = self._dense_tp_biases(dense, il_pad)
 
+    def retarget_b1_kwargs(self, gate_up_stream, gu_kind, stream_inter_pad, down_bal, down_split, bal_plan):
+        """(DFLASH_KVX) dense TP mode: the op arguments that read the same GPTQ tile values from the batch-1 model's
+        weights instead of the batched decode's dense copies: gate / up from its gate|up decode stream (its rounded
+        part: split_stream_layout of kind gu_kind, columns 0 .. n_gu - 1 of the stream_inter_pad padded shard) and down
+        from the batch-1 verify's balanced down copy (experts/weights.py load_decode_down_bal: BFP4 tiles [E, C,
+        seg_inter + 1] per bank; load_decode_down_bal_split (down_split): byte segments [p4][p2][r4], the rounded part
+        r4). Same op, same column / K tile counts, the dense mode's biases: only the table and the sources change.
+        Returns the new _table_kwargs (weight_pages a new device table)."""
+        from ..fused_decode.stream import EXPERT_BANK_ROT
+        from . import stream_pages as sp
+
+        assert self.tp_dense and self.expert_order is None, "retarget_b1: dense TP mode, identity expert order"
+        old = self._table_kwargs
+        assert old["weights_dtype"] == ttnn.bfloat4_b and self.weights_tile_transposed, "GPTQ bfloat4_b dense weights"
+        E, H = self.num_experts, self.hidden_size
+        banks = self.mesh_device.dram_grid_size().x
+        n_gu, n_dn = old["weights_n_gate_up"], old["weights_n_down"]
+        k_gu, k_dn = old["weights_k_gate_up"], old["weights_k_down"]
+        B4, B2 = sp.BFP4_BYTES, sp.BFP2_BYTES
+        gl = sp.split_stream_layout("gate_up", gu_kind, E, H, stream_inter_pad, banks, EXPERT_BANK_ROT)
+        assert gl.k_tiles == k_gu and n_gu <= gl.segs_per_expert // 2 * banks, (gl, k_gu, n_gu)
+        sh = gate_up_stream.memory_config().shard_spec.shape
+        assert gate_up_stream.dtype == ttnn.uint8 and sh[0] * sh[1] == gl.bank_bytes, (gate_up_stream.dtype, sh, gl)
+        bank_cols, seg_inter = bal_plan
+        assert seg_inter == k_dn and len(bank_cols) == banks, (bal_plan, k_dn)
+        assert sum(n for _, n in bank_cols) >= n_dn
+        C = max(n for _, n in bank_cols)
+        if down_split:
+            seg, part = 2 * (seg_inter + 1) * B4 + seg_inter * B2, (seg_inter + 1) * B4 + seg_inter * B2
+        else:
+            seg, part = (seg_inter + 1) * B4, 0
+        dsh = down_bal.memory_config().shard_spec.shape
+        dn_bank = dsh[0] * dsh[1] if down_bal.dtype == ttnn.uint8 else dsh[0] // 32 * B4
+        assert dn_bank == E * C * seg and (down_bal.dtype == ttnn.uint8) == bool(down_split), (
+            down_bal.dtype, dsh, E, C, seg, down_split)  # fmt: skip
+
+        def dn_entry(e, n):
+            for b, (c0, cnt) in enumerate(bank_cols):
+                if c0 <= n < c0 + cnt:
+                    return b, (e * C + n - c0) * seg + part
+            raise AssertionError(f"down column {n} in no bank of {bank_cols}")
+
+        rows = []
+        for e in range(E):
+            row = [sp.gate_up_entry(gl, e, n, False) for n in range(n_gu)]
+            row += [sp.gate_up_entry(gl, e, n, True) for n in range(n_gu)]
+            row += [dn_entry(e, n) for n in range(n_dn)]
+            rows.append([v for entry in row for v in entry])
+        table = torch.tensor(rows, dtype=torch.int64)
+        sp.check_page_table(table, n_gu, n_dn, banks, k_gu, k_dn, B4, B4, B4, gl.bank_bytes, dn_bank)
+        pages = ttnn.from_torch(
+            sp.as_uint32_words(table),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+        kw = dict(old)
+        kw.pop("up_weight_source", None)
+        kw.update(weight_pages=pages, gate_up_weight_source=gate_up_stream, down_weight_source=down_bal,
+                  gate_up_k_stride=B4, down_k_stride=B4)  # fmt: skip
+        return kw
+
+    def dense_kwargs(self, gate, up, down):
+        """(DFLASH_KVX check) the dense TP mode's own op arguments with loaded dense gate / up / down."""
+        kw = dict(self._table_kwargs)
+        kw.update(gate_up_weight_source=gate, up_weight_source=up, down_weight_source=down)
+        return kw
+
     def _dense_tp_biases(self, dense, il_pad):
         """Dense TP mode: one (1, N) bf16 TILE bias per expert and projection, copied on device from the dense decode
         biases (gate / up: row 0 of [32, E * il_pad], expert e's column tiles t * E + e (dense_layout.py expert_tile);
@@ -1246,6 +1324,16 @@ class RoutedPrefillExperts:
         nonlocal_f32 = ttnn.rsub(self.local_mask_f32, 1.0)
         consts["nonlocal_spare"] = ttnn.mul(nonlocal_f32, float(spare))
         ttnn.deallocate(nonlocal_f32)
+        if KVX_SHARED_CONSTS:
+            key = (id(self.mesh_device), C, k, rows, consts["scatter_groups"])
+            names = [n for n in ("pair_token", "row_init", "pair_token_g", "row_init_g") if n in consts]
+            shared = _SHARED_CHUNK_CONSTS.get(key)
+            if shared is None:
+                _SHARED_CHUNK_CONSTS[key] = {n: consts[n] for n in names}
+            else:
+                for n in names:
+                    ttnn.deallocate(consts[n])
+                    consts[n] = shared[n]
         self._consts[C] = consts
         return consts
 
