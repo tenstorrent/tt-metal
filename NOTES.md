@@ -1216,3 +1216,37 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
    PASS; nit: transformer_minimax_h3.py:782 still chunks by ttnn.TILE_SIZE). NOT pushed, never push it. My
    tell-first note c1f65f8bba4f8480 to ltx-rt-mac said I would push about 17:30: correct it (done? see below).
 5. Notes under 900 characters; a moved time goes in a note starting `ROWS hang fix, times:`.
+
+## Run 7555, state at 17:10 PST 12-14 (after the 4th compaction) — READ AFTER THE TWO SECTIONS ABOVE
+
+Done since the 17:03 PST update:
+- ltx-rt-mac notes c1f65f8bba4f8480 (tell-first for the land3 comment/naming draft) and its correction
+  0f2fc7e9a04a09aa (I do not push it: a separate task of 17:00 PST carries it). `update:` ack sent.
+  tmp/land3 head 33bc5f91d41f is free for that task; never push it from here.
+- Job s1 = broker job 398 on yyz2-d30u08, started 16:59:00 PST, body limit 570 s. Arms lazy (split off),
+  lazys (split on by key), first (only with 250 s left). At 17:09 PST: `stop` file written 17:08 PST,
+  broker shows `running [PREEMPTING]` (the body limit ending it), rc/s1 still `running`.
+  out/s1 also holds files of a 09:07 PST job with the same tag (run-off-*, run-offd-*, stacks-off.txt):
+  read only run-lazy-1214-165901.log, run-lazys-1214-170046.log, run-first-1214-170226.log and the
+  rows.jsonl rows of 16:59 PST and later.
+- Flash dump folders on the box (existing evidence for the packet; L=/mnt/raid/smarton/fasth3-d30u08):
+  $L/t1891/out/fA/dump-boff (base c1386094baad, split off, job 367, rc "0 160"),
+  $L/t1891/out/fB/dump-off (fix tree 07f7fdc43340, split off, job 378, rc "0 155"),
+  $L/t1891/out/fC/dump-on (fix tree, split on by key, job 380, rc "0 156"). Each 510 MB, 26 .npy +
+  meta.json (per-array sha256/shape/dtype) + source.txt (loaded sources with sha256). rows.jsonl of each
+  has rows of kind pipeline (model flash, audio_t_shard, key, mesh, payload_bytes), clip, identity
+  (build dir + lib sha256, loaded_py_sha256, weights, caches, inputs, device, kmd), dump, compare.
+
+NEXT (in order):
+1. Read s1: rc/s1, the clip and pipeline rows of 16:59 PST and later. Expected every arm:
+   frames cb3e5994dbb07653 / sound 6de36759eb4e705f; arm lazys `audio_t_shard: true`.
+2. Note `ROWS serve line: ...` (under 900 characters). Move line 1 of
+   /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt to 5b8e5dee0004c7c90f9bd250b177716c92866490 only
+   if the split-off arm held the cell on the ring set; else say it stays at 03e000630779.
+3. s1's row to serving (`ttp note --reply 7879e336769ab439`), box hours for s1.
+4. Preset commit: tmp/land2 (bc8cee8b9d9e) must be reworked so Flash keeps the split off, with a host
+   test for it; tell ltx-rt-mac first (`--reply aeee52ee9f426306`); ttp checks, ttp push --detach.
+5. Flash packet (no device job): arrays + meta + source of the three dump folders, job rows, identities,
+   finite counts on the host, receipts of jobs 382 and 391, the line tying 5b8e5dee0004 to the tested
+   heads; manifest with sha256 of each file; one reply `ttp note --reply 682c711ffde8f8c3`.
+6. `ttp obligation receipt o932`, result.json (no_push on this branch, landed commit(s) named).
