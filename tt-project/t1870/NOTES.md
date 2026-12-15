@@ -566,3 +566,22 @@ Design of the matched forward 0 (step 4; being written now):
 
 Next, in order: write the option and the job mode; stage; start detached; confirm the guards passed; note with box
 and CPUs; obligation progress; commit; hand off `waiting` on the detach check. After the forward: step 5.
+
+## 17:00 PST 12-14 (run 7556, after the 4th compaction): the matched-forward option is written and stub-tested
+
+- `ref1870.py --match-dump DIR --match-arm R|D`: `matched_forward(kwargs)` replaces forward 1's inputs with the device
+  job's saved state (endpoint rows + arm's target video rows, arm's consumed voice rows + target audio rows, the first
+  2293 rows of `prompt-embeds-v0.npy`, the dump's layout arrays and time levels), guards them against the loop's own
+  (stops with `matched-abort.json`, exit 3), writes `matched-start.json`, runs ONE forward, saves `matched-forward00.pt`,
+  scores device D and R velocities against it (`matched.json`), exits 0. No forward 2-6, no decode.
+- `cpujob1870.sh`: `MATCH=R` (or D) mode: needs `$T/dump-p1/meta.json` and `$T/dump-p1/SHA256SUMS.staged`
+  (`sha256sum -c`), output folder `$T/ref-match-$MATCH-s42`, `STOP_AFTER=1`.
+- Stub test on blx04 (fake forward, old CPU rows as the loop's own): guards pass, 13 kwargs, files written, exit 0; a
+  flipped `hidden_states` is stopped (exit 3). 19 of 19 files hash as the dump's SHA256SUMS.
+- Box: yyz2-d26u08, CPUs 40-63 (siblings of task 1841's 8-31), 24 threads, nice 19. Expected 4-6 h for the forward.
+- Next: stage the 20 dump files + SHA256SUMS + SHA256SUMS.staged to `/home/smarton/fasth3-t1870/dump-p1/` and the two
+  scripts to `bin/`; `ttp machines change add`; start
+  `ttp detach --remote yyz2-d26u08 --dir /home/smarton/fasth3-t1870/detach match1870 -- env MATCH=R CPUS=40-63 THREADS=24 bash /home/smarton/fasth3-t1870/bin/cpujob1870.sh`;
+  note with box and CPUs; obligation progress; hand off `waiting` on the detach check. After the forward: pull
+  `ref-match-R-s42/matched*.json` + `matched-forward00.pt`, re-verify the scores, ROWS note, rows to ltx-rt-mac
+  (`ttp note --reply e507442db34a726d`), `ttp obligation receipt o926`.

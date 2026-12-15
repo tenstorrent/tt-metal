@@ -21,6 +21,17 @@ OUT=$T/ref-$C-s42; CPUS=${CPUS:-8-31}; THREADS=${THREADS:-24}; STOP_AFTER=${STOP
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[cpujob1870 $(date -u +%FT%TZ)] $*"; }
 case $T in /home/smarton/fasth3-t1870) ;; *) say "STOP: this rig runs only from /home/smarton/fasth3-t1870 (on yyz2-d26u08), not $T"; exit 3 ;; esac
+# MATCH=R (or D): the one matched forward from the device job's saved state in $T/dump-p1 (ref1870.py --match-dump):
+# guards, one forward, its rows against the device's velocities, then the run ends. Its own output folder.
+MATCH=${MATCH:-}; MARGS=
+if [ -n "$MATCH" ]; then
+  case $MATCH in D | R) ;; *) say "STOP: MATCH=$MATCH is not D or R"; exit 2 ;; esac
+  [ -s $T/dump-p1/meta.json ] || { say "STOP: $T/dump-p1/meta.json is missing"; exit 2; }
+  (cd $T/dump-p1 && sha256sum -c --quiet SHA256SUMS.staged) || { say "STOP: $T/dump-p1 does not hash to SHA256SUMS.staged"; exit 6; }
+  C=match-$MATCH; OUT=$T/ref-$C-s42; MARGS="--match-dump $T/dump-p1 --match-arm $MATCH"; STOP_AFTER=1
+  mkdir -p $OUT
+  [ -e $OUT/matched-forward00.pt ] && { say "already done: $OUT/matched-forward00.pt"; exit 0; }
+fi
 case $THREADS in '' | *[!0-9]*) say "STOP: THREADS=$THREADS is not a number"; exit 2 ;; esac
 [ "$THREADS" -ge 1 ] && [ "$THREADS" -le 24 ] || { say "STOP: THREADS=$THREADS: the order allows 1 to 24"; exit 2; }
 case $STOP_AFTER in '' | *[!0-9]*) say "STOP: STOP_AFTER=$STOP_AFTER is not a number"; exit 2 ;; esac
@@ -87,7 +98,7 @@ META=; [ -s $T/dev/meta.json ] && META="--device-meta $T/dev/meta.json"
 first=$(cpus "$CPUS" | head -n 1)
 say "CPUs $CPUS; CPU $first shares its core with: $(cat /sys/devices/system/cpu/cpu$first/topology/thread_siblings_list 2>/dev/null); 1-min load $(cut -d' ' -f1 /proc/loadavg)"
 echo $$ > $OUT/pid; hostname -s > $OUT/node
-echo "task 1870 (FastH3): CPU-only render ($C, forwards 1 to $STOP_AFTER), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM.txt
+echo "task 1870 (FastH3): CPU-only render ($C${MATCH:+, one matched forward from the saved device state}, forwards 1 to $STOP_AFTER), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM.txt
 setsid nohup env CHIP_STOP=0 bash $T/bin/guard1870.sh $$ $OUT > $T/guard-$C.log 2>&1 < /dev/null &
 say "render (leaves after $STOP_AFTER forwards): $DT, the $STEPS-forward grid, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $have"
 # -I: no environment or user site reaches Python; -B: no .pyc is written (task 1841's venv stays as it is)
@@ -98,5 +109,5 @@ exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.U
   --anchor-first $T/in/first.png --anchor-last $T/in/last.png --reference-image-short-edge 768 \
   --seed 42 --height 768 --width 1344 --num-frames 243 --lift-min-duration \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-s42 --transformer-dtype $DT --block-progress 4 $META \
+  --threads $THREADS --noise-dir $T/noise-s42 --transformer-dtype $DT --block-progress 4 $META $MARGS \
   --yield-cmd "test -e $T/stop || test \$(ls $OUT/forward??.pt 2>/dev/null | wc -l) -ge $STOP_AFTER"

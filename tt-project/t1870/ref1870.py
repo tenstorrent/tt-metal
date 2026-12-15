@@ -143,6 +143,15 @@ ap.add_argument("--layout-voice-rows", type=int, default=0, help="task 1870, --l
 ap.add_argument("--device-meta", default=None,
                 help="task 1870: the device job's meta.json (drive1870.py). The constructed layout (position ids, tags, "
                      "row indices) must hash as the device's; if not, the run stops before the first forward")
+ap.add_argument("--match-dump", default=None,
+                help="task 1870: folder with the device job's saved state (drive1870p.py: meta.json and its .npy "
+                     "files). The first forward is run once from exactly that state (input rows as the device "
+                     "consumed them, its prompt rows, layout and time levels; nothing encoded or drawn again), "
+                     "saved as matched-forward00.pt and scored against the device's velocities; then the run ends. "
+                     "A constructed reference, never the authors' run")
+ap.add_argument("--match-arm", default="R", choices=("D", "R"),
+                help="task 1870, --match-dump: the arm whose voice rows the forward is fed (R: the author-side "
+                     "encoder's rows after the production cast; D: the device encoder's)")
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
 ap.add_argument("--replay-only", action="store_true",
                 help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
@@ -809,8 +818,243 @@ def after_forward(module, args, kwargs, output):
 _forward = transformer.forward
 
 
+def matched_forward(kwargs):
+    """task 1870, --match-dump: the one constructed forward from the device job's saved state.
+
+    The loop's own first call gives the module, the dtypes and the shapes. Every input row, the prompt rows, the
+    layout arrays and the time levels are read from the dump (its meta.json names each file's sha256); nothing is
+    encoded or drawn again. One forward, its rows against the device's velocities, then the process ends: no later
+    forward, no decode. Every row from it is a constructed reference, never the authors' run."""
+    import io
+
+    import numpy as np
+
+    dump, arm = Path(a.match_dump), a.match_arm
+    meta_bytes = (dump / "meta.json").read_bytes()
+    meta = json.loads(meta_bytes)
+    known = {}
+
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("file"), str) and "file_sha256" in node:
+                known[node["file"]] = node["file_sha256"]
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(meta)
+    sums = {}  # the dump's own SHA256SUMS (written by the device job beside the files)
+    if (dump / "SHA256SUMS").exists():
+        for line in (dump / "SHA256SUMS").read_text().splitlines():
+            if line.strip():
+                sums[line.split(None, 1)[1].strip().lstrip("*").removeprefix("./")] = line.split()[0]
+    read = {"meta.json": {"file_sha256": hashlib.sha256(meta_bytes).hexdigest()}}
+    if "meta.json" in sums:
+        read["meta.json"]["as SHA256SUMS"] = read["meta.json"]["file_sha256"] == sums["meta.json"]
+    record = {"what": "task 1870: one forward of the authors' Flash transformer on CPU from the state the device job "
+                      "saved (constructed reference, never the authors' run)",
+              "arm": arm, "dump": str(dump), "device tree": meta.get("tree"), "device job": meta.get("job"),
+              "dump complete": meta.get("complete"), "files read": read}
+
+    def stop(why):
+        record["stopped"] = why
+        (out / "matched-abort.json").write_text(json.dumps(record, indent=1, default=str))
+        say(f"matched forward NOT run: {why}")
+        progress(stage="matched-abort", why=why)
+        sys.stdout.flush()
+        os._exit(3)
+
+    def load(name):
+        raw = (dump / name).read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        array = np.load(io.BytesIO(raw))
+        read[name] = {"file_sha256": digest, "meta file_sha256": known.get(name),
+                      "as meta": None if name not in known else digest == known[name],
+                      "as SHA256SUMS": None if name not in sums else digest == sums[name],
+                      "array sha256": hashlib.sha256(np.ascontiguousarray(array).tobytes()).hexdigest(),
+                      "shape": list(array.shape), "dtype": str(array.dtype)}
+        return torch.from_numpy(array)
+
+    def bf16(t):
+        return t.to(torch.bfloat16).float()
+
+    def near(new, own):
+        new, own = new.detach().double().flatten(), own.detach().double().flatten()
+        return {"rel_rms": float((new - own).norm() / own.norm()),
+                "cos": float(torch.dot(new, own) / (new.norm() * own.norm())), "equal": bool(torch.equal(new, own))}
+
+    own_x, own_xa, own_text = kwargs["hidden_states"], kwargs["audio_hidden_states"], kwargs["encoder_hidden_states"]
+    request_v, request_a = load("request-video-rows-v0.npy"), load("request-audio-rows-v0.npy")
+    in_v, in_a = load(f"{arm}-in-v.npy"), load(f"{arm}-in-a.npy")
+    cond_v = load("cond-video-short-v0.npy").reshape(-1, request_v.shape[-1])
+    voice, voice_fed = load(f"{arm}-voice-consumed.npy"), load(f"{arm}-voice-fed.npy")
+    n_end, n_voice = request_v.shape[0] - in_v.shape[0], request_a.shape[0] - in_a.shape[0]
+    record["rows"] = {"endpoint": n_end, "target video": in_v.shape[0], "voice": n_voice, "target audio": in_a.shape[0]}
+    if n_end <= 0 or n_voice <= 0 or voice.shape[0] != n_voice:
+        stop(f"row counts do not fit: {record['rows']}, voice rows consumed {tuple(voice.shape)}")
+    relations = {
+        "endpoint rows as consumed == bf16(head of the request's video rows)":
+            bool(torch.equal(cond_v[:n_end], bf16(request_v[:n_end]))),
+        "cond-video-short is zero after the endpoint rows": not bool(cond_v[n_end:].any()),
+        f"{arm}-in-v == bf16(tail of the request's video rows)": bool(torch.equal(in_v, bf16(request_v[n_end:]))),
+        f"{arm}-in-a == bf16(tail of the request's audio rows)": bool(torch.equal(in_a, bf16(request_a[n_voice:]))),
+        f"{arm}-voice-consumed == bf16({arm}-voice-fed)": bool(torch.equal(voice, bf16(voice_fed))),
+    }
+    record["relations inside the dump"] = relations
+    x = torch.cat([cond_v[:n_end], in_v])[None]
+    xa = torch.cat([voice, in_a])[None]
+    if tuple(x.shape) != tuple(own_x.shape) or tuple(xa.shape) != tuple(own_xa.shape):
+        stop(f"shapes: dump x {tuple(x.shape)}, xa {tuple(xa.shape)}; the loop's {tuple(own_x.shape)}, "
+             f"{tuple(own_xa.shape)}")
+
+    layout_new, layout_rows = {}, {}
+    for name in ("position_ids", "token_tags", "video_indices", "audio_indices", "text_indices"):
+        own = kwargs[name]
+        got = load(f"layout-{name}.npy")
+        if got.numel() != own.numel():
+            stop(f"layout {name}: dump {tuple(got.shape)}, the loop's {tuple(own.shape)}")
+        new = got.reshape(own.shape).to(own.dtype)
+        layout_new[name] = new
+        layout_rows[name] = {"equal to the loop's": bool(torch.equal(new, own)),
+                             "max abs difference": float((new.double() - own.double()).abs().max()),
+                             "shape": list(own.shape), "dtype": str(own.dtype), "dump dtype": str(got.dtype)}
+    record["layout (the dump's is fed)"] = layout_rows
+    n_text = layout_new["text_indices"].numel()
+    prompt_rows = load("prompt-embeds-v0.npy")
+    prompt_rows = prompt_rows.reshape(-1, prompt_rows.shape[-1])
+    if own_text.numel() != n_text * prompt_rows.shape[-1] or prompt_rows.shape[0] < n_text:
+        stop(f"prompt rows: the loop's {tuple(own_text.shape)}, text rows {n_text}, dump {tuple(prompt_rows.shape)}")
+    # The device pads the presentation on the right and its encoder is causal: the first n_text rows are the prompt's.
+    text = prompt_rows[:n_text].reshape(own_text.shape)
+    record["prompt rows"] = {"dump rows": prompt_rows.shape[0], "fed": n_text,
+                             "taken": "the first rows (right-padded presentation, causal encoder)"}
+    tags = load("text-token-tags.npy")
+    own_tags = kwargs["token_tags"].flatten()[kwargs["text_indices"].flatten().long()]
+    record["prompt rows"]["text-token-tags equal the loop's token_tags at the text rows"] = (
+        tags.numel() == own_tags.numel() and bool(torch.equal(tags.flatten().long(), own_tags.long())))
+
+    level = meta["arms"][arm]["levels"][0]
+    own_t, own_r = kwargs["timestep"], kwargs.get("endpoint_timestep")
+    t64, r64 = torch.tensor(level["t"], dtype=torch.float64), torch.tensor(level["r"], dtype=torch.float64)
+    if own_r is None or own_t.numel() != t64.numel() or own_r.numel() != r64.numel():
+        stop(f"time levels: the loop's timestep {tuple(own_t.shape)}, endpoint "
+             f"{None if own_r is None else tuple(own_r.shape)}; the dump's {level}")
+    new_t, new_r = t64.reshape(own_t.shape).to(own_t.dtype), r64.reshape(own_r.shape).to(own_r.dtype)
+    times = {"device t": level["t"], "device r": level["r"], "the loop's t": own_t.double().flatten().tolist(),
+             "the loop's r": own_r.double().flatten().tolist(),
+             "max abs difference t": float((t64 - own_t.double().flatten()).abs().max()),
+             "max abs difference r": float((r64 - own_r.double().flatten()).abs().max()),
+             "fed": "the device's values in the loop's dtype", "dtype": str(own_t.dtype)}
+    record["time levels"] = times
+    try:  # a record: which level each segment of the sequence reads (the loop's own timestep_indices are fed)
+        ti = kwargs["timestep_indices"].flatten()
+        vi, ai = layout_new["video_indices"].flatten().long(), layout_new["audio_indices"].flatten().long()
+        segments = {"text": layout_new["text_indices"].flatten().long(), "voice": ai[:n_voice],
+                    "endpoint": vi[:n_end], "target audio": ai[n_voice:], "target video": vi[n_end:]}
+        record["time level by segment"] = {
+            name: [{"index": int(i), "t": level["t"][int(i)], "r": level["r"][int(i)]}
+                   for i in sorted(set(ti[rows].tolist()))] for name, rows in segments.items()}
+    except Exception as error:
+        record["time level by segment"] = f"not read: {error!r}"
+
+    def per_row_cos(new, own):
+        new, own = new.detach().double().reshape(-1, new.shape[-1]), own.detach().double().reshape(-1, own.shape[-1])
+        cos = (new * own).sum(-1) / (new.norm(dim=-1) * own.norm(dim=-1)).clamp_min(1e-30)
+        return {"median": float(cos.median()), "min": float(cos.min()), "p05": float(cos.quantile(0.05))}
+
+    rows = {"endpoint rows (x head)": near(x[0, :n_end], own_x[0, :n_end]),
+            "target video rows (x tail)": near(x[0, n_end:], own_x[0, n_end:]),
+            "voice rows (xa head)": near(xa[0, :n_voice], own_xa[0, :n_voice]),
+            "target audio rows (xa tail)": near(xa[0, n_voice:], own_xa[0, n_voice:]),
+            "prompt rows": {**near(text, own_text), "per row cos": per_row_cos(text, own_text)}}
+    record["fed rows against the loop's own (rel_rms = |fed - own| / |own|; own: CPU encodes of this rig)"] = rows
+    record["fed"] = {"x sha256 (float32)": sha(x), "xa sha256 (float32)": sha(xa), "prompt rows sha256 (float32)": sha(text),
+                     "x": list(x.shape), "xa": list(xa.shape), "prompt": list(text.shape),
+                     "dtypes of the loop": [str(own_x.dtype), str(own_xa.dtype), str(own_text.dtype)]}
+    record["threads"] = a.threads
+    wrong = [name for name, row in read.items() if row.get("as meta") is False or row.get("as SHA256SUMS") is False]
+    if wrong:
+        stop(f"files that do not hash as meta.json or SHA256SUMS name them: {wrong}")
+    if not all(relations.values()):
+        stop(f"relations inside the dump that do not hold: {[k for k, v in relations.items() if not v]}")
+    for name in ("token_tags", "video_indices", "audio_indices", "text_indices"):
+        if not layout_rows[name]["equal to the loop's"]:
+            stop(f"layout {name} of the dump differs from the loop's")
+    if layout_rows["position_ids"]["max abs difference"] > 1e-4:
+        stop(f"position ids differ from the loop's by {layout_rows['position_ids']['max abs difference']}")
+    if max(times["max abs difference t"], times["max abs difference r"]) > 1e-6:
+        stop(f"time levels differ from the loop's: {times}")
+    low = [name for name, row in rows.items() if row["cos"] < (0.8 if name == "prompt rows" else 0.99)]
+    if low or rows["prompt rows"]["per row cos"]["median"] < 0.8:
+        stop(f"fed rows far from the loop's own (wrong rows or order?): {low or 'prompt rows, per row'}: {rows}")
+
+    record["started unix"] = round(time.time(), 1)
+    (out / "matched-start.json.tmp").write_text(json.dumps(record, indent=1, default=str))
+    os.replace(out / "matched-start.json.tmp", out / "matched-start.json")
+    say(f"matched forward (arm {arm}): guards passed; fed rows against the loop's own: "
+        + "; ".join(f"{name} rel {row['rel_rms']:.5f} cos {row['cos']:.6f}" for name, row in rows.items()))
+    progress(stage="matched-start", arm=arm, memory_gb=memory())
+    fed = dict(kwargs)
+    fed.update(layout_new)
+    fed.update(hidden_states=x.to(own_x.dtype), audio_hidden_states=xa.to(own_xa.dtype),
+               encoder_hidden_states=text.to(own_text.dtype), timestep=new_t, endpoint_timestep=new_r)
+    t0 = time.time()
+    with torch.no_grad():
+        result = _forward(**fed)
+    seconds = time.time() - t0
+    v, va = result[0].detach().float().clone(), result[1].detach().float().clone()
+    torch.save({"x": x.float(), "xa": xa.float(), "timestep": new_t.float(), "r": new_r.float(), "v": v, "va": va,
+                "seconds": seconds, "arm": arm, "label": "constructed reference"}, out / "matched-forward00.pt.tmp")
+    os.replace(out / "matched-forward00.pt.tmp", out / "matched-forward00.pt")
+    record.update({"seconds": round(seconds, 1), "v": list(v.shape), "va": list(va.shape), "v sha256 (float32)": sha(v),
+                   "va sha256 (float32)": sha(va), "memory_gb": memory(), "ended unix": round(time.time(), 1),
+                   "matched-forward00.pt file_sha256":
+                       hashlib.sha256((out / "matched-forward00.pt").read_bytes()).hexdigest()})
+    try:  # the rows: the device's saved velocities of each arm against this forward (float64)
+        ref_v = v[0, n_end:] if v.shape[1] == n_end + in_v.shape[0] else v[0]
+        ref_a = va[0, n_voice:] if va.shape[1] == n_voice + in_a.shape[0] else va[0]
+        record["reference rows (constructed reference)"] = {
+            "target video": {"shape": list(ref_v.shape), "sha256 (float32)": sha(ref_v),
+                             "rms": float(ref_v.double().pow(2).mean().sqrt())},
+            "target audio": {"shape": list(ref_a.shape), "sha256 (float32)": sha(ref_a),
+                             "rms": float(ref_a.double().pow(2).mean().sqrt())}}
+        scores, device = {}, {}
+        for which in ("D", "R"):
+            for part, ref in (("v", ref_v), ("a", ref_a)):
+                got = load(f"{which}-vel-{part}.npy").reshape(ref.shape)
+                device[which + part] = got
+                g, r = got.double().flatten(), ref.double().flatten()
+                scores[f"device {which} target {'video' if part == 'v' else 'audio'} velocity"] = {
+                    "file_sha256": read[f"{which}-vel-{part}.npy"]["file_sha256"],
+                    "rms of device minus reference": float((g - r).pow(2).mean().sqrt()),
+                    "relative rms": float((g - r).norm() / r.norm()),
+                    "cos": float(torch.dot(g, r) / (g.norm() * r.norm()))}
+        for part, word in (("v", "video"), ("a", "audio")):
+            d, r = device["D" + part].double().flatten(), device["R" + part].double().flatten()
+            scores[f"device D against device R, target {word} velocity"] = {
+                "relative rms (over R)": float((d - r).norm() / r.norm()),
+                "cos": float(torch.dot(d, r) / (d.norm() * r.norm()))}
+            e_d = scores[f"device D target {word} velocity"]["rms of device minus reference"]
+            e_r = scores[f"device R target {word} velocity"]["rms of device minus reference"]
+            scores[f"reduction of the target {word} error from D to R (1 - E_R / E_D)"] = 1 - e_r / e_d
+        record[f"scores against the matched forward (fed arm {arm}'s voice rows)"] = scores
+    except Exception as error:
+        record["scores"] = f"not computed here: {error!r}"
+    (out / "matched.json.tmp").write_text(json.dumps(record, indent=1, default=str))
+    os.replace(out / "matched.json.tmp", out / "matched.json")
+    say(f"matched forward (arm {arm}): {seconds / 60:.2f} min; v {tuple(v.shape)}, va {tuple(va.shape)}; "
+        f"memory {memory()}; matched-forward00.pt and matched.json written; the run ends here")
+    progress(stage="matched-forward", seconds=round(seconds, 1), memory_gb=memory())
+    sys.stdout.flush()
+    os._exit(0)
+
+
 @functools.wraps(_forward)  # the official loop reads the layout arguments off forward's signature
 def forward_or_replay(*args, **kwargs):
+    if a.match_dump:
+        matched_forward(kwargs)  # never returns
     saved = out / f"forward{forward['n']:02d}.pt"
     if saved.exists():
         kept = torch.load(saved)
