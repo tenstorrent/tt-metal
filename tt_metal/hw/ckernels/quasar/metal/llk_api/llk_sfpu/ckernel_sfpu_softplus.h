@@ -315,7 +315,7 @@ sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_recip
             _calculate_softplus_body_<is_fp32_dest_acc_en>(beta_f, beta_reciprocal_f, threshold_f);
         }
     } else {
-        if (beta_f == 1.0f && beta_reciprocal_f == 1.0f) {
+        if (beta == 0x3F800000u && beta_reciprocal == 0x3F800000u) {
 #pragma GCC unroll 4
             for (int d = 0; d < ITERATIONS / 2; d++) {
                 softplus_bf16_two_rows<true>(beta_f, beta_reciprocal_f, threshold_f);
