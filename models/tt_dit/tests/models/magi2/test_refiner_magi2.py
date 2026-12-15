@@ -286,8 +286,8 @@ def test_up_gate_swiglu(mesh_device, rows, n):
     config = ttnn.MinimalMatmulConfig(M_block_size=8, K_block_size=8, N_block_size=8, subblock_h=2, subblock_w=2,
                                       compute_with_storage_grid_size=ttnn.CoreCoord(12, 10))  # fmt: skip
     fused = ttnn.experimental.minimal_matmul(input_tensor=xd, weight_tensor=wil, config=config,
-                                             compute_kernel_config=comp, dtype=ttnn.bfloat16, fuse_swiglu=True,
-                                             swiglu_oai=True)  # fmt: skip
+                                             compute_kernel_config=comp, dtype=ttnn.bfloat16,
+                                             swiglu_mode=ttnn.experimental.SwigluMode.Oai)  # fmt: skip
     unfused = swiglu7(ttnn.matmul(xd, wd, dtype=ttnn.bfloat16, compute_kernel_config=comp))
     y = x.double()[0, 0] @ w.double()[0, 0]
     gt = y[:, :n].clamp(max=7.0)

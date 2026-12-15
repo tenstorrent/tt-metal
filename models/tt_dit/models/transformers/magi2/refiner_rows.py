@@ -222,5 +222,5 @@ def up_gate_swiglu(rw: RowWeights, x: ttnn.Tensor) -> ttnn.Tensor:
     the [R, 2 * 11008] product is never written."""
     return ttnn.experimental.minimal_matmul(
         input_tensor=x, weight_tensor=rw.up_gate, config=_mm_config(_SWIGLU_BLOCKING), compute_kernel_config=rw.compute,
-        dtype=ttnn.bfloat16, fuse_swiglu=True, swiglu_oai=True,
+        dtype=ttnn.bfloat16, swiglu_mode=ttnn.experimental.SwigluMode.Oai,
     )  # fmt: skip
