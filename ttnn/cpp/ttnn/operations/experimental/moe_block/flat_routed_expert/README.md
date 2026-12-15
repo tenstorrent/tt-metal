@@ -72,7 +72,7 @@ layout options.
 |---|---|---|
 | x feeders: 4 symmetric direct feeders | the columns east of the bank anchors (1, E + 1), row offsets 6 and 5 preferred | `x_injector_reader.cpp`, `x_injector_tilize_compute.cpp`, `x_injector_writer.cpp` |
 | gate/up | two full rectangles (64 cores, 48 on DSv4.1-Flash) | `gate_up_core_reader.cpp`, `gate_up_x_forwarder.cpp` (+ `gate_up_weight_read.hpp`), `gate_up_compute.cpp` (+ `glu_faces.hpp`) |
-| down | <= 32 cores, 4 H chains | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
+| down | <= 32 cores, 4 H chains by default, 8 for dense row passes | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
 
 `expert_schedule.hpp` pulls the token counts from DRAM once on feeder 0 (NOC 0), multicasts `SCHED_READY` to all other
 worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of a dominant
@@ -90,7 +90,10 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 * x read once by the 4 symmetric direct feeders (round-robin super-blocks) and injected directly into both
   snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
 * Sub-blocks up to 128 rows, the arena under its L1 budget
-  (`arena_bytes`, default the L1 bank): 3 down-core h buffers, then 2, then fewer sub-block rows.
+  (`arena_bytes`, default the L1 bank) fits three down-core H buffers if possible, then two, then fewer rows.
+  Half-sync row passes use at most 64 rows per sub-block. With one gate/up pair per core, 16 or more
+  experts per chip and 32 down cores, the 64-row path uses eight shorter H chains. Down can start on the first
+  half of H when the K blocks divide evenly.
 
 | | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
 |---|---|---|---|---|---|---|---|---|
