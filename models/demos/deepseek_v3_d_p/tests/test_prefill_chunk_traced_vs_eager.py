@@ -338,7 +338,9 @@ def test_prefill_chunk_traced_matches_eager(
 ML4_CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 # A fresh request, then a prefix continuation at a tile boundary inside an SP block. Its second
 # chunk has a 311-token tail like the serving failure. The preceding request populated the prefix.
-ML4_BOUNDS = [(0, 2560), (2560, 5120), (5120, 7680), (3616, 6176), (6176, 6487)]
+# (start, end, source shift): shift only the resumed suffix by one row so a missed KV write
+# cannot pass by leaving the first request's identical rows in the slot.
+ML4_CHUNKS = [(0, 2560, 0), (2560, 5120, 0), (5120, 7680, 0), (3616, 6176, 1), (6176, 6487, 1)]
 # A multiple of the chunk whose 16 TP-deduped stripes start every slot on DRAM bank 0 (check_binding).
 ML4_MAX_SEQ_LEN = 20480
 ML4_NUM_LINKS = 1  # the prefill runtime's default
@@ -421,7 +423,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         for slot in ML4_TRACED_SLOTS:
             outputs[slot] = []
             for c, make_input in enumerate(chunk_inputs):
-                start, end = ML4_BOUNDS[c]
+                start, end, _ = ML4_CHUNKS[c]
                 msg = _packed_metadata_msg(mesh_device, slot, start, end)
                 out = runtime.prefill_chunk(
                     make_input(runtime),
@@ -453,7 +455,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         for slot in ML4_EAGER_SLOTS:
             outputs[slot] = []
             for c, make_input in enumerate(chunk_inputs):
-                start, end = ML4_BOUNDS[c]
+                start, end, _ = ML4_CHUNKS[c]
                 x = make_input(runtime)
                 out = model.forward(
                     x,
@@ -627,7 +629,7 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
         if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
             pytest.skip(f"layer {layer} is not in the weight cache {cache}")
 
-    tokens = max(end for _, end in ML4_BOUNDS)
+    tokens = max(end + shift for _, end, shift in ML4_CHUNKS)
     if first == 0:
         md = json.loads((TRACE_DIR / "metadata.json").read_text())
         token_ids = (list(md["token_ids"]) + list(md["completion_token_ids"]))[:tokens]
@@ -638,14 +640,14 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
     # Rotate both token ids and downstream activations as the runner does. Invalid rows are zero.
     sp = mesh_device.shape[mistral_large_4.STAGE_SP_AXIS]
     chunk_inputs = []
-    for start, end in ML4_BOUNDS:
+    for start, end, shift in ML4_CHUNKS:
         positions = torch.tensor(rotated_chunk_positions(start, sp, ML4_CHUNK // sp)).flatten()
         if first == 0:
-            ids = [token_ids[p] if p < end else 0 for p in positions.tolist()]
+            ids = [token_ids[p + shift] if p < end else 0 for p in positions.tolist()]
             chunk_inputs.append(lambda rt, ids=ids: rt.make_chunk_input(ids))
         else:
             rows = torch.zeros(ML4_CHUNK, hidden.shape[-1])
-            rows[positions < end] = hidden[positions[positions < end]]
+            rows[positions < end] = hidden[positions[positions < end] + shift]
             chunk_inputs.append(lambda rt, rows=rows: _to_mesh(mesh_device, rows))
 
     formats = [MlaKvCacheFormat.SCALED_FP8]
