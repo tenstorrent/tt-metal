@@ -22,7 +22,6 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     concat/device/concat_s2s_rm_program_factory.cpp
     concat/device/concat_s2s_multi_program_factory.cpp
     concat/device/concat_block_sharded_program_factory.cpp
-    concat/device/concat_s2i_program_factory.cpp
     concat/codegen/concat_codegen_device_operation.cpp
     concat/codegen/concat_codegen_program_factory.cpp
     concat/codegen/concat_codegen_supported.cpp
@@ -52,6 +51,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     moe_routing_remap/moe_routing_remap.cpp
     moe_routing_remap/device/moe_routing_remap_device_operation.cpp
     moe_routing_remap/device/moe_routing_remap_program_factory.cpp
+    move/device/move_bank_split_program_factory.cpp
     move/device/move_device_operation.cpp
     move/device/move_program_factory.cpp
     move/device/move_overlap_program_factory.cpp

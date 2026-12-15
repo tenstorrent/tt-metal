@@ -8,28 +8,32 @@
 // to a DRAM output buffer. The host compares this with buffer->aligned_page_size().
 
 #include <gtest/gtest.h>
+#include <gmock/gmock.h>
 
 #include <cstdint>
+#include <string>
+#include <map>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/shape2d.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>  // tensor_accessor::ArgConfig (RuntimePageSize / IsDram)
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "device_fixture.hpp"
 
@@ -40,6 +44,9 @@ namespace {
 
 constexpr const char* KERNEL_PATH =
     "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/tensor_accessor/report_page_size.cpp";
+
+constexpr const char* EXPLICIT_PAGE_SIZE_KERNEL_PATH =
+    "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/tensor_accessor/read_pages_explicit_page_size.cpp";
 
 constexpr const char* RUNTIME_PAGE_SIZE_KERNEL_PATH =
     "tests/tt_metal/tt_metal/test_kernels/dataflow/unit_tests/tensor_accessor/report_runtime_page_size.cpp";
@@ -77,7 +84,7 @@ std::shared_ptr<distributed::MeshBuffer> create_output_dram_buffer(distributed::
 
 void verify_default_page_size(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, const distributed::MeshBuffer& input_buffer) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -126,11 +133,14 @@ void verify_default_page_size(
                                           << ", Buffer page_size: " << output_device_buffer->page_size();
 }
 
+// With a nonzero crta_offset, the input's common runtime args come after that many decoys, the kernel gives its
+// TensorAccessorArgs the offset at runtime, and builds the accessor with the 2-arg constructor.
 void verify_runtime_page_size(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const distributed::MeshBuffer& input_buffer,
-    uint32_t sentinel_page_size) {
-    auto& cq = mesh_device->mesh_command_queue();
+    uint32_t sentinel_page_size,
+    uint32_t crta_offset = 0) {
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -145,17 +155,24 @@ void verify_runtime_page_size(
         CircularBufferConfig(OUTPUT_PAGE_SIZE, {{0, tt::DataFormat::RawUInt32}}).set_page_size(0, OUTPUT_PAGE_SIZE);
     CreateCircularBuffer(prog, KERNEL_CORE, cb_config);
 
-    // Forge the input accessor's compile-time args: the args_config word with the RuntimePageSize
-    // bit set, and NO aligned-page-size word (A-collapse). The legacy TensorAccessorArgs(buffer)
-    // path never sets this bit -- only the Metal 2.0 resolver does -- so we build the word by hand.
+    // Under RuntimePageSize, the input accessor's compile-time args are only the args_config word, with
+    // NO aligned-page-size word (A-collapse); the page size is its only common runtime arg.
     // The output accessor is appended normally (static); the kernel reads it at the post-A-collapse
     // offset, which only resolves correctly if the input consumed exactly one CTA word.
     std::vector<uint32_t> compile_time_args;
+    std::vector<uint32_t> common_runtime_args;
+    TensorAccessorArgs(input_buffer, tensor_accessor::ArgConfig::RuntimePageSize)
+        .append_to(compile_time_args, common_runtime_args);
     const uint32_t input_config_word =
         (tensor_accessor::ArgConfig::IsDram | tensor_accessor::ArgConfig::RuntimePageSize).raw();
-    compile_time_args.push_back(input_config_word);
+    EXPECT_EQ(compile_time_args, std::vector<uint32_t>{input_config_word});
+    EXPECT_EQ(common_runtime_args, std::vector<uint32_t>{static_cast<uint32_t>(input_buffer.aligned_page_size())});
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
 
+    std::map<std::string, std::string> defines;
+    if (crta_offset != 0) {
+        defines["RUNTIME_CRTA_OFFSET"] = std::to_string(crta_offset);
+    }
     auto kernel = CreateKernel(
         prog,
         RUNTIME_PAGE_SIZE_KERNEL_PATH,
@@ -163,12 +180,17 @@ void verify_runtime_page_size(
         DataMovementConfig{
             .processor = DataMovementProcessor::RISCV_0,
             .noc = NOC::RISCV_0_default,
-            .compile_args = compile_time_args});
+            .compile_args = compile_time_args,
+            .defines = defines});
 
     SetRuntimeArgs(prog, kernel, KERNEL_CORE, {input_buffer.address(), output_buffer->address()});
     // The input's dynamic page size rides common runtime arg 0 -- the channel the device accessor
-    // reads via get_aligned_page_size() when the RuntimePageSize bit is set.
-    SetCommonRuntimeArgs(prog, kernel, {sentinel_page_size});
+    // reads via get_aligned_page_size() when the RuntimePageSize bit is set. Replace it with the
+    // sentinel, so a passing check can only mean the kernel read the runtime value.
+    common_runtime_args[0] = sentinel_page_size;
+    // Decoys in front of the page size: an accessor that ignores the runtime offset reads one of them.
+    common_runtime_args.insert(common_runtime_args.begin(), crta_offset, 0xDEAD);
+    SetCommonRuntimeArgs(prog, kernel, common_runtime_args);
 
     distributed::EnqueueMeshWorkload(cq, workload, false);
     distributed::Finish(cq);
@@ -186,6 +208,73 @@ void verify_runtime_page_size(
         << "Output accessor page size must be intact -- proves the input's A-collapse (one fewer CTA "
            "word) did not shift the output accessor's CTA offset. Expected "
         << expected_output << ", got " << result[1];
+}
+
+// Reads every row of a ROW_MAJOR buffer through an accessor built with the unaligned row size, as kernels that pass a
+// row size do. Each row must come from its own page, which sits at the aligned page size in the bank, and the read
+// must move only the row: the rest of each slot keeps the kernel's 0xFF fill.
+void verify_explicit_page_size(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    std::shared_ptr<distributed::MeshBuffer> input_buffer) {
+    constexpr uint32_t slot_size = 256;
+    static_assert(slot_size >= RM_PAGE_SIZE);
+    auto& cq = mesh_device->mesh_command_queue(0);
+
+    std::vector<uint16_t> input(RM_NUM_ROWS * RM_NUM_COLS);
+    for (uint32_t i = 0; i < input.size(); i++) {
+        input[i] = static_cast<uint16_t>(i + 1);
+    }
+    distributed::EnqueueWriteMeshBuffer(cq, input_buffer, input, true);
+
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    distributed::MeshWorkload workload;
+    Program program = CreateProgram(*mesh_device);
+    workload.add_program(device_range, std::move(program));
+    auto& prog = workload.get_programs().at(device_range);
+
+    constexpr uint32_t output_size = RM_NUM_PAGES * slot_size;
+    auto output_buffer = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = output_size},
+        {.page_size = output_size, .buffer_type = BufferType::DRAM},
+        mesh_device.get());
+
+    CircularBufferConfig cb_config =
+        CircularBufferConfig(output_size, {{0, tt::DataFormat::RawUInt32}}).set_page_size(0, output_size);
+    CreateCircularBuffer(prog, KERNEL_CORE, cb_config);
+
+    std::vector<uint32_t> compile_time_args;
+    TensorAccessorArgs(*input_buffer).append_to(compile_time_args);
+    TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
+
+    auto kernel = CreateKernel(
+        prog,
+        EXPLICIT_PAGE_SIZE_KERNEL_PATH,
+        KERNEL_CORE,
+        DataMovementConfig{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::RISCV_0_default,
+            .compile_args = compile_time_args});
+
+    SetRuntimeArgs(
+        prog,
+        kernel,
+        KERNEL_CORE,
+        {input_buffer->address(), output_buffer->address(), RM_PAGE_SIZE, RM_NUM_PAGES, slot_size});
+
+    distributed::EnqueueMeshWorkload(cq, workload, false);
+    distributed::Finish(cq);
+
+    std::vector<uint16_t> result;
+    distributed::EnqueueReadMeshBuffer(cq, result, output_buffer, true);
+
+    constexpr uint32_t slot_elements = slot_size / RM_ELEMENT_SIZE;
+    for (uint32_t row = 0; row < RM_NUM_ROWS; row++) {
+        for (uint32_t col = 0; col < slot_elements; col++) {
+            const uint16_t expected = col < RM_NUM_COLS ? input[row * RM_NUM_COLS + col] : 0xFFFF;
+            ASSERT_EQ(result[row * slot_elements + col], expected) << "row " << row << ", element " << col;
+        }
+    }
 }
 
 std::shared_ptr<distributed::MeshBuffer> create_interleaved_buffer(
@@ -284,6 +373,14 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeInterleavedDram) 
     }
 }
 
+// The 2-arg accessor reads the runtime page size at the common runtime arg offset its args were given.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeInterleavedDramAtRuntimeOffset) {
+    for (auto& mesh_device : devices_) {
+        auto input = create_interleaved_buffer(*mesh_device, RM_PAGE_SIZE, RM_NUM_PAGES, BufferType::DRAM);
+        verify_runtime_page_size(mesh_device, *input, RUNTIME_PAGE_SIZE_SENTINEL, /*crta_offset=*/1);
+    }
+}
+
 // --- Legacy Sharded ---
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedDramRowMajor) {
@@ -331,6 +428,54 @@ TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeLegacyShardedL1Ti
 }
 
 // --- ND Sharded ---
+
+// A sharded accessor reads its page size at compile time; the host rejects RuntimePageSize for it.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorRuntimePageSizeRejectedForShardedBuffer) {
+    for (auto& mesh_device : devices_) {
+        auto buffer = create_nd_sharded_buffer(
+            *mesh_device,
+            RM_PAGE_SIZE,
+            RM_TOTAL_SIZE,
+            BufferType::DRAM,
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape2D(1, RM_NUM_COLS));
+        EXPECT_THAT(
+            [&]() { TensorAccessorArgs(*buffer, tensor_accessor::ArgConfig::RuntimePageSize); },
+            ::testing::ThrowsMessage<std::runtime_error>(
+                ::testing::HasSubstr("RuntimePageSize is not supported for a sharded buffer")));
+    }
+}
+
+// A kernel that passes the unaligned row size of a sharded ROW_MAJOR buffer reads each row from its page and moves only
+// the row.
+TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeNdShardedDramRowMajor) {
+    for (auto& mesh_device : devices_) {
+        auto buffer = create_nd_sharded_buffer(
+            *mesh_device,
+            RM_PAGE_SIZE,
+            RM_TOTAL_SIZE,
+            BufferType::DRAM,
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape2D(1, RM_NUM_COLS));
+        verify_explicit_page_size(mesh_device, buffer);
+    }
+}
+
+TEST_F(MeshDispatchFixture, TensixTensorAccessorExplicitPageSizeNdShardedL1RowMajor) {
+    for (auto& mesh_device : devices_) {
+        auto buffer = create_nd_sharded_buffer(
+            *mesh_device,
+            RM_PAGE_SIZE,
+            RM_TOTAL_SIZE,
+            BufferType::L1,
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape({RM_NUM_ROWS, RM_NUM_COLS}),
+            Shape2D(1, RM_NUM_COLS));
+        verify_explicit_page_size(mesh_device, buffer);
+    }
+}
 
 TEST_F(MeshDispatchFixture, TensixTensorAccessorDefaultPageSizeNdShardedDramRowMajor) {
     for (auto& mesh_device : devices_) {

@@ -11,10 +11,16 @@ This tests the decoupled workflow:
 """
 
 import contextlib
+import errno
+import fcntl
 import gc
 import hashlib
 import json
+import os
+import re
+import socket
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -93,11 +99,11 @@ def _write_reports(report_dir, reports):
             json.dump(report_dict, f)
 
 
-def _query_db(db_path, sql):
+def _query_db(db_path, sql, params=()):
     """Run one query against an imported DB and return all rows."""
     conn = sqlite3.connect(db_path)
     try:
-        return conn.execute(sql).fetchall()
+        return conn.execute(sql, params).fetchall()
     finally:
         conn.close()
 
@@ -149,6 +155,7 @@ _SQLITE_TABLES_WITH_RANK = (
     "buffer_chunks",
     "local_tensor_comparison_records",
     "global_tensor_comparison_records",
+    "rank_metadata",
 )
 
 
@@ -513,6 +520,41 @@ def _rank_capture(rank, world_size, filename=None):
     return filename or graph_report._rank_capture_name(rank, world_size), report
 
 
+def _write_rank_0_copy_as_rank_1(report_dir, op_name="ttnn.relu"):
+    """Overwrite graph_capture_2_of_2.json with a capture whose metadata says rank 0. import_report rejects it partway
+    through, after rank 0's capture has been imported."""
+    copied = _make_report(_minimal_single_op_graph(op_name), metadata={"rank": 0, "world_size": 2})
+    _write_reports(report_dir, [("graph_capture_2_of_2.json", copied)])
+
+
+_NO_SCHEMA_VERSION_ROW = "<no schema_version row>"
+
+# What an earlier import, or another writer, may have left at db.sqlite. None leaves an imported DB as it is.
+_parametrize_stored_schema = pytest.mark.parametrize(
+    "stored_schema",
+    [None, "1.0", "99.0", _NO_SCHEMA_VERSION_ROW, b"junk"],
+    ids=["current_schema", "older_schema", "newer_schema", "no_schema_version", "not_sqlite"],
+)
+
+
+def _set_stored_schema(db_path, stored_schema):
+    """Rewrite an imported DB's schema_version (or its whole file, for bytes) as ``_parametrize_stored_schema`` says."""
+    if stored_schema is None:
+        return
+    if isinstance(stored_schema, bytes):
+        db_path.write_bytes(stored_schema)
+        return
+    conn = sqlite3.connect(db_path)
+    try:
+        if stored_schema == _NO_SCHEMA_VERSION_ROW:
+            conn.execute("DELETE FROM report_metadata WHERE key = 'schema_version'")
+        else:
+            conn.execute("UPDATE report_metadata SET value = ? WHERE key = 'schema_version'", (stored_schema,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 class TestImportReportRankCompleteness:
     """import_report over graph_capture_<r>_of_<N>.json: every rank of one run, each exactly once.
 
@@ -618,15 +660,20 @@ class TestImportReportRankCompleteness:
             graph_report.import_report(report_dir, tmp_path / "output")
         assert not (tmp_path / "output" / "db.sqlite").exists()
 
-    def test_failure_during_the_import_leaves_an_existing_db_unchanged(self, tmp_path, expect_error):
-        """The mismatch is found after the import has opened the existing DB and imported the first capture into it;
-        nothing is committed, so the DB is left as it was, and the error says so."""
+    @_parametrize_stored_schema
+    def test_failure_during_the_import_leaves_an_existing_db_unchanged(self, tmp_path, expect_error, stored_schema):
+        """The mismatch is found after the first capture has been imported; none of it reaches the existing DB, which is
+        left as it was, and the error says so.
+
+        Whatever the existing file holds, an older-schema DB or a file that isn't SQLite at all included, a failed
+        import leaves it in place (tenstorrent/ttnn-visualizer#2148).
+        """
         report_dir = tmp_path / "reports_in"
         _write_reports(report_dir, [_rank_capture(0, 2), _rank_capture(1, 2)])
         db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        _set_stored_schema(db_path, stored_schema)
         before = db_path.read_bytes()
-        copied = _make_report(_minimal_single_op_graph("ttnn.other"), metadata={"rank": 0, "world_size": 2})
-        _write_reports(report_dir, [("graph_capture_2_of_2.json", copied)])
+        _write_rank_0_copy_as_rank_1(report_dir, "ttnn.other")
         with expect_error(ValueError, "according to its metadata") as excinfo:
             graph_report.import_report(report_dir, tmp_path / "output")
         assert f"{db_path} was not updated" in str(excinfo.value)
@@ -677,6 +724,770 @@ class TestImportReportRankCompleteness:
         )
         db_path = graph_report.import_report(report_dir, tmp_path / "output")
         assert _query_db(db_path, "SELECT DISTINCT rank FROM operations") == [(3,)]
+
+
+def _importing_file_name(target, pid, token="0123abcd", host=None):
+    """Name of the importing file that process ``pid`` on ``host`` (this one by default) creates for ``target``."""
+    return graph_report._importing_name(Path(target), host or socket.gethostname(), pid, token).name
+
+
+# What ttnn.graph.flush_comparison_records_to_db finds accumulated: one local comparison record and its golden tensor.
+_COMPARISON_RECORDS = {
+    "version": 1,
+    "local_tensor_comparison_records": [
+        {"tensor_id": 1, "golden_tensor_id": 1001, "matches": True, "desired_pcc": 0.9999, "actual_pcc": 1.0}
+    ],
+    "global_tensor_comparison_records": [],
+    "tensors": [{"tensor_id": 1001, "shape": "torch.Size([1, 32])", "storage_type": "HOST"}],
+}
+
+
+class TestImportReportFreshDatabase:
+    """Each import writes a new database: nothing is left over from an earlier import into the same directory, and a
+    failed import leaves the earlier database as it was, whatever its schema (tenstorrent/ttnn-visualizer#2148)."""
+
+    @staticmethod
+    def _row_counts(db_path):
+        tables = _query_db(db_path, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        return {table: _query_db(db_path, f"SELECT COUNT(*) FROM {table}")[0][0] for (table,) in tables}
+
+    @staticmethod
+    def _importing_files(directory):
+        return sorted(p.name for p in directory.iterdir() if graph_report._IMPORTING_INFIX in p.name)
+
+    @staticmethod
+    def _write_run_with_yamls(report_dir, text, world_size=1, ranks_with_yamls=(0,)):
+        """Write the captures of a run of ``world_size`` ranks; the ranks in ``ranks_with_yamls`` carry a cluster
+        descriptor and a mesh mapping holding ``text``."""
+        captures = []
+        for rank in range(world_size):
+            name, report = _rank_capture(rank, world_size)
+            if rank in ranks_with_yamls:
+                report["cluster_descriptor"] = f"cluster: {text}"
+                report["mesh_coordinate_mapping"] = f"mesh: {text}"
+            captures.append((name, report))
+        _write_reports(report_dir, captures)
+
+    def test_importing_again_into_the_same_directory_does_not_duplicate_rows(self, tmp_path):
+        """Rerunning a test within the same minute imports into the same report directory again."""
+        report_path = tmp_path / "report.json"
+        report = _make_report(TestResNet50Patterns.MOCK_RESNET_GRAPH, devices=TestResNet50Patterns.MOCK_DEVICE_INFO)
+        report_path.write_text(json.dumps(report))
+        db_path = graph_report.import_report(report_path, tmp_path / "output")
+        once = self._row_counts(db_path)
+        assert once["input_tensors"] and once["output_tensors"] and once["buffers"]
+        graph_report.import_report(report_path, tmp_path / "output")
+        assert self._row_counts(db_path) == once
+
+    def test_a_directory_imported_into_itself_twice(self, tmp_path, single_relu_mock_graph, single_relu_python_io):
+        """The graph report fixture imports the report directory into itself, and a rerun within the same minute does it
+        again. The tensor lifetime file the first import wrote there is not a capture."""
+        report_dir = tmp_path / "report"
+        report = _make_report(single_relu_mock_graph, python_io=single_relu_python_io)
+        _write_reports(report_dir, [("graph_capture.json", report)])
+        db_path = graph_report.import_report(report_dir, report_dir)
+        assert (report_dir / f"graph_capture{graph_report.TENSOR_LIFETIME_SIDECAR_SUFFIX}").is_file()
+        once = self._row_counts(db_path)
+        assert once["tensor_lifetime"]
+        # As the fixture does after importing, before the rerun writes its own capture.
+        (report_dir / "graph_capture.json").unlink()
+        _write_reports(report_dir, [("graph_capture.json", report)])
+        graph_report.import_report(report_dir, report_dir)
+        assert self._row_counts(db_path) == once
+
+    @staticmethod
+    def _tensor_graph(op_name, input_shape, with_output):
+        """One operation reading tensor 42 with ``input_shape``, optionally producing tensor 101."""
+        nodes = [
+            {"counter": 0, "node_type": "capture_start", "params": {}, "connections": [1, 5]},
+            {
+                "counter": 1,
+                "node_type": "tensor",
+                "params": {"tensor_id": "42", "shape": input_shape},
+                "connections": [],
+            },
+            {
+                "counter": 2,
+                "node_type": "function_start",
+                "params": {"name": op_name, "inputs": "1"},
+                "connections": [],
+                "input_tensors": [1],
+            },
+            {
+                "counter": 3,
+                "node_type": "tensor",
+                "params": {"tensor_id": "101", "shape": "[1,1,32,32]"},
+                "connections": [],
+            },
+            {
+                "counter": 4,
+                "node_type": "function_end",
+                "params": {"name": op_name},
+                "connections": [3] if with_output else [],
+                "duration_ns": 1000,
+            },
+            {"counter": 5, "node_type": "capture_end", "params": {}, "connections": []},
+        ]
+        if not with_output:
+            del nodes[3]
+        return nodes
+
+    def test_importing_a_different_capture_keeps_only_its_rows(self, tmp_path):
+        """A rerun of an edited test reuses operation and tensor ids with a different payload: neither the rows the
+        earlier import replaced or ignored on a conflict nor the ones only it had may survive."""
+        report_dir = tmp_path / "reports_in"
+        first = _make_report(self._tensor_graph("ttnn.first", "[1,1,32,32]", with_output=True))
+        _write_reports(report_dir, [("graph_capture.json", first)])
+        db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        assert _query_db(db_path, "SELECT COUNT(*) FROM output_tensors") == [(1,)]
+        second = _make_report(self._tensor_graph("ttnn.second", "[1,1,64,64]", with_output=False))
+        _write_reports(report_dir, [("graph_capture.json", second)])
+        graph_report.import_report(report_dir, tmp_path / "output")
+        assert _query_db(db_path, "SELECT name FROM operations") == [("ttnn.second",)]
+        assert _query_db(db_path, "SELECT tensor_id, shape FROM tensors") == [(42, "[1,1,64,64]")]
+        assert _query_db(db_path, "SELECT tensor_id FROM input_tensors") == [(42,)]
+        assert _query_db(db_path, "SELECT COUNT(*) FROM output_tensors") == [(0,)]
+
+    @pytest.mark.parametrize(
+        "loose_files, cause",
+        [
+            (
+                [("graph_capture.json", {**_make_report(_minimal_single_op_graph()), "version": 99})],
+                r"all 1 capture file\(s\) were skipped because this importer only reads version 1: "
+                r"graph_capture\.json \(version 99\)\. Capture them again",
+            ),
+            (
+                [
+                    (
+                        "graph_capture.json",
+                        {k: v for k, v in _make_report(_minimal_single_op_graph()).items() if k != "version"},
+                    )
+                ],
+                r"graph_capture\.json \(no version\)",
+            ),
+            ([("config.json", {})], "it holds no capture file"),
+        ],
+        ids=["unsupported_version", "no_version", "only_config"],
+    )
+    def test_importing_no_capture_leaves_the_existing_db_unchanged(self, tmp_path, expect_error, loose_files, cause):
+        """A database of no captures would otherwise replace the earlier import's. The error says why nothing was
+        imported."""
+        output_dir = tmp_path / "output"
+        _write_reports(tmp_path / "first", [("graph_capture.json", _make_report(_minimal_single_op_graph()))])
+        db_path = graph_report.import_report(tmp_path / "first", output_dir)
+        before = db_path.read_bytes()
+        _write_reports(tmp_path / "second", loose_files)
+        with expect_error(ValueError, "No graph captures were imported from") as excinfo:
+            graph_report.import_report(tmp_path / "second", output_dir)
+        assert re.search(cause, str(excinfo.value))
+        assert str(excinfo.value).endswith(f"{db_path} was not updated")
+        assert db_path.read_bytes() == before
+
+    def test_importing_no_capture_creates_no_db(self, tmp_path, expect_error):
+        _write_reports(tmp_path / "reports_in", [("config.json", {})])
+        with expect_error(ValueError, "No graph captures were imported from") as excinfo:
+            graph_report.import_report(tmp_path / "reports_in", tmp_path / "output")
+        assert "was not updated" not in str(excinfo.value)
+        assert list((tmp_path / "output").iterdir()) == []
+
+    def test_every_value_error_says_the_db_was_not_updated(self, tmp_path, expect_error):
+        """Also one raised while a capture is read, after the import has started."""
+        output_dir = tmp_path / "output"
+        _write_reports(tmp_path / "first", [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(tmp_path / "first", output_dir)
+        before = db_path.read_bytes()
+        _write_reports(tmp_path / "second", [("graph_capture.json", [])])
+        with expect_error(ValueError, "Graph report must be a JSON object") as excinfo:
+            graph_report.import_report(tmp_path / "second", output_dir)
+        assert str(excinfo.value).endswith(f"{db_path} was not updated")
+        assert db_path.read_bytes() == before
+        assert self._importing_files(output_dir) == []
+
+    def test_yamls_are_published_with_the_database(self, tmp_path, expect_error):
+        """The cluster descriptor and mesh mapping YAMLs come from the import that wrote the database beside them:
+        a later import replaces them, and a failed one leaves them as they were."""
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        suffix = graph_report._rank_file_suffix(0, 2)
+        yamls = [
+            output_dir / f"cluster_descriptor{suffix}.yaml",
+            output_dir / f"physical_chip_mesh_coordinate_mapping{suffix}.yaml",
+        ]
+        self._write_run_with_yamls(report_dir, "first", world_size=2)
+        graph_report.import_report(report_dir, output_dir)
+        self._write_run_with_yamls(report_dir, "second", world_size=2)
+        graph_report.import_report(report_dir, output_dir)
+        assert [p.read_text() for p in yamls] == ["cluster: second", "mesh: second"]
+        self._write_run_with_yamls(report_dir, "third", world_size=2)
+        _write_rank_0_copy_as_rank_1(report_dir)
+        with expect_error(ValueError, "according to its metadata"):
+            graph_report.import_report(report_dir, output_dir)
+        assert [p.read_text() for p in yamls] == ["cluster: second", "mesh: second"]
+        assert self._importing_files(output_dir) == []
+
+    def test_the_first_capture_carrying_a_yaml_wins(self, tmp_path):
+        """Two loose captures of one rank both carry a cluster descriptor: the first one imported writes the YAML."""
+        captures = []
+        for name in ("a.json", "b.json"):
+            report = _make_report(_minimal_single_op_graph())
+            report["cluster_descriptor"] = f"cluster: {name}"
+            captures.append((name, report))
+        _write_reports(tmp_path / "reports_in", captures)
+        graph_report.import_report(tmp_path / "reports_in", tmp_path / "output")
+        assert (tmp_path / "output" / "cluster_descriptor.yaml").read_text() == "cluster: a.json"
+
+    @_parametrize_stored_schema
+    def test_import_replaces_whatever_db_was_there(self, tmp_path, stored_schema):
+        """Whatever file is at the database's path, current or newer schema included, the import replaces it rather
+        than adding to it (tenstorrent/ttnn-visualizer#2148). A row only the earlier DB had, and the row counts of a
+        single import, show that."""
+        report_path = tmp_path / "report.json"
+        report = _make_report(TestResNet50Patterns.MOCK_RESNET_GRAPH, devices=TestResNet50Patterns.MOCK_DEVICE_INFO)
+        report_path.write_text(json.dumps(report))
+        db_path = graph_report.import_report(report_path, tmp_path / "output")
+        once = self._row_counts(db_path)
+        if not isinstance(stored_schema, bytes):
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("INSERT INTO report_metadata (key, value) VALUES ('left_from_earlier_import', 'yes')")
+                conn.commit()
+            finally:
+                conn.close()
+        _set_stored_schema(db_path, stored_schema)
+        graph_report.import_report(report_path, tmp_path / "output")
+        assert _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'schema_version'") == [
+            (graph_report.DATABASE_SCHEMA_VERSION,)
+        ]
+        assert _query_db(db_path, "SELECT COUNT(*) FROM report_metadata WHERE key = 'left_from_earlier_import'") == [
+            (0,)
+        ]
+        assert self._row_counts(db_path) == once
+
+    def test_late_runtime_error_leaves_the_existing_db_unchanged(self, tmp_path, monkeypatch, expect_error):
+        """Any exception from anywhere in the import, not only the ValueErrors raised as a capture is read: here after
+        a capture's rows have gone into the temporary DB."""
+        report_path = tmp_path / "report.json"
+        report = _make_report(TestResNet50Patterns.MOCK_RESNET_GRAPH, devices=TestResNet50Patterns.MOCK_DEVICE_INFO)
+        report_path.write_text(json.dumps(report))
+        output_dir = tmp_path / "output"
+        db_path = graph_report.import_report(report_path, output_dir)
+        before = db_path.read_bytes()
+
+        def failing_import_metadata(cursor, metadata, rank=0):
+            assert cursor.execute("SELECT COUNT(*) FROM buffers").fetchone()[0] > 0
+            raise RuntimeError("late failure")
+
+        monkeypatch.setattr(graph_report, "import_metadata", failing_import_metadata)
+        hooks_before = (sys.gettrace(), sys.getprofile())
+        with expect_error(RuntimeError, "late failure"):
+            graph_report.import_report(report_path, output_dir)
+        assert (sys.gettrace(), sys.getprofile()) == hooks_before
+        assert db_path.read_bytes() == before
+        assert self._importing_files(output_dir) == []
+
+    @pytest.mark.parametrize("db_name", ["db.sqlite", "report.db"])
+    @pytest.mark.parametrize("succeeds", [True, False], ids=["success", "failure"])
+    def test_no_temporary_file_is_left_behind(self, tmp_path, expect_error, succeeds, db_name):
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        _write_reports(report_dir, [_rank_capture(0, 2), _rank_capture(1, 2)])
+        graph_report.import_report(report_dir, output_dir, db_name=db_name)
+        if succeeds:
+            graph_report.import_report(report_dir, output_dir, db_name=db_name)
+        else:
+            _write_rank_0_copy_as_rank_1(report_dir)
+            with expect_error(ValueError, "according to its metadata"):
+                graph_report.import_report(report_dir, output_dir, db_name=db_name)
+        assert (output_dir / db_name).is_file()
+        assert self._importing_files(output_dir) == []
+
+    def test_db_name_in_a_subdirectory(self, tmp_path):
+        """The CLI passes --db-name straight through, and a name with a directory part works if the directory
+        exists."""
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        _write_reports(report_dir, [_rank_capture(0, 1)])
+        (output_dir / "sub").mkdir(parents=True)
+        for _ in range(2):
+            db_path = graph_report.import_report(report_dir, output_dir, db_name="sub/db.sqlite")
+        assert db_path == output_dir / "sub" / "db.sqlite"
+        assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
+        assert self._importing_files(output_dir / "sub") == []
+
+    def test_db_name_in_a_missing_subdirectory_raises(self, tmp_path, expect_error):
+        """Before anything is created, and before the trace and profile hooks are touched."""
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        output_dir = tmp_path / "output"
+        hooks_before = (sys.gettrace(), sys.getprofile())
+        with expect_error(FileNotFoundError, "missing"):
+            graph_report.import_report(tmp_path / "reports_in", output_dir, db_name="missing/db.sqlite")
+        assert (sys.gettrace(), sys.getprofile()) == hooks_before
+        assert list(output_dir.iterdir()) == []
+
+    _DEAD_PID = 999999
+
+    @pytest.fixture
+    def only_this_process_is_alive(self, monkeypatch):
+        monkeypatch.setattr(graph_report, "_pid_is_alive", lambda pid: pid == os.getpid())
+
+    @pytest.mark.parametrize("in_subdirectory", [False, True], ids=["output_dir", "db_subdirectory"])
+    def test_files_orphaned_by_a_killed_import_are_removed(self, tmp_path, only_this_process_is_alive, in_subdirectory):
+        """A killed process never runs its clean-up. Only files of a dead process on this host are removed: a live
+        process may still be importing, and a pid from another host sharing the directory says nothing here."""
+        output_dir = tmp_path / "output"
+        directory = output_dir / "sub" if in_subdirectory else output_dir
+        directory.mkdir(parents=True)
+        dead_db = _importing_file_name("db.sqlite", self._DEAD_PID)
+        dead_db_without_its_database = _importing_file_name("db.sqlite", self._DEAD_PID, token="4567abcd")
+        orphaned = [
+            dead_db,
+            f"{dead_db}-journal",
+            f"{dead_db_without_its_database}-wal",
+            f"{dead_db_without_its_database}-shm",
+            _importing_file_name("cluster_descriptor.yaml", self._DEAD_PID, token="89ef0123"),
+            # A pid os.kill can't take is no live process's.
+            _importing_file_name("db.sqlite", 99999999999999999999),
+        ]
+        kept = [
+            _importing_file_name("db.sqlite", os.getpid()),
+            _importing_file_name("db.sqlite", self._DEAD_PID, host="other"),
+            # Names the pattern rejects: not what an import creates.
+            f".db.sqlite.importing-{socket.gethostname()}-{self._DEAD_PID}-notahexpart",
+            f"{dead_db}-backup",
+        ]
+        for name in orphaned + kept:
+            (directory / name).write_bytes(b"partial")
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        db_name = "sub/db.sqlite" if in_subdirectory else "db.sqlite"
+        graph_report.import_report(tmp_path / "reports_in", output_dir, db_name=db_name)
+        assert self._importing_files(directory) == sorted(kept)
+
+    def test_a_locked_file_is_kept_although_its_pid_is_not_alive(self, tmp_path, only_this_process_is_alive):
+        """A process in another PID namespace on the same host (a container sharing the host's network and this
+        directory) is alive although its pid isn't here; the lock it holds on its file, and so on that file's journal,
+        says so."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        live = _importing_file_name("db.sqlite", self._DEAD_PID)
+        kept = [live, f"{live}-journal"]
+        for name in kept:
+            (output_dir / name).write_bytes(b"partial")
+        fd = os.open(output_dir / live, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+            graph_report.import_report(tmp_path / "reports_in", output_dir)
+        finally:
+            os.close(fd)
+        assert self._importing_files(output_dir) == sorted(kept)
+
+    def test_orphan_clean_up_skips_a_link(self, tmp_path, only_this_process_is_alive):
+        """A link at an importing file's name is not this importer's file: neither it, its target nor a journal beside
+        it is touched."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        target = tmp_path / "elsewhere.txt"
+        target.write_text("not yours")
+        link = output_dir / _importing_file_name("db.sqlite", self._DEAD_PID)
+        link.symlink_to(target)
+        journal = link.with_name(f"{link.name}-journal")
+        journal.write_bytes(b"partial")
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        graph_report.import_report(tmp_path / "reports_in", output_dir)
+        assert link.is_symlink() and target.read_text() == "not yours"
+        assert journal.read_bytes() == b"partial"
+
+    @staticmethod
+    def _make_flock_raise(monkeypatch, error_number):
+        def flock(fd, operation):
+            raise OSError(error_number, os.strerror(error_number))
+
+        monkeypatch.setattr(graph_report.fcntl, "flock", flock)
+
+    @pytest.mark.parametrize(
+        "error_number", sorted(graph_report._FLOCK_UNSUPPORTED_ERRNOS), ids=lambda n: errno.errorcode[n]
+    )
+    def test_import_works_where_the_filesystem_cannot_flock(
+        self, tmp_path, monkeypatch, only_this_process_is_alive, error_number
+    ):
+        """A report directory shared by the hosts of a multi-host run is often on NFS or Lustre, where flock can be
+        unsupported. The import goes ahead without the lock, and orphans of a dead process on this host are still
+        removed by their pid."""
+        self._make_flock_raise(monkeypatch, error_number)
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        orphaned = _importing_file_name("db.sqlite", self._DEAD_PID)
+        (output_dir / orphaned).write_bytes(b"partial")
+        self._write_run_with_yamls(tmp_path / "reports_in", "first")
+        for _ in range(2):
+            db_path = graph_report.import_report(tmp_path / "reports_in", output_dir)
+        assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
+        assert (output_dir / "cluster_descriptor.yaml").read_text() == "cluster: first"
+        assert self._importing_files(output_dir) == []
+
+    def test_an_unexpected_flock_error_fails_the_import_and_leaves_no_importing_file(
+        self, tmp_path, monkeypatch, expect_error
+    ):
+        """An error other than an unsupported filesystem's is raised, and the file it was taken on is removed rather
+        than left hidden beside the database."""
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(tmp_path / "reports_in", tmp_path / "output")
+        before = db_path.read_bytes()
+        self._make_flock_raise(monkeypatch, errno.EIO)
+        with expect_error(OSError, os.strerror(errno.EIO)):
+            graph_report.import_report(tmp_path / "reports_in", tmp_path / "output")
+        assert db_path.read_bytes() == before
+        assert self._importing_files(tmp_path / "output") == []
+
+    def test_orphan_clean_up_skips_a_file_it_cannot_lock(self, tmp_path, monkeypatch, only_this_process_is_alive):
+        """The clean-up is best effort: an unexpected error locking an orphan leaves that file, not the import."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        orphaned = _importing_file_name("db.sqlite", self._DEAD_PID)
+        (output_dir / orphaned).write_bytes(b"partial")
+        real_flock = fcntl.flock
+
+        def flock(fd, operation):
+            if operation & fcntl.LOCK_NB:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            real_flock(fd, operation)
+
+        monkeypatch.setattr(graph_report.fcntl, "flock", flock)
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(tmp_path / "reports_in", output_dir)
+        assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
+        assert self._importing_files(output_dir) == [orphaned]
+
+    def test_pid_is_alive(self, monkeypatch):
+        assert graph_report._pid_is_alive(os.getpid())
+        assert not graph_report._pid_is_alive(2**70)
+
+        def kill_owned_by_another_user(pid, sig):
+            raise PermissionError
+
+        monkeypatch.setattr(os, "kill", kill_owned_by_another_user)
+        assert graph_report._pid_is_alive(1) is True
+
+    def test_importing_file_never_follows_a_planted_link(self, tmp_path, monkeypatch):
+        """A name already taken, by a link here, is skipped for a new one; the link and its target are untouched."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        target = tmp_path / "elsewhere.txt"
+        target.write_text("not yours")
+        hex_parts = iter(["0123abcd", "0123abcd", "4567abcd"])
+        monkeypatch.setattr(graph_report.secrets, "token_hex", lambda n: next(hex_parts))
+        link = output_dir / _importing_file_name("db.sqlite", os.getpid(), token="0123abcd")
+        link.symlink_to(target)
+        staged = graph_report._create_importing_file(output_dir / "db.sqlite")
+        os.close(staged.fd)
+        assert staged.path == output_dir / _importing_file_name("db.sqlite", os.getpid(), token="4567abcd")
+        assert link.is_symlink() and target.read_text() == "not yours"
+
+    def test_an_importing_file_removed_before_it_is_locked_is_replaced(self, tmp_path, monkeypatch):
+        """Another import can take a just-created file for an orphan and remove it before it is locked; a new one is
+        created in its place."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        hex_parts = iter(["0123abcd", "4567abcd"])
+        monkeypatch.setattr(graph_report.secrets, "token_hex", lambda n: next(hex_parts))
+        first = output_dir / _importing_file_name("db.sqlite", os.getpid(), token="0123abcd")
+        real_flock = graph_report._flock
+
+        def flock_after_another_import_removed_it(fd, operation):
+            first.unlink(missing_ok=True)
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(graph_report, "_flock", flock_after_another_import_removed_it)
+        staged = graph_report._create_importing_file(output_dir / "db.sqlite")
+        os.close(staged.fd)
+        assert staged.path == output_dir / _importing_file_name("db.sqlite", os.getpid(), token="4567abcd")
+        assert self._importing_files(output_dir) == [staged.path.name]
+
+    def test_permissions_are_kept(self, tmp_path, monkeypatch):
+        """A replaced database and YAML keep their permission bits, and the database's temporary copy has them for the
+        whole import, so a locked-down database is never readable through it."""
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(report_dir, "first")
+        db_path = graph_report.import_report(report_dir, output_dir)
+        yaml_path = output_dir / "cluster_descriptor.yaml"
+        for path in (db_path, yaml_path):
+            path.chmod(0o640)
+        groups_before = [p.stat().st_gid for p in (db_path, yaml_path)]
+        importing_modes = []
+        real_import_metadata = graph_report.import_metadata
+
+        def recording_import_metadata(cursor, metadata, rank=0):
+            importing_modes.extend(
+                stat.S_IMODE(p.stat().st_mode) for p in output_dir.glob(f".db.sqlite{graph_report._IMPORTING_INFIX}*")
+            )
+            real_import_metadata(cursor, metadata, rank)
+
+        monkeypatch.setattr(graph_report, "import_metadata", recording_import_metadata)
+        graph_report.import_report(report_dir, output_dir)
+        # The database's, and any journal SQLite opened beside it, which takes the database's bits.
+        assert importing_modes and set(importing_modes) == {0o640}
+        assert [stat.S_IMODE(p.stat().st_mode) for p in (db_path, yaml_path)] == [0o640, 0o640]
+        assert [p.stat().st_gid for p in (db_path, yaml_path)] == groups_before
+
+    def test_the_importing_file_is_never_more_readable_than_the_db(self, tmp_path, monkeypatch):
+        """Permission is checked when a file is opened, so a reader who opened the temporary copy while it was more
+        readable could keep reading it. It is created readable by its owner only."""
+        report_dir = tmp_path / "reports_in"
+        _write_reports(report_dir, [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        db_path.chmod(0o600)
+        modes_at_creation = []
+        real_flock = graph_report._flock
+
+        def recording_flock(fd, operation):
+            modes_at_creation.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return real_flock(fd, operation)
+
+        monkeypatch.setattr(graph_report, "_flock", recording_flock)
+        graph_report.import_report(report_dir, tmp_path / "output")
+        assert modes_at_creation == [0o600]
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    @pytest.mark.parametrize("may_take_the_group", [True, False], ids=["group_taken", "not_in_the_group"])
+    def test_a_replacement_takes_the_group_or_closes_group_access(self, tmp_path, monkeypatch, may_take_the_group):
+        """The replaced file's permission bits under this user's group could let a different set of users read it. Its
+        group is taken too or, where this user isn't in that group, group and other access is cleared."""
+        path = tmp_path / "importing"
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+        fields = list(os.fstat(fd))
+        fields[stat.ST_MODE] = stat.S_IFREG | 0o644
+        fields[stat.ST_GID] += 1
+        target = os.stat_result(fields)
+        chowns = []
+
+        def fchown(fd, uid, gid):
+            if not may_take_the_group:
+                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+            chowns.append((uid, gid))
+
+        monkeypatch.setattr(graph_report.os, "fchown", fchown)
+        try:
+            graph_report._take_group_and_mode(fd, target)
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        finally:
+            os.close(fd)
+        if may_take_the_group:
+            assert (chowns, mode) == ([(-1, target.st_gid)], 0o644)
+        else:
+            assert mode == 0o600
+
+    @pytest.mark.parametrize("suffix", graph_report._SQLITE_SIDECAR_SUFFIXES)
+    def test_a_stale_journal_beside_the_db_is_removed(self, tmp_path, suffix):
+        """A journal a crashed reader or writer left beside the old file would be taken for the new one's."""
+        report_dir = tmp_path / "reports_in"
+        _write_reports(report_dir, [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        journal = db_path.with_name(db_path.name + suffix)
+        journal.write_bytes(b"junk")
+        graph_report.import_report(report_dir, tmp_path / "output")
+        assert not journal.exists()
+        assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
+
+    def test_yamls_an_earlier_import_left_are_removed(self, tmp_path):
+        """Captures without YAMLs, or from a run of a different size (another rank suffix), must not be paired with an
+        earlier run's cluster description. Other YAMLs in the directory are not the import's."""
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(tmp_path / "two_ranks", "two ranks", world_size=2)
+        graph_report.import_report(tmp_path / "two_ranks", output_dir)
+        (output_dir / "cluster_descriptor_backup.yaml").write_text("mine")
+        name, report = _rank_capture(0, 1)
+        report["cluster_descriptor"] = "cluster: one rank"
+        _write_reports(tmp_path / "one_rank", [(name, report)])
+        db_path = graph_report.import_report(tmp_path / "one_rank", output_dir)
+        assert sorted(p.name for p in output_dir.glob("*.yaml")) == [
+            "cluster_descriptor.yaml",
+            "cluster_descriptor_backup.yaml",
+        ]
+        assert _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'yaml_files'") == [
+            ('["cluster_descriptor.yaml"]',)
+        ]
+        _write_reports(tmp_path / "no_yamls", [_rank_capture(0, 1)])
+        graph_report.import_report(tmp_path / "no_yamls", output_dir)
+        assert sorted(p.name for p in output_dir.glob("*.yaml")) == ["cluster_descriptor_backup.yaml"]
+
+    def test_yamls_no_import_recorded_are_left_alone(self, tmp_path):
+        """A hand-written or tool-generated cluster descriptor survives an import that writes none, into a new
+        directory or beside an earlier import's database."""
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+        hand_written = output_dir / "cluster_descriptor.yaml"
+        hand_written.write_text("mine")
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        for _ in range(2):
+            db_path = graph_report.import_report(tmp_path / "reports_in", output_dir)
+            assert hand_written.read_text() == "mine"
+        assert _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'yaml_files'") == [("[]",)]
+
+    def test_only_names_an_import_could_write_are_removed(self, tmp_path):
+        """The names come from a file anyone who can write the directory can change: one that isn't a YAML an import
+        writes, in output_dir itself, is never removed."""
+        output_dir = tmp_path / "output"
+        _write_reports(tmp_path / "reports_in", [_rank_capture(0, 1)])
+        db_path = graph_report.import_report(tmp_path / "reports_in", output_dir)
+        (output_dir / "sub").mkdir()
+        named = ["config.json", "../outside.yaml", "sub/cluster_descriptor.yaml", "cluster_descriptor.yaml"]
+        for name in named:
+            (output_dir / name).write_text("named")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("UPDATE report_metadata SET value = ? WHERE key = 'yaml_files'", (json.dumps(named),))
+            conn.commit()
+        finally:
+            conn.close()
+        graph_report.import_report(tmp_path / "reports_in", output_dir)
+        assert [(output_dir / name).exists() for name in named] == [True, True, True, False]
+
+    def test_failure_while_publishing(self, tmp_path, monkeypatch, expect_error):
+        """Each move is atomic but the set isn't: if the second move fails, the YAML already moved stays beside the
+        earlier database, and nothing staged is left behind."""
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(report_dir, "first")
+        db_path = graph_report.import_report(report_dir, output_dir)
+        before = db_path.read_bytes()
+        self._write_run_with_yamls(report_dir, "second")
+        real_publish = graph_report._publish_staged_file
+        calls = []
+
+        def publish_failing_second_time(staged, path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("disk went away")
+            real_publish(staged, path)
+
+        monkeypatch.setattr(graph_report, "_publish_staged_file", publish_failing_second_time)
+        with expect_error(OSError, "disk went away"):
+            graph_report.import_report(report_dir, output_dir)
+        assert (output_dir / "cluster_descriptor.yaml").read_text() == "cluster: second"
+        assert (output_dir / "physical_chip_mesh_coordinate_mapping.yaml").read_text() == "mesh: first"
+        assert db_path.read_bytes() == before
+        assert self._importing_files(output_dir) == []
+
+    def test_a_failed_publish_keeps_the_earlier_import_s_yamls(self, tmp_path, monkeypatch, expect_error):
+        """Stale YAMLs are removed only once the database has been replaced: a 2-rank database whose 1-rank re-import
+        fails to publish keeps its _1_of_2 / _2_of_2 YAMLs."""
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(tmp_path / "two_ranks", "two ranks", world_size=2, ranks_with_yamls=(0, 1))
+        db_path = graph_report.import_report(tmp_path / "two_ranks", output_dir)
+        before = db_path.read_bytes()
+        yamls_before = sorted(p.name for p in output_dir.glob("*.yaml"))
+        assert len(yamls_before) == 4
+        self._write_run_with_yamls(tmp_path / "one_rank", "one rank")
+
+        def failing_publish(staged, path):
+            raise OSError("disk went away")
+
+        monkeypatch.setattr(graph_report, "_publish_staged_file", failing_publish)
+        with expect_error(OSError, "disk went away"):
+            graph_report.import_report(tmp_path / "one_rank", output_dir)
+        assert db_path.read_bytes() == before
+        assert sorted(p.name for p in output_dir.glob("*.yaml")) == yamls_before
+        assert self._importing_files(output_dir) == []
+
+    def test_nothing_is_published_if_a_staged_file_was_removed(self, tmp_path, monkeypatch, expect_error):
+        """Where flock is unsupported, an import in another PID namespace on this host can take a live import's file
+        for an orphan and remove it. That import then publishes nothing, rather than its YAMLs beside the earlier
+        database."""
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(report_dir, "first")
+        db_path = graph_report.import_report(report_dir, output_dir)
+        before = db_path.read_bytes()
+        self._write_run_with_yamls(report_dir, "second")
+        real_import_metadata = graph_report.import_metadata
+
+        def import_metadata_after_the_db_was_removed(cursor, metadata, rank=0):
+            for path in output_dir.glob(f".db.sqlite{graph_report._IMPORTING_INFIX}*"):
+                if not path.name.endswith(graph_report._SQLITE_SIDECAR_SUFFIXES):
+                    path.unlink()
+            real_import_metadata(cursor, metadata, rank)
+
+        monkeypatch.setattr(graph_report, "import_metadata", import_metadata_after_the_db_was_removed)
+        with expect_error(RuntimeError, "was removed or replaced during the import"):
+            graph_report.import_report(report_dir, output_dir)
+        assert db_path.read_bytes() == before
+        assert (output_dir / "cluster_descriptor.yaml").read_text() == "cluster: first"
+        assert self._importing_files(output_dir) == []
+
+    def test_a_yaml_that_cannot_be_written_leaves_no_staged_file(self, tmp_path, monkeypatch, expect_error):
+        report_dir = tmp_path / "reports_in"
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(report_dir, "first")
+        db_path = graph_report.import_report(report_dir, output_dir)
+        before = db_path.read_bytes()
+
+        def disk_full(fd, text):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        monkeypatch.setattr(graph_report, "_write_through", disk_full)
+        with expect_error(OSError, os.strerror(errno.ENOSPC)):
+            graph_report.import_report(report_dir, output_dir)
+        assert db_path.read_bytes() == before
+        assert (output_dir / "cluster_descriptor.yaml").read_text() == "cluster: first"
+        assert self._importing_files(output_dir) == []
+
+    def test_imports_into_one_directory_publish_one_at_a_time(self, tmp_path, monkeypatch):
+        """Every move happens under a lock on the directory, so two imports can't interleave their YAMLs and
+        databases."""
+        output_dir = tmp_path / "output"
+        self._write_run_with_yamls(tmp_path / "reports_in", "first")
+        real_publish = graph_report._publish_staged_file
+        locked = []
+
+        def publish_checking_the_lock(staged, path):
+            fd = os.open(output_dir, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked.append(False)
+            except BlockingIOError:
+                locked.append(True)
+            finally:
+                os.close(fd)
+            real_publish(staged, path)
+
+        monkeypatch.setattr(graph_report, "_publish_staged_file", publish_checking_the_lock)
+        graph_report.import_report(tmp_path / "reports_in", output_dir)
+        assert locked == [True, True, True]
+
+    def test_flushed_comparison_records_come_back_once_from_their_sidecar(self, tmp_path, monkeypatch):
+        """flush_comparison_records_to_db writes records into db.sqlite and into comparison_records.json beside it. A
+        later import into the same directory replaces db.sqlite and reads the records back from the JSON, once."""
+        report_dir = tmp_path / "report"
+        report_dir.mkdir()
+        # A single process, also when the test itself runs in a distributed job.
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (0, 1))
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", json.loads(json.dumps(_COMPARISON_RECORDS)))
+        ttnn.graph.flush_comparison_records_to_db(report_dir)
+        assert _query_db(report_dir / "db.sqlite", "SELECT COUNT(*) FROM local_tensor_comparison_records") == [(1,)]
+        # The graph report fixture imports a report directory into itself.
+        _write_reports(report_dir, [("graph_capture.json", _make_report(_minimal_single_op_graph()))])
+        db_path = graph_report.import_report(report_dir, report_dir)
+        assert _query_db(db_path, "SELECT tensor_id, golden_tensor_id FROM local_tensor_comparison_records") == [
+            (1, 1001)
+        ]
+
+    def test_the_directory_comparison_records_are_read_once(self, tmp_path):
+        """comparison_records.json belongs to the directory, not to a capture: a multi-rank import whose captures have
+        no comparison records of their own imports it once, for the first rank."""
+        report_dir = tmp_path / "reports_in"
+        _write_reports(
+            report_dir,
+            [
+                _rank_capture(0, 2),
+                _rank_capture(1, 2),
+                (graph_report.COMPARISON_RECORDS_FALLBACK_NAME, _COMPARISON_RECORDS),
+            ],
+        )
+        db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        assert _query_db(db_path, "SELECT tensor_id, golden_tensor_id, rank FROM local_tensor_comparison_records") == [
+            (1, 1001, 0)
+        ]
 
 
 class TestGraphReportFixtureMultiRankTeardown:
@@ -792,6 +1603,383 @@ class TestGraphReportFixtureMultiRankTeardown:
             "disable_tracing",
             ("config", "config_2_of_2.json"),
         ]
+
+
+class TestComparisonOnlyMultiRank:
+    """Comparison-only mode on a multi-rank run: each rank writes its own records file, and rank 0 merges them into
+    db.sqlite, instead of every rank writing comparison_records.json and opening the shared database at once."""
+
+    @staticmethod
+    def _records(tensor_id):
+        """One local and one global comparison record of ``tensor_id``, and its golden tensor."""
+        record = {
+            "tensor_id": tensor_id,
+            "golden_tensor_id": tensor_id + 100,
+            "matches": True,
+            "desired_pcc": 0.99,
+            "actual_pcc": 0.995,
+        }
+        return {
+            "local_tensor_comparison_records": [record],
+            "global_tensor_comparison_records": [dict(record)],
+            "tensors": [{"tensor_id": tensor_id + 100, "shape": "torch.Size([1, 32])", "storage_type": "HOST"}],
+        }
+
+    @staticmethod
+    def _write_rank_files(directory, tensor_id_by_rank, world_size=2):
+        for rank, tensor_id in tensor_id_by_rank.items():
+            path = directory / graph_report.rank_comparison_records_name(rank, world_size)
+            path.write_text(json.dumps(TestComparisonOnlyMultiRank._records(tensor_id)))
+
+    @staticmethod
+    def _local_rows(db_path):
+        return _query_db(
+            db_path, "SELECT tensor_id, rank FROM local_tensor_comparison_records ORDER BY tensor_id, rank"
+        )
+
+    @pytest.mark.parametrize(
+        "rank, name", [(0, "comparison_records_1_of_2.json"), (1, "comparison_records_2_of_2.json")]
+    )
+    def test_flush_on_a_multi_rank_run_writes_only_this_ranks_file(self, monkeypatch, tmp_path, rank, name):
+        """Named from 1, as every per-rank report file is."""
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (rank, 2))
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        assert ttnn.graph.flush_comparison_records_to_db(tmp_path) == tmp_path / name
+        assert sorted(path.name for path in tmp_path.iterdir()) == [name]
+        assert json.loads((tmp_path / name).read_text()) == self._records(7)
+        assert not ttnn.graph.has_comparison_records()
+        # Nothing left to write.
+        assert ttnn.graph.flush_comparison_records_to_db(tmp_path) is None
+
+    @pytest.mark.parametrize("given", [{"rank": 1}, {"world_size": 2}])
+    def test_flush_takes_rank_and_world_size_together(self, monkeypatch, tmp_path, expect_error, given):
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        with expect_error(TypeError, "rank and world_size together"):
+            ttnn.graph.flush_comparison_records_to_db(tmp_path, **given)
+        assert list(tmp_path.iterdir()) == []
+
+    def test_a_rank_killed_mid_write_leaves_no_file_under_its_name(self, monkeypatch, tmp_path, expect_error):
+        """The records are written under a temporary name and moved into place once complete. A direct write would
+        leave this fragment under the name rank 0 reads."""
+
+        def dump_a_fragment_then_fail(data, f):
+            f.write('{"local_tensor_comparison_rec')
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(ttnn.graph, "json", SimpleNamespace(dump=dump_a_fragment_then_fail))
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        with expect_error(OSError, "No space left on device"):
+            ttnn.graph.flush_comparison_records_to_db(tmp_path, rank=1, world_size=2)
+        assert list(tmp_path.iterdir()) == []
+        assert not ttnn.graph.has_comparison_records()
+
+    def test_flush_takes_the_rank_it_is_given(self, monkeypatch, tmp_path):
+        """The fixture passes the rank and size it decided on, so the two can't disagree."""
+        monkeypatch.setattr(ttnn.graph, "_distributed_rank_and_size", lambda: (0, 1))
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        ttnn.graph.flush_comparison_records_to_db(tmp_path, rank=1, world_size=2)
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json"]
+
+    def test_a_failed_move_into_place_raises_and_leaves_no_partial_file(self, monkeypatch, tmp_path, expect_error):
+        """The temporary file is removed, and the records are dropped as on success."""
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(7))
+        (tmp_path / "comparison_records_2_of_2.json").mkdir()  # The move into place fails.
+        with expect_error(OSError, "comparison_records_2_of_2.json"):
+            ttnn.graph.flush_comparison_records_to_db(tmp_path, rank=1, world_size=2)
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json"]
+        assert (tmp_path / "comparison_records_2_of_2.json").is_dir()
+        assert not ttnn.graph.has_comparison_records()
+
+    def test_distributed_rank_and_size(self, monkeypatch):
+        import ttnn._ttnn.multi_device as multi_device
+
+        monkeypatch.setattr(multi_device, "is_initialized", lambda: False)
+        assert ttnn.graph._distributed_rank_and_size() == (0, 1)
+        monkeypatch.setattr(multi_device, "is_initialized", lambda: True)
+        monkeypatch.setattr(multi_device, "get_rank", lambda: 3)
+        monkeypatch.setattr(multi_device, "get_size", lambda: 4)
+        assert ttnn.graph._distributed_rank_and_size() == (3, 4)
+
+        def is_initialized_fails():
+            raise OSError("no MPI")
+
+        monkeypatch.setattr(multi_device, "is_initialized", is_initialized_fails)
+        assert ttnn.graph._distributed_rank_and_size() == (0, 1)
+
+    def test_rank_0_merges_every_ranks_records(self, tmp_path):
+        """Each table's rows are tagged with their rank, also where two ranks' tensor ids are the same."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 7})
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(db_path) == [(7, 0), (7, 1)]
+        assert _query_db(db_path, "SELECT tensor_id, rank FROM global_tensor_comparison_records ORDER BY rank") == [
+            (7, 0),
+            (7, 1),
+        ]
+        assert _query_db(db_path, "SELECT tensor_id, rank FROM tensors ORDER BY rank") == [(107, 0), (107, 1)]
+        assert _query_db(db_path, "SELECT value FROM report_metadata WHERE key = 'schema_version'") == [
+            (graph_report.DATABASE_SCHEMA_VERSION,)
+        ]
+
+    def test_merged_files_are_removed(self, tmp_path):
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+    def test_only_the_ranks_that_wrote_are_read(self, tmp_path):
+        """Tests sharing a report_name flush into one directory. A rank with no records in the second writes no file,
+        so its file from the first, if left and read, was merged again: a UNIQUE constraint error on rank 0, and the
+        second flush's records lost. Seen on a two-rank Blackhole LoudBox run."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        self._write_rank_files(tmp_path, {0: 9, 1: 8})  # Rank 1's file stands in for one left behind.
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0])
+        assert self._local_rows(db_path) == [(7, 0), (8, 1), (9, 0)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_2_of_2.json", "db.sqlite"]
+
+    def test_without_ranks_every_file_of_the_world_size_is_merged(self, tmp_path):
+        """Files of an earlier run of another size into the same directory are left alone."""
+        self._write_rank_files(tmp_path, {1: 8})
+        self._write_rank_files(tmp_path, {3: 9}, world_size=4)
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2)
+        assert self._local_rows(db_path) == [(8, 1)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["comparison_records_4_of_4.json", "db.sqlite"]
+
+    def test_nothing_to_merge_creates_no_database(self, tmp_path):
+        """Rank 0 merges on every multi-rank teardown, records or not; the single-process flush writes nothing then."""
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[])
+        graph_report.import_rank_comparison_records(tmp_path, 2)
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("bad", ["truncated", "missing"])
+    def test_a_bad_rank_file_loses_only_that_ranks_records(self, tmp_path, expect_error, bad):
+        """The other ranks' records are merged, the bad file is named, and every file read is removed."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+        graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        self._write_rank_files(tmp_path, {0: 9})
+        if bad == "truncated":
+            (tmp_path / "comparison_records_2_of_2.json").write_text('{"local_tensor_comparison_rec')
+        with expect_error(ValueError, r"1 rank\(s\) were not merged.*comparison_records_2_of_2\.json"):
+            graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(tmp_path / "db.sqlite") == [(7, 0), (8, 1), (9, 0)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+    def test_a_row_the_database_holds_keeps_every_ranks_file(self, tmp_path, expect_error):
+        """Rank 1's file is valid but repeats a row already merged (as from a rerun of the same test): nothing is added
+        for either rank, and both files are kept, as the only copy of their records."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        self._write_rank_files(tmp_path, {0: 9, 1: 8})
+        with expect_error(sqlite3.IntegrityError, "UNIQUE constraint failed"):
+            graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert self._local_rows(db_path) == [(7, 0), (8, 1)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == [
+            "comparison_records_1_of_2.json",
+            "comparison_records_2_of_2.json",
+            "db.sqlite",
+        ]
+
+    def test_a_locked_database_keeps_the_files(self, monkeypatch, tmp_path, expect_error):
+        """As with the visualizer holding the database open. A later call without ``ranks`` can merge them."""
+        self._write_rank_files(tmp_path, {0: 7, 1: 8})
+
+        def locked(db_path, records_by_rank):
+            raise sqlite3.OperationalError("database is locked")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(graph_report, "write_comparison_records", locked)
+            with expect_error(sqlite3.OperationalError, "database is locked"):
+                graph_report.import_rank_comparison_records(tmp_path, 2, ranks=[0, 1])
+        assert sorted(path.name for path in tmp_path.iterdir()) == [
+            "comparison_records_1_of_2.json",
+            "comparison_records_2_of_2.json",
+        ]
+        db_path = graph_report.import_rank_comparison_records(tmp_path, 2)
+        assert self._local_rows(db_path) == [(7, 0), (8, 1)]
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["db.sqlite"]
+
+    def test_rank_records_files_are_not_taken_for_captures(self, tmp_path):
+        """A later graph report import into the same directory skips them, as it skips comparison_records.json."""
+        report_dir = tmp_path / "reports_in"
+        _write_reports(report_dir, [("a.json", _make_report(_minimal_single_op_graph()))])
+        self._write_rank_files(report_dir, {1: 7})
+        db_path = graph_report.import_report(report_dir, tmp_path / "output")
+        assert _query_db(db_path, "SELECT COUNT(*) FROM operations") == [(1,)]
+
+    @staticmethod
+    def _flush_call(rank, world_size=2):
+        return ("flush", {"rank": rank, "world_size": world_size})
+
+    @staticmethod
+    def _run_fixture(
+        monkeypatch,
+        tmp_path,
+        calls,
+        rank,
+        has_records,
+        wrote_by_rank,
+        flush=None,
+        merge=None,
+        enable_graph_report=False,
+        world_size=2,
+        distributed=True,
+    ):
+        """Run the fixture's setup and teardown with comparison mode on, on rank ``rank`` of ``world_size``, recording
+        in ``calls`` the flushes, allgathers, barriers, merges and config saves it makes (and, with the graph report
+        on, the capture's begin and end and the import). The allgather returns ``wrote_by_rank``."""
+        capture_active = [False]
+
+        def begin_graph_capture(run_mode):
+            capture_active[0] = True
+            calls.append("begin")
+
+        def end_graph_capture_to_file(path):
+            capture_active[0] = False
+            calls.append(("end", Path(path).name))
+
+        def stub_flush(path, **kwargs):
+            calls.append(("flush", kwargs))
+            return Path(path) / "written" if has_records else None
+
+        def allgather_int(value):
+            calls.append(("allgather", value))
+            return list(wrote_by_rank)
+
+        config = SimpleNamespace(
+            enable_graph_report=enable_graph_report,
+            enable_comparison_mode=True,
+            enable_detailed_buffer_report=False,
+            report_path=str(tmp_path),
+        )
+        monkeypatch.setattr(ttnn, "CONFIG", config)
+        monkeypatch.setattr(ttnn.graph, "is_graph_capture_active", lambda: capture_active[0])
+        monkeypatch.setattr(ttnn.graph, "begin_graph_capture", begin_graph_capture)
+        monkeypatch.setattr(ttnn.graph, "end_graph_capture_to_file", end_graph_capture_to_file)
+        monkeypatch.setattr(ttnn.graph, "has_comparison_records", lambda: has_records)
+        monkeypatch.setattr(ttnn.graph, "flush_comparison_records_to_db", flush or stub_flush)
+        monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: distributed)
+        monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: rank)
+        monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: world_size)
+        monkeypatch.setattr(ttnn, "distributed_context_barrier", lambda: calls.append("barrier"))
+        monkeypatch.setattr(ttnn, "distributed_context_allgather_int", allgather_int)
+        monkeypatch.setattr(ttnn, "save_config_to_json_file", lambda path: calls.append(("config", Path(path).name)))
+        monkeypatch.setattr(graph_report, "import_report", lambda report_path, output_dir: calls.append("import"))
+        monkeypatch.setattr(
+            graph_report,
+            "import_rank_comparison_records",
+            merge or (lambda path, world_size, ranks=None: calls.append(("merge", world_size, ranks))),
+        )
+        fixture = graph_report._run_pytest_graph_report_fixture(
+            SimpleNamespace(fixturenames=[], getfixturevalue=lambda name: None)
+        )
+        try:
+            next(fixture)
+            next(fixture, None)
+        finally:
+            fixture.close()
+        return calls
+
+    @pytest.mark.parametrize(
+        "rank, has_records, wrote_by_rank, after_flush",
+        [
+            (0, True, [1, 1], [("allgather", 1), ("merge", 2, [0, 1]), "barrier"]),
+            # Rank 0 still merges: the other ranks' files are there whether or not it has records of its own.
+            (0, False, [0, 1], [("allgather", 0), ("merge", 2, [1]), "barrier"]),
+            (1, True, [0, 1], [("allgather", 1), "barrier"]),
+            (1, False, [1, 0], [("allgather", 0), "barrier"]),
+        ],
+        ids=["rank_0_with_records", "rank_0_without_records", "rank_1_with_records", "rank_1_without_records"],
+    )
+    def test_fixture_merges_on_rank_0_between_the_allgather_and_the_barrier(
+        self, monkeypatch, tmp_path, rank, has_records, wrote_by_rank, after_flush
+    ):
+        """Every rank takes part in the allgather and the barrier, records or not; it says whether it wrote a file as
+        the flush reports it. Only rank 0 merges, and only the ranks that wrote."""
+        calls = self._run_fixture(monkeypatch, tmp_path, [], rank, has_records, wrote_by_rank)
+        assert calls == [self._flush_call(rank), *after_flush, ("config", f"config_{rank + 1}_of_2.json")]
+
+    @pytest.mark.parametrize("distributed", [False, True], ids=["no_distributed_context", "one_rank"])
+    def test_a_single_process_flushes_straight_into_the_database(self, monkeypatch, tmp_path, distributed):
+        """The multi-rank path keys on the world size, not on a distributed context being there."""
+        calls = self._run_fixture(monkeypatch, tmp_path, [], 0, True, [], world_size=1, distributed=distributed)
+        assert calls == [self._flush_call(0, world_size=1), ("config", "config.json")]
+
+    @pytest.mark.parametrize("rank", [0, 1])
+    @pytest.mark.parametrize(
+        "error", [OSError("No space left on device"), KeyboardInterrupt("interrupted")], ids=["OSError", "Ctrl-C"]
+    )
+    def test_a_failed_write_still_takes_part_and_is_raised_last(self, monkeypatch, tmp_path, expect_error, rank, error):
+        """The failed rank says it wrote nothing, rank 0 still merges the others, and the error comes after the
+        barrier, so the other ranks aren't left waiting. Also for Ctrl-C, which isn't an Exception."""
+        calls = []
+
+        def failing_flush(path, **kwargs):
+            calls.append(("flush", kwargs))
+            raise error
+
+        with expect_error(type(error), str(error)):
+            self._run_fixture(monkeypatch, tmp_path, calls, rank, True, [0, 0], flush=failing_flush)
+        merge = [("merge", 2, [])] if rank == 0 else []
+        assert calls == [
+            self._flush_call(rank),
+            ("allgather", 0),
+            *merge,
+            "barrier",
+            ("config", f"config_{rank + 1}_of_2.json"),
+        ]
+
+    def test_rank_0_merge_error_still_releases_the_other_ranks(self, monkeypatch, tmp_path, expect_error):
+        calls = []
+
+        def failing_merge(path, world_size, ranks=None):
+            raise ValueError("merge failed")
+
+        with expect_error(ValueError, "merge failed"):
+            self._run_fixture(monkeypatch, tmp_path, calls, 0, True, [1, 1], merge=failing_merge)
+        assert calls == [self._flush_call(0), ("allgather", 1), "barrier", ("config", "config_1_of_2.json")]
+
+    def test_rank_0_write_and_merge_errors_are_both_kept(self, monkeypatch, tmp_path, expect_error):
+        """The merge error is raised, with the write error as its cause."""
+
+        def failing_flush(path, **kwargs):
+            raise OSError("No space left on device")
+
+        def failing_merge(path, world_size, ranks=None):
+            raise ValueError("merge failed")
+
+        with expect_error(ValueError, "merge failed") as excinfo:
+            self._run_fixture(monkeypatch, tmp_path, [], 0, True, [0, 1], flush=failing_flush, merge=failing_merge)
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_with_the_graph_report_on_the_capture_is_imported_instead(self, monkeypatch, tmp_path):
+        """The comparison records then go into the graph report's own import: the capture is written, rank 0 imports
+        it between the two barriers, and there is no flush, allgather or merge."""
+        calls = self._run_fixture(monkeypatch, tmp_path, [], 0, True, [1, 1], enable_graph_report=True)
+        assert calls == [
+            "begin",
+            ("end", "graph_capture_1_of_2.json"),
+            "barrier",
+            "import",
+            "barrier",
+            ("config", "config_1_of_2.json"),
+        ]
+
+    def test_two_ranks_through_the_fixture(self, monkeypatch, tmp_path):
+        """The real flush and merge, run as rank 1 and then rank 0 with no-op collectives: the database holds both
+        ranks' records and no rank file is left."""
+        for rank, tensor_id in ((1, 8), (0, 7)):
+            monkeypatch.setattr(ttnn.graph, "_comparison_records_data", self._records(tensor_id))
+            self._run_fixture(
+                monkeypatch,
+                tmp_path,
+                [],
+                rank,
+                True,
+                [1, 1],
+                flush=ttnn.graph.flush_comparison_records_to_db,
+                merge=graph_report.import_rank_comparison_records,
+            )
+        assert self._local_rows(tmp_path / "db.sqlite") == [(7, 0), (8, 1)]
+        assert not list(tmp_path.glob("comparison_records*"))
 
 
 class TestDeallocateTensorLookup:
@@ -1011,6 +2199,142 @@ class TestDeallocateTensorLookup:
         finally:
             conn.close()
         assert live == [(0, self.DRAM), (1, self.L1)]
+
+
+class TestImportReportRankMetadata:
+    """Every rank's capture metadata lands in rank_metadata; report_metadata holds the lowest rank's, whatever order
+    the captures are imported in."""
+
+    # Keys the import itself writes to report_metadata, rather than copying them from a capture.
+    IMPORT_KEYS = ("schema_version", graph_report._YAML_FILES_METADATA_KEY)
+
+    @staticmethod
+    def _import(tmp_path, captures, source=None):
+        """Import (filename, report) pairs; returns the DB path. ``source`` imports that one file instead."""
+        report_dir = tmp_path / "reports_in"
+        _write_reports(report_dir, captures)
+        return graph_report.import_report(report_dir / source if source else report_dir, tmp_path / "output")
+
+    @staticmethod
+    def _loose_capture(filename, **metadata):
+        """(filename, report) for a capture not named after its rank, which import_report reads in file-name order
+        and ranks by its metadata."""
+        return filename, _make_report(_minimal_single_op_graph(), metadata=metadata)
+
+    @classmethod
+    def _report_metadata(cls, db_path):
+        """report_metadata without the keys the import writes itself."""
+        rows = _query_db(db_path, "SELECT key, value FROM report_metadata")
+        return {key: value for key, value in rows if key not in cls.IMPORT_KEYS}
+
+    @staticmethod
+    def _rank_metadata(db_path, rank):
+        return dict(_query_db(db_path, "SELECT key, value FROM rank_metadata WHERE rank = ?", (rank,)))
+
+    def _import_ranks(self, tmp_path, world_size=3):
+        """Rank-named captures, rank r captured at time 1000 * (r + 1)."""
+        captures = []
+        for rank in range(world_size):
+            name, report = _rank_capture(rank, world_size)
+            report["metadata"]["capture_timestamp_ns"] = 1000 * (rank + 1)
+            captures.append((name, report))
+        return self._import(tmp_path, captures)
+
+    def test_rank_metadata_holds_every_rank(self, tmp_path):
+        db_path = self._import_ranks(tmp_path)
+        rows = _query_db(
+            db_path, "SELECT rank, value FROM rank_metadata WHERE key = 'capture_timestamp_ns' ORDER BY rank"
+        )
+        assert rows == [(0, "1000"), (1, "2000"), (2, "3000")]
+        assert [self._rank_metadata(db_path, rank)["rank"] for rank in range(3)] == ["0", "1", "2"]
+
+    def test_report_metadata_is_rank_0s(self, tmp_path):
+        """Ranks are imported in order, so a last-file-wins report_metadata would show rank 2's."""
+        db_path = self._import_ranks(tmp_path)
+        assert self._report_metadata(db_path) == self._rank_metadata(db_path, 0)
+        assert self._report_metadata(db_path)["capture_timestamp_ns"] == "1000"
+        assert dict(_query_db(db_path, "SELECT key, value FROM report_metadata"))["schema_version"] == (
+            graph_report.DATABASE_SCHEMA_VERSION
+        )
+
+    def test_a_lower_rank_imported_later_replaces_every_key(self, tmp_path):
+        """Rank 2's file sorts first, and has a key rank 0's lacks, which must not stay in report_metadata."""
+        db_path = self._import(
+            tmp_path,
+            [
+                self._loose_capture("a.json", rank=2, world_size=3, capture_timestamp_ns=3000, only_on_rank_2="x"),
+                self._loose_capture("b.json", rank=0, world_size=3, capture_timestamp_ns=1000),
+            ],
+        )
+        assert self._report_metadata(db_path) == self._rank_metadata(db_path, 0)
+        assert "only_on_rank_2" not in self._report_metadata(db_path)
+        assert _query_db(db_path, "SELECT DISTINCT rank FROM rank_metadata ORDER BY rank") == [(0,), (2,)]
+
+    def test_without_rank_0_report_metadata_is_the_lowest_rank_imported(self, tmp_path):
+        """Rank 2's file is imported last, so a last-file-wins report_metadata would show it, extra key included."""
+        db_path = self._import(
+            tmp_path,
+            [
+                self._loose_capture("a.json", rank=1, world_size=3),
+                self._loose_capture("b.json", rank=2, world_size=3, only_on_rank_2="x"),
+            ],
+        )
+        assert self._report_metadata(db_path)["rank"] == "1"
+        assert "only_on_rank_2" not in self._report_metadata(db_path)
+
+    def test_several_captures_of_one_rank_merge_per_key_and_the_last_imported_wins(self, tmp_path):
+        """Captures of one rank are merged key by key: a key only the first has is kept, and for a key both have,
+        the last imported (b.json, in file-name order) wins."""
+        db_path = self._import(
+            tmp_path,
+            [
+                self._loose_capture("a.json", rank=0, capture_timestamp_ns=1000, only_in_a="x"),
+                self._loose_capture("b.json", rank=0, capture_timestamp_ns=2000),
+            ],
+        )
+        assert _query_db(db_path, "SELECT value FROM rank_metadata WHERE key = 'capture_timestamp_ns'") == [("2000",)]
+        assert self._rank_metadata(db_path, 0)["only_in_a"] == "x"
+        assert self._report_metadata(db_path) == self._rank_metadata(db_path, 0)
+
+    @pytest.mark.parametrize("key", IMPORT_KEYS)
+    def test_capture_metadata_cannot_replace_a_key_the_import_writes(self, tmp_path, key):
+        db_path = self._import(tmp_path, [self._loose_capture("a.json", rank=0, **{key: "from the capture"})])
+        value = dict(_query_db(db_path, "SELECT key, value FROM report_metadata"))[key]
+        expected = {
+            "schema_version": graph_report.DATABASE_SCHEMA_VERSION,
+            graph_report._YAML_FILES_METADATA_KEY: "[]",
+        }[key]
+        assert value == expected
+
+    def test_a_capture_skipped_for_its_version_stays_out_of_rank_metadata(self, tmp_path):
+        old_rank_0 = self._loose_capture("a.json", rank=0, world_size=2)
+        old_rank_0[1]["version"] = 99
+        db_path = self._import(tmp_path, [old_rank_0, self._loose_capture("b.json", rank=1, world_size=2)])
+        assert _query_db(db_path, "SELECT DISTINCT rank FROM rank_metadata") == [(1,)]
+        assert self._report_metadata(db_path)["rank"] == "1"
+
+    def test_a_negative_rank_is_rejected(self, tmp_path, expect_error):
+        """It would otherwise sort ahead of rank 0 and supply report_metadata. The rejected capture is imported first,
+        and an earlier import's database is left as it was."""
+        db_path = self._import(tmp_path, [self._loose_capture("a.json", rank=0, world_size=2)])
+        before = db_path.read_bytes()
+        bad_dir = tmp_path / "bad_reports_in"
+        _write_reports(
+            bad_dir,
+            [
+                self._loose_capture("a.json", rank=-1, world_size=2),
+                self._loose_capture("b.json", rank=0, world_size=2),
+            ],
+        )
+        with expect_error(ValueError, "negative rank -1"):
+            graph_report.import_report(bad_dir, db_path.parent)
+        assert db_path.read_bytes() == before
+
+    def test_single_file_import_keeps_its_own_rank_metadata(self, tmp_path):
+        name, report = _rank_capture(1, 2)
+        db_path = self._import(tmp_path, [(name, report)], source=name)
+        assert self._report_metadata(db_path)["rank"] == "1"
+        assert _query_db(db_path, "SELECT DISTINCT rank FROM rank_metadata") == [(1,)]
 
 
 @pytest.fixture
@@ -5105,123 +6429,6 @@ class TestLinearModelE2E:
         conn.close()
 
 
-@pytest.fixture
-def imagenet_label_dict():
-    import ast
-
-    path = Path("models/sample_data/imagenet_class_labels.txt")
-    assert path.exists(), f"ImageNet labels not found at {path}"
-    with open(path, "r") as f:
-        return ast.literal_eval(f.read())
-
-
-@pytest.mark.skipif(not is_wormhole_b0(), reason="Requires Wormhole B0")
-@pytest.mark.timeout(600)
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-@pytest.mark.parametrize(
-    "batch_size, input_loc",
-    ((16, "models/demos/vision/classification/resnet50/ttnn_resnet/demo/images/"),),
-)
-def test_resnet50_e2e_graph_capture(
-    mesh_device, batch_size, input_loc, imagenet_label_dict, model_location_generator, tmp_path
-):
-    """Run ResNet50 inference, capture graph, import to DB, and validate structural properties."""
-    from models.demos.vision.classification.resnet50.ttnn_resnet.demo.demo import run_resnet_inference
-
-    report_path = tmp_path / "resnet50_report.json"
-
-    ttnn.graph.enable_python_stack_traces()
-    try:
-        with ttnn.manage_config("enable_fast_runtime_mode", False):
-            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-            run_resnet_inference(batch_size, input_loc, imagenet_label_dict, mesh_device, model_location_generator)
-            ttnn.graph.end_graph_capture_to_file(report_path)
-    finally:
-        ttnn.graph.disable_python_stack_traces()
-
-    assert report_path.exists(), "Report JSON should be created"
-
-    output_dir = tmp_path / "output"
-    db_path = graph_report.import_report(report_path, output_dir)
-    assert db_path.exists(), "Imported DB should be created"
-
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-
-    c.execute("SELECT COUNT(*) FROM operations")
-    op_count = c.fetchone()[0]
-    assert op_count >= 300, f"Expected at least 300 operations, got {op_count}"
-
-    c.execute("SELECT name, COUNT(*) FROM operations GROUP BY name ORDER BY COUNT(*) DESC")
-    op_dist = dict(c.fetchall())
-    assert op_dist.get("ttnn.conv2d", 0) == 159, f"Expected 159 conv2d ops, got {op_dist.get('ttnn.conv2d', 0)}"
-    assert (
-        op_dist.get("ttnn.deallocate", 0) == 51
-    ), f"Expected 51 deallocate ops, got {op_dist.get('ttnn.deallocate', 0)}"
-    assert op_dist.get("ttnn.add_", 0) == 48, f"Expected 48 add_ ops, got {op_dist.get('ttnn.add_', 0)}"
-
-    c.execute("SELECT COUNT(*) FROM tensors WHERE device_id IS NULL")
-    host_count = c.fetchone()[0]
-    assert host_count > 0, "Expected host tensors (weights)"
-
-    c.execute("SELECT COUNT(*) FROM tensors WHERE device_id IS NOT NULL")
-    device_count = c.fetchone()[0]
-    assert device_count > 0, "Expected device tensors"
-
-    c.execute("SELECT COUNT(*) FROM input_tensors")
-    input_count = c.fetchone()[0]
-    assert input_count >= 600, f"Expected at least 600 input_tensor rows, got {input_count}"
-
-    c.execute("SELECT COUNT(*) FROM output_tensors")
-    output_count = c.fetchone()[0]
-    assert output_count >= 300, f"Expected at least 300 output_tensor rows, got {output_count}"
-
-    c.execute(
-        """
-        SELECT COUNT(*) FROM input_tensors it
-        LEFT JOIN tensors t ON it.tensor_id = t.tensor_id
-        WHERE t.tensor_id IS NULL
-    """
-    )
-    dangling = c.fetchone()[0]
-    assert dangling == 0, f"{dangling} dangling input_tensors references"
-
-    c.execute(
-        """
-        SELECT COUNT(*) FROM output_tensors ot
-        LEFT JOIN tensors t ON ot.tensor_id = t.tensor_id
-        WHERE t.tensor_id IS NULL
-    """
-    )
-    dangling = c.fetchone()[0]
-    assert dangling == 0, f"{dangling} dangling output_tensors references"
-
-    c.execute(
-        """
-        SELECT COUNT(*) FROM operations o
-        WHERE o.name = 'ttnn.deallocate'
-        AND EXISTS (SELECT 1 FROM input_tensors it WHERE it.operation_id = o.operation_id)
-        AND NOT EXISTS (SELECT 1 FROM output_tensors ot WHERE ot.operation_id = o.operation_id)
-    """
-    )
-    dealloc_correct = c.fetchone()[0]
-    assert dealloc_correct == 51, f"Expected 51 deallocate ops with input+no-output, got {dealloc_correct}"
-
-    c.execute("SELECT COUNT(*) FROM buffers")
-    buf_count = c.fetchone()[0]
-    assert buf_count > 0, "Expected non-zero buffers"
-
-    c.execute("SELECT COUNT(*) FROM captured_graph")
-    cg_count = c.fetchone()[0]
-    assert cg_count == op_count, f"Expected {op_count} captured_graph rows, got {cg_count}"
-
-    c.execute("SELECT COUNT(*) FROM stack_traces")
-    st_count = c.fetchone()[0]
-    assert st_count > 0, f"Expected at least one stack_trace row (from Python), got {st_count}"
-
-    conn.close()
-
-
 # ---------------------------------------------------------------------------
 # Unit tests for Python-level graph helpers (graph.py)
 # ---------------------------------------------------------------------------
@@ -7429,6 +8636,235 @@ class TestReportModesDuringTraceCapture:
         ttnn.synchronize_device(device)
 
 
+def _comparison_records():
+    record = {"tensor_id": 1, "golden_tensor_id": 2, "matches": True, "desired_pcc": 0.99, "actual_pcc": 0.995}
+    return {"local_tensor_comparison_records": [record], "global_tensor_comparison_records": [], "tensors": []}
+
+
+class TestGraphCaptureEndsWhenItsReportFails:
+    """Ending a capture ends it, and resets the Python side once no capture is left, even when the report can't be
+    written. Passing a directory as the report path makes the write fail."""
+
+    WRITE_FAILS = "Failed to move graph report into place"
+
+    @pytest.fixture(autouse=True)
+    def own_the_capture_stack(self):
+        """Skips under a session-wide report capture, and ends whatever a failed test leaves active so later tests
+        don't inherit it."""
+        if ttnn.graph.is_graph_capture_active():
+            pytest.skip("graph reporting is already on for this run; these tests end every capture they leave behind")
+        stack_traces_were_on = ttnn.graph.is_python_stack_trace_enabled()
+        yield
+        try:
+            while ttnn.graph.is_graph_capture_active():
+                ttnn.graph.end_graph_capture()
+        finally:
+            if stack_traces_were_on:
+                ttnn.graph.enable_python_stack_traces()
+            else:
+                ttnn.graph.disable_python_stack_traces()
+
+    @staticmethod
+    def _partial_reports(report_path):
+        """The temporary files a report is written to before it is moved into place."""
+        return list(Path(report_path).parent.glob(f"{Path(report_path).name}.partial*"))
+
+    def test_failed_write_ends_the_capture_and_leaves_no_partial_report(self, tmp_path, expect_error):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        with expect_error(RuntimeError, self.WRITE_FAILS):
+            ttnn.graph.end_graph_capture_to_file(tmp_path)
+        assert not ttnn.graph.is_graph_capture_active()
+        assert not ttnn.graph.is_python_io_recording_enabled()
+        assert not self._partial_reports(tmp_path)
+
+    def test_failed_open_ends_the_capture(self, tmp_path, expect_error):
+        """The temporary file can't be opened (a directory is in the way)."""
+        report_path = tmp_path / "report.json"
+        Path(f"{report_path}.partial.{os.getpid()}").mkdir()
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        with expect_error(RuntimeError, "Failed to open graph report file for writing"):
+            ttnn.graph.end_graph_capture_to_file(report_path)
+        assert not ttnn.graph.is_graph_capture_active()
+        assert not ttnn.graph.is_python_io_recording_enabled()
+        assert not report_path.exists()
+
+    def test_report_under_a_regular_file_ends_the_capture(self, tmp_path, expect_error):
+        """The report's directory can't be created, because a file has its name."""
+        (tmp_path / "f").write_text("")
+        report_path = tmp_path / "f" / "report.json"
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        with expect_error(RuntimeError, "create_directories|Not a directory|File exists"):
+            ttnn.graph.end_graph_capture_to_file(report_path)
+        assert not ttnn.graph.is_graph_capture_active()
+        assert not ttnn.graph.is_python_io_recording_enabled()
+
+    @pytest.mark.parametrize(
+        "end",
+        [lambda report_path: ttnn.graph.end_graph_capture(), ttnn.graph.end_graph_capture_to_file],
+        ids=["end_graph_capture", "end_graph_capture_to_file"],
+    )
+    def test_ending_with_no_active_capture_raises(self, tmp_path, expect_error, end):
+        report_path = tmp_path / "report.json"
+        with expect_error(RuntimeError, "no graph capture is active"):
+            end(report_path)
+        assert not ttnn.graph.is_graph_capture_active()
+        assert not ttnn.graph.is_python_io_recording_enabled()
+        assert not report_path.exists()
+
+    def test_failed_write_turns_off_stack_traces_the_capture_turned_on(self, tmp_path, expect_error):
+        with ttnn.manage_config("enable_graph_python_stack_traces", True):
+            ttnn.graph.disable_python_stack_traces()
+            ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+            assert ttnn.graph.is_python_stack_trace_enabled()
+            with expect_error(RuntimeError, self.WRITE_FAILS):
+                ttnn.graph.end_graph_capture_to_file(tmp_path)
+        assert not ttnn.graph.is_python_stack_trace_enabled()
+
+    def test_failed_write_keeps_stack_traces_turned_on_before_the_capture(self, tmp_path, expect_error):
+        ttnn.graph.enable_python_stack_traces()
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        with expect_error(RuntimeError, self.WRITE_FAILS):
+            ttnn.graph.end_graph_capture_to_file(tmp_path)
+        assert ttnn.graph.is_python_stack_trace_enabled()
+
+    def test_failed_outermost_write_drops_comparison_and_io_records(self, tmp_path, expect_error, monkeypatch):
+        """Records for a report that was never written would otherwise wait for the next capture, and comparison
+        records be flushed with another session's."""
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", _comparison_records())
+        monkeypatch.setattr(ttnn.graph, "_python_io_data", [{"name": "ttnn.relu"}])
+        with expect_error(RuntimeError, self.WRITE_FAILS):
+            ttnn.graph.end_graph_capture_to_file(tmp_path)
+        assert not ttnn.graph.has_comparison_records()
+        assert ttnn.graph._python_io_data == []
+
+    def test_failed_nested_write_leaves_the_records_to_the_outer_capture(self, tmp_path, expect_error, monkeypatch):
+        """The nested capture ends; the outer one keeps recording and writes both kinds of records in its own report."""
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", _comparison_records())
+        monkeypatch.setattr(ttnn.graph, "_python_io_data", [{"name": "ttnn.relu"}])
+        with expect_error(RuntimeError, self.WRITE_FAILS):
+            ttnn.graph.end_graph_capture_to_file(tmp_path)
+        assert ttnn.graph.is_graph_capture_active()
+        assert ttnn.graph.is_python_io_recording_enabled()
+
+        outer_report = tmp_path / "outer.json"
+        ttnn.graph.end_graph_capture_to_file(outer_report)
+        assert not ttnn.graph.is_graph_capture_active()
+        comparison = json.loads(outer_report.with_suffix(".comparison_records.json").read_text())
+        assert [r["tensor_id"] for r in comparison["local_tensor_comparison_records"]] == [1]
+        python_io = json.loads(outer_report.with_suffix(".python_io.json").read_text())
+        assert [r["name"] for r in python_io] == ["ttnn.relu"]
+
+    @pytest.mark.parametrize("failing_sidecar", ["_write_python_io_sidecar", "_write_comparison_records_sidecar"])
+    def test_failed_sidecar_write_still_ends_the_capture(self, tmp_path, expect_error, monkeypatch, failing_sidecar):
+        """The C++ report is written, then a sidecar fails: the capture is over and its records are reset."""
+
+        def failing_sidecar_write(report_path):
+            raise OSError("sidecar write failed")
+
+        report_path = tmp_path / "report.json"
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        monkeypatch.setattr(ttnn.graph, "_python_io_data", [{"name": "ttnn.relu"}])
+        monkeypatch.setattr(ttnn.graph, "_comparison_records_data", _comparison_records())
+        monkeypatch.setattr(ttnn.graph, failing_sidecar, failing_sidecar_write)
+        with expect_error(OSError, "sidecar write failed"):
+            ttnn.graph.end_graph_capture_to_file(report_path)
+        assert report_path.exists()
+        assert not ttnn.graph.is_graph_capture_active()
+        assert not ttnn.graph.is_python_io_recording_enabled()
+        assert ttnn.graph._python_io_data == []
+        assert not ttnn.graph.has_comparison_records()
+
+    @pytest.mark.parametrize("write_fails", [False, True], ids=["write_succeeds", "write_fails"])
+    def test_nested_full_graph_capture_leaves_the_enclosing_capture_active(self, tmp_path, expect_error, write_fails):
+        """full_graph_capture ends its own capture, not one it is nested in, such as the graph report fixture's."""
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        if write_fails:
+            with expect_error(RuntimeError, self.WRITE_FAILS):
+                with ttnn.graph.full_graph_capture(tmp_path, slow_dispatch=False):
+                    pass
+        else:
+            with ttnn.graph.full_graph_capture(tmp_path / "inner.json", slow_dispatch=False):
+                pass
+        assert ttnn.graph.is_graph_capture_active()
+
+    def test_report_fixture_raises_and_ends_its_capture_when_the_write_fails(self, tmp_path, expect_error):
+        """The graph report fixture's teardown: the error reaches the test run, and no capture is left behind."""
+        with ttnn.manage_config("enable_graph_report", True), ttnn.manage_config(
+            "root_report_path", str(tmp_path)
+        ), ttnn.manage_config("report_name", "failed_write"):
+            report_path = Path(ttnn.CONFIG.report_path)
+            fixture = graph_report._run_pytest_graph_report_fixture(
+                SimpleNamespace(fixturenames=[], getfixturevalue=lambda name: None)
+            )
+            next(fixture)
+            (report_path / "graph_capture.json").mkdir(parents=True)
+            with expect_error(RuntimeError, self.WRITE_FAILS):
+                next(fixture, None)
+        assert not ttnn.graph.is_graph_capture_active()
+
+
+def _fake_mesh_coords(count):
+    """``count`` coordinates of a 16x8 mesh, row by row, as strings standing in for MeshCoordinate objects."""
+    return [f"MeshCoordinate([{i // 8}, {i % 8}])" for i in range(count)]
+
+
+def _listed_mesh_coords(count, marker=None):
+    """A summary's mesh_coords list text: the first ``count`` coordinates, then ``marker`` if given."""
+    return str(_fake_mesh_coords(count) + ([marker] if marker else []))
+
+
+class TestTensorSummaryMeshCoords:
+    """A tensor argument's summary lists its mesh coordinates in full only for a few: every argument of every operation
+    carries it, and a tensor on a 16x8 multi-host mesh spans 128."""
+
+    @staticmethod
+    def _summary(num_coords, mesh_size, on_device=True):
+        device = SimpleNamespace(id=lambda: 0, shape="MeshShape([16, 8])", get_num_devices=lambda: mesh_size)
+        coords = _fake_mesh_coords(num_coords)
+        topology = SimpleNamespace(mesh_coords=lambda: coords, distribution_shape=lambda: None, placements=lambda: [])
+        tensor = SimpleNamespace(
+            shape="Shape([32, 32])",
+            dtype="DataType.BFLOAT16",
+            layout="Layout.TILE",
+            memory_config=lambda: "MemoryConfig(...)",
+            storage_type=lambda: "StorageType.DEVICE" if on_device else "StorageType.HOST",
+            tensor_id=1,
+            is_allocated=lambda: True,
+            device=lambda: device if on_device else None,
+            tensor_topology=lambda: topology,
+        )
+        return ttnn.graph._ttnn_tensor_summary(tensor)
+
+    # The shortened forms are written out rather than taken from graph.py's constants: tools may parse the count back
+    # out, so changing either spelling must mean changing this test too.
+    @pytest.mark.parametrize(
+        "num_coords, mesh_size, expected",
+        [
+            pytest.param(8, 8, _listed_mesh_coords(8), id="whole_mesh_of_8_listed"),
+            pytest.param(8, 128, _listed_mesh_coords(8), id="8_of_128_listed"),
+            pytest.param(9, 128, _listed_mesh_coords(8, "... 9 in all"), id="9_of_128_shortened"),
+            pytest.param(64, 128, _listed_mesh_coords(8, "... 64 in all"), id="64_of_128_shortened"),
+            pytest.param(9, 9, "all 9", id="whole_mesh_of_9"),
+            pytest.param(128, 128, "all 128", id="whole_mesh_of_128"),
+        ],
+    )
+    def test_mesh_coords_field(self, num_coords, mesh_size, expected):
+        assert self._summary(num_coords, mesh_size).endswith(f"mesh_coords={expected})")
+
+    def test_a_host_tensor_over_a_large_mesh_gets_the_list_form(self):
+        """A host tensor (from_torch with a mesh mapper and no device) has no mesh to compare with."""
+        summary = self._summary(128, 128, on_device=False)
+        assert summary.endswith(f"mesh_coords={_listed_mesh_coords(8, '... 128 in all')})")
+
+
+def test_tensor_summary_on_one_device_lists_its_coordinate(device):
+    tensor = ttnn.from_torch(torch.rand((32, 32), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    assert "mesh_coords=['MeshCoordinate([0, 0])']" in ttnn.graph._ttnn_tensor_summary(tensor)
+
+
 # mesh_device depends on silicon_arch_name, which conftest only parametrizes for tests that name it at collection.
 @pytest.mark.usefixtures("silicon_arch_name")
 def test_multihost_graph_report(request):
@@ -7487,6 +8923,8 @@ def test_multihost_graph_report(request):
             op_counts[op_name] = dict(cursor.fetchall())
         cursor.execute("SELECT rank, COUNT(*) FROM devices GROUP BY rank")
         device_counts = dict(cursor.fetchall())
+        cursor.execute("SELECT value FROM operation_arguments WHERE value LIKE '%mesh_coords=%'")
+        tensor_arguments = [row[0] for row in cursor.fetchall()]
     finally:
         conn.close()
     # Exact counts rather than presence, so an op recorded more than once or a rank missing devices is caught.
@@ -7503,3 +8941,12 @@ def test_multihost_graph_report(request):
         f"device count per rank {device_counts}, expected {expected} "
         "(if the MeshDevice id collision is fixed, see tenstorrent/ttnn-visualizer#2225)"
     )
+    # A replicated tensor spans the whole mesh, so on a mesh too big to list in full its arguments are summarized as
+    # "all <n>". It also fails if a tensor's coordinates or get_num_devices() turn out to count only this host's devices.
+    # A T3K's 2x4 mesh is small enough to list, so this runs on larger meshes such as Galaxies.
+    num_devices = mesh_device.get_num_devices()
+    if num_devices > ttnn.graph._MAX_MESH_COORDS_LISTED:
+        assert any(f"mesh_coords=all {num_devices}" in value for value in tensor_arguments), (
+            f"no tensor argument summarized as mesh_coords=all {num_devices}; first one: "
+            f"{tensor_arguments[0] if tensor_arguments else None}"
+        )

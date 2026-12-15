@@ -9,9 +9,11 @@
 >   measurement-discipline notes, which stayed out of the repo.
 >
 >
-Status: **design v3 — measured.** Five specialist reviews (2026-08-19); re-scoped against craq-sim's real
-measurement capability and reviewed again by four specialists (2026-08-20); then **every lever testable
-without the native factory was actually run** (2026-08-20). Not yet implemented.
+Status: **implemented.** The native factory is the default on Quasar since 2026-10-20, and the only factory on
+the default path since 2026-12-02 (#67698). §2 to §7 keep the phase-1 design and its craq-sim measurements
+(2026-08-19 to 08-27) as a record: design v3 (five specialist reviews on 2026-08-19, re-scoped against craq-sim's
+real measurement capability and reviewed again by four specialists on 2026-08-20, then every lever testable without
+the native factory run on 2026-08-20). §3.5, §3.6 and §8 describe the current op.
 
 >
 - Substrate facts + measured baseline: [`QUASAR_NATIVE_RESEARCH.md`](QUASAR_NATIVE_RESEARCH.md)
@@ -38,8 +40,8 @@ them first.
 **Not in phase 1:** uneven tile counts, sharded/borrowed operands, mixed layouts, fp32/SFPU, MX formats,
 activations, any broadcast, tensor-scalar, row-major, where/quant/int32. Ordering in §8.
 
-**Two prerequisites outside this op** (§9.1): a tt-llk `thread_local` fix before `compute_threads > 1`, and
-a decision about `llk_tdma_guard` before trusting `TT_METAL_LLK_ASSERTS` at C>1.
+**The two prerequisites outside this op (§9.1) are closed:** the shared BFD allocator (tt-llk#1678, closed
+2026-09-04; removed by #66110) and the shared `llk_tdma_guard` mask (per-TRISC since #54201).
 
 ## 2. Success criteria
 
@@ -460,7 +462,8 @@ struct NativeKnob   { const char* name; std::optional<uint32_t> env; };  // env 
 struct NativeTuning { bool enabled, implicit_sync;                       // implicit_sync: throws if set
                       NativeKnob reader_threads, compute_threads, writer_threads,
                                  entries_per_thread, dm_batch, tiles_per_cycle; };
-struct NativeMoves  { bool inputs, output, sfpu, dst_32bit; };          // what moves, and the kernel's DST
+struct NativeMoves  { bool inputs, output; uint32_t dst_slots_per_tile;  // what moves, the DST slots of one
+                      bool dst_32bit; };                                 // tile, and the DST width
 NativeConfig resolve_native_config(const NativeTuning&, NativeMoves);   // set knob, else the rule
 ```
 
@@ -470,8 +473,8 @@ NativeConfig resolve_native_config(const NativeTuning&, NativeMoves);   // set k
 | R, reader threads | C when an input moves, else 1 | a borrowed program runs 1 whatever is set |
 | W, writer threads | min(C, 6 - R) when the output moves, else 1 | R + W <= 6; 4,4,2 takes all 6 DM cores |
 | entries_per_thread | two batches, a multiple of each: 16, 8 or 4 | per-thread ring depth, see below |
-| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel in a 16-bit DST, 2 in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
-| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST); else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, and the SFPU kernel takes two slots per tile (§3.6) |
+| dm_batch | the max batch size, the tiles a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel and 2 on its where branch in a 16-bit DST, 2 on the SFPU kernel in a 32-bit DST | tiles per barrier in the reader and the writer; the rings hold twice that per thread |
+| tiles_per_cycle | the max batch size where R <= C and W <= C: 8 on the FPU kernel, 4 on the SFPU kernel (2 in a 32-bit DST), 2 on its where branch; else 1 | tiles per `tile_regs_acquire`; a 16-bit DST section holds 8 tiles, the SFPU kernel takes two slots per tile, and its where branch three (§3.6) |
 
 R and W follow the effective C, so an override of C alone keeps R, W <= C and keeps the STRIDED ratio. A
 compute thread beside more reader or writer threads owns several tile counters of that ring, and a batch
@@ -541,10 +544,8 @@ silently re-runs the previous program. **Do not attempt an in-process comparison
 count grew" can never pass — it would need a following `enable_program_cache()`. Deleting the hatch rather
 than fixing it, because it invites exactly the mistake the one-process rule exists to prevent.
 
-**Add `"worker_grid"` to `attribute_names`/`attribute_values`.** It feeds `split_work_to_cores` and hence
-per-cluster tile counts, but is absent from the hash today. That is a latent wrong-answer hole for the existing
-paths; with compile-time per-thread counts it becomes a **hang**. `CoreRangeSet` is already
-reflection-hashable (`sub_core_grids` is in the list). Consider `sub_device_id` likewise.
+**`worker_grid` is in the program hash** (`attribute_names`). It feeds `split_work_to_cores` and so the
+per-cluster tile counts, which are compile-time args. `sub_device_id` stays out: `sub_core_grids` covers it.
 
 Per-thread tile counts as compile-time args are safe — tensor shape **is** hashed for this op. Note the
 fallback deliberately uses *runtime* args for the same counts, so this is a deliberate divergence.
@@ -552,7 +553,8 @@ fallback deliberately uses *runtime* args for the same counts, so this is a deli
 ### 3.3.1 The legal `(R,C,W)` space — by enforcing layer
 
 Measured and sourced 2026-08-27. Separated by **what enforces each rule**, because only the first two
-groups are op-independent; group C is ours and can be lifted, and group D is a defect, not a rule.
+groups are op-independent; group C is ours and can be lifted, and group D was a defect, not a rule (fixed
+2026-09-16).
 
 **A. Platform (`impl/metal2_host_api/program_spec.cpp`) — any kernel, any op**
 
@@ -566,9 +568,9 @@ groups are op-independent; group C is ours and can be lifted, and group D is a d
 
 `C != 3` is a **platform** rule, not ours. **It bans `C=3`, not `R=3`** — a distinction worth keeping,
 because `R=3` survives into the legal set. The stride rule below needs `C in {1,3}` for `R=3`, so with 3
-illegal only `C=1` remains, giving three legal configs (`3,1,1`, `3,1,2`, `3,1,3`). All three then fail
-group D's `C >= max(R,W)`, so they are **legal but corrupt today** — which is why the usable ladder
-currently jumps R=2 -> R=4. `R=5` has the same shape (`5,1,1` only, corrupt); `R=6` is excluded outright, since any
+illegal only `C=1` remains, giving three legal configs (`3,1,1`, `3,1,2`, `3,1,3`). All three failed
+group D's `C >= max(R,W)` until tt-metal#55276 was fixed (2026-09-16), so the usable ladder jumped R=2 -> R=4
+until then. `R=5` has the same shape (`5,1,1` only); `R=6` is excluded outright, since any
 `W >= 1` breaks `R+W <= 6`.
 
 **B. Per DFB (`impl/dataflow_buffer/dataflow_buffer.cpp`, `hw/inc/api/kernel_thread_globals.h`)**
@@ -579,12 +581,9 @@ currently jumps R=2 -> R=4. `R=5` has the same shape (`5,1,1` only, corrupt); `R
 | Tensix producers/consumers 1..4 | `:803`, `:832` |
 | STRIDED ratio: `max(producers, consumers) % min(...) == 0` | mirrors the two directional asserts |
 | all KernelSpecs on the **same DFB side** share `num_threads` | `program_spec.cpp:1296` |
-| at most **one producer-role and one consumer-role** multi-thread DM rendezvous group per cluster | `NUM_KERNEL_BARRIERS = 2` |
 
-The last row constrains splitting `in0` and `in1` across two reader kernels — but **only when both are
-multi-thread.** Two multi-thread producer-role groups collide on barrier slot 0; `wait_threads()` returns
-immediately at `participants <= 1` (`kernel_thread_globals.h`), so a multi-thread + **single-thread** pair
-never contends for a slot at all. That asymmetric shape is exactly what F14 (M2.5) wants.
+Since 2026-10-09 each DM kernel owns a barrier slot (`NUM_KERNEL_BARRIERS = MaxDMProcessorsPerCoreType`, read
+through `get_barrier_id()`), so no barrier limit applies to splitting `in0` and `in1` across two reader kernels.
 
 **Host validation does not block the topology either** — verified 2026-08-28, and the header comment's
 parenthetical ("host validation admits at most one same-role DFB instance per node") is narrower than it
@@ -596,37 +595,24 @@ arrangements pass it.
 Depth/entry caps are separate — see §4.4.
 
 **What that leaves reachable, if you want per-operand reader kernels (F14 / M2.5).** Enumerated against
-all four constraints — DM budget, barrier, STRIDED ratio, and the group-D corruption rule:
+the DM budget and the STRIDED ratio (the barrier limit is gone since 2026-10-09, and group D was fixed on
+2026-09-16):
 
 | in0 + in1 + W | C | verdict |
 |---|---|---|
-| **4 + 1 + 1** | 4 | **legal today** — the single-thread `in1` group never touches a barrier slot |
-| 2 + 1 + 2 | 2 or 4 | legal today |
-| 1 + 2 + 2 | 2 or 4 | legal today |
-| **2 + 2 + 2** | 2 or 4 | **blocked by the barrier alone** — passes budget, stride and correctness |
-| 3 + 2 + 1 | — | dead twice: barrier, *and* `in0`=3 forces `C=1` by the stride rule, which then corrupts |
+| **4 + 1 + 1** | 4 | **legal** |
+| 2 + 1 + 2 | 2 or 4 | legal |
+| 1 + 2 + 2 | 2 or 4 | legal |
+| **2 + 2 + 2** | 2 or 4 | legal: each DM kernel owns a barrier slot since 2026-10-09 (`get_barrier_id()`) |
+| 3 + 2 + 1 | 1 | pinned to `C=1`: `in0`=3 forces `C=1` by the stride rule |
 
-Two things worth carrying:
+One thing worth carrying: **`3` is as awkward in a split as it is single-reader.** `max(3,C) % min(3,C) == 0`
+admits only `C=1`, where the compute term binds. Splitting the operands does not rescue an awkward core count,
+it just relocates it.
 
-1. **`3` is as dead in a split as it is single-reader.** `max(3,C) % min(3,C) == 0` admits only `C=1`, and
-   `C=1` under 3 DM producers is exactly the group-D corruption case. Splitting the operands does not
-   rescue an awkward core count, it just relocates it.
-2. **The symmetric 2+2 split is blocked by one `constexpr`, not by the architecture.** Failure mode
-   differs by shape: equal thread counts give a *spurious release* (`arrived` hits the shared target
-   before both groups are in), mismatched counts give a genuine **hang** — the header's own stated
-   motivation ("mixed counts never hit a target for some arrival orders").
-
-**The fix is plumbing, not design** (assessed 2026-08-28, device side traced end-to-end):
-`KernelBarrier` is two `uint32_t`, allocated as a plain `__attribute__((used))` global in
-`hw/firmware/src/tt-2xx/dm.cc` with no fixed address, so widening the array costs nothing;
-`sync_threads()` already takes the slot as a parameter; and the per-hart plumbing a group id would need
-already exists in the same shape — `kernel_config.num_sw_threads[hartid]` / `kernel_thread_id[hartid]`
-(`hostdev/dev_msgs.h`), read into thread-locals in `dmk.cc`. What actually blocks it is **ownership and
-absence of a use case**: it is firmware plus a host/device shared-header ABI change touching every arch,
-and host validation currently keeps the topology from arising, so the two-slot shortcut has never cost
-anything. The host-side group assignment is **not** scoped. Sequence it after the emulator shows
-operand-split helps (F14), not before — on craq-sim 2+2 measures identically to a single 4-thread reader,
-since per-core read count is `T/2` either way.
+Since 2026-10-09 each DM kernel owns a barrier slot, so the barrier blocks no split. The stride rule is the
+only limit. A 2+2 split has the same per-core read count as a single 4-thread reader (`T/2`), so only the
+emulator can show whether a split helps (F14).
 
 **C. Ours, in `matches_quasar_native_slice` — liftable**
 
@@ -643,11 +629,10 @@ requires only a non-empty output and a non-empty worker grid. **Threads that dra
 which the static analysis had predicted would deadlock in `handle_final_credits`' barrier — it does not.
 Measured 34/34 bit-exact over the full coverage matrix (status 09-03 slide 3).
 
-**D. `R <= C and W <= C` is a DEFECT, not a rule.** Nothing above rejects `R > C` or `W > C`; those
-configs are accepted by every validator and return **wrong data** (`R=2,C=1,W=1`: 589,234 / 1,310,720
-elements differ). Consequence worth stating: a **more** DM-bound op is hurt more, since it is the
-DM-heavy corner that breaks. For `add` it costs nothing only because compute-per-Neo happens to be
-comparable to reader-per-DM-core — an `add`-specific accident, not a general result.
+**D. `R > C` or `W > C` returned wrong data until tt-metal#55276 was fixed (2026-09-16).** Every validator
+accepted those configs (`R=2,C=1,W=1`: 589,234 / 1,310,720 elements differed). All 31 legal configs now give
+exact output. Two limits stay: the rule batches the compute only where `R <= C` and `W <= C` (§3.3), and the
+gate refuses `R > C` beside a COL, SCALAR or scalar operand.
 
 **Resulting legal space: 31 of 108 candidates — and the 108 already has `C in {1,2,4}` applied.** The raw
 grid is `R,C,W in 1..6` = **216**; group A's compute rule removes half of it (`C=5,6` by
@@ -664,7 +649,7 @@ grid is `R,C,W in 1..6` = **216**; group A's compute rule removes half of it (`C
 **Every count here is derived by `debug/attrib/enumerate_legal_space.py`**, which asserts them, so a
 platform rule changing underneath this section fails loudly rather than silently rotting the numbers.
 
-| `R` | legal | usable | the legal set |
+| `R` | legal | usable before 2026-09-16 | the legal set |
 |---|---|---|---|
 | 1 | 11 | 6 | `1,1,1` `1,1,2` `1,1,3` `1,1,4` `1,1,5` `1,2,1` `1,2,2` `1,2,4` `1,4,1` `1,4,2` `1,4,4` |
 | 2 | 10 | 5 | `2,1,1` `2,1,2` `2,1,3` `2,1,4` `2,2,1` `2,2,2` `2,2,4` `2,4,1` `2,4,2` `2,4,4` |
@@ -685,16 +670,16 @@ operand order flips once `C` exceeds `R`:
 | `R=3` | `3 % 1 = 0` ✅ | `3 % 2 = 1` ❌ | `4 % 3 = 1` ❌ |
 | `R=5` | `5 % 1 = 0` ✅ | `5 % 2 = 1` ❌ | `5 % 4 = 1` ❌ |
 
-✅ means "passes the stride rule", **not** "usable". The four survivors are `3,1,1`, `3,1,2`, `3,1,3` and
+✅ means "passes the stride rule". The four survivors are `3,1,1`, `3,1,2`, `3,1,3` and
 `5,1,1` — the `R=3` and `R=5` rows of the legal set above.
 
-**Step 2 — group D**, `C >= max(R,W)`, then rejects all four, since `C=1` cannot cover `R=3` or `R=5`.
-They are legal, and corrupt **as of this writing**.
+**Step 2 — group D**, `C >= max(R,W)`, rejected all four, since `C=1` cannot cover `R=3` or `R=5`. They
+returned wrong data until tt-metal#55276 was fixed (2026-09-16), and are exact now.
 
-**Step 1 is the hardware; step 2 is a defect with a standalone reproducer.** Fix group D and all four
-become usable with no other change — `R=3` and `R=5` are pinned to `C=1`, not excluded from the ladder.
+**Step 1 is the hardware; step 2 was a defect with a standalone reproducer.** The fix made all four usable
+with no other change — `R=3` and `R=5` are pinned to `C=1`, not excluded from the ladder.
 No `C=3` config can ever be recovered that way (`program_spec.cpp:763`). The `usable` column above is
-therefore a snapshot of the current defect, not a property of the space.
+therefore a snapshot of the defect before 2026-09-16, not a property of the space.
 
 **What `C != 3` actually costs:** `3,3,3` would be legal *and* clean, predicted at
 `max(165/3, 176/3, 83/3) = 58.7` cyc/tile — a real intermediate tier between ~83 and 44.1, using 6 DM and
@@ -825,23 +810,25 @@ counts must be derived in-kernel from `get_my_thread_id()`.
 
 ### 3.5 Behavior compared with production `binary_ng` (WH and BH)
 
-*Current behavior, 2026-11-03.* "Production" is `ttnn/cpp/ttnn/operations/eltwise/binary_ng`, which runs
+*Current behavior, 2026-12-14.* "Production" is `ttnn/cpp/ttnn/operations/eltwise/binary_ng`, which runs
 on WH and BH. "Native" is this factory. To *borrow* an operand is to use its own L1 buffer as its circular
 buffer (production) or its DFB (native), so that the operand does not move over the NoC. A Quasar cluster is
 what metal addresses as one core. Where §3.2 gives other gate conditions, this section is current.
 
-**What native accepts.** Native runs one slice of the op. The rest falls back to the Metal 2.0 factory where its
-gate admits the op, and any other op raises an error. This section covers neither.
+**What native accepts.** Native runs one slice of the op. On the default path the native gate is the only way in:
+an op that it refuses raises "not supported". `TTNN_QSR_NATIVE=0` selects the deprecated Metal 2.0 factory (§7.5
+item 1), which this section does not cover.
 
 | | Production | Native |
 |---|---|---|
-| Ops | every binary op | ADD, SUB, MUL, DIV, MAXIMUM and MINIMUM; in bf16, DIV out of fast and approximate mode |
-| Dtypes | every supported dtype, and mixes | a, b and the output in one format, bf16 or fp32 |
-| Layout | TILE and ROW_MAJOR | TILE, 32×32 tiles |
+| Ops | every binary op | ADD, SUB, MUL, DIV (also in fast and approximate mode), MAXIMUM, MINIMUM; RSUB, LOGICAL_AND/OR/XOR, LDEXP, LOGADDEXP, LOGADDEXP2, SQUARED_DIFFERENCE, POWER, ATAN2 and the six compares; BIAS_GELU and HYPOT in bf16; REMAINDER with a scalar b |
+| Dtypes | every supported dtype, and mixes | a and b in one format (bf16, fp32 or one MX format), one fp32 and one bf16 operand (the six base ops), or one bf16 and one MX operand, either way round. The output in a's format, or bf16 from fp32 or MX, fp32 from bf16 or MX (`widening_op`, no activation), MX from bf16, fp32 or another MX format; the bf16/MX pair only into a's format, bf16, or MX from a bf16 a |
+| Layout | TILE and ROW_MAJOR | TILE, 32×32 tiles in the device op; the front end tilizes a row-major operand and untilizes the result when both operands are row-major (#69236) |
 | Broadcast | every subtile and outer-dim broadcast | outer-dim broadcast in every dim through −6; ROW, COL, SCALAR, mixed and VALUE in bf16 and fp32 (in fp32 the reader expands ROW, COL and SCALAR) |
-| Operand b | a tensor or a scalar | a tensor, or a scalar in bf16 or fp32; for MAXIMUM and MINIMUM a tensor only, because the op sends their scalar to the unary clamp |
-| Activations | on a, on b and on the result | the same |
-| Where-ops, quantization | yes | no |
+| Operand b | a tensor or a scalar | a tensor, or a scalar in bf16 or fp32; for MAXIMUM and MINIMUM a tensor only, because the op sends their scalar to the unary clamp; beside an MX input, a tensor only |
+| Activations | on a, on b and on the result | the same, except none beside a subtile broadcast with MX, beside an fp32 and a bf16 operand, or into a widening output. One bf16 and one MX operand take an activation (tt-metal#69692) |
+| where with a scalar | yes | `where(c, s, t)` and `where(c, t, s)` (WHERE_TST, WHERE_TTS) with a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, and no activation; no other where with a scalar |
+| Quantization | yes | no |
 | Placements | interleaved (L1, DRAM), 2D shards, and ND shards (moved, never borrowed) | interleaved (L1, DRAM) and 2D shards (L1, DRAM), in any mix; no ND shards (F18) |
 | Selection | always | on Quasar, unless `TTNN_QSR_NATIVE=0` |
 
@@ -894,7 +881,7 @@ contiguous range. The tile count per cluster is the same: the first (tiles mod 3
 | | Production | Native |
 |---|---|---|
 | Threads | one reader, one compute and one writer kernel | R reader threads, C compute threads (Neos) and W writer threads. The rule: C = 4; R = 4 where an input moves, else 1; W = min(4, 6 − R) where the output moves, else 1. The `TTNN_QSR_*` knobs override each value |
-| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST (§3.6); else 1 |
+| Tiles per compute batch | where all three operands are borrowed: the FPU kernel 8 in a 16-bit DST and 4 in a 32-bit DST, the SFPU kernel 2; else 1 | by the rule, beside every placement: the max batch size where R ≤ C and W ≤ C, the FPU kernel 8 and the SFPU kernel 4 in a 16-bit DST and 2 in a 32-bit DST, the where branch 2 (§3.6); else 1 |
 | Output at those settings | exact | exact, at any batch (§4.3) |
 | An activation on a or b | one intermediate ring of one compute batch, which the compute kernel fills and empties | one intermediate ring of one compute batch per compute thread: each Neo fills and empties its own tile counter |
 
@@ -919,17 +906,25 @@ contiguous range. The tile count per cluster is the same: the first (tiles mod 3
 Since the copy, production added dtype-policy and fast/approximate-mode validation, `scalar_is_lhs`, shard
 volumes computed in `invoke`, SFPU routing changes for RSUB, SQUARED_DIFFERENCE, LOGADDEXP, LOGADDEXP2 and
 NEXTAFTER, and three fixes in `is_native_L1_sharding`: L1 only, the output's shard spec must equal a's, and a
-guard for ND shards. None of these changes bf16 ADD, so native does not see them. The Metal 2.0 factory does: a
-scalar or broadcast op whose output has another shard spec may still hit the hang that production fixed (not
-run). Native also keeps its own copy of production's borrow decision
+guard for ND shards. Production also defines `INP_FLOAT32` for an activation on an fp32 operand. Two of these
+drifts change what native computes (ttsim v1.18.0, 2026-12-15). (1) logaddexp and logaddexp2: production runs a
+fused SFPU kernel, and the Quasar copy still builds log(exp(a) + exp(b)). So native returns +inf where exp
+overflows (an input above about 88.7; 128 for logaddexp2), in bf16 and fp32: a = 100 in logaddexp and a = 200 in
+logaddexp2 give +inf. (2) The Quasar copy does not define `INP_FLOAT32`, so an fp32 op with an erf, i1, digamma,
+elu, celu or selu activation runs the bf16 algorithm: an fp32 op with an ERF activation has a maximum error of
+3.2e-3. See the open issues in `QUASAR_PARITY_GAPS.md` §5. The other drifts do not reach a native result. The
+missing sharding fixes do reach the Metal 2.0 factory: a scalar or broadcast op whose output has another shard
+spec may still hit the hang that production fixed (not run). Native also keeps its own copy of production's
+borrow decision
 (`legacy_borrows_output_shard`), so a change in production does not reach it. A call to production's
 `get_shard_volumes` would remove that copy; it would be the first include of an `eltwise/binary_ng` header in
 the Quasar tree.
 
 Production also takes the FPU batch from the DST mode: 8 tiles in a 16-bit DST, 4 in a 32-bit DST. The Metal 2.0
 factory takes 8 in both modes. So where the FPU kernel meets a 32-bit DST (§3.6) and all three operands are
-borrowed, that factory puts 8 tiles into a DST section that holds 4 (not run). Operands in two data formats reach
-no factory on Quasar: the Metal 2.0 gate requires one input format, so the op raises an error. Until #62591, the
+borrowed, that factory puts 8 tiles into a DST section that holds 4 (not run). Operands in two data formats run
+native for two pairs: one fp32 and one bf16 operand (the six base ops, on the SFPU kernel, at most 2 tiles per
+batch, §3.6.1), and one bf16 and one MX operand (16-bit DST). Every other mix raises an error. Until #62591, the
 descriptor factory took them. It built legacy kernels (`DataMovementKernel`, `ComputeKernel`), which Quasar
 refuses. In production, this overflow gave a wrong tile 4 in each batch with mixed fp32 and bf16 operands; inputs
 in one format survived it.
@@ -945,26 +940,37 @@ things: a 32-bit DST does not mean fp32 tensors, and an fp32 operand does not re
   also sets a 32-bit DST for its quantization ops.
 - **The DST mode sets the room.** A DST section is the half of the DST that one compute batch fills. It holds 8
   tiles in a 16-bit DST and 4 in a 32-bit DST. The FPU kernel takes one slot per tile. The SFPU kernel takes two
-  slots per tile: one for a and one for b. So the DST mode and the kernel bound the compute batch; the data
-  formats do not.
+  slots per tile: one for a and one for b. Its where branch takes three: the condition, the tensor value and the
+  filled scalar, so it runs at most 2 tiles in a 16-bit DST. So the DST mode and the kernel bound the compute
+  batch; the data formats do not.
 - **The data formats set the precision.** The unpacker converts each operand from its data format, and the
   packer converts the result to the output's. The FPU reads its operands from SrcA and SrcB. These hold 19-bit
   (TF32) datums in either DST mode. So a 32-bit DST keeps 32 bits of the FPU result, but not of its operands. The
   SFPU kernel takes an fp32 operand into the DST by `UnpackToDest` (§3.6.1) and computes on all 32 bits. That is
-  why every fp32 pair takes the SFPU kernel.
+  why every program with two fp32 operands takes the SFPU kernel.
 
 | a | b | output | DST mode | add, subtract, and multiply in fast and approximate mode | multiply and divide, by default |
 |---|---|---|---|---|---|
 | bf16 | bf16 | bf16 | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
 | fp32 | fp32 | fp32 | 32-bit | SFPU kernel, at most 2 tiles | SFPU kernel, at most 2 tiles |
-| bf16 | fp32, or the reverse | bf16 or fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
+| MX, one format | the same | that MX format or bf16 | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
+| bf16 | bf16 | an MX format | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
+| bf16 | MX, or the reverse | a's format, bf16 from the MX input, or MX from a bf16 a | 16-bit | FPU kernel, at most 8 tiles | SFPU kernel, at most 4 tiles |
+| bf16 | fp32, or the reverse | bf16 or fp32 | 32-bit | SFPU kernel, at most 2 tiles (the six base ops) | SFPU kernel, at most 2 tiles |
 | bf16 | bf16 | fp32 | 32-bit | **FPU kernel, at most 4 tiles** | SFPU kernel, at most 2 tiles |
 
-The first two rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32, so a
-native program has a 16-bit DST for bf16 and a 32-bit DST for fp32, and runs the rule's batch for its DST mode and
-its ring stride. The
-last two rows are the two cases where the FPU kernel meets a 32-bit DST. Both are mixed data formats (F17): the
-operands differ, or the output differs from the operands. An fp32 pair takes the SFPU kernel with any output format, because the routing
+All seven rows are the native slice. The gate admits a, b and the output in one format, bf16 or fp32; two MX
+conversions: a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out; one fp32 and
+one bf16 operand, either way round, for add, subtract, multiply, divide, maximum and minimum into an fp32 or a bf16
+output; bf16 (or MX) a and b into an fp32 output for the ops of `widening_op`; one bf16 and one MX operand, either
+way round; fp32 a and b into bf16 (a TYPECAST post activation rounds); and an MX output from fp32 or from another MX
+format. The unpacker and the packer
+convert MX through Float16_b, so an MX program has the 16-bit DST of bf16.
+A native program has a 16-bit DST for bf16 and MX and a 32-bit DST for fp32 and the fp32/bf16 pair, and runs the
+rule's batch for its DST mode and its ring stride. The fp32/bf16 pair takes the SFPU kernel for the six base ops,
+also in fast and approximate mode (`is_binary_sfpu_op`), so the SFPU kernel keeps the fp32 operand at full precision.
+The last row is the case where the FPU kernel meets a 32-bit DST. It is a mixed data format (F17): the output
+differs from the operands. Two fp32 operands take the SFPU kernel with any output format, because the routing
 (`is_binary_sfpu_op`) reads the input formats only. Native runs the SFPU kernel at 2 tiles in a 32-bit DST; the FPU
 kernel's 4 there is the DST room, not a measured value. Production runs its FPU kernel at 4 tiles in a 32-bit DST
 and its SFPU kernel at 2 tiles in both modes.
@@ -983,9 +989,28 @@ takes UnpackToSrc.
   (`ComputeUnpackModes`): UnpackToDest where the SFPU kernel reads it, UnpackToSrc where the FPU kernel reads it.
   A bf16 DFB gets no entry, so it takes a source register, which holds bf16 exactly. The validator accepts
   UnpackToDest on a 32-bit format only with a 32-bit DST. On Quasar, the JIT folds the modes into one kernel-wide
-  `constexpr bool UnpackToDestEn`, and `copy_tile` passes that flag to the LLK. The flag has no format check: a
-  bf16 operand in a kernel with one UnpackToDest DFB goes to the DST too. No kernel of this op mixes the two
-  today. F17 does: a bf16 operand beside an fp32 operand of the SFPU kernel.
+  `constexpr bool UnpackToDestEn`, and `copy_tile` passes that flag to the LLK. The LLK sends an operand to the DST
+  only when its width matches the DST's (`operand_fits_unpack_to_dest`, tt-metal#63990), so in a 32-bit DST a bf16
+  operand takes a source register and the datacopy, beside an fp32 operand that unpacks to the DST. The fp32/bf16
+  pair mixes the two routes on the SFPU kernel, with no pair code in the kernel or the factory. Two generic fixes
+  let one kernel mix them:
+  1. **Unpacker 1 takes the copied operand's format.** In a 32-bit DST, the SrcA-route datacopy retags SrcB with one
+     row of its operand through unpacker 1 before it clears SrcB (`retag_insn_for_cleared_srcb`). The kernel's
+     start-up configures both unpackers from a, so after an fp32 a, unpacker 1 holds Float32, which no source
+     register takes, and ttsim aborts (`check_unpack_formats: in_fmt=5 out_fmt=0`). `llk_unpack_A_init_route`
+     (Quasar LLK API) now sets unpacker 1 to the copied operand's format on the SrcA route in a 32-bit DST, in a
+     kernel that unpacks to the DST (`UnpackToDestEn`). Every other kernel keeps its code. Apart from a RawUInt32
+     buffer, only a buffer marked for unpack to the DST gives an unpacker the Float32 output format. So the gate
+     covers every case that the fix cures: `copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`. It is
+     the kernel's flag, not the call site's request, because `transpose_init` sends no unpack-to-DST request for a
+     16-bit operand (UNP_DEST cannot transpose), and its MOP still retags SrcB.
+  2. **SrcA goes back after a held operand.** `expand_dfb` switches both unpackers to the held operand. It now puts
+     SrcA back in the physical-LHS format (`QSR_BINARY_SRCA_FORMAT_DFB`), as `preprocess_impl_dfb` does, so the
+     binary op's copies find SrcA in the format they expect. With one data format, the restore changes nothing.
+
+  In a 32-bit DST, Quasar's datacopy is an ELWADD with a cleared SrcB, which turns a bf16 -0.0 into +0.0: x / (bf16
+  -0.0) gives the inf of the wrong sign, and NaN / (bf16 -0.0) gives inf, not NaN. The native tests hold it as a
+  strict expected failure (`QUASAR_PARITY_GAPS.md` §4).
 - **Why it needs its own handshake.** On UnpackToSrc, a hardware data-valid bit orders the unpacker and math, and
   only math writes the DST. One semaphore, from math to the packer, then orders the DST. On UnpackToDest, the
   unpacker writes the DST from its own thread, with no data-valid bit: metal uses semaphores, not the DST
@@ -1028,13 +1053,13 @@ section base to the unpacker, then waits on an `UNPACK_TO_DEST` semaphore. The u
 6 DM threads + 4 Tensix engines in one `WorkUnitSpec` — the full budget. `4S×4S` and `4S×2S` are both in
 the passing DFB matrix.
 
-**The full DM budget cannot be spent at `C=1`.** `R=4, C=1, W=2` is legal (`max(R,C) % min(R,C)` is
+**The full DM budget does not pay at `C=1`.** `R=4, C=1, W=2` is legal (`max(R,C) % min(R,C)` is
 `4%1`, `(C,W)` is `2%1`) and its endpoint shape has a passing upstream gtest — `DMTensixTest1xDFB4Sx1S`,
-`test_dataflow_buffer_base.cpp:53` — yet it measures **FAIL 73.3%** here. That gtest cannot contradict the
-measurement, because no DM→Tensix test verifies delivered data: **a passing upstream gtest for an endpoint
-shape is not evidence that the shape delivers correct bytes.** The rule is `R <= C and W <= C`, so DM cores
-are only worth spending once the Neos are there; the target topology
-above is the *only* full-budget topology that works.
+`test_dataflow_buffer_base.cpp:53` — yet it measured **FAIL 73.3%** before tt-metal#55276 was fixed
+(2026-09-16). That gtest could not contradict the measurement, because no DM→Tensix test verifies delivered
+data: **a passing upstream gtest for an endpoint shape is not evidence that the shape delivers correct bytes.**
+The config is exact now, but at `C=1` the compute term `176.5/C` binds, so DM cores pay only once the Neos
+are there.
 
 #### 4.1.1 Why STRIDED on every endpoint — and where ALL would belong instead
 
@@ -1132,29 +1157,29 @@ Milestone 0 by experiment: R=2, with and without, compare cycles and hang.
 `page = start + k·W + tid` was verified algebraically to be a real invariant of the STRIDED mapping for
 R≠C≠W (both `C ≥ W` and `C < W`), not only at equal thread counts.
 
-**`num_tiles_per_cycle` stays 1, and this is now a hard constraint, not a simplification.**
-`stride_in_entries = max(R,C)`, but the kernel's intra-chunk tile indices step by **1** (unpack
-`cursor_entry_idx + tile_index`, pack `cursor_entry_idx + wr_entry_ptr++`) while the slot advance is
-`num_tiles × stride_size_tiles`. At `n > 1` with `stride > 1`, tiles 1..n-1 are read from and written into
-**other threads' slots** — silent corruption, no hang. It works today only because everything is
+**`num_tiles_per_cycle` above 1 is exact at any ring stride since #62954 (2026-10-30).** Until then it was a
+hard constraint: `stride_in_entries = max(R,C)`, but the kernel's intra-chunk tile indices stepped by **1** (unpack
+`cursor_entry_idx + tile_index`, pack `cursor_entry_idx + wr_entry_ptr++`) while the slot advance was
+`num_tiles × stride_size_tiles`. At `n > 1` with `stride > 1`, tiles 1..n-1 were read from and written into
+**other threads' slots** — silent corruption, no hang. It worked in phase 1 only because everything was
 single-threaded. `stride_in_entries` is computed **per DFB** from that DFB's own endpoints (`dataflow_buffer.cpp:1140`), so
-`out`'s stride is `max(C,W)` — the guard must therefore be **`n > 1 ⇒ max(R,C) == 1 AND max(C,W) == 1`**.
-(Lifted on 2026-09-22 to a warning with that same condition; the tests above stride 1 now expect wrong
+`out`'s stride is `max(C,W)` — the guard therefore had to be **`n > 1 ⇒ max(R,C) == 1 AND max(C,W) == 1`**.
+(Lifted on 2026-09-22 to a warning with that same condition; the tests above stride 1 then expected wrong
 output.) **2026-10-09: main fixed the pack half** (the pack index now steps by `stride_size_tiles`, so slot p
 receives DEST p); the unpack index still steps by one entry. Measured on craq-sim with all three operands
 borrowed (W = 1), C = 2 and 4, n = 2, 4 and 8: slot p of a batch holds the result of tile floor(p/s), 720 of
 720 tiles, so only the first tile of each batch is right. On the NoC path (W = 2) the counts match; the
 mapping there is not checked tile by tile. The likely cause is the unpack: `llk_unpack_AB` reads input tile p
-of a batch at `cursor_entry_idx + p`, which the cursor converter maps to slot floor(p/s). No experiment has
-confirmed it yet. The tests pin the count, one right tile per batch.
+of a batch at `cursor_entry_idx + p`, which the cursor converter maps to slot floor(p/s). No experiment had
+confirmed it then. The tests pinned the count, one right tile per batch.
 **2026-10-16: main fixed the single-operand unpack** (#60151: `llk_unpack_A` now steps by `stride_size_tiles`). The
 SFPU kernel copies both operands through it, and its batches above ring stride 1 are now exact: on craq-sim, every
 rule case of multiply and divide, with and without activations. That confirms the cause: `llk_unpack_AB` still
 reads tile p of a batch at `cursor_entry_idx + p`, so the FPU kernel keeps one right tile per batch.
-**2026-10-28: `llk_unpack_AB` steps by `stride_size_tiles` too** (#61774), so every batch is exact.
-Naming only `max(R,C)` admits `R=1, C=1, W=2, n=8`, which packs tiles 1..7 into writer-thread-1's slots; that
-is F3 (sharded, the phase that wants `n=8`) crossed with any `W>1`. Alternatively pass a `STRIDE_TILES` CTA
-and index `i * STRIDE_TILES` — but that requires the **`out_of_order_output = true`** pack template
+**2026-10-30: `llk_unpack_AB` steps by `stride_size_tiles` too** (#61774, fixed by #62954), so every batch is exact.
+Naming only `max(R,C)` would have admitted `R=1, C=1, W=2, n=8`, which packed tiles 1..7 into writer-thread-1's
+slots; that is F3 (sharded, the phase that wants `n=8`) crossed with any `W>1`. The alternative was to pass a
+`STRIDE_TILES` CTA and index `i * STRIDE_TILES` — but that required the **`out_of_order_output = true`** pack template
 (`pack.h:88-89`); the default `false` overload *ignores* `output_tile_index` (`llk_pack_tile_api.h:66-72`). (DST capacity is not the limit: a 16-bit DST section holds 8 tiles, `DEST_NUM_TILES_FP16_HALF == 8`.)
 
 ### 4.4 Depth limits
@@ -1205,7 +1230,8 @@ unrepresentable.
    a TODO saying it *should* be public — so an op-side check would have to hardcode 6, which the project
    rule on arch constants forbids. Hardcode it only in the sweep clamp. Genuinely new, and worth adding:
    total L1 budget; `threshold ≤ 255` and `per_txn ≥ 1` (§4.4); `in0`/`in1` same `entry_size` and
-   `num_entries` (§4.2); `num_tiles_per_cycle > 1 ⇒ max(R,C) == 1 AND max(C,W) == 1` (§4.3 — per DFB); and
+   `num_entries` (§4.2); a compute batch above 1 only where `R <= C` and `W <= C` (§3.3; a set batch there is
+   refused); and
    — once DFB call batching is wired — **`capacity >= 2n` per DFB**, i.e. `entries_per_thread >= 2n`. At
    `capacity == n` a producer reserves its whole allocation and the ring degenerates to lock-step at batch
    granularity: no hang, no wrong answer, just a silent loss of all double buffering, which is exactly the
@@ -1213,9 +1239,8 @@ unrepresentable.
    Gate-level *rejection* of the platform-enforced pair is still worth it — a clean `false` beats a throw.
    **Put these in `validate_on_program_cache_miss`, not in `create_program_artifacts`** — the latter runs
    only on a miss, while `validate_*` is called unconditionally even under fast-runtime mode.
-4. **Bring-up tooling, with one caveat.** `TT_METAL_WATCHER=10`; `TT_METAL_LLK_ASSERTS=1` **only at C=1** —
-   `llk_tdma_guard::armed_mask()` is a function-local `static` shared across the 4 Neos, so at C>1 it
-   produces both false negatives and false positives. Also: the real TEN-4746 rule is **same-DFB
+4. **Bring-up tooling, with one caveat.** `TT_METAL_WATCHER=10`; `TT_METAL_LLK_ASSERTS=1` works at any C:
+   since #54201 (2026-08-25) each TRISC has its own `llk_tdma_guard` mask (`thread_local`). Also: the real TEN-4746 rule is **same-DFB
    WAIT→retire**, not "no two counter ops back-to-back" — three consecutive counter ops on three *different*
    DFBs are legal. The existing loop satisfies it and the planned loop inherits that; do not add interposed
    dummy copies to satisfy the stricter reading.
@@ -1262,7 +1287,12 @@ so `-0.0`/NaN cannot alias.
 `math_approx_mode=false`, `fp32_dest_acc_en=false`, `double_buffer_dest`, per-DFB `unpack_modes`, and the
 three DFB `data_format`/`tile_format` values must match the fallback exactly.
 
-**The bf16 oracle does not cover F6** (MX) **or F17** (a 32-bit DST with bf16 operands): each measures its own.
+**The bf16 oracle does not cover F17** (a 32-bit DST with bf16 operands), which measures its own. **F6** (MX)
+composes its oracle from the device's operands in three parts: a reference decode of each MX operand, the
+kernel's bf16 model of this section, and a reference encode of an MX output. The reference codec is written from
+the format's spec and shares no code with ttnn's codec (`mx_reference_codec.py`; the tests are
+`test_binary_ng_mx.py` and `binary_ng_mx_test_utils.py`). The compare is exact: 0 differing elements, and zero
+signs do not count.
 F5 measured its own for fp32, below. F2 measured
 each kernel's rounding on craq-sim, with the device's operands (0 of 32768 elements differ for each rule, and
 the other rule differs on 27% to 47% of them): `subtract`, and `multiply` in fast and approximate mode, run
@@ -1278,8 +1308,7 @@ the smaller exponent to the other's with 7 bits below the bf16 ULP, rounds it ha
 sum to nearest even. About 1 element in 80,000 of a random `add` or `subtract` is then 1 ULP from torch's single
 rounding. `_fpu_add_bf16` in `binary_ng_quasar_test_utils.py` is this model: it matches ttsim on 21M elements, with
 no element different. The oracle is the model alone, and `_FPU_ADD_ROUNDINGS` holds only it. A craq-sim older than
-`b05091aa`, such as `b9d8e2f4`, rounds once. It fails the FPU add and subtract cases of the native module, and the
-failure message says why.
+`b05091aa`, such as `b9d8e2f4`, rounds once. The owner retired craq-sim on 2026-11-13.
 
 F7 measured the activations the same way: 32 cases, two ops by four activations by four placements, and 0 elements
 differ in each case. SQUARE runs on the SFPU wherever it is, and truncates its fp32 result to bf16, as the SFPU
@@ -1305,6 +1334,9 @@ maximum cases in every tile, and no minimum case.
 
 ### 6.2 Routing assertion — without it, a green run proves nothing
 
+*Since the fence (2026-12-02), the default path has one factory, so the tests check outputs, not routes (§7.5 item
+1). The routing assertion below applies to `TTNN_QSR_NATIVE=0` and to phase 1.*
+
 **Primary instrument: `generated/inspector/kernels.yaml`, which costs nothing.** The inspector is on by
 default with no env var and writes the bound kernel sources every run; a probe run emitted exactly the three
 files phase 1 binds. So `grep -c 'kernels_qsr/' == 3 && grep -c 'kernels_dfb/' == 0` is an exact positive
@@ -1314,8 +1346,7 @@ at `R+W>2`), and it pins the *bound kernel identity*, which is what §6.1's conf
 assert.
 
 Optionally also bind `BinaryNgDeviceOperation::select_program_factory` to nanobind and assert the variant
-index is 1, with a negative control (one knob nudged so divisibility fails → index 0; the indices were 2 and 1
-before #62591). **This is not the ~6-line freebie v2 claimed:** binary_ng has no nanobind file at all
+index is 1 (the indices were 2 and 1 before #62591). **This is not the ~6-line freebie v2 claimed:** binary_ng has no nanobind file at all
 (`sources.cmake`: "device backend; no host op / no nanobind"), so it means adding to `binary/binary_nanobind.cpp`
 and returning `program_factory.index()` as an `int` rather than the variant. The quasar matmul precedent is real
 (`matmul_nanobind.cpp:1251-1256`) but no test uses it, so that pattern is itself unexercised.
@@ -1339,14 +1370,15 @@ With the var **off** the gate returns false by construction, so that run only ca
 over-capturing fp32, `subtract`, `post_relu=True`, sharded, or 2-tiles-per-cluster — is reachable only with the
 var **ON**.
 
-Re-baseline first: the quasar binary_ng suites collect **257** on this HEAD — no_bcast 88 + bcast 130 + scalar 25 = 243, **plus
+*Phase 1 (2026-08), kept as a record.* Re-baseline first: the quasar binary_ng suites collect **257** on this HEAD — no_bcast 88 + bcast 130 + scalar 25 = 243, **plus
 `test_binary_ng_descriptor_cache_hit.py` 4 and `test_binary_ng_resnet_add.py` 10**, with zero skip/xfail
 markers anywhere. Include both omitted files: the cache_hit ones are the only coverage of a program-cache hit
 with reallocated buffers, which is precisely the risk §3.3 creates. Note what the ON run actually is —
 5 of 257 are admitted at default knobs (4 of them in cache_hit), and at **target** knobs `lcm = 4` drops
 those, leaving **exactly one** admitted test, the perf benchmark itself. So the ON run is a 256-case
 *gate-rejection* test, not a native-factory test. Record per-file counts and diff the `most_recent_tests.xml` nodeid→outcome map, not the summary
-line.
+line. Today the default path runs every admitted case native, and a refused case raises "not supported", so the
+ON run is the native-factory test.
 
 ### 6.5 PCC is a smoke gate, not the correctness gate
 
@@ -1362,19 +1394,21 @@ blind spot is 1–7 tiles** — one wrap slot, or a one-tile boundary error on �
 
 Not perf rungs — run at every knob step:
 - **T/thread == 1.** 128 total tiles is *admitted* at 4 tiles/cluster, so at R=C=4 every thread runs one
-  iteration: the ring never wraps and the drain is immediate. The ladder's smallest rung is 8, so this is
-  currently untested.
+  iteration: the ring never wraps and the drain is immediate. `test_binary_ng_quasar_native.py` runs it, and
+  a tile count below one per thread (Tc=1).
 - **`entries_per_thread == 1`** — the tightest credit accounting, most likely to expose an off-by-one.
 - **`entries_per_thread` ≫ tiles-per-thread** — a green deep-ring run proves *nothing* about wrap-around.
 
 - **R ≠ W — the phase-1 *target* topology, and the case most likely to be wrong.** R=4/C=1/W=2 has three
   distinct thread counts (`in0`/`in1` stride 4, `out` stride 2), and §4.3's `page = start + k·W + tid`
-  invariant is verified **algebraically, not by a run**. None of the cases above varies R against W.
+  invariant was first verified algebraically. `test_binary_ng_quasar_native.py` now runs the `R != W` arms
+  `4,4,2`, `2,4,2` and `2,1,2`.
 - **Non-divisor wrap** — e.g. `entries_per_thread=3` at 10 tiles/thread. The cases above cover depth 1 (no
   slack) and depth ≫ T (never wraps) but nothing where the ring wraps a *non-integral* number of times,
   which is where `tc_idx`/`wr_ptr` rotation and the `threshold` modulo actually break.
-- **A native-factory program-cache hit** — nothing else dispatches the native factory twice, and §3.3 moves
-  per-thread counts to compile-time args, which is exactly what a stale hit would get wrong.
+- **A native-factory program-cache hit** — §3.3 moves per-thread counts to compile-time args, which is exactly
+  what a stale hit would get wrong. `test_binary_ng_quasar_native.py` runs program-cache hits that rebind borrowed
+  shards (`*_again`).
 - **A second shape**, one where `T/R ≠ 10`. Otherwise nothing distinguishes "correct" from "correct at 1280".
 
 Previously dismissed, now reinstated: **`R=1,C=4` and `R=4,C=1` are NOT covered by the DFB matrix** — the
@@ -1514,7 +1548,7 @@ craq-sim results and their bias directions are the §2.4 table; the sequencing f
 |---|---|---|---|
 | 1 | `reader_threads` R, then `writer_threads` W | R,W ∈ {1,2,4}, `R+W≤6` | **the whole question.** Requires the native factory — `num_threads > 1` is a host-side path, which is why this cannot be measured before implementing |
 | 2 | `compute_threads` C | {1,2,4} | where the win actually is; also where `TENSIX_DEFAULT_LINGER` becomes live |
-| 3 | DFB call batching, reader only | n=2 | banked 1.08×, worth keeping; do **not** batch the writer — `wait_front(n)` delays `pop_front` and starves compute of ring slots, monotonically worse to n=8 |
+| 3 | DFB call batching | the rule's `dm_batch`, reader and writer | 1.81x at `1,1,1` with all three stages batched (craq-sim, 2026-09-10, row F15) |
 | 4 | `entries_per_thread` | as needed | an enabler here, a genuine latency-hiding lever on silicon |
 | 5 | `implicit_sync` | false → true | mechanism study; small here, may matter on silicon |
 
@@ -1531,9 +1565,9 @@ measurement with a written-down prediction, and never put an unmeasured multipli
 
 ### 7.5 The pre/post software gate — one emulator campaign at the end
 
-**Development runs on craq-sim. Emulator use is deliberately minimized: one campaign after phase 1 is
-functionally complete, not per-milestone.** What the design must therefore guarantee is not a schedule but
-a *capability*:
+**Development runs on ttsim (craq-sim until 2026-11-13). Emulator use is deliberately minimized: one
+campaign after phase 1 is functionally complete, not per-milestone.** What the design must therefore
+guarantee is not a schedule but a *capability*:
 
 > **A software gate that selects the pre-native path or the native path at runtime, in one build, on any
 > platform — so a single emulator campaign can measure both arms back to back.**
@@ -1564,22 +1598,34 @@ place those become real numbers, so the switch must still work when we get there
 
 What that capability imposes — each of these is easy to lose by accident:
 
-1. **The Metal 2.0 factory is deprecated on Quasar.** It runs only what the native gate refuses, and the
-   `TTNN_QSR_NATIVE=0` reference arm. It gets no new work. Its removal waits for the emulator campaign, which captures
-   both arms (items 2 and 7). Until then,
-   `TTNN_QSR_NATIVE=0` routes the same input shapes to `ProgramFactoryMetalV2`, because `matches_metal_v2_slice` admits
-   everything the native gate admits, except DRAM shards and a subtile broadcast in fp32. With `TTNN_QSR_NATIVE=0`
-   those raise an error, since #62591 removed `ProgramFactory`.
-   - **What still reaches it in the suites**, with the native factory on: the 24 activation-format cases with fp32
-     inputs and a bf16 output, which pass on it, and the BFP8 and BFP4 cases (10), which fail on it too.
-   - **What else it admits, with no Quasar test behind it:** SFPU ops that native does not run, other mixed output
-     formats, and block-float dtypes in any other case. Their state on Quasar is unknown.
+1. **The Metal 2.0 factory is deprecated on Quasar, and fenced.** With the native factory on, it runs nothing on
+   Quasar: `matches_metal_v2_slice` returns false there unless `TTNN_QSR_NATIVE=0`, so a program that the native gate
+   refuses raises in `select_program_factory`. It stays as the `TTNN_QSR_NATIVE=0` reference arm and gets no new
+   work. Its removal waits for the emulator campaign, which captures both arms (items 2 and 7). With
+   `TTNN_QSR_NATIVE=0` it runs what `matches_metal_v2_slice` admits; DRAM shards and a subtile broadcast in fp32 then
+   raise an error, since #62591 removed `ProgramFactory`.
+   - **Before the fence**, the native gate took every class that the Metal 2.0 factory ran correctly on Quasar: the
+     OpConfig chain ops, pow, remainder with a scalar b, an fp32 output from bf16 inputs and a bf16 output from fp32
+     inputs, and the MX classes (activations, fp32 at either end, another MX format out, a scalar with an MX output).
+     A census of 500 cases measured the classes before and after.
+   - **What raises now, and reached it before:** the classes that it computed wrong or could not build on Quasar
+     (`QUASAR_PARITY_GAPS.md`, "The Metal 2.0 factory on Quasar").
+   - **The tests check outputs, not routes.** With the fence, the default path has one factory: an op that returns
+     ran native, and an op that the native gate refuses raises. So the route checks of the default path are gone:
+     `_binary_ng_since`, `assert_native` and `assert_not_native` (`binary_ng_mx_test_utils.py`) with their calls in the
+     MX tests; `_bound_since` and its route assertions in the parity tests; `test_native_factory_is_engaged` and the
+     route assertions of the uneven-tile tests; the routing checks of the `_ARM_SRC` and `_SHARD_ARM_SRC` child
+     scripts. The refusal tests stay, because they prove that the gate refuses: they check the "not supported" error.
+   - **When the Metal 2.0 factory is deleted, these test parts go with it.** `test_fallback_factory_is_engaged` checks
+     that `TTNN_QSR_NATIVE=0` selects the Metal 2.0 factory, from the kernel sources that `bound_kernel_sources`
+     (`binary_ng_quasar_test_utils.py`) reads. Both go with the factory, and so does the `TTNN_QSR_NATIVE` switch,
+     which then has nothing to switch.
 2. **Both arms selectable in one build.** The switch is a host-side env var plus an arch check; nothing
    about it is craq-sim-specific, and nothing may become so.
 3. **Nothing platform-specific in the harness.** `debug/bench_binary_ng_shapes.py` and
    `debug/prof_summary.py` must not hardcode `/workspaces/sim/libttsim.so`; platform comes from the
    environment. The runtime already abstracts it — `rtoptions().is_simulator_or_emulated()` covers both,
-   `TT_METAL_SIMULATOR` selects craq-sim, `TT_METAL_EMULE_MODE=1` (+ `TT_METAL_MOCK_CLUSTER_DESC_PATH`)
+   `TT_METAL_SIMULATOR` selects the simulator library (ttsim), `TT_METAL_EMULE_MODE=1` (+ `TT_METAL_MOCK_CLUSTER_DESC_PATH`)
    selects the emulated backend — and the quasar test lists already carry per-platform variants.
 4. **The gated metric stays portable.** The per-cluster kernel span (§2.1) comes from the device profiler,
    which works on both. Do not let a craq-sim-only counter become load-bearing: `TTSIM_PERF_TRACE` is a
@@ -1668,25 +1714,25 @@ conflate them.
 |---|---|---|---|
 | **1.0** | — | **Phase-1 slice + thread sweep — DONE 2026-08-27** | no-bcast tensor-tensor, TILE 32x32, bf16, FPU `add`, DRAM-interleaved, no activations, even divisibility. Go/no-go threshold cleared; `R=4,C=4,W=2` is the optimum. |
 | 1.1 | F1 | **Uneven tile counts** | First follow-on now that the criterion is cleared — every later milestone inherits the restriction otherwise. **Explicitly out of Milestone 0 and phase 1.** Mechanism settled: `KernelSpec` has **no per-thread runtime args**, so per-thread counts must be computed in-kernel from `get_my_thread_id()` (available on DM *and* TRISC). |
-| 1.2 | F2 | **subtract, multiply and divide — DONE 2026-10-14** | The native gate admits bf16 `subtract`, `multiply` and `divide` besides `add`. `subtract`, and `multiply` in fast and approximate mode, run the native FPU kernel, which is op-agnostic. `multiply` and `divide` run the SFPU kernel by default in this op, so the default needed a native SFPU kernel: the Metal 2.0 SFPU kernel with the native structure (a share per thread, the compute batch, the tail rings). Its rule batch is 4: it holds a tile in two DST slots, so 4 tiles fill a 16-bit DST section. The legacy binary_ng runs it at 2, because 4 fails on Blackhole for a reason not yet known; on craq-sim 4 is exact at every ring stride since main fixed the single-operand unpack (§4.3). A 32-bit DST section holds only 2 of them. The DST is 32-bit for fp32 tensors and for mixed data formats, so there the rule runs it at 2 (F5, §3.6). `divide` in fast and approximate mode is a reciprocal pass on b before an FPU multiply, an activation chain, and stays on the Metal 2.0 factory. `divide` executes SFPGT, which craq-sim decodes since build `b9d8e2f4`; `ad401613` aborted on it. dchen 2026-10-14: divide moved here from F5, which is now fp32 only. Since 2026-11-03 `maximum` and `minimum` run native too, in bf16 and fp32, on the SFPU kernel, beside every broadcast type that the other SFPU ops take. The change is the gate alone: the defines `binary_max_tile` and `binary_min_tile`, and the kernel's hooks `BINARY_SFPU_INIT` and `BINARY_SFPU_OP`, are the ones that the Metal 2.0 SFPU kernels use. A Python scalar b never reaches binary_ng for these two ops: the op sends it to the unary clamp. Oracles in §6.1. |
-| 1.3 | F3 | **Sharded / borrowed operands — DONE 2026-09-22** | Borrowed all-or-nothing on the native path. The gate admits any borrowed shape, and the factory always runs the tuned compute count, puts the 1-3 tiles that do not divide into three owned tail rings of one entry per compute thread (interim, until the DFB supports a capacity per tile counter: tt-metal#57623), and runs one reader and one writer thread (the DFB host rule for a ring that IS the shard; a shard smaller than C goes through the rings whole); a multi-thread DM publishes one bulk push per tile counter, never one `push_back(S)` as the single-counter WH/BH reader does; the borrowed writer does no credit work, as on WH/BH. Measured `1,4,1` = `4,4,2` = 46.50 cyc/tile at `C=4`, compute batching 3.98x at stride 1, and `1,4,1` at N=8 11.69 with the output wrong until #56194 (status, week of 09-22; exact since #62954, §4.3). Zero NoC ⇒ isolates the compute levers. **Note:** 4-Tensix and `num_tiles_per_cycle > 1` were mutually exclusive until #62954 (§4.3); the rule now runs both (§3.3). High model relevance (ResNet residual add, once the gate admits its fused RELU). |
+| 1.2 | F2 | **subtract, multiply and divide — DONE 2026-10-14** | The native gate admits bf16 `subtract`, `multiply` and `divide` besides `add`. `subtract`, and `multiply` in fast and approximate mode, run the native FPU kernel, which is op-agnostic. `multiply` and `divide` run the SFPU kernel by default in this op, so the default needed a native SFPU kernel: the Metal 2.0 SFPU kernel with the native structure (a share per thread, the compute batch, the tail rings). Its rule batch is 4: it holds a tile in two DST slots, so 4 tiles fill a 16-bit DST section. The legacy binary_ng runs it at 2, because 4 fails on Blackhole for a reason not yet known; on craq-sim 4 is exact at every ring stride since main fixed the single-operand unpack (§4.3). A 32-bit DST section holds only 2 of them. The DST is 32-bit for fp32 tensors and for mixed data formats, so there the rule runs it at 2 (F5, §3.6). `divide` in fast and approximate mode is a reciprocal pass on b before an FPU multiply, an activation chain. It runs native since 2026-12-02 (#67698), except with MX. `divide` executes SFPGT, which craq-sim decodes since build `b9d8e2f4`; `ad401613` aborted on it. dchen 2026-10-14: divide moved here from F5, which is now fp32 only. Since 2026-11-03 `maximum` and `minimum` run native too, in bf16 and fp32, on the SFPU kernel, beside every broadcast type that the other SFPU ops take. The change is the gate alone: the defines `binary_max_tile` and `binary_min_tile`, and the kernel's hooks `BINARY_SFPU_INIT` and `BINARY_SFPU_OP`, are the ones that the Metal 2.0 SFPU kernels use. A Python scalar b never reaches binary_ng for these two ops: the op sends it to the unary clamp. Oracles in §6.1. |
+| 1.3 | F3 | **Sharded / borrowed operands — DONE 2026-09-22** | Borrowed all-or-nothing on the native path. The gate admits any borrowed shape, and the factory always runs the tuned compute count, puts the 1-3 tiles that do not divide into three owned tail rings of one entry per compute thread (interim, until the DFB supports a capacity per tile counter: tt-metal#57623), and runs one reader and one writer thread (the DFB host rule for a ring that IS the shard; a shard smaller than C goes through the rings whole); a multi-thread DM publishes one bulk push per tile counter, never one `push_back(S)` as the single-counter WH/BH reader does; the borrowed writer does no credit work, as on WH/BH. Measured `1,4,1` = `4,4,2` = 46.50 cyc/tile at `C=4`, compute batching 3.98x at stride 1, and `1,4,1` at N=8 11.69 with the output wrong until #56194 (status, week of 09-22; exact since #62954, §4.3). Zero NoC ⇒ isolates the compute levers. **Note:** 4-Tensix and `num_tiles_per_cycle > 1` were mutually exclusive until #62954 (§4.3); the rule now runs both (§3.3). High model relevance (ResNet residual add: its fused RELU runs native since F7, and beside one bf16 and one MX operand since tt-metal#69692). |
 | 1.3a | F16 | **Borrowed L1-interleaved operands — DONE 2026-09-29** | Bank k of an L1-interleaved tensor holds pages k, k+N, ... back to back, and each worker core owns one bank, so three L1-interleaved operands are borrowed as shards are: host-only, on F3's kernels. Every core computes its `ceil(P/N)` slots, and a short bank computes a pad slot. **No tail rings** (dchen): a slice that `C` does not divide keeps the NoC path, where a tail would add about 800 cycles of latency at the same slope. Measured on one basis: the default `1,1,1` from 185.00 to 46.75 cyc/tile (3.96x throughput), `1,4,1` from 166.00 to 46.50, and the tuned `4,4,2` keeps its slope on 2 DM cores instead of 6 (status, week of 09-29). |
 | 1.4 | F4 | **Mixed layouts** | Two parts. **Part 1 DONE 2026-10-05**: the fast paths are the rule and the knobs are overrides (§3.3). **Part 2 DONE 2026-10-06**: every same-shape mix of interleaved, L1-sharded and DRAM-sharded operands runs native, and each operand is borrowed where it sits. One rule, the anchor (`select_borrow_anchor`): a shard anchor is an L1 shard config, which borrows every operand with exactly that memory config, on the allocator's own core list; the slice anchor is the L1 banks, which borrows every L1-interleaved operand. An anchor must run on at least as many clusters as production uses for the op: the cores that hold the output's shards where production borrows the output, else its split of the output tiles over the worker grid (2026-10-07). A Quasar cluster costs about the same per tile borrowed or over the NoC, so a program on fewer clusters takes longer. Among those anchors, the one that borrows the most operands wins; a tie goes to the one that borrows the output, then to the one on more cores. Every other operand moves over the NoC in the anchor's tile order, reader and writer alike (a 2D shard walk or a bank walk), and skips the anchor's pad slots. A borrowed ring of S entries pairs with a NoC ring of another size, because each ring is a FIFO per tile counter. One batch size holds beside every placement, DRAM included (§3.3). Unlike production, the native path borrows the L1-interleaved slices beside a sharded output on all 32 clusters (4.8x faster on craq-sim than a program on the output's 4 clusters), and a shard on all 32 clusters beside any mix. Where the DFB cannot borrow a ring that 4 does not divide beside moving operands, everything moves over the NoC on 32 clusters, until tt-metal#57623. |
-| 1.5 | F5 | **fp32 — DONE 2026-10-19** | The native gate admits a, b and the output in one format, bf16 or fp32. In fp32, add, subtract, multiply and divide all run the SFPU kernel (`is_binary_sfpu_op`). On the native factory fast and approximate mode changes only the routing (the factory always sets `math_approx_mode = false`), and in fp32 the routing is the SFPU kernel either way. So the FPU kernel never runs in a 32-bit DST here; that is F17. Every fp32 operand reaches the DST by `UnpackToDest` (§3.6.1), which main's LLK serves since 2026-10-19. The rule takes the compute batch from the kernel and the DST mode (`native_max_tiles_per_cycle`): 2 for the SFPU kernel in a 32-bit DST, and a larger set batch is refused. No kernel change. Measured on craq-sim `b9d8e2f4`: add, subtract, multiply and divide over the nine op mixes at R1C1W1, rule-n1 and the rule, the tail-ring shards at the two configurations that have tail rings, and SQUARE on a, SQUARE on b and RELU on the result: add, subtract and multiply match torch fp32 bit for bit, and divide is within one fp32 step of torch's quotient (§6.1). int32 excluded pending the DFB-compute bug. |
-| 1.6 | F7 | **Activations (lhs/rhs/post) — DONE 2026-10-14** | The native gate admits activations on a, on b and on the result, which the Metal 2.0 factory already runs. The compute-side self-loop DFBs hold one compute batch per compute thread, because each Neo fills and empties its own tile counter. The FPU preprocess helper takes the kernel's DataflowBuffer objects, as on main since #60207, so no object drains when a call returns. The tail rings carry no activation: beside one, an anchor that borrows all three operands must divide by the compute count, as a slice must, else the op takes the NoC path. RELU on a or b, or beside a chain, runs on the SFPU; craq-sim runs it from build `b9d8e2f4` on, which decodes SFPGT. Oracles in §6.1. Not re-measured (dchen 2026-10-13), so this cost stays a prior: since #52762 `binary_tiles_init` inside `process_tiles` does 2 × `llk_unpack_program_bfd` per tile, burning 2 of 16 unpack partition ids per tile (wraps every 8). |
+| 1.5 | F5 | **fp32 — DONE 2026-10-19** | The native gate admits a, b and the output in one format, bf16 or fp32. In fp32, add, subtract, multiply and divide all run the SFPU kernel (`is_binary_sfpu_op`). On the native factory fast and approximate mode changes only the routing (the factory always sets `math_approx_mode = false`), and in fp32 the routing is the SFPU kernel either way. So the FPU kernel never runs in a 32-bit DST here; that is F17. Every fp32 operand reaches the DST by `UnpackToDest` (§3.6.1), which main's LLK serves since 2026-10-19. The rule takes the compute batch from the kernel and the DST mode (`native_max_tiles_per_cycle`): 2 for the SFPU kernel in a 32-bit DST, and a larger set batch is refused. No kernel change. Measured on craq-sim `b9d8e2f4`: add, subtract, multiply and divide over the nine op mixes at R1C1W1, rule-n1 and the rule, the tail-ring shards at the two configurations that have tail rings, and SQUARE on a, SQUARE on b and RELU on the result: add, subtract and multiply match torch fp32 bit for bit, and divide is within one fp32 step of torch's quotient (§6.1). int32 is refused: the native gate refuses it by dtype, and the Metal 2.0 factory sets unpack-to-Dest only for Float32, so Int32 would unpack through SrcA, which Quasar does not support. |
+| 1.6 | F7 | **Activations (lhs/rhs/post) — DONE 2026-10-14** | The native gate admits activations on a, on b and on the result, which the Metal 2.0 factory already runs. The compute-side self-loop DFBs hold one compute batch per compute thread, because each Neo fills and empties its own tile counter. The FPU preprocess helper takes the kernel's DataflowBuffer objects, as on main since #60207, so no object drains when a call returns. The tail rings carry no activation: beside one, an anchor that borrows all three operands must divide by the compute count, as a slice must, else the op takes the NoC path. RELU on a or b, or beside a chain, runs on the SFPU; craq-sim runs it from build `b9d8e2f4` on, which decodes SFPGT. Oracles in §6.1. Since #66110 (2026-11-19) each TDMA engine has one fixed BFD id, so a `binary_tiles_init` per tile reprograms the same two descriptors and burns no id. Its cost is not measured. |
 | **2.0** | — | **Milestone 2 — reached 2026-10-19 with F5** | The op is dtype-, layout-, memory- and activation-complete for whole-tile operands in one data format, bf16 or fp32. Everything above is "the same op, wider"; everything below changes how a tile is *addressed*. Since 2026-10-20 the native factory is the default on Quasar; `TTNN_QSR_NATIVE=0` runs the Metal 2.0 factory. |
 | 2.0a | F19 | **FPU compute batch above ring stride 1 — DONE 2026-10-30** | Since #62954, `llk_unpack_AB` steps a batch by the ring stride (#61774), so the rule batches the FPU kernel above ring stride 1, at the max batch size, beside every placement (§3.3). Measured on craq-sim in the week of 2026-09-22, before the fix, with wrong output at N=8 (row 1.3): 46.50 → 11.69 cycles per tile on a borrowed shard at 1,4,1, from N=1 to N=8. The gain of the rule since the fix is not measured. |
 | 2.1 | F13 | **Outer-dim broadcast** (leading dims, `N`/`C`/`D`/`nD`) **— DONE** | **Done:** each operand is read through its Map, a cursor per tile counter (§3.4.1), in bf16 and fp32; a dense program compiles to the same instructions. The plan as written: **First in this milestone, because it is a regression rather than new capability** — `kernels_dfb/` already does this and `kernels_qsr/` lost it (§3.4.1). `SubtileBroadcastType::NONE` compares H and W only, so outer dims are a separate axis that `no_bcast` still has to carry. Until it lands every broadcast `add` falls back and gets none of the multi-thread win, which caps the reachable model-level gain. Not a revert: the odometer is sequential and each thread must advance by `num_threads`; put it behind a factory-set compile-time flag so dense shapes keep the measured 165 cyc/tile. |
 | 2.2 | F8 | **Subtile broadcast ROW/COL/SCALAR — DONE** | **Done**, in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with `unary_bcast`. It takes no 32-bit operand on Quasar. So in fp32 the reader expands them in software, inside `scoped_write_lock`, and the compute copies them. Production fills the same way where its LLK lacks a format. ROW: the FPU kernel expands each compute batch into a staging ring, and the SFPU kernel expands it straight into the operand's DST slot. COL and SCALAR are held: the reader reads a page only where it changed, and the compute expands it once into a held ring of two entries per Neo, with compute batches that end at the next multiple of the batch size, or earlier before a change, so that no batch crosses the end of a ring. A tensor whose every dim is 1 is VALUE, in bf16 and fp32: one full tile per Neo, which the reader reads from page 0 and fills from its first element inside `scoped_write_lock`. The plan as written: `ALL` consumer access + remapper fan-out. **Gated on `#51291`** or its stopgap. |
 | 2.3 | F9 | **Mixed broadcast — DONE** | **Done**, in bf16 and fp32, with no code of its own: the ROW operand runs as ROW does, and the COL operand is held. In bf16 the compute expands both with `unary_bcast`: each batch of ROW tiles, and a held COL page once per change. In fp32 the reader fills them. The plan as written was ROW through the LLK and COL through the reader fill; in bf16 COL takes the LLK too, once per page change. |
 | 2.4 | F10 | **Tensor-scalar — DONE** | **Done** in bf16 and fp32: the scalar is VALUE, which the reader fills from the packed scalar into one full tile per Neo inside `scoped_write_lock`; the writer stays output-only. The plan as written: Writer fills `in1` once. Same fence dependency as F8. |
-| 2.5 | F14 | **Per-operand reader allocation** (independent `R_in0` / `R_in1`) | **EMULATOR-ONLY EXPERIMENT — do not sweep this on craq-sim.** Today one `R` feeds both input DFBs, so every reader core reads both operands. There is **no roofline gain**: per-core read count is `T/2` either way, so `165/R` cannot move. The whole case is below that level, and craq-sim models a NoC read as a host `memcpy` — no banks, no rows, no contention — so it would return a confident ~0% and retire the idea for the wrong reason. Per §4.2's rule this is a **floor, not a ceiling**, like `implicit_sync` and ring depth. **Leading hypothesis (mechanism named, magnitude unmeasured): tile-split systematically pairs same-bank DRAM accesses.** With interleaved allocation page `p` maps to bank `p mod N`, and the loop reads `in0[k], in1[k]` — same page index, same bank, different buffers, therefore different rows, so a precharge+activate per tile. Operand-split walks `in0[k], in0[k+2], ...` across distinct banks. Caveat: `R` cores issue concurrently, so the controller may already see an interleaved stream and wash the per-core pattern out. Secondary: each core currently alternates between two `TensorAccessor`s, doubling the cached address-translation working set. **Proportional allocation is the more solid motivation, and it does not need broadcast** — F4 (mixed layouts) is the first point operand costs diverge: a sharded `in0` costs zero NoC while an interleaved `in1` does not, and tile-split forces every core to do one of each. F13 and F10 sharpen it further. **Binding design constraint is the STRIDED ratio rule, not the barrier**: each operand needs `max(p,C) % min(p,C) == 0`, so at `C=4` only `p in {1,2,4}` — 2+2, 4+2, 4+1 legal, **3+1 illegal**, i.e. the naive allocation for a 3:1 traffic ratio is the one that fails. **Nothing at LLK or DFB level prevents any of this:** STRIDED mode exists for `producers != consumers` and one DFB already admits multiple producer KernelSpecs (`:1130`); all three blockers are host/firmware software — `NUM_KERNEL_BARRIERS = 2` (whose header comment names the fix: key the barrier per kernel-group) and deriving a DFB's producer count from its kernel's `num_threads`. The per-node producer/consumer census is **not** a blocker: it is scoped per DFB (§3.3.1-B), so two reader kernels owning one input DFB each pass it. `wait_threads()` returns immediately for `participants <= 1`, so an asymmetric multi-thread + single-thread split never contends for a barrier slot at all — **4+1+1 and 2+1+2 are reachable today; only the symmetric 2+2 needs the barrier change**, and §3.3.1-B enumerates the space and assesses that change as plumbing rather than design. |
-| 2.6 | F15 | **In-flight concurrency** (`implicit_sync`, ring depth, DFB batching) | **BATCHING PULLED FORWARD 2026-09-10 and measured on craq-sim — research §5.0.8-§5.0.11.** `1,1,1` n=1 -> n=8 is **1.81x** throughput (176.00 -> 97.39 cyc/tile), bit-exact, all three stages batched. So the emulator-only reasoning was right for `implicit_sync` and ring depth but **wrong for batching**: batching removes issue overhead, which craq-sim does count, rather than hiding latency it does not model. Three findings that shape the plan. **(a) The two knobs ship together or not at all** — compute must not pop more than the reader pushes, so compute-only batching is a diagnostic arm, not a configuration. Dataflow batching works at every clean `(R,C,W)`: a role owning K tile counters batches within each counter, striding by `K*T`, and rotates between them (STATUS week of 2026-09-17 slide 3, research §5.0.13; 260 runs bit-exact). On 09-17, compute batching was correct only at ring stride 1, until tt-metal#56194 landed. (2026-10-09: main fixed the pack half, #56194. #62954 then fixed the unpack half, #61774, so every compute batch is exact now, §4.3. The rest of this cell is the record of 09-17.) **(b) The deliverable is `4,4,2` n=8: 26.56 cyc/tile measured against n=1's 44.00, 1.66x, writer-bound, blocked only by #56194.** At n=1 `4,4,2`'s three roofs sit within 7% of each other; batching compresses the compute chain and hands the roofline to the writer. **(c) `4,4,2` n=1 remains the default and the best correct configuration until the fix lands.** What stands in the way is SILENT DATA CORRUPTION rather than a block — above stride 1 the compute half writes `1 - ceil(n/S)/n` of each batch to the wrong L1 offset and returns wrong data with no error; the factory `TT_FATAL` is the only reason that reads as a refusal. `2,2,2` n=8 is an engine-constrained option: **48.70** cyc/tile projected against `4,4,2` n=1's measured **44.12**, i.e. **90% of the throughput on 60% of the engines** (4 DM + 2 Neo vs 6 DM + 4 Neo). Firm projection: a measured n=8 aggregate divided by an exactly-validated factor of 2. The bug is in the metal LLK pack path — `get_output_tile_index` adds +1 entry per tile where `dfb_slot_cursor_offset_units` divides by `stride_size_tiles`, so at stride > 1 consecutive tiles collapse onto one offset (**tt-metal#56194**; `hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`, and `cb_api.h:146` does it right on the unpack side). Batching still cannot substitute for threading at equal n — `1,1,1` fully batched (97.39) loses to `2,2,2` unbatched (88.25). **And N is a narrow knob regardless of any of this: N>1 requires the two operand shapes to be EQUAL and the operands L1-sharded.** Any broadcast forces N=1 — subtile because compute indexes inside the tile, outer-dim because only the *interleaved* reader duplicates tiles through zeroed strides while N>1 is gated on sharding, and the sharded reader pushes just its own shard (`reader_interleaved_no_bcast.cpp`, `#if SRC_SHARDED`). **Watch which way the implication runs:** the `no_bcast` kernel is selected on `SubtileBroadcastType::NONE`, the broader condition — `shapes equal` ⊂ `subtile NONE`, so it serves equal shapes, but NONE does not imply equal shapes since an outer-dim broadcast passes it. What narrows NONE to equal shapes in production's gate is the sharding half: `is_native_L1_sharding` admits all-three-sharded only when `a.logical_shape() == b->logical_shape()` (`binary_ng_utils.cpp:806`). Add DRAM-interleaved (never implemented on WH/BH; the Quasar-native knobs are the first to batch it) and the paying case on WH/BH is one of three: L1-sharded with equal shapes, where the reader just pushes resident tiles so the gain is entirely compute-side. **Our kernels support neither broadcast kind yet** — outer-dim is 2.1 / F13, subtile is 2.2 / F8 — so every batching measurement is on dense shapes, and F13 does not interact with the batch knob (it restores the interleaved path, where N is 1 either way). **N=1 is the norm; N>1 is the exception.** Treat the Quasar experiment as instrumentation for the cost model first (it is what pinned `C` as a delivery roof). **That said, the interleaved row is a cheap opportunity worth taking while the code is fresh:** no architecture has ever implemented DRAM-interleaved no-broadcast N>1, the factory already ports the sharded policy (`:578-581`), and extending it is one branch plus `entries_per_thread = 2N` over kernels already measured bit-exact, gated so the default `4,4,2` n=1 is untouched. It buys speed at `4,4,2` only after #56194 lands. `implicit_sync` and ring depth remain **EMULATOR-ONLY** on the original §7.4 grounds: measured <= **1.10x** / **1.02x** there, both **floors, not ceilings**, real size unknown. **They are one lever, not three** (§7.6): ring `capacity`, batch `n` and removing the wait are facets of *how many tile transfers are in flight at once*, coupled by `capacity >= 2n`. Sweep as a single axis against thread counts. **Known negative, do not re-run: batching the WRITER is actively harmful** — `wait_front(n)` delays `pop_front` and starves compute of ring slots, degrading monotonically to 1.02x at `n=8`. That measurement is descriptor-factory and single-threaded, so it is a prior rather than a native-path result, but the mechanism is DFB semantics and both native dataflow-only arms agree with it (`1,1,1` 0.0%; `2,2,2` a net loss). Treat it as a standing caution for any future batching work, not as a measured native-path result. The native factory currently runs explicit sync (`disable_dfb_implicit_sync_for_all=true`), so `implicit_sync` is off and turning it on is the experiment. |
-| **3.0** | — | **Milestone 3 — reached 2026-10-31 with F8 and F9 in fp32** | Broadcast-complete. What remains is the long tail: a different physical layout, the op families with their own kernels, a format that does not exist in TTNN yet, tensors in mixed data formats, and ND shards. |
-| 3.1 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment. |
-| 3.2 | F12 | **where / quantization / int32** | Own kernel families; int32 blocked on the DFB-compute bug. |
-| 3.3 | F6 | **MX formats** | Quasar replaces all BFP with MX; the ResNet slice that ships as bf8 is MXINT8 here. Bigger than a dtype widening — see §8.1. Deprioritized 2026-08-22: it needs a new TTNN `DataType` plus IDMA gasket support, so it is the one item whose cost is dominated by work **outside this op**. F17 comes after it since 2026-10-15 (dchen). |
-| 3.4 | F17 | **Mixed data formats** | The operands in different data formats (bf16 with fp32), or the output in a data format other than the operands' (bf16 into fp32, fp32 into bf16). Each gives a 32-bit DST, and every case where the FPU kernel meets a 32-bit DST is one of them (§3.6): add, subtract, and multiply in fast and approximate mode run it at most 4 tiles per batch; multiply and divide by default run the SFPU kernel at most 2. The gate admits them, and the rule takes the batch from the DST mode and the kernel, never from a data format. It needs F5's 32-bit DST and `UnpackToDest`. The §6.1 oracles were measured in a 16-bit DST, so this item measures its own. In production an 8-tile FPU batch with mixed fp32 and bf16 operands gave a wrong tile 4 in each batch, which set its bound of 4; the Metal 2.0 factory still takes 8 (§3.5, not run). Today a mixed pair does not run on Quasar: the Metal 2.0 gate requires one input format, so the op raises an error. A bf16 operand beside an fp32 operand of the SFPU kernel also meets the kernel-wide `UnpackToDestEn` (§3.6.1). Added 2026-10-15 (dchen). |
+| 2.5 | F14 | **Per-operand reader allocation** (independent `R_in0` / `R_in1`) | **EMULATOR-ONLY EXPERIMENT — do not sweep this on craq-sim.** Today one `R` feeds both input DFBs, so every reader core reads both operands. There is **no roofline gain**: per-core read count is `T/2` either way, so `165/R` cannot move. The whole case is below that level, and craq-sim models a NoC read as a host `memcpy` — no banks, no rows, no contention — so it would return a confident ~0% and retire the idea for the wrong reason. Per §4.2's rule this is a **floor, not a ceiling**, like `implicit_sync` and ring depth. **Leading hypothesis (mechanism named, magnitude unmeasured): tile-split systematically pairs same-bank DRAM accesses.** With interleaved allocation page `p` maps to bank `p mod N`, and the loop reads `in0[k], in1[k]` — same page index, same bank, different buffers, therefore different rows, so a precharge+activate per tile. Operand-split walks `in0[k], in0[k+2], ...` across distinct banks. Caveat: `R` cores issue concurrently, so the controller may already see an interleaved stream and wash the per-core pattern out. Secondary: each core currently alternates between two `TensorAccessor`s, doubling the cached address-translation working set. **Proportional allocation is the more solid motivation, and it does not need broadcast** — F4 (mixed layouts) is the first point operand costs diverge: a sharded `in0` costs zero NoC while an interleaved `in1` does not, and tile-split forces every core to do one of each. F13 and F10 sharpen it further. **Binding design constraint is the STRIDED ratio rule, not the barrier**: each operand needs `max(p,C) % min(p,C) == 0`, so at `C=4` only `p in {1,2,4}` — 2+2, 4+2, 4+1 legal, **3+1 illegal**, i.e. the naive allocation for a 3:1 traffic ratio is the one that fails. **Nothing at LLK or DFB level prevents any of this:** STRIDED mode exists for `producers != consumers` and one DFB already admits multiple producer KernelSpecs (`:1130`); the blocker left is host software: deriving a DFB's producer count from its kernel's `num_threads`. The barrier blocks nothing since 2026-10-09: each DM kernel owns a barrier slot (`get_barrier_id()`). The per-node producer/consumer census is **not** a blocker: it is scoped per DFB (§3.3.1-B), so two reader kernels owning one input DFB each pass it. **4+1+1, 2+1+2 and 2+2+2 are all reachable**, and §3.3.1-B enumerates the space. |
+| 2.6 | F15 | **In-flight concurrency** (`implicit_sync`, ring depth, DFB batching) | **BATCHING PULLED FORWARD 2026-09-10 and measured on craq-sim — research §5.0.8-§5.0.11.** `1,1,1` n=1 -> n=8 is **1.81x** throughput (176.00 -> 97.39 cyc/tile), bit-exact, all three stages batched. So the emulator-only reasoning was right for `implicit_sync` and ring depth but **wrong for batching**: batching removes issue overhead, which craq-sim does count, rather than hiding latency it does not model. Batching ships: the rule batches the DM and the compute at the max batch size beside every placement and broadcast type (§3.3). Measured on craq-sim before the fixes: `4,4,2` n=8 26.56 cyc/tile, 1.66x over n=1 (output wrong until #56194 and #61774, fixed 2026-10-06 and 2026-10-30). The gain of the rule since the fixes is not measured. The 09-17 record is in STATUS, week of 2026-09-17. `implicit_sync` and ring depth remain **EMULATOR-ONLY** on the original §7.4 grounds: measured <= **1.10x** / **1.02x** there, both **floors, not ceilings**, real size unknown. **They are one lever, not three** (§7.6): ring `capacity`, batch `n` and removing the wait are facets of *how many tile transfers are in flight at once*, coupled by `capacity >= 2n`. Sweep as a single axis against thread counts. The writer-only loss (1.02x at n=8) was measured on the descriptor factory, single-threaded, before the counter-major walk; the shipped rule batches the writer. The native factory currently runs explicit sync (`disable_dfb_implicit_sync_for_all=true`), so `implicit_sync` is off and turning it on is the experiment. |
+| **3.0** | — | **Milestone 3 — reached 2026-10-31 with F8 and F9 in fp32** | Broadcast-complete. What remains is the long tail: native row-major kernels (the front end tilizes since #69236), the op families with their own kernels, and ND shards. The MX slice (row 3.3) and mixed data formats (row 3.4) are done. |
+| 3.1 | F11 | **Row-major — front end DONE 2026-12-14** | #69236: the op tilizes each row-major operand with the Quasar `to_layout`, runs the TILE op, and untilizes the result when both operands are row-major. Native row-major kernels are a follow-up, behind a go/no-go threshold on ttsim-perf cycles. Quasar needs explicit 16-byte RM shard-width alignment. |
+| 3.2 | F12 | **where / quantization / int32** — where TST and TTS DONE 2026-12-03 | **where** (#68279): `where(c, s, t)` and `where(c, t, s)` (WHERE_TST, WHERE_TTS) run native with a bf16 condition, tensor value and output of one shape, interleaved, no activation, on the where branch of the SFPU kernel. The other where forms call the mainline `ttnn.where`. Quantization and int32: own kernel families. int32 is blocked: the native gate refuses it by dtype, and the Metal 2.0 factory sets unpack-to-Dest only for Float32, so Int32 would unpack through SrcA, which Quasar does not support (ttsim v1.18.0 stops in `check_unpack_formats`). |
+| 3.3 | F6 | **MX formats — the binary_ng slice DONE 2026-11-12** | The native gate admits a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX out, for the six ops on both kernels, at every placement and beside an outer-dim broadcast. One predicate, `is_mx()`, covers the eight MX formats. The unpacker and the packer convert MX through Float16_b, so the DST is 16-bit and the rule's batch is the one of bf16 (§3.6). Out of the slice: a scalar beside an MX input, two MX input formats, an op beyond the six base ops (and divide in fast and approximate mode), and an activation together with a subtile broadcast. Since 2026-12-02 (#67698) an activation, fp32 at either end, another MX format out, and a bf16 or fp32 scalar with an MX output run native. One bf16 and one MX operand (#67474) run too, with an activation since tt-metal#69692. A subtile broadcast runs without an activation. No kernel change. The oracle is in §6.1. Quasar replaces all BFP with MX; the ResNet slice that ships as bf8 is MXINT8 here. Deprioritized 2026-08-22, when TTNN had no MX `DataType`. F17 comes after it since 2026-10-15 (dchen). |
+| 3.4 | F17 | **Mixed data formats — DONE 2026-12-08** | The operands in different data formats (bf16 with fp32), or the output in a data format other than the operands' (bf16 into fp32, fp32 into bf16). Each gives a 32-bit DST (§3.6). The gate takes the batch from the DST mode and the kernel, never from a data format. It needs F5's 32-bit DST and `UnpackToDest`. The §6.1 oracles were measured in a 16-bit DST, so this item measures its own. An output in another format: fp32 into bf16 for every fp32 program, and bf16 into fp32 for the ops of `widening_op`, where add, subtract, and multiply in fast and approximate mode run the FPU kernel at most 4 tiles per batch (the DST room, not a measured value; in production an 8-tile FPU batch with mixed fp32 and bf16 operands gave a wrong tile 4 in each batch, which set its bound of 4, and the Metal 2.0 factory still takes 8, §3.5, not run). Operands in different formats (since 2026-12-08): an fp32 and a bf16 operand, either way round, for add, subtract, multiply, divide, maximum and minimum, also in fast and approximate mode, on the SFPU kernel at most 2 tiles per batch, into an fp32 or a bf16 output. Each operand takes the route its width allows, and two generic fixes let one kernel mix the routes (§3.6.1); the kernel and the factory hold no pair code. Only the fp32 operand may take a subtile broadcast, which the reader fills; no activation is admitted. The result is the fp32 op on the device operands, rounded to nearest even into a bf16 output: exact, except divide, within 2 fp32 ULP into an fp32 output and 1 bf16 ULP into a bf16 output. Added 2026-10-15 (dchen). |
 | 3.5 | F18 | **ND shards** | An operand or the output in the `ND_SHARDED` layout. TTNN uses that layout only when no 2D strategy can express the shards: more shards than banks (round-robin, several per bank), a block across several dims, or 2D blocks on a core set that is not a rectangle. Production moves ND shards over the NoC and never borrows them (since #60507). The native gate rejects them (`is_2d_shard_layout`), and so does the Metal 2.0 gate, so today the op raises an error on Quasar. Scope: the gate admits L1 and DRAM ND operands as moved operands, the borrow decision never borrows an ND operand, and the worker grid maps an ND grid to its sub-device as production does. TensorAccessor already reads the ND distribution spec. Borrowing waits for a model that needs it: when a, b and the output share one ND spec, the local pages of each cluster line up, as in untilize's identical-spec factory. No Quasar model sends an ND tensor to a binary op today. Added 2026-10-19 (dchen). |
 
 **F6 at M3.3** is a decision, not a derivation — by explicit call 2026-08-22, reaffirmed. Its cost
@@ -1708,11 +1754,11 @@ test, which also violates the `[24,32)` BFD partition), there is a known HW bug 
 production-ready; then the hardening pass (strict gate, CI wiring, knobs into the hash). The env-var default
 flipped on 2026-10-20: the native factory runs on Quasar unless `TTNN_QSR_NATIVE=0`.
 
-### 8.1 Notes for the MX-format phase (F6; read only when it is actually scheduled)
+### 8.1 Notes on MX formats (F6)
 
-- **Prerequisite v1 missed entirely: there is no MX `DataType` in TTNN.** `tensor_types.hpp` ends at
-  `INT8 = 9`, so a TTNN tensor cannot hold MX. F6 needs a new `DataType`, a
-  `datatype_to_dataformat_converter` arm, a tile-size arm and a host pack path — not just format plumbing.
+- **TTNN holds MX tensors since 2026-10-28.** `tensor_types.hpp` has the eight MX `DataType`s, `MXFP8_E4M3`
+  to `MXINT2`, with their `datatype_to_dataformat_converter` arms, tile sizes and host pack paths. `is_mx()` is
+  their predicate.
 - **Host MX packing does exist** (`mxint.hpp`, `mxfp4/6/8.hpp`, `impl/data_format/mx_tile_pack.hpp`). Only the **IDMA gaskets** lack it, so MX cannot be
   staged or converted through the dispatch engine.
 - **Host and device `DataFormat` disagree numerically, and the device reuses the BFP encodings:** host
@@ -1723,42 +1769,30 @@ flipped on 2026-10-20: the native factory runs on Quasar unless `TTNN_QSR_NATIVE
 - **An MX tile is a two-region object** `[scales padded to L1 alignment][packed elements]`. That breaks more
   than `entry_size`: `base_entry_idx = (base − tc_slots[0].base_addr) / entry_size` and the BFD x/y/z address
   generator both assume a homogeneous tile, and `llk_unpack_program_bfd` takes a single `TensorShape` + base
-  + format. The "multi-TC not handled" TODO there is benign for phase 1 and F3 but **not** for MX.
+  + format. On ttsim the native factory moves the three MX tile sizes (1,056, 544 and 288 B) exactly at the
+  rule's thread counts, on five placements (DRAM and L1 interleaved, an uneven L1 height shard, a DRAM width
+  shard, and a mix), with full batches. Other knob settings were not run.
 - **Carve-out to encode:** `enable_2x_src_register` must stay **false** for eltwise — Mxfp4-only, and valid
   only for the matmul family (MVMUL/MVMULDI) and the GAPOOL column reduce; other instructions "produce
   garbage math results". Silent wrong answer, not a hang. It defaults to false.
-- `is_block_float()` is a `DataType` predicate over BFLOAT8_B/BFLOAT4_B — **vacuously false** on Quasar and
-  therefore harmless today. It needs an arm only once MX `DataType`s exist.
-- MX is two's-complement with an E8M0 block scale — a genuinely different encoding, not a rename.
+- `is_block_float()` stays a BFP-only predicate (BFLOAT8_B, BFLOAT4_B) on purpose: BFP and MX share "TILE only,
+  packed on the host", but not the encoding or the packer. `is_mx()` is the separate MX predicate, and the native
+  gate uses it.
+- MX is a different encoding from BFP, not a rename: one E8M0 scale per block of 32 values. An MX float element
+  is sign-magnitude. An MXINT element is two's complement, except that its code -2^w (0x80 in mxint8) decodes to
+  -0, by the RTL reading of tt-regen-spec 4.2.
 
 ## 9. Prerequisites, deferred, and open
 
 ### 9.1 Prerequisites outside this op — gate items, not nice-to-haves
 
-1. **`bfd_state` must become `thread_local` before `compute_threads > 1`.**
-   **Filed: https://github.com/tenstorrent/tt-llk/issues/1678** (2026-08-19; draft + full reasoning in
-   `tt-llk-issue-bfd-state-shared-across-neos.md`).
-   **Status semantics: this blocks CONCLUSIONS at C>1, not progress.** Writing the C=4 path and running it
-   on craq-sim is fine; treating a green craq-sim C=4 run as validation, or reporting its cycles, is not.
-   craq-sim is blind to mechanism 2 (synchronous stores, no store buffer ⇒ no reordering) and *deterministic*
-   about mechanism 1 (instruction-granularity interleaving ⇒ fires every run or never), so a pass there is
-   evidence-free. Note the bit-exact oracle would silently absorb this: a race that happens to produce
-   correct data on the fixed schedule passes, banking a false green. If mechanism 1 does fire, expect
-   garbage or an unpacker hang at C=4 — recognize it as this issue rather than debugging our own kernel.
-   `tt_llk_quasar/common/inc/llk_bfd_alloc.h:117` declares it as a plain `inline` global; the shared-globals
-   handshake is keyed on **trisc_id, not neo_id**, so NEO0–3's TRISC0 share one allocator and 4 SPMD compute
-   threads race in `binary_tiles_init`. Two failure paths: `llk_unpack_AB_api.h:50-57` re-reads
-   `bfd_current<E>()` after programming, so a concurrent alloc points this Neo's MOP at a descriptor never
-   programmed in its own table; and the unsynchronised lazy-init lets a Neo read `next == 0` and hand out an
-   id in another TRISC's partition, where the shared 32-entry BFD table lets the packer clobber an unpack
-   descriptor. Fix: `thread_local` (mirroring `dest_register_offset`) plus passing the returned id through
-   instead of re-reading.
+1. **Closed.** `bfd_state` was shared across the Neos (tt-llk#1678, filed 2026-08-19, closed 2026-09-04). Since
+   #66110 (2026-11-19) each TDMA engine has one fixed BFD id, so there is no allocator to share.
    **Why this survived:** `DMTensixTest1xDFB4Sx4S` exists but its consumer kernel documents that DM→Tensix
    L1 verification is **omitted** — 4-Tensix DFB coverage with no data check. Worth reporting upstream
    independently of this project.
-2. **`llk_tdma_guard::armed_mask()` is a function-local `static` shared across Neos**, so
-   `TT_METAL_LLK_ASSERTS=1` yields false negatives *and* false positives at C>1. Either make it
-   `thread_local` or restrict the flag to C=1 and say so in the bring-up notes.
+2. **Closed by #54201** (2026-08-25): the `llk_tdma_guard::armed_mask()` mask is per-TRISC `thread_local`, so
+   `TT_METAL_LLK_ASSERTS=1` works at C>1.
 
 ### 9.2 Silicon-only ceilings — invisible to craq-sim
 

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,9 @@ class ControlPlane;
 namespace tt::tt_metal {
 
 class dispatch_core_manager;
+namespace internal {
+class DeviceEventListener;
+}  // namespace internal
 
 class RiscFirmwareInitializer : public FirmwareInitializer {
 public:
@@ -72,8 +76,8 @@ private:
         std::vector<uint8_t>& worker_logical_col_to_virtual_col,
         std::vector<uint8_t>& worker_logical_row_to_virtual_row);
     // tensor_prefetcher_signal_noc_xy for `device_id` (firmware_common.h): for each of the `num_dram_banks` banks
-    // of the bank tables, the coords of the DRISC that holds the bank's Tensor prefetcher op signal counters, or
-    // zeros where the device has no programmable DRAM cores.
+    // of the bank tables, the coords of the core that holds the bank's Tensor prefetcher op signal counters (its
+    // DRISC, or the dispatch engine that runs the prefetcher), or zeros where the device runs no prefetcher.
     void generate_tensor_prefetcher_signal_table(
         tt::ChipId device_id, size_t num_dram_banks, std::vector<uint32_t>& tensor_prefetcher_signal_noc_xy) const;
     void initialize_device_bank_to_noc_tables(
@@ -91,6 +95,8 @@ private:
         dev_msgs::go_msg_t::ConstView go_msg,
         std::optional<CoreCoord> end_core = std::nullopt);
     void initialize_and_launch_firmware(tt::ChipId device_id);
+    // An emulated device has no firmware to load or start; this writes the L1 state firmware launch leaves.
+    void initialize_emulated_firmware_state(tt::ChipId device_id);
     dev_msgs::core_info_msg_t populate_core_info_msg(
         tt::ChipId device_id, HalProgrammableCoreType programmable_core_type) const;
     uint32_t get_active_erisc_launch_flag_addr();
@@ -120,6 +126,9 @@ private:
     std::unordered_map<tt::ChipId, std::vector<uint8_t>> worker_logical_col_to_virtual_col_;
     std::unordered_map<tt::ChipId, std::vector<uint8_t>> worker_logical_row_to_virtual_row_;
     std::unordered_map<tt::ChipId, std::vector<uint32_t>> tensor_prefetcher_signal_noc_xy_;
+
+    // Reads device events while the firmware runs; started before launch, stopped first at teardown.
+    std::unique_ptr<internal::DeviceEventListener> device_events_;
 
     bool initialized_ = false;
 };

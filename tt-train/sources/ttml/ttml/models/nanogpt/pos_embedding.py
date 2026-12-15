@@ -38,7 +38,7 @@ def sin_pos_embedding_np(seq_len: int, d_model: int) -> np.ndarray:
 
 
 class PositionalEmbedding(AbstractModuleBase):
-    """Positional embedding matching C++ PositionalEmbedding."""
+    """Fixed sinusoidal positional embedding."""
 
     def __init__(self, sequence_length: int, embedding_dim: int, dropout_prob: float = 0.0) -> None:
         """Initialize positional embedding.
@@ -71,7 +71,7 @@ class PositionalEmbedding(AbstractModuleBase):
         Returns:
             Output tensor with positional embeddings added
         """
-        # Simply add the positional embedding tensor (matching C++ ops::add(input, m_positional_embedding))
+        # Simply add the positional embedding tensor
         if len(input.shape()) != 4:
             raise ValueError(f"PositionalEmbedding: input tensor must have 4 dimensions. Got rank {len(input.shape())}")
         if input.shape()[2] != self.sequence_length:
@@ -90,7 +90,7 @@ class PositionalEmbedding(AbstractModuleBase):
 
 
 class TrainablePositionalEmbedding(AbstractModuleBase):
-    """Trainable positional embedding matching C++ TrainablePositionalEmbedding."""
+    """Trainable positional embedding."""
 
     def __init__(
         self,
@@ -122,7 +122,7 @@ class TrainablePositionalEmbedding(AbstractModuleBase):
         Returns:
             Output tensor with positional embeddings added
         """
-        # Simply add the positional weight tensor (matching C++ ops::add(input, m_weight))
+        # Simply add the positional weight tensor
         if len(x.shape()) != 4:
             raise ValueError(
                 f"TrainablePositionalEmbedding: input tensor must have 4 dimensions. Got rank {len(x.shape())}"

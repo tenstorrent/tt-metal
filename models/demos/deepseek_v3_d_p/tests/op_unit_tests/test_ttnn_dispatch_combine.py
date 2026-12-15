@@ -67,6 +67,7 @@ def run_dispatch_combine(
     dispatched_buffer_layout,
     is_ci_env=False,
     is_ci_v2_env=False,
+    sp_axis=0,
 ):
     """Test end-to-end TTNN dispatch→combine round-trip with host reduction."""
     if (is_ci_env or is_ci_v2_env) and dispatched_buffer_layout == ttnn.ROW_MAJOR_LAYOUT:
@@ -81,12 +82,13 @@ def run_dispatch_combine(
 
     num_devices = mesh_device.get_num_devices()
 
-    mesh_config = extract_mesh_config(mesh_device)
-    sp_axis = mesh_config.sp_axis
+    mesh_config = extract_mesh_config(mesh_device, sp_axis)
     dispatch_group_size = mesh_config.dispatch_group_size
     num_dispatch_groups = mesh_config.num_dispatch_groups
 
-    logger.debug(f"Testing with {mesh_device.shape=}, {num_devices=} {dispatch_group_size=} {num_dispatch_groups=}")
+    logger.debug(
+        f"Testing with {sp_axis=}, {mesh_device.shape=}, {num_devices=} {dispatch_group_size=} {num_dispatch_groups=}"
+    )
     ttnn.visualize_mesh_device(mesh_device)
 
     # Compute configuration constants (use dispatch_group_size for dispatch/combine parallelism)
@@ -201,6 +203,7 @@ def run_dispatch_combine(
         expert_dispatch_table=expert_dispatch_table,
         num_links=num_links,
         experts_per_chip=experts_per_chip,
+        sp_axis=sp_axis,
     )
     tt_dispatch_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = tt_moe_routing_setup(
         ttnn_top_k_experts_indices=indices,
@@ -220,7 +223,7 @@ def run_dispatch_combine(
     )
 
     # Validate routing setup outputs against torch reference
-    ep_composer = get_ep_mesh_composer(mesh_device)
+    ep_composer = get_ep_mesh_composer(mesh_device, sp_axis)
     host_offsets = ttnn.to_torch(ttnn.unsqueeze_to_4D(tt_dispatch_offsets), mesh_composer=ep_composer).squeeze(2)
     host_token_counts = ttnn.to_torch(ttnn.unsqueeze_to_4D(tt_expert_token_counts), mesh_composer=ep_composer).squeeze(
         2
@@ -415,7 +418,10 @@ def dispatch_combine_shape_params():
 _MESH_IDS = (
     "fabric2d-torus-y-4x1-2link",
     "fabric2d-torus-y-8x1-2link",
+    "fabric2d-mesh-2x4-2link",
     "fabric2d-mesh-4x2-2link",
+    "fabric2d-torus-x-4x4-2link",
+    "fabric2d-torus-xy-4x4-2link",
     "fabric2d-torus-xy-8x4-2link",
 )
 _MESH_CONFIGS = [param for param in ALL_MESH_CONFIGS if param.id in _MESH_IDS]
@@ -463,8 +469,7 @@ def test_ttnn_dispatch_combine(
     is_ci_env,
     is_ci_v2_env,
 ):
-    sp_axis = extract_mesh_config(mesh_device).sp_axis
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device,
         seq_len_per_chip,
@@ -713,8 +718,7 @@ def test_ttnn_dispatch_combine_top4(
     # dispatch_buffer_capacity_factor: ceil(N/2) of the most conservative integer
     # N such that dgs*seq*N >= theoretical worst-case dispatch buffer. Real traffic
     # never approaches the worst case, so half-capacity is sufficient.
-    sp_axis = extract_mesh_config(mesh_device).sp_axis
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device=mesh_device,
         seq_len_per_chip=PREFILL_CHUNK_TOKENS_PER_CHIP,

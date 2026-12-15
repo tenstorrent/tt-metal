@@ -15,7 +15,7 @@
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 256 (inclusive)
+ * kt_dim: even number from 2 to 254 (inclusive)
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -26,14 +26,15 @@
  * @brief Configure the unpack thread for a compressed custom_mm block matmul.
  *
  * @tparam transpose: Transpose the SrcA read, values = <true/false>
- * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>
+ * @tparam clear_src: Zero both SrcB banks once here, values = <true/false>. Must match the clear_src of
+ *                    @ref llk_math_compressed_custom_mm_init.
  * @param operand0: CB of the activations, whose face_r_dim this reads. Its data goes to SrcB.
  * @param operand1: CB of the compressed weights, unused here.
  * @note Call this before @ref llk_unpack_AB_compressed_custom_mm, and again after any other op has run, in
  *       particular one that writes SrcB, SCRATCH_SEC0-2 or GPRs PERF_UNPACK_NUM_TILES_1-3.
  * @note On the math thread, pair with @ref llk_math_compressed_custom_mm_init.
  */
-template <bool transpose = false, bool clear_src = true>
+template <bool transpose, bool clear_src>
 inline void llk_unpack_AB_compressed_custom_mm_init(const std::uint32_t operand0, const std::uint32_t operand1) {
     SAN_HOOK(unsupported());
     // Swap operands, for matmul operand0 goes to SrcB and operand1 goes to SrcA
@@ -51,7 +52,7 @@ inline void llk_unpack_AB_compressed_custom_mm_init(const std::uint32_t operand0
  * @param operand1: CB of the compressed weights; its read pointer is the start of the weight stream.
  * @param base_address_meta: Byte address of the per-tile format metadata; see
  *                           @ref _llk_unpack_AB_compressed_custom_mm_ for the layout.
- * @param kt_dim: Inner dimension in tiles, an even number from 2 to 256.
+ * @param kt_dim: Inner dimension in tiles, an even number from 2 to 254.
  * @param ct_dim: Output width in tiles, 1 to 64, as long as the output tiles fit in DEST.
  * @note Call @ref llk_unpack_AB_compressed_custom_mm_init first.
  * @note On the math thread, pair with @ref llk_math_compressed_custom_mm.

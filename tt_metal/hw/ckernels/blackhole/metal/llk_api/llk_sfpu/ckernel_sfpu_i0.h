@@ -29,40 +29,26 @@ struct I0Series {
     static constexpr float A11 = 1.50E-22f;
 };
 
-// Whether calculate_i0 advances dest from its second SFPSTORE through ADDR_MOD_6 (programmed by
-// i0_init) or with a separate dest increment per row pair. A throttled matmul (MM_THROTTLE > 0)
-// programs ADDR_MOD_6 for its own MOP, and the fused-activation matmul / conv kernels run
-// matmul_block and the activation back to back without re-running either init, so in a kernel
-// built with MM_THROTTLE neither i0_init nor calculate_i0 touches ADDR_MOD_6.
+// Whether calculate_i0 advances dest from its second SFPSTORE through ADDR_MOD_6 or with a separate
+// dest increment per row pair. A throttled matmul (MM_THROTTLE > 0) programs ADDR_MOD_6 for its own
+// MOP, and the fused-activation matmul / conv kernels run matmul_block and the activation back to back
+// without re-running either init, so in a kernel built with MM_THROTTLE calculate_i0 leaves
+// ADDR_MOD_6 alone.
 #if defined(MM_THROTTLE) && MM_THROTTLE > 0
 constexpr bool I0_STORE_INCR = false;
 #else
 constexpr bool I0_STORE_INCR = true;
 #endif
 
-/**
- * @brief Programs the state calculate_i0 reads: vConstFloatPrgm0-2 = I0Series::A5, A4, A3, and
- *        (unless the kernel is built with MM_THROTTLE) ADDR_MOD_6 = {dest.incr = 4}, two sfpi rows,
- *        which the paired SFPSTORE selects directly (Blackhole SFPSTORE carries a 3-bit addr-mod index).
- * @note Run it after any other SFPU op's init and before calculate_i0: both the programmable
- *       constant registers and ADDR_MOD_6 are shared with other ops' inits.
- */
-inline void i0_init() {
-    if constexpr (I0_STORE_INCR) {
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
-    }
-    math::reset_counters(p_setrwc::SET_ABD_F);
-    vConstFloatPrgm0 = I0Series::A5;
-    vConstFloatPrgm1 = I0Series::A4;
-    vConstFloatPrgm2 = I0Series::A3;
-}
+inline void i0_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 /**
  * @brief I0(x) for ITERATIONS dest rows: the Horner chain of I0Series in t = x*x, evaluated for
  *        two rows per trip so the second row's SFPMADs fill the first row's dependency stalls.
  *        A11..A9 stay in LREGs across the loop, A5..A3 come from vConstFloatPrgm0-2.
  * @tparam ITERATIONS: Dest rows to process; must be even.
- * @note Call i0_init first; this reads vConstFloatPrgm0-2 and ADDR_MOD_6 as it programs them.
+ * @note The body programs vConstFloatPrgm0-2 (= A5, A4, A3) and, unless built with MM_THROTTLE,
+ *       ADDR_MOD_6 (dest.incr = 4, two sfpi rows) itself, and restores the dest.incr = 2 invariant on exit.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_i0() {
@@ -70,6 +56,13 @@ inline void calculate_i0() {
     const vFloat a11 = I0Series::A11;
     const vFloat a10 = I0Series::A10;
     const vFloat a9 = I0Series::A9;
+    // The paired SFPSTORE selects ADDR_MOD_6 directly (Blackhole SFPSTORE carries a 3-bit addr-mod index).
+    if constexpr (I0_STORE_INCR) {
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
+    }
+    vConstFloatPrgm0 = I0Series::A5;
+    vConstFloatPrgm1 = I0Series::A4;
+    vConstFloatPrgm2 = I0Series::A3;
 
     // Not unrolled: sfpi rolls an unrolled body into the replay buffer from slot 0, and this
     // body (38 instructions per trip) would fill all 32 slots, including the FPU's [16, 32) that
@@ -112,6 +105,11 @@ inline void calculate_i0() {
             dst_reg[1] = r1 * t1 + I0Series::A0;
             dst_reg += 2;
         }
+    }
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    if constexpr (I0_STORE_INCR) {
+        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     }
 }
 

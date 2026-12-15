@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <tuple>
+#include <tt_stl/assert.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "device/rgb_to_yuv_device_op_types.hpp"
 
@@ -50,6 +51,7 @@ inline prim::YUVCoefficients yuv_coefficients(YUVColorSpace color_space, RGBRang
             kr = 0.2627f;
             kb = 0.0593f;
             break;
+        default: TT_THROW("Unsupported YUV color space");
     }
     const float kg = 1.f - kr - kb;
 

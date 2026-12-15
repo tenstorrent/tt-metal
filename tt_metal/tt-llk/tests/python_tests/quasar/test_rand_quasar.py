@@ -19,6 +19,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
+    flat_axes,
     generate_quasar_sfpu_format_variants,
     input_output_formats,
     parametrize,
@@ -251,6 +252,7 @@ def _rand_config(
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Rand),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -272,7 +274,6 @@ def _rand_config(
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -304,10 +305,12 @@ def _run_rand(configuration, format_variant: QuasarSfpuVariant, element_count: i
     return values
 
 
+RAND_FLAT_NAMES = ("case", "format_variant", "dest_sync", "input_dimensions")
+
+
 @pytest.mark.quasar
-@parametrize(rand_case_formats_sync_dims=generate_rand_combinations())
-def test_rand_quasar(rand_case_formats_sync_dims):
-    case, format_variant, dest_sync, input_dimensions = rand_case_formats_sync_dims[0]
+@parametrize(**flat_axes(RAND_FLAT_NAMES, generate_rand_combinations()))
+def test_rand_quasar(case, format_variant, dest_sync, input_dimensions):
     configuration = _rand_config(case, format_variant, dest_sync, input_dimensions)
     values = _run_rand(
         configuration, format_variant, input_dimensions[0] * input_dimensions[1]

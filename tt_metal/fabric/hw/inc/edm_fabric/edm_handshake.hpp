@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "internal/ethernet/dataflow_api.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_context_switch.hpp"
 #include "hostdevcommon/fabric_common.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_handshake_types.hpp"
 
@@ -73,7 +74,7 @@ FORCE_INLINE void sender_side_handshake(
         if (count == HS_CONTEXT_SWITCH_TIMEOUT) {
             count = 0;
 #if defined(ARCH_WORMHOLE) || (defined(PHYSICAL_AERISC_ID) && PHYSICAL_AERISC_ID == 0)
-            run_routing();
+            fabric_run_routing();
 #endif
         } else {
             count++;
@@ -97,7 +98,7 @@ FORCE_INLINE void receiver_side_handshake(
         if (count == HS_CONTEXT_SWITCH_TIMEOUT) {
             count = 0;
 #if defined(ARCH_WORMHOLE) || (defined(PHYSICAL_AERISC_ID) && PHYSICAL_AERISC_ID == 0)
-            run_routing();
+            fabric_run_routing();
 #endif
         } else {
             count++;

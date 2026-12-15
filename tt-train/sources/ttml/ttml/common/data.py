@@ -8,7 +8,6 @@ import sys
 
 import numpy as np
 from datasets import load_dataset
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 # Redirect datasets library logging to stdout (non-error) / stderr (error)
 # to avoid all messages going to stderr by default.
@@ -76,42 +75,6 @@ class CharTokenizer:
 
     def decode(self, ids):
         return "".join(self.itos[i] for i in ids)
-
-
-# --- Build tokenizer + dataset splits ---
-def prepare_data(yaml_config):
-    text = load_shakespeare_text()
-
-    training_config = yaml_config.get("training_config", {})
-    use_bpe = training_config.get("tokenizer_type", "char") == "bpe"
-    tokenizer_path = training_config.get("tokenizer_path", "")
-
-    if use_bpe:
-        assert tokenizer_path, "tokenizer_path is required when use_bpe is true"
-        tokenizer_path = os.path.join(os.environ["TT_METAL_HOME"], "tt-train", tokenizer_path)
-        if os.path.isdir(tokenizer_path):
-            bpe = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
-        elif os.path.isfile(tokenizer_path):
-            # Load directly from a single tokenizer.json file
-            bpe = PreTrainedTokenizerFast(tokenizer_file=tokenizer_path)
-        else:
-            raise FileNotFoundError(f"Tokenizer path not found: {tokenizer_path}")
-        vocab_size = bpe.vocab_size
-        encode = lambda t: np.array(bpe.encode(t), dtype=np.uint32)
-        decode_fn = lambda ids: bpe.decode(list(ids))
-    else:
-        ctok = CharTokenizer(text)
-        vocab_size = (ctok.vocab_size + 31) // 32 * 32  # pad to multiple of 32
-        encode = lambda t: np.array(ctok.encode(t), dtype=np.uint32)
-        decode_fn = lambda ids: ctok.decode(list(ids))
-
-    # Encode full corpus, split 90/10
-    ids = encode(text)
-    n = len(ids)
-    n_train = int(n * 0.9)
-    train_ids = ids[:n_train]
-    val_ids = ids[n_train:]
-    return train_ids, val_ids, vocab_size, decode_fn
 
 
 def get_batch(split_ids: np.ndarray, seq_len: int, batch_size: int):

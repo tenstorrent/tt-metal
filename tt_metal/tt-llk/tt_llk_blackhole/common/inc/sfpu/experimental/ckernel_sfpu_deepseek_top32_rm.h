@@ -10,7 +10,7 @@
 #include "ckernel_addrmod.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
-#include "lltt.h"
+#include "llk_assert.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "sfpu/experimental/ckernel_sfpu_set_dst_write_addr_offset.h"
@@ -27,7 +27,7 @@ template <bool is_fp32_dest_acc_en>
 inline void bitonic_top32_load8(std::uint32_t offset, std::uint32_t dist)
 {
     constexpr std::uint32_t dst_indices_offset  = 128; // 2 tile x 64 rows per tile
-    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::LO16;
+    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
 
     std::uint32_t face_offset = offset >> 4;
     std::uint32_t ld_offset   = (offset & 0xF) + face_offset * 32;
@@ -45,7 +45,7 @@ template <bool is_fp32_dest_acc_en>
 inline void bitonic_top32_store8(std::uint32_t offset, std::uint32_t dist)
 {
     constexpr std::uint32_t dst_indices_offset  = 128; // 2 tile x 64 rows per tile
-    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::LO16;
+    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
 
     std::uint32_t face_offset = offset >> 4;
     std::uint32_t ld_offset   = (offset & 0xF) + face_offset * 32;
@@ -63,7 +63,7 @@ template <bool is_fp32_dest_acc_en>
 inline void bitonic_top32_load16(std::uint32_t dist0, std::uint32_t dist1)
 {
     constexpr std::uint32_t dst_indices_offset  = 128; // 2 tile x 64 rows per tile
-    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::LO16;
+    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
 
     // Load 16 consecutive numbers
     TTI_SFPLOAD(p_sfpu::LREG0, 0, ADDR_MOD_7, 0);
@@ -100,7 +100,7 @@ template <bool is_fp32_dest_acc_en, bool alt_addr_mod = false>
 inline void bitonic_top32_store16(std::uint32_t dist0, std::uint32_t dist1)
 {
     constexpr std::uint32_t dst_indices_offset  = 128; // 2 tile x 64 rows per tile
-    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::LO16;
+    constexpr InstrModLoadStore instr_mod_index = is_fp32_dest_acc_en ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
 
     // Load 16 consecutive numbers
     TTI_SFPSTORE(p_sfpu::LREG0, 0, ADDR_MOD_7, 0);
@@ -260,9 +260,51 @@ inline void bitonic_top32_inc_x4_dest(std::uint32_t inc, bool cr)
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+// Whether ADDR_MOD_6 currently holds the top32 stride (between configure and restore).
+// Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en).
+#ifdef ENABLE_LLK_ASSERT
+inline bool llk_assert_top32_rm_addrmod_held = false;
+#else
+extern bool llk_assert_top32_rm_addrmod_held;
+#endif
+
+/**
+ * @brief Program ADDR_MOD_6 with the top32 stride: the alternate stores advance dest by 16 rows.
+ *
+ * @note Call @ref _top32_rm_restore_addrmod_ before any op that relies on the ADDR_MOD_6 invariant (dest += 2).
+ * Between the two, every top32 step must run with own_addrmod = false, and nothing may write ADDR_MOD_6.
+ */
+inline void _top32_rm_configure_addrmod_()
+{
+    LLK_ASSERT(!llk_assert_top32_rm_addrmod_held, "top32_rm: ADDR_MOD_6 is already configured");
+    LLK_ASSERT_BLOCK(llk_assert_top32_rm_addrmod_held = true);
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_6);
+}
+
+/**
+ * @brief Restore the ADDR_MOD_6 invariant (dest += 2) after @ref _top32_rm_configure_addrmod_.
+ */
+inline void _top32_rm_restore_addrmod_()
+{
+    LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: restore without a matching configure");
+    LLK_ASSERT_BLOCK(llk_assert_top32_rm_addrmod_held = false);
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+}
+
+/// @tparam own_addrmod true: set and restore ADDR_MOD_6 here. false: run between @ref _top32_rm_configure_addrmod_ and
+///         @ref _top32_rm_restore_addrmod_.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool own_addrmod = true>
 inline void _bitonic_top32_phases_steps_(const int idir)
 {
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_configure_addrmod_();
+    }
+    else
+    {
+        LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: own_addrmod = false needs _top32_rm_configure_addrmod_ first");
+    }
+
     bool dir = idir;
     // produce bitonic sequences len=16
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -314,6 +356,11 @@ inline void _bitonic_top32_phases_steps_(const int idir)
         bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
         dir = !dir;
     }
+
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_restore_addrmod_();
+    }
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool top_min>
@@ -331,9 +378,20 @@ inline void _bitonic_top32_merge_(const bool across_tiles)
     }
 }
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+/// @tparam own_addrmod true: set and restore ADDR_MOD_6 here. false: run between @ref _top32_rm_configure_addrmod_ and
+///         @ref _top32_rm_restore_addrmod_.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool own_addrmod = true>
 inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
 {
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_configure_addrmod_();
+    }
+    else
+    {
+        LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: own_addrmod = false needs _top32_rm_configure_addrmod_ first");
+    }
+
     // Step 5
     bool dir = idir;
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
@@ -364,6 +422,11 @@ inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
         bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
         dir = !dir;
     }
+
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_restore_addrmod_();
+    }
 }
 
 // clang-format off
@@ -382,12 +445,23 @@ inline void _bitonic_top32_rebuild_(const bool idir, const bool skip_second)
  */
 // clang-format on
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool top_min>
+/// @tparam own_addrmod true: set and restore ADDR_MOD_6 here. false: run between @ref _top32_rm_configure_addrmod_ and
+///         @ref _top32_rm_restore_addrmod_.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool top_min, bool own_addrmod = true>
 inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
 {
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_configure_addrmod_();
+    }
+    else
+    {
+        LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: own_addrmod = false needs _top32_rm_configure_addrmod_ first");
+    }
+
     constexpr std::uint32_t odd_col_offset = 2;
     constexpr bool decreasing              = false;
-    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
 
     /// Step 1
     // Build len 32 bitonic sequences from the pre-sorted data
@@ -402,7 +476,7 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
             bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
             dir = !dir;
         }
-        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(
+        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en, false /* own_addrmod */>(
             /* idir */ decreasing, /* skip_second */ false);
         set_dst_write_addr_offset(tile_offset + odd_col_offset);
     }
@@ -414,11 +488,16 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
     for (int col = 0; col < 2; col++)
     {
         _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ false);
-        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ dir, /* skip_second */ true);
+        _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en, false /* own_addrmod */>(/* idir */ dir, /* skip_second */ true);
         dir = !dir;
         set_dst_write_addr_offset(tile_offset + odd_col_offset);
     }
     set_dst_write_addr_offset(tile_offset);
+
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_restore_addrmod_();
+    }
 }
 
 // clang-format off
@@ -428,19 +507,35 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_prep_(std::uint32_t dst_index)
  */
 // clang-format on
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+/// @tparam own_addrmod true: set and restore ADDR_MOD_6 here. false: run between @ref _top32_rm_configure_addrmod_ and
+///         @ref _top32_rm_restore_addrmod_.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool own_addrmod = true>
 inline void _bitonic_top32_of_1024_rm_pre_sorted_combine_(std::uint32_t dst_index)
 {
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_configure_addrmod_();
+    }
+    else
+    {
+        LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: own_addrmod = false needs _top32_rm_configure_addrmod_ first");
+    }
+
     constexpr std::uint32_t odd_col_offset = 2;
     constexpr bool decreasing              = false;
     constexpr bool increasing              = true;
-    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ true);
-    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ decreasing, /* skip_second */ true);
+    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en, false /* own_addrmod */>(/* idir */ decreasing, /* skip_second */ true);
     set_dst_write_addr_offset(tile_offset + odd_col_offset);
     _bitonic_top32_merge_<APPROXIMATION_MODE, is_fp32_dest_acc_en, decreasing>(/* across_tiles */ true);
-    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en>(/* idir */ increasing, /* skip_second */ true);
+    _bitonic_top32_rebuild_<APPROXIMATION_MODE, is_fp32_dest_acc_en, false /* own_addrmod */>(/* idir */ increasing, /* skip_second */ true);
     set_dst_write_addr_offset(tile_offset);
+
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_restore_addrmod_();
+    }
 }
 
 // clang-format off
@@ -467,12 +562,23 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_combine_(std::uint32_t dst_inde
  */
 // clang-format on
 
-template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+/// @tparam own_addrmod true: set and restore ADDR_MOD_6 here. false: run between @ref _top32_rm_configure_addrmod_ and
+///         @ref _top32_rm_restore_addrmod_.
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, bool own_addrmod = true>
 inline void _bitonic_top32_of_1024_rm_pre_sorted_final_(std::uint32_t dst_index)
 {
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_configure_addrmod_();
+    }
+    else
+    {
+        LLK_ASSERT(llk_assert_top32_rm_addrmod_held, "top32_rm: own_addrmod = false needs _top32_rm_configure_addrmod_ first");
+    }
+
     constexpr bool decreasing              = false;
     constexpr std::uint32_t odd_col_offset = 2;
-    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[DstTileShape::Tile32x32];
+    const std::uint32_t tile_offset        = dst_index << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
 
     /// Step 1
     // Merge even and odd cols and rebuild, then store to odd cols
@@ -665,22 +771,16 @@ inline void _bitonic_top32_of_1024_rm_pre_sorted_final_(std::uint32_t dst_index)
         bitonic_top32_ph3_st4_to_1(decreasing);
         bitonic_top32_store16<is_fp32_dest_acc_en, true>(4, 8);
     }
-}
 
-inline void _top32_rm_configure_addrmod_()
-{
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 16},
+    if constexpr (own_addrmod)
+    {
+        _top32_rm_restore_addrmod_();
     }
-        .set(ADDR_MOD_6);
 }
 
 inline void _top32_rm_init_()
 {
     _sfpu_load_config32_(0xF, 0x0, 0x4); // Set bit [2] of the SFPU_CONTROL_REG to enable index tracking mode
-    _top32_rm_configure_addrmod_();
 }
 
 } // namespace sfpu

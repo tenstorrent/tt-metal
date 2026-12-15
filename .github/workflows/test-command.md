@@ -57,7 +57,7 @@ concurrency:
   group: "gh-aw-${{ github.workflow }}-${{ github.event.issue.number }}"
 
 engine: copilot
-model: claude-sonnet-5
+model: claude-sonnet-5.5
 
 # Cost backstop, matching the skills-reviewer workflows. `/test` is invoked by hand, so
 # spend scales with how often developers reach for it rather than with repo activity —
