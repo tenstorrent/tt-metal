@@ -909,3 +909,26 @@ State at 10:55 PST:
 - No free note by 13:30 PST, or the restart fails: a `ROWS t1917` note with the new time (from block 40 about 55 min
   after the start; from the forward-3 state alone 50 blocks, about 4.5 h).
 - The probe of the wait: `bash tt-project/t1917/wake1917f.sh` (passes at 13:30 PST 12-15; starts nothing).
+
+## Run 7680 (12-15, from 11:08 PST)
+
+- 11:10 PST: sent the coordinator's yes for an 11:05 PST window to Quad (c3723b73b8a30e9f, by the 10:55 PST update); the
+  11:11 PST update made it void (Quad's free note 9cd6e51f309d11f3: window ended 10:55 PST, no more reboots today), so I
+  voided it with reply e55aa033286d9964 (the coordinator's note 9773dd1f7047211a stands).
+- 11:12 PST: `restart-c31.sh` started remote detach `t1917-r4-bf16c` on yyz2-c31u02 (block state sha256 equal). Log:
+  11:15:33 PST "forward 4: goes on after block 40 from block-ckpt.pt". 10 blocks at about 330 s: forward 4 ends about
+  12:10 PST. Nothing of mine on yyz2-d26u08 (the paused copy had exited at 10:49 PST).
+- 11:14 PST: watcher `t1917-watchc31` (run dir 7680: `t1917-watchc31.log`, `.rc`) pulls forward03.pt and
+  final-latent-video.pt, compares on the project host, posts both rows to the coordinator and to ltx-rt-mac (the
+  final-latent post names the two device-against-half cells as not made and what one rerun would need), records
+  progress on o942. Note `ROWS t1917 restart:` sent 11:15 PST (rows 12:20 PST, at the latest 12:40 PST).
+- EXACT NEXT STEP when the watcher's rc is there:
+  rc 0: read `$P/fw-twin-forward4-local.txt` and `$P/fw-twin-final-local.txt`; fill the cells of `$P/ROWS.md` marked
+  `<!--R4H_FORWARD4-->` and `<!--R4H_FINAL-->` and the reading's fl107 bullet; `ttp obligation receipt o942 "<evidence>"`;
+  `touch /home/smarton/fasth3/private/t1917/beat.stop`; `tp-commit --check`; hand off `done` with the eight cells
+  (`message` = the answer for the chat: rows, the reading, paths, note ids).
+  rc 3 (render ended without the file) or 75 (watch over) or 4: read the remote log's last 20 lines and first error
+  line; a `ROWS t1917` note with the new time; restart from the newest saved block with `restart-c31.sh` after
+  refreshing `$D/r4h/block-ckpt.pt` and its `.sum-` file if the box has a newer block state.
+  If the box went down: `ROWS t1917` note at once, then restart from the newest saved block when it answers.
+- Do not start the r4a device rerun (update of 10:55 PST); ltx-rt-mac says if it wants it.

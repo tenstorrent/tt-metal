@@ -73,7 +73,7 @@ if [ ! -s $P/note-fw-twin-final-local.txt ]; then
   FF=$P/fw-twin-final-local.txt
   if compare $FF '^half final video latent' tt-project/t1917/cmpcpu1917.py --ref $LR --half $L; then
     F=$(grep -m1 '^half final video latent' $FF | sed 's/^half final video latent *//')
-    post note-fw-twin-final-local "ROWS per-forward read R4 half-precision bar (final latent): $JOB. Final video latent, the authors' code with the transformer in bfloat16 against their fp32 run, PCC/rel RMS over the clip, then by latent-frame span (first, early, middle, late, last): $F. The device's final latent against fp32 (job r4a): 0.9852/0.172 (by span 0.9998 0.9950 0.9836 0.9815 0.9990). $ORIGIN No device-against-half cell: the pass file of the device was only on a box that is gone."
+    post note-fw-twin-final-local "ROWS per-forward read R4 half-precision bar (final latent): $JOB. Final video latent, the authors' code with the transformer in bfloat16 against their fp32 run, PCC/rel RMS over the clip, then by latent-frame span: $F. The device's final latent against fp32 (job r4a): 0.9852/0.172 (by span 0.9998 0.9950 0.9836 0.9815 0.9990). The run was cut by a reboot (10:23 PST 12-15) at block 40 of 50 of forward 4 and went on from that saved state. No device-against-half cell at forward 4 or the final latent: the device's pass file was only on a box that is gone. One device rerun would give both (job r4a again: free pass, under 600 s, through the broker on yyz2-c21u08 after staging); not started, say if you want it."
     ttp obligation progress o942 "R4 half-precision bar final latent, half against fp32, posted $(now): $F; file $FF" > /dev/null 2>&1
     echo "watchc31: $(now) final-latent row posted"
   fi
