@@ -1,0 +1,37 @@
+Task 1927: reading rule. Written 18:41 PST 12-14, before the device job of this task was sent and before any clip
+of it existed. Not rewritten later.
+
+Clips: one raw render, arms a (3 small + 1 full, Euler, fast as served) and b (3 small + 1 full, LCM in every
+stage), seeds 42, 43, 44, the Momo start + end picture job of task 1923 (10 s, 1344x768). Every variant is exported
+once from the raw frames (first generation) through serving's chain as task 1923 ran it: hqdn3d=0.0001:0.0001:6:4.5,
+then the variant's sharpen, then libx264 veryfast crf 17 with serving's x264 line; F23 on a crf 23 copy.
+Variants: none (no sharpen), u25 (unsharp=5:5:0.25:5:5:0, as served), k25, k15, k10 (the 5x5 kernel that rounds to
+nearest, at 0.25, 0.15 and 0.10).
+
+Measures: task 1923's, unchanged (its RULE.txt, measure1923.py, region1923.py, the first_frames detail field it read):
+  S wall  mean |(hp[t-1] + hp[t+1]) / 2 - hp[t]|, hp = grey minus its 5x5 box blur, frames 215..242, patch 1024,120,128,128
+  F, F23  still-area flicker on the export and on its crf 23 copy
+  knit, mouth   the S form in the boxes 416,548,160,112 and 608,280,160,80
+  detail  the first_frames detail field against the start picture, at the frame task 1923 read it (frame 0)
+
+The rule (judged on arm a, the recipe as served; arm b's rows are given beside it, with the same rule read as a second line):
+  A kernel variant 'confirms on first-generation frames' when on each of the three seeds
+    (1) its wall S is at most 1.10 x the wall S of the none export of the same arm and seed
+        (a lower S is not a miss), and
+    (2) its detail is at or above the detail of the none export of the same arm and seed.
+  One seed missing either line: 'not confirmed', with the seed and line named.
+  Read first for k25 (the kernel handed to serving in task 1923's note), then the same two lines for k15 and k10.
+  The u25 row is the control: the roughness finding itself holds on first-generation frames when u25's wall S is
+  more than 1.10 x none's on each seed. If the control does not hold, the kernel rows are given with no verdict.
+  F and F23 are rows, not part of the rule; a kernel F more than 3 % above none's on a seed is named.
+  Knit rows are given with no pass line (task 1923: the sharpening itself lifts knit shimmer in step with its factor).
+
+Teeth (arms a and b, export none): rows are the mouth S of the rule above, the mouth box's edge raggedness is read
+  by look on 3x crops at six frames a seed (the same frame numbers in both arms, picked by teeth pixels before the
+  crops are looked at) and labelled 'by look'. 'b is more even' needs: by look on at least 5 of the 6 frames on each
+  seed. Anything less: 'mixed' with the counts. Head shift and brightness of frames 1 to 8 against the start
+  picture are rows for both arms; a head dip is named when the brightness of any of frames 1..8 is more than
+  2 grey levels under the start picture's and the other arm's is not.
+  Luma lines are read on raw clips; the serving host corrects them for users.
+
+No verdict here on what the serving boxes run: that is the serving project's and the owner's call.
