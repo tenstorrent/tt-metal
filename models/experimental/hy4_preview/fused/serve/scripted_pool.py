@@ -54,8 +54,10 @@ class ScriptedPoolModel:
     pooled = True
     _opened = False  # (as a device model built on a mesh someone else opened)
 
-    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, drafts_on_device=False, **ignored):  # fmt: skip
+    def __init__(self, mesh_device=None, max_positions=65536, pool_frames=64, vocab=120832, pass_s=0.0, prefill_s=0.0, keep_logits=False, draft_steps=None, draft_miss=5, chain_whole=True, prefill_grid=None, drafts_on_device=False, role="both", **ignored):  # fmt: skip
         self.mesh = mesh_device
+        self.role = str(role)
+        assert self.role in ("both", "prefill", "decode"), f"role {role!r}"
         if (
             prefill_grid is not None
         ):  # (a pass may start on a finer grid than the chunk: PrefillDecodeModel(prefill_grid=))
@@ -81,12 +83,16 @@ class ScriptedPoolModel:
         self.chain_whole = bool(chain_whole)
         self.block_stats = {"blocks": 0, "rows": 0, "committed": 0}
         self.max_positions = -(-int(max_positions) // FRAME) * FRAME
-        self.bench_frames = self.max_positions // FRAME
+        self.bench_frames = 0 if self.role == "decode" else self.max_positions // FRAME
         self.pool_frames = int(pool_frames)
         self.vocab = int(vocab)
         self.pass_s, self.prefill_s = float(pass_s), float(prefill_s)
         self.pool = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.pool_frames)]
-        self.bench = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.bench_frames)]
+        self.bench = (
+            None
+            if self.role == "decode"
+            else [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.bench_frames)]
+        )
         # the MTP layer's entries (a model with drafts): per pool frame the token a DECODE pass ran at each position
         # (every pass of such a model runs the layer on its live rows; the prefill stack does not, and a copy between
         # the workbench and the pool leaves the layer's slot as it is). An entry is the conversation's where it
@@ -94,8 +100,8 @@ class ScriptedPoolModel:
         self.mtp = [np.full(FRAME, -1, dtype=np.int32) for _ in range(self.pool_frames)]
         self.ranges_checked = 0
         self.tables = [[] for _ in range(self.rows)]
-        self.dm = SimpleNamespace(supports_logits=bool(keep_logits))
-        if self.dfly:
+        self.dm = None if self.role == "prefill" else SimpleNamespace(supports_logits=bool(keep_logits))
+        if self.dm is not None and self.dfly:
             self.dm.drafter = SimpleNamespace(d_in=True, per_pass=True)
             self.dm.walk_stats = lambda: {"passes": self.calls["decode"], "mismatches": 0, "fallbacks": 0}
             self.dm.stamp = {"form": "dfly2 (scripted_pool stand-in)"}
@@ -109,16 +115,22 @@ class ScriptedPoolModel:
 
     # ---- the three copies ------------------------------------------------------------------------------------------
     def copy_in(self, pairs) -> None:
+        if self.role == "decode":
+            raise RuntimeError("ScriptedPoolModel(role='decode') has no workbench")
         self.calls["copy_in"] += 1
         for pool, bench in pairs:
             self.bench[int(bench)] = self.pool[int(pool)].copy()
 
     def copy_out(self, pairs) -> None:
+        if self.role == "decode":
+            raise RuntimeError("ScriptedPoolModel(role='decode') has no workbench")
         self.calls["copy_out"] += 1
         for bench, pool in pairs:
             self.pool[int(pool)] = self.bench[int(bench)].copy()
 
     def copy_pool(self, pairs) -> None:
+        if self.role == "decode":
+            raise RuntimeError("ScriptedPoolModel(role='decode') has no copy programs")
         self.calls["copy_pool"] += 1
         sources = [(self.pool[int(a)].copy(), self.mtp[int(a)].copy()) for a, _ in pairs]
         for (_, b), (frame, entries) in zip(pairs, sources):
@@ -126,6 +138,8 @@ class ScriptedPoolModel:
 
     # ---- prefill ---------------------------------------------------------------------------------------------------
     def prefill_bench(self, ids, start: int, end: int) -> None:
+        if self.role == "decode":
+            raise RuntimeError("ScriptedPoolModel(role='decode') has no prefill stack")
         start, end = int(start), int(end)
         assert start % self.prefill_grid == 0 and 0 < end - start <= self.prefill_chunk, (start, end)
         assert end <= len(ids) and end <= self.bench_frames * FRAME, (end, len(ids), self.bench_frames)
@@ -143,6 +157,8 @@ class ScriptedPoolModel:
 
     # ---- decode ----------------------------------------------------------------------------------------------------
     def set_tables(self, frames) -> None:
+        if self.role == "prefill":
+            raise RuntimeError("ScriptedPoolModel(role='prefill') has no decode model")
         assert len(frames) == self.rows, len(frames)
         ids = [[int(f) for f in (row or [])] for row in frames]
         owner = {}
@@ -153,11 +169,13 @@ class ScriptedPoolModel:
                 ), "a frame is in the tables of two rows of different conversations"
             assert len(set(row)) == len(row), "a frame twice in a row's table"
             assert all(0 <= f < self.pool_frames for f in row), (row, self.pool_frames)
-            assert len(row) <= self.bench_frames, (len(row), self.bench_frames)
+            assert len(row) <= self.max_positions // FRAME, (len(row), self.max_positions // FRAME)
         self.tables = ids
         self.calls["tables"] += 1
 
     def decode(self, steps, want_logits: bool = False):
+        if self.role == "prefill":
+            raise RuntimeError("ScriptedPoolModel(role='prefill') has no decode model")
         import torch
 
         seen, out = set(), []

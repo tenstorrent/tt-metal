@@ -211,6 +211,17 @@ def _hy4_fork_import_error() -> str | None:
     return "package vllm_tt_plugin.hy4 (from tenstorrent/vllm-tt-plugin-hy4) was not found"
 
 
+def _role_from_kv_role(kv_role: str | None) -> str:
+    """Map vLLM's ``kv_transfer_config.kv_role`` to ``PrefillDecodeModel(role=)``."""
+    if kv_role is None or kv_role == "kv_both":
+        return "both"
+    if kv_role == "kv_producer":
+        return "prefill"
+    if kv_role == "kv_consumer":
+        return "decode"
+    raise ValueError(f"HY4_VLLM engine class: unsupported kv_role {kv_role!r}")
+
+
 def _wants_logprobs(sampling_params) -> bool:
     """Whether ``sampling_params`` asks the model for sampled-token logprobs (e.g. ``logprobs=0``)."""
     flags = getattr(sampling_params, "enable_log_probs", None)
@@ -262,6 +273,8 @@ class HYV4EngineForCausalLM:
         # default: _make_pool zero-fills the pool's two tensors before this object exists)
         assert getattr(model, "zero_pool", True), "PrefillDecodeModel(zero_pool=False): vLLM hands out unwritten frames"
         self.model = model
+        self.role = str(getattr(model, "role", "both"))
+        assert self.role in ("both", "prefill", "decode"), f"model.role={self.role!r}"
         self.rows, self.chunk, self.grid = int(model.rows), int(model.prefill_chunk), int(model.prefill_grid)
         self.pool_frames, self.bench_frames = int(model.pool_frames), int(model.bench_frames)
         self.max_positions = int(model.max_positions)
@@ -281,18 +294,19 @@ class HYV4EngineForCausalLM:
         self.supports_logits = bool(getattr(getattr(model, "dm", None), "supports_logits", False))
         self.model_capabilities = dict(type(self).model_capabilities)
         # what the plugin was told before the model existed, held against the model that was built
-        if not self.model_capabilities["greedy_tokens_only"] and not self.supports_logits:
-            raise ValueError(
-                f"HY4_VLLM engine class: the launch declared a model with logits ({MODEL_ARGS_ENV} keep_logits) and "
-                "the model that was built has none: the plugin would admit requests for logprobs, penalties and "
-                "token filters, and they would be answered from one-hot logits"
-            )
-        if self.model_capabilities["greedy_tokens_only"] and self.supports_logits:
-            logger.warning(
-                "HY4_VLLM engine class: the model has logits and the class declared greedy_tokens_only (no "
-                f"keep_logits in {MODEL_ARGS_ENV} when the class was imported): the plugin refuses requests this "
-                "model could serve"
-            )
+        if self.role != "prefill":
+            if not self.model_capabilities["greedy_tokens_only"] and not self.supports_logits:
+                raise ValueError(
+                    f"HY4_VLLM engine class: the launch declared a model with logits ({MODEL_ARGS_ENV} keep_logits) and "
+                    "the model that was built has none: the plugin would admit requests for logprobs, penalties and "
+                    "token filters, and they would be answered from one-hot logits"
+                )
+            if self.model_capabilities["greedy_tokens_only"] and self.supports_logits:
+                logger.warning(
+                    "HY4_VLLM engine class: the model has logits and the class declared greedy_tokens_only (no "
+                    f"keep_logits in {MODEL_ARGS_ENV} when the class was imported): the plugin refuses requests this "
+                    "model could serve"
+                )
         self.vocab = None
         self._version = [0] * self.pool_frames  # per pool frame: bumped by every write of it
         self._bench = {}  # workbench frame -> (pool frame, version) it equals
@@ -342,7 +356,15 @@ class HYV4EngineForCausalLM:
     # ---- construction ------------------------------------------------------------------------------------------
     @classmethod
     def initialize_vllm_model(
-        cls, hf_config, mesh_device, max_batch_size, max_seq_len, tt_data_parallel=1, optimizations=None, **kwargs
+        cls,
+        hf_config,
+        mesh_device,
+        max_batch_size,
+        max_seq_len,
+        tt_data_parallel=1,
+        optimizations=None,
+        kv_role=None,
+        **kwargs,
     ):
         """The plugin's factory (loader.py): the model on the mesh the PLUGIN opened and will close."""
         assert tt_data_parallel == 1, f"one model on the whole mesh; tt_data_parallel={tt_data_parallel}"
@@ -359,13 +381,16 @@ class HYV4EngineForCausalLM:
                 "BoardEngine (serve_vllm.sh HY4_VLLM_CLASS=sched, or the standalone server), not by this class"
             )
         frames = pool_frames_env()
+        role = args.setdefault("role", _role_from_kv_role(kv_role))
+        if kv_role in ("kv_producer", "kv_consumer"):
+            args.setdefault("key_slots", "frame")
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
         args.setdefault("keep_logits", True)
         fork_err = _hy4_fork_import_error()
         # Absence of vllm_tt_plugin.hy4 stands in for absence of the fork's greedy_tokens_only admission gate:
         # require real logits on standard vllm-tt-plugin so logprobs and stochastic sampling never get fake scores.
-        if not args["keep_logits"] and fork_err is not None:
+        if role != "prefill" and not args["keep_logits"] and fork_err is not None:
             raise ValueError(
                 "HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
                 "(vllm-tt-plugin-hy4); leave keep_logits=True on standard vllm-tt-plugin so logprobs and "
@@ -376,16 +401,26 @@ class HYV4EngineForCausalLM:
                 f"HYV4EngineForCausalLM with draft_steps={args['draft_steps']} requires "
                 f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
             )
+        if role == "decode":
+            # Full-capacity frame count (excluding block 0 null frame): max_batch_size * ceil(max_seq_len / FRAME).
+            need_no_preempt = int(max_batch_size) * (-(-int(max_seq_len) // FRAME)) + 1
+            if frames < need_no_preempt:
+                logger.warning(
+                    f"HY4_VLLM engine class [role=decode]: pool_frames={frames} is below full-capacity "
+                    f"{need_no_preempt} ({max_batch_size} seqs x {-(-int(max_seq_len) // FRAME)} frames + null block); "
+                    "decode-only builds have no prefill stack to recompute preempted requests."
+                )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
-            args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
+            if role != "decode":
+                args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
             args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
         t0 = time.perf_counter()
         model = factory(mesh_device, **args)
         try:
             logger.info(
-                f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
-                f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
-                f"{ {k: v for k, v in args.items() if k != 'stores'} }"
+                f"HY4_VLLM engine class [role={role}]: model built in {time.perf_counter() - t0:.0f} s: pool "
+                f"{model.pool_frames} frames, workbench {model.bench_frames} frames, {model.max_positions} positions "
+                f"a conversation, arguments { {k: v for k, v in args.items() if k != 'stores'} }"
             )
             return cls(model, int(max_batch_size), int(max_seq_len), frames)
         except BaseException:
@@ -900,9 +935,42 @@ class HYV4EngineForCausalLM:
         for i in range(B):
             start, end = starts[i], ends[i]
             assert 0 <= start < end <= self.max_positions, f"row {i}: chunk [{start}, {end}) of {self.max_positions}"
+            is_one_token_tail = final[i] and start == end - 1
+            if self.role == "decode":
+                if not is_one_token_tail:
+                    raise RuntimeError(
+                        f"HYV4EngineForCausalLM(role='decode') has no prefill stack; received prefill chunk "
+                        f"[{start}, {end}) (final={final[i]}) for row {i}. Route prompts through P or ensure "
+                        "HY4_VLLM_POOL_FRAMES avoids preemption on D."
+                    )
+                frames = self._frames(page_table[i], -(-end // FRAME))
+                firsts[slots[i]] = (frames, int(tokens[i, end - 1]), end - 1)
+                self._start[slots[i]], self._kept[slots[i]], self._born[slots[i]] = end - 1, None, end
+                self._dealt = None
+                continue
+            if self.role == "prefill":
+                frames = self._frames(page_table[i], -(-end // FRAME))
+                # Full-prompt prefix-cache hit backoff: vLLM backs off num_computed_tokens by 1 on a full-block hit
+                # solely to sample a dummy token on P; [0, end) is already materialized in P's cached block.
+                if is_one_token_tail and start % self.grid != 0:
+                    continue
+                assert start % self.grid == 0, (
+                    f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
+                    f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
+                )
+                # P-only has no decode model: always materialize the entire [start, end) range (including end - 1)
+                # in the prefill stack so P's pool and prefix cache hold complete blocks for NIXL and later prompts.
+                ids = tokens[i, :end].tolist()
+                position = start
+                while position < end:
+                    stop = min(position + self.chunk, end)
+                    self._prefill_pass(frames, ids, position, stop)
+                    position = stop
+                continue
+            # role == "both":
             # D-side disaggregated prefill resumes at the last prompt token (start == end - 1, arbitrary N - 1) and
             # runs only the decode pass below without invoking the prefill stack.
-            if not (final[i] and start == end - 1):
+            if not is_one_token_tail:
                 assert start % self.grid == 0, (
                     f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
                     f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
@@ -926,6 +994,16 @@ class HYV4EngineForCausalLM:
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
         want_lp = on_device and _wants_logprobs(sampling_params)
+        if self.role == "prefill":
+            self.busy_s["prefill_call"] += time.perf_counter() - t_call
+            self._write_stats()
+            if on_device:
+                assert all(final), "a device-sampled prefill step with an intermediate chunk"
+                out_ids = torch.zeros(B, dtype=torch.int32)
+                if want_lp:
+                    return out_ids, torch.zeros(B, dtype=torch.float32)
+                return out_ids
+            return torch.zeros(B, 1, self._vocab(), dtype=torch.float32)
         if want_lp and not self.supports_logits:
             raise HostSamplingRefused(
                 "HY4_VLLM engine class: device-sampled prefill requested logprobs (enable_log_probs) on a model "
@@ -973,6 +1051,8 @@ class HYV4EngineForCausalLM:
             raise TypeError(
                 "decode_forward: reset_batch belongs to the reload contract's version 0; this class declares 1"
             )
+        if self.role == "prefill":
+            raise RuntimeError("HYV4EngineForCausalLM(role='prefill') cannot run decode_forward (no decode model)")
         unknown = set(kwargs) - _IGNORED
         if unknown:
             raise TypeError(f"decode_forward: unsupported arguments {sorted(unknown)}")
@@ -1075,6 +1155,7 @@ class HYV4EngineForCausalLM:
             "decode_pass_ms": round(1e3 * b["decode"] / c["decode_passes"], 2) if c["decode_passes"] else None,
             "rows_a_pass": round(c["rows_in_passes"] / c["decode_passes"], 2) if c["decode_passes"] else None,
             "pool_frames": self.pool_frames,
+            "role": self.role,
             "logits": self.supports_logits,
             "max_block": self.max_block,
             "block_rule": self.block_rule,

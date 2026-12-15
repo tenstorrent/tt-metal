@@ -1272,3 +1272,236 @@ def test_topup_note_kv_blocks_loaded_invalidates_recorded_halves():
     assert len(m._halves) > 0
     m.note_kv_blocks_loaded(None)
     assert len(m._halves) == 0
+
+
+def test_prefill_only_materializes_full_prompt_and_supports_8192_to_8193_prefix_reuse():
+    """M2 P-only materializes all [0, N) including N - 1 so P's prefix cache and NIXL frames are complete."""
+    from types import SimpleNamespace
+
+    p_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, role="prefill")
+    d_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, keep_logits=True, role="decode")
+    p_eng = HYV4EngineForCausalLM(p_model, 8, WIDTH * FRAME, 40)
+    d_eng = HYV4EngineForCausalLM(d_model, 8, WIDTH * FRAME, 40)
+    assert p_eng.role == "prefill" and p_eng.stats()["role"] == "prefill"
+    assert d_eng.role == "decode" and d_eng.stats()["role"] == "decode"
+    assert p_model.dm is None and d_model.bench is None
+
+    rng = random.Random(2026)
+    prompt_8192 = rand(rng, FRAME)
+    p_blocks, d_blocks = Blocks(40), Blocks(40)
+    f8192_p = p_blocks.take(1)
+
+    # 1. Run 8,192-token prompt on P-only in two 4,096-token chunks.
+    for start in range(0, FRAME, CHUNK):
+        end = start + CHUNK
+        is_final = end == FRAME
+        p_eng.prefill_forward(
+            torch.tensor([prompt_8192[:end]], dtype=torch.int64),
+            start_pos=torch.tensor([start], dtype=torch.int64),
+            prompt_lens=torch.tensor([end], dtype=torch.int64),
+            page_table=page([f8192_p]),
+            empty_slots=torch.tensor([0], dtype=torch.int64),
+            next_token_ids=torch.tensor([-1 if is_final else prompt_8192[end]], dtype=torch.int64),
+        )
+    assert p_eng.count["first_token_passes"] == 0 and p_eng.count["decode_passes"] == 0
+    # All 8,192 tokens including position 8,191 must be materialized in P's pool frame.
+    assert (p_model.pool[f8192_p[0]][:FRAME] == prompt_8192).all()
+
+    # 2. Run 8,193-token prompt sharing frame 0 on P-only (start=8192, end=8193).
+    prompt_8193 = prompt_8192 + rand(rng, 1)
+    f8193_p = f8192_p + p_blocks.take(1)
+    p_eng.prefill_forward(
+        torch.tensor([prompt_8193], dtype=torch.int64),
+        start_pos=torch.tensor([FRAME], dtype=torch.int64),
+        prompt_lens=torch.tensor([FRAME + 1], dtype=torch.int64),
+        page_table=page([f8193_p]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert int(p_model.pool[f8193_p[1]][0]) == prompt_8193[FRAME]
+
+    # 3. Simulate RDMA transfer of P's frames -> D-only pool and verify bit-exact decode.
+    f8193_d = d_blocks.take(2)
+    for pf, df in zip(f8193_p, f8193_d):
+        d_model.pool[df][:] = p_model.pool[pf]
+    d_eng.note_kv_blocks_loaded(f8193_d)
+    first = d_eng.prefill_forward(
+        torch.tensor([prompt_8193], dtype=torch.int64),
+        start_pos=torch.tensor([len(prompt_8193) - 1], dtype=torch.int64),
+        prompt_lens=torch.tensor([len(prompt_8193)], dtype=torch.int64),
+        page_table=page([f8193_d]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        sampling_params=SimpleNamespace(enable_log_probs=False),
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    got = generate(d_eng, {0: (f8193_d, prompt_8193, int(first[0]))}, 8)[0]
+    assert got == expected(prompt_8193, 8)
+    assert d_eng.count["prefill_passes"] == 0 and d_eng.count["copy_in"] == 0
+
+
+def test_prefill_only_full_block_prefix_hit_backoff_and_decode_refusal():
+    """P-only handles vLLM's 1-token full-block prefix-cache backoff cleanly and refuses decode_forward."""
+    from types import SimpleNamespace
+
+    p_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, role="prefill")
+    p_eng = HYV4EngineForCausalLM(p_model, 8, WIDTH * FRAME, 40)
+    rng = random.Random(2027)
+    prompt = rand(rng, FRAME)
+    frames = [1]
+    # Populate frame 1 completely.
+    for start in (0, CHUNK):
+        end = start + CHUNK
+        p_eng.prefill_forward(
+            torch.tensor([prompt[:end]], dtype=torch.int64),
+            start_pos=torch.tensor([start], dtype=torch.int64),
+            prompt_lens=torch.tensor([end], dtype=torch.int64),
+            page_table=page([frames]),
+            empty_slots=torch.tensor([0], dtype=torch.int64),
+            next_token_ids=torch.tensor([-1 if end == FRAME else prompt[end]], dtype=torch.int64),
+        )
+    passes_before = p_eng.count["prefill_passes"]
+    # Second identical 8,192-token prompt: vLLM backs off start_pos to 8,191 (not on 4,096 grid).
+    out_ids, out_lp = p_eng.prefill_forward(
+        torch.tensor([prompt], dtype=torch.int64),
+        start_pos=torch.tensor([FRAME - 1], dtype=torch.int64),
+        prompt_lens=torch.tensor([FRAME], dtype=torch.int64),
+        page_table=page([frames]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        sampling_params=SimpleNamespace(enable_log_probs=True),
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert out_ids.shape == (1,) and out_lp.shape == (1,)
+    assert p_eng.count["prefill_passes"] == passes_before  # already materialized in cached block
+    # Host-sampled call also returns finite dummy logits without invoking DecodeModel.
+    out_logits = p_eng.prefill_forward(
+        torch.tensor([prompt], dtype=torch.int64),
+        start_pos=torch.tensor([FRAME - 1], dtype=torch.int64),
+        prompt_lens=torch.tensor([FRAME], dtype=torch.int64),
+        page_table=page([frames]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert out_logits.shape == (1, 1, p_eng._vocab())
+    with pytest.raises(RuntimeError, match="role='prefill'"):
+        p_eng.decode_forward(
+            torch.tensor([[prompt[-1]]], dtype=torch.int64),
+            start_pos=torch.tensor([FRAME], dtype=torch.int64),
+            page_table=page([frames]),
+            sampling_params=SimpleNamespace(enable_log_probs=False),
+        )
+
+
+@pytest.mark.parametrize("prompt_len", [1, 4097, 5000, FRAME, FRAME + 1, 20000])
+def test_decode_only_1p1d_parity_and_prefill_refusal(prompt_len):
+    """P-only -> simulated RDMA -> D-only matches expected() across aligned/unaligned lengths; D refuses full prefill."""
+    from types import SimpleNamespace
+
+    p_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, role="prefill")
+    d_model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40, keep_logits=True, role="decode")
+    p_eng = HYV4EngineForCausalLM(p_model, 8, WIDTH * FRAME, 40)
+    d_eng = HYV4EngineForCausalLM(d_model, 8, WIDTH * FRAME, 40)
+
+    rng = random.Random(3000 + prompt_len)
+    prompt = rand(rng, prompt_len)
+    n_frames = -(-prompt_len // FRAME)
+    n_decode_frames = -(-(prompt_len + 6) // FRAME)
+    p_frames = list(range(1, 1 + n_frames))
+    d_frames = list(range(10, 10 + n_decode_frames))
+
+    # P-only prefills in CHUNK-sized steps.
+    for start in range(0, prompt_len, CHUNK):
+        end = min(start + CHUNK, prompt_len)
+        is_final = end == prompt_len
+        p_eng.prefill_forward(
+            torch.tensor([prompt[:end]], dtype=torch.int64),
+            start_pos=torch.tensor([start], dtype=torch.int64),
+            prompt_lens=torch.tensor([end], dtype=torch.int64),
+            page_table=page([p_frames]),
+            empty_slots=torch.tensor([0], dtype=torch.int64),
+            next_token_ids=torch.tensor([-1 if is_final else prompt[end]], dtype=torch.int64),
+        )
+    # Simulated direct-DRAM RDMA transfer P -> D (prompt frames only; trailing decode frame starts fresh on D).
+    for pf, df in zip(p_frames, d_frames[:n_frames]):
+        d_model.pool[df][:] = p_model.pool[pf]
+    d_eng.note_kv_blocks_loaded(d_frames[:n_frames])
+
+    # D-only runs 1-token tail and 6 decode steps.
+    first = d_eng.prefill_forward(
+        torch.tensor([prompt], dtype=torch.int64),
+        start_pos=torch.tensor([prompt_len - 1], dtype=torch.int64),
+        prompt_lens=torch.tensor([prompt_len], dtype=torch.int64),
+        page_table=page([d_frames]),
+        empty_slots=torch.tensor([0], dtype=torch.int64),
+        sampling_params=SimpleNamespace(enable_log_probs=False),
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert generate(d_eng, {0: (d_frames, prompt, int(first[0]))}, 6)[0] == expected(prompt, 6)
+    assert d_eng.count["prefill_passes"] == 0 and d_eng.count["copy_in"] == 0 and d_eng.count["copy_out"] == 0
+
+    # D-only refuses any non-tail prefill (direct-to-D unrouted prompt or unhandled preemption).
+    if prompt_len > 1:
+        with pytest.raises(RuntimeError, match="role='decode'"):
+            d_eng.prefill_forward(
+                torch.tensor([prompt[: min(prompt_len, CHUNK)]], dtype=torch.int64),
+                start_pos=torch.tensor([0], dtype=torch.int64),
+                prompt_lens=torch.tensor([min(prompt_len, CHUNK)], dtype=torch.int64),
+                page_table=page([d_frames]),
+                empty_slots=torch.tensor([0], dtype=torch.int64),
+                next_token_ids=torch.tensor([-1], dtype=torch.int64),
+            )
+
+
+def test_initialize_vllm_model_maps_kv_role_to_role_and_key_slots(monkeypatch):
+    """initialize_vllm_model maps kv_role to role='prefill'/'decode'/'both' and defaults key_slots='frame'."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
+
+    seen: list[dict] = []
+
+    def tracking_factory(mesh_device, **kwargs):
+        seen.append(dict(kwargs))
+        return ScriptedPoolModel(mesh_device=mesh_device, **kwargs)
+
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.scripted_pool.ScriptedPoolModel.on_mesh",
+        staticmethod(tracking_factory),
+    )
+    monkeypatch.setenv(MODEL_ENV, "models.experimental.hy4_preview.fused.serve.scripted_pool:ScriptedPoolModel.on_mesh")
+    monkeypatch.setenv(POOL_ENV, "40")
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
+        lambda: "missing vllm_tt_plugin.hy4",
+    )
+
+    # 1. kv_producer -> role='prefill', key_slots='frame'; keep_logits=False allowed (no decode model on P).
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"keep_logits": false}')
+    p_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_producer"
+    )
+    assert p_eng.role == "prefill" and seen[-1]["role"] == "prefill" and seen[-1]["key_slots"] == "frame"
+
+    # 2. kv_consumer -> role='decode', key_slots='frame'.
+    monkeypatch.setenv(MODEL_ARGS_ENV, "{}")
+    d_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_consumer"
+    )
+    assert d_eng.role == "decode" and seen[-1]["role"] == "decode" and seen[-1]["key_slots"] == "frame"
+
+    # 3. kv_role=None / 'kv_both' -> role='both'.
+    both_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_both"
+    )
+    assert both_eng.role == "both" and seen[-1]["role"] == "both"
+
+    # 4. Explicit HY4_VLLM_MODEL_ARGS={"role": "both"} overrides kv_role.
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"role": "both"}')
+    override_eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="kv_producer"
+    )
+    assert override_eng.role == "both" and seen[-1]["role"] == "both"
+
+    # 5. Unsupported kv_role raises ValueError.
+    monkeypatch.setenv(MODEL_ARGS_ENV, "{}")
+    with pytest.raises(ValueError, match="unsupported kv_role"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            None, None, max_batch_size=8, max_seq_len=WIDTH * FRAME, kv_role="invalid_role"
+        )
