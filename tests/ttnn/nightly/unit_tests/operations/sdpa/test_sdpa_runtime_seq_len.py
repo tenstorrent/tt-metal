@@ -25,12 +25,12 @@ from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_
 PCC_MIN = 0.999
 
 
-def _sdpa_kernel_builds() -> int:
-    """Count the kernel binaries of the SDPA reader, writer and compute in the
-    JIT cache, over all build keys.
+def _sdpa_kernel_builds() -> set[Path]:
+    """The kernel binaries of the SDPA reader, writer and compute in the JIT
+    cache, over all build keys.
 
     The JIT build writes each new binary to <cache>/<build key>/kernels/<kernel
-    name>/<hash>/, so the count grows by one for every compile of these kernels.
+    name>/<hash>/, so every compile of these kernels adds one directory.
     """
     if "TT_METAL_CACHE" in os.environ:
         root = Path(os.environ["TT_METAL_CACHE"]) / "tt-metal-cache"
@@ -38,9 +38,9 @@ def _sdpa_kernel_builds() -> int:
         root = Path(os.environ["HOME"]) / ".cache" / "tt-metal-cache"
     else:
         root = Path("/tmp/tt-metal-cache")
-    return sum(
-        1 for name in ("sdpa", "reader_interleaved", "writer_interleaved") for _ in root.glob(f"*/kernels/{name}/*")
-    )
+    return {
+        p for name in ("sdpa", "reader_interleaved", "writer_interleaved") for p in root.glob(f"*/kernels/{name}/*")
+    }
 
 
 def _run(
@@ -62,39 +62,65 @@ def _run(
 
     grid = device.compute_with_storage_grid_size()
     num_cores = grid.x * grid.y
-    q_buffer_factors = set()
-    for i, (sq, sk) in enumerate(lengths):
-        q = torch.randn(b, nh, sq, d)
-        k = torch.randn(b, nkv, sk, d)
-        v = torch.randn(b, nkv, sk, d)
+
+    def inputs(sq: int, sk: int) -> tuple[torch.Tensor, ...]:
+        return torch.randn(b, nh, sq, d), torch.randn(b, nkv, sk, d), torch.randn(b, nkv, sk, d)
+
+    def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> ttnn.Tensor:
         tt_q, tt_k, tt_v = (
             ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v)
         )
-
-        entries = device.num_program_cache_entries()
-        builds = _sdpa_kernel_builds()
-        out = ttnn.transformer.scaled_dot_product_attention(
+        return ttnn.transformer.scaled_dot_product_attention(
             tt_q,
             tt_k,
             tt_v,
             is_causal=False,
+            scale=scale,
             program_config=program_config,
             compute_kernel_config=compute_kernel_config,
             runtime_seq_len=True,
         )
+
+    def q_buffer_factor(sq: int) -> int:
+        return 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
+
+    # The JIT cache keeps binaries on disk across runs, so a kernel that an
+    # earlier run compiled per length would add no binary here. The scale is a
+    # compile-time arg of the compute kernel, so the test looks for a scale
+    # whose binary isn't built yet: the first length's new binary is then in
+    # this process's build directory, and no length may add one there. Nothing
+    # in the cache is removed.
+    for attempt in range(32):
+        scale = d**-0.5 * (1 + attempt / 1024)
+        before = _sdpa_kernel_builds()
+        sdpa(*inputs(*lengths[0]), scale)
+        new = {p for p in _sdpa_kernel_builds() - before if p.parent.name == "sdpa"}
+        if new:
+            break
+    else:
+        pytest.skip("every candidate scale is already in the JIT cache")
+    build_dir = next(iter(new)).parents[2]
+
+    def builds_here() -> set[Path]:
+        return {p for p in _sdpa_kernel_builds() if p.parents[2] == build_dir}
+
+    q_buffer_factors = {q_buffer_factor(lengths[0][0])}
+    for sq, sk in lengths:
+        q, k, v = inputs(sq, sk)
+        entries = device.num_program_cache_entries()
+        builds = builds_here()
+        out = sdpa(q, k, v, scale)
         # A new length reuses the program of its Q buffer factor, and the
         # kernels the first length compiled.
-        q_buffer_factor = 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
         added = device.num_program_cache_entries() - entries
-        assert added == (0 if q_buffer_factor in q_buffer_factors else 1), f"Sq {sq}, Sk {sk}: {added} programs"
-        q_buffer_factors.add(q_buffer_factor)
-        if i > 0:
-            assert _sdpa_kernel_builds() == builds, f"Sq {sq}, Sk {sk} compiled new SDPA kernels"
+        assert added == (0 if q_buffer_factor(sq) in q_buffer_factors else 1), f"Sq {sq}, Sk {sk}: {added} programs"
+        q_buffer_factors.add(q_buffer_factor(sq))
+        assert builds_here() == builds, f"Sq {sq}, Sk {sk} compiled new SDPA kernels"
 
         got = ttnn.to_torch(out)[:, :, :sq, :]
         rep = nh // nkv
         expected = torch.nn.functional.scaled_dot_product_attention(
-            q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=False
+            q, k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1), is_causal=False, scale=scale
         )
         passing, pcc = comp_pcc(expected, got, PCC_MIN)
         assert passing, f"Sq {sq}, Sk {sk}: {pcc}"
