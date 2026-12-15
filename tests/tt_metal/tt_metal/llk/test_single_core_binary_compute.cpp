@@ -800,6 +800,41 @@ TEST_P(LLKMeshDeviceFixtureSlowDispatchOnlyFidelity, TensixBinaryComputeSingleCo
     }
 }
 
+namespace {
+// With 32-bit Dest the reused operand reaches the source register as Tf32, so HiFi4 runs the low-mantissa
+// phase on it: phase 1 for SrcA, phase 2 for SrcB. The ALU format must be wide for that phase to run.
+void run_mul_with_dest_reuse_fp32_dest(
+    const std::vector<std::shared_ptr<distributed::MeshDevice>>& devices,
+    unit_tests::compute::binary::BinaryDestReuseType reuse_type) {
+    unit_tests::compute::binary::SingleCoreBinaryConfig test_config = {
+        .num_tiles = 4,
+        .tile_byte_size = 2 * 32 * 32,
+        .l1_input_data_format = tt::DataFormat::Float16_b,
+        .l1_output_data_format = tt::DataFormat::Float16_b,
+        .core = CoreCoord(0, 0),
+        .binary_op = "mul_with_dest_reuse",
+        .math_fidelity = MathFidelity::HiFi4,
+        .dest_reuse_type = reuse_type,
+        .enable_32_bit_dest = true,
+    };
+    ASSERT_TRUE(unit_tests::compute::binary::single_core_binary(devices.front(), test_config));
+}
+}  // namespace
+
+TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileMulWithDestReuseSrcAFp32Dest) {
+    if (this->arch_ != ARCH::QUASAR) {
+        GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
+    }
+    run_mul_with_dest_reuse_fp32_dest(this->devices_, unit_tests::compute::binary::BinaryDestReuseType::SrcA);
+}
+
+TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileMulWithDestReuseSrcBFp32Dest) {
+    if (this->arch_ != ARCH::QUASAR) {
+        GTEST_SKIP() << "Covers the Quasar ALU format for a reused 32-bit Dest operand";
+    }
+    run_mul_with_dest_reuse_fp32_dest(this->devices_, unit_tests::compute::binary::BinaryDestReuseType::SrcB);
+}
+
 TEST_F(LLKMeshDeviceFixtureSlowDispatchOnly, TensixBinaryComputeSingleCoreMultiTileDestReuseDirections) {
     for (const auto reuse_type :
          {unit_tests::compute::binary::BinaryDestReuseType::SrcA,

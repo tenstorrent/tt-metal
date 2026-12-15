@@ -44,9 +44,16 @@ inline void llk_math_eltwise_binary_init(
 
     constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
 
-    _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
+    // A reused operand reaches its source register in dest_src_format, and the fidelity phases cover that format.
+    // The ALU format must match, or the low-mantissa phases have nothing to multiply. The move reads Dest in a
+    // format that follows the SrcA ALU format, so SrcB reuse widens SrcA as well.
+    const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
+    const DataFormat alu_srca_format =
+        binary_reuse_dest == EltwiseBinaryReuseDestType::NONE ? srcA_format : dest_src_format;
+    const DataFormat alu_srcb_format =
+        binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : srcB_format;
+    _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(alu_srca_format, alu_srcb_format);
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
         _llk_math_eltwise_binary_init_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
             binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : srcA_format,
             binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : srcB_format,
