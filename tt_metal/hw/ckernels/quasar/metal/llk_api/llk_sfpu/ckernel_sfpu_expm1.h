@@ -55,36 +55,21 @@ namespace ckernel::sfpu {
  *
  * This approach avoids underflow for tiny values, and overflow for huge
  * values.
+ *
+ * The rounding bias (Prgm3) is 1.5 * 2**23 + 126: the low bits of j + bias are i + 126, so shifting them
+ * left by 23 gives the bits of t = 0.5 * 2**i.
  */
+constexpr float EXPM1_ROUNDING_BIAS = 12582912.f + 126.f;  // 1.5 * 2**23 + 126
+
+// Reconstruction of one row from r = expm1(f) and j = i (as a float).
 template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
-    sfpi::vFloat log2e = sfpi::vConstFloatPrgm0;
-    sfpi::vFloat rounding_bias = 12582912.f;
-    sfpi::vFloat j = __builtin_rvtt_sfpmad(log2e.get(), a.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
-    sfpi::vFloat r;
-
+sfpi_inline sfpi::vFloat _sfpu_expm1_finish_(sfpi::vFloat r, sfpi::vFloat f, sfpi::vFloat j) {
     if constexpr (!is_fp32_dest_acc_en) {
-        sfpi::vFloat scale, bias;
-
-        r = 8.361816406e-03f;
-        sfpi::vInt i = sfpi::as<sfpi::vInt>(j);
-        j = j - rounding_bias;
-
-        sfpi::vFloat c2 = 4.177856445e-02f;
-
-        sfpi::vFloat f = j * sfpi::vConstFloatPrgm1 + a;  // -ln(2)
-
-        r = r * f + c2;
-
+        // Keep reconstruction half-scaled: scale is 0.5 * 2**i. Avoids
+        // materialising 2**i directly near overflow boundary.
+        sfpi::vFloat scale = j + sfpi::vConstFloatPrgm3;
         sfpi::vFloat s = f * f;
-
-        r = r * f + sfpi::vConstFloatPrgm2;
-
-        sfpi::vFloat w = 0.5f;
-        r = __builtin_rvtt_sfpmad(r.get(), f.get(), w.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
-
-        sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
-
+        scale = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(scale) << 23);
         r = r * s + f;
 
         // For j == 0.0, r is already expm1(a). Avoid half-scaled
@@ -92,18 +77,14 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
         // (0.5 * r) * 2 can lose tiny normal results.
         v_if(j != 0.0f) {
             sfpi::vFloat jm2 = j + -2.0f;
-            // Keep reconstruction half-scaled: scale is 0.5 * 2**i. Avoids
-            // materialising 2**i directly near overflow boundary.
-            scale = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(w));
-
+            sfpi::vFloat bias = scale + -0.5f;
             sfpi::vFloat abs_jm2 = sfpi::abs(jm2);
-            bias = scale - w;
-            sfpi::vInt tail = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::Nearest));
             r = scale * r + bias;
+            sfpi::vInt tail = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::Nearest));
 
             v_if(tail >= 127) {
                 // Positive side becomes +inf; NaNs should propagate through the multiply.
-                r = jm2 * infinity;
+                r = jm2 * std::numeric_limits<float>::infinity();
 
                 v_if(jm2 < 0.0f) { r = -0.5f; }
                 v_endif;
@@ -112,53 +93,33 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
             r *= 2.0f;
         }
         v_endif;
+        r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
     } else {
-        sfpi::vFloat s, t, u, x, y;
-
-        r = 1.974105835e-04f;
-        sfpi::vInt i = sfpi::as<sfpi::vInt>(j);
-        j = j - rounding_bias;
-
-        sfpi::vFloat c4 = 1.393107930e-3f;
-
-        sfpi::vFloat f = j * sfpi::vConstFloatPrgm1 + a;
-        f = j * -1.42860677e-6f + f;  // -ln(2)_lo
-
-        s = f * f;
-
-        r = r * f + c4;
-        r = r * f + 8.333439939e-3f;
-        r = r * f + 4.166680202e-2f;
-        sfpi::vFloat w = 0.5f;
-        r = r * f + sfpi::vConstFloatPrgm2;
-        sfpi::vFloat c0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(w) + -1);
-
-        u = f;
+        sfpi::vFloat s = f * f;
         sfpi::vFloat jm1 = j + -1.0f;
-        r = r * f + c0;
-        v_if(jm1 == 0.0f) { u += 0.5f; }
+        v_if(jm1 == 0.0f) { f += 0.5f; }
         v_endif;
-        r = r * s + u;
+        r = r * s + f;
+        sfpi::vFloat t = j + sfpi::vConstFloatPrgm3;
 
         v_if(j != 0.0f) {
             v_if(jm1 != 0.0f) {
-                t = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(w));
-                y = t - w;
-                sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
-                x = t - y;  // double-float canonicalization of difference
+                t = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(t) << 23);
                 sfpi::vFloat jm2 = jm1 + -1.0f;
-                x = x - w;
+                sfpi::vFloat y = t + -0.5f;
+                sfpi::vFloat x = t - y;  // double-float canonicalization of difference
+                x = x + -0.5f;
+                r = r * t + x;
                 // abs(-NaN) = -NaN, otherwise the result will be positive.
                 sfpi::vFloat abs_jm2 = sfpi::abs(jm2);
-                r = r * t + x;
+                r += y;
                 // This will be -127 in the case of -NaN, otherwise 0 <= clamped <= 127.
                 sfpi::vInt clamped =
                     sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::Nearest));
-                r += y;
                 // Handle special cases a * log2(e) <= -125 and a * log2(e) >= 129.
                 v_if(clamped >= 127) {
                     // Positive case; multiply by j-2 to propagate NaN
-                    r = jm2 * infinity;
+                    r = jm2 * std::numeric_limits<float>::infinity();
                     v_if(jm2 < 0.0f) {
                         // Negative case; result will be -1 (note: -NaN was excluded earlier).
                         r = -0.5f;
@@ -172,19 +133,98 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
         }
         v_endif;
     }
-
     return r;
+}
+
+// expm1 of Dest row 0, and of row 1 too when TWO. Range reduction and the polynomial of the two rows
+// alternate, so no SFPMAD waits on the one before it and each coefficient load serves both rows; the
+// reconstructions (conditional, per row) follow one row at a time.
+template <bool is_fp32_dest_acc_en, bool TWO>
+sfpi_inline void _sfpu_expm1_rows_() {
+    sfpi::vFloat a0 = sfpi::dst_reg[0];
+    sfpi::vFloat a1 = 0.0f, j1 = 0.0f, f1 = 0.0f, r1 = 0.0f;
+    if constexpr (TWO) {
+        a1 = sfpi::dst_reg[1];
+    }
+    sfpi::vFloat log2e = sfpi::vConstFloatPrgm0;
+    sfpi::vFloat j0 = __builtin_rvtt_sfpmad(
+        log2e.get(), a0.get(), sfpi::vFloat(sfpi::vConstFloatPrgm3).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+    if constexpr (TWO) {
+        j1 = __builtin_rvtt_sfpmad(
+            log2e.get(), a1.get(), sfpi::vFloat(sfpi::vConstFloatPrgm3).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+    }
+    j0 = j0 - sfpi::vConstFloatPrgm3;
+    if constexpr (TWO) {
+        j1 = j1 - sfpi::vConstFloatPrgm3;
+    }
+    sfpi::vFloat f0 = j0 * sfpi::vConstFloatPrgm1 + a0;  // -ln(2)(_hi)
+    if constexpr (TWO) {
+        f1 = j1 * sfpi::vConstFloatPrgm1 + a1;
+    }
+    sfpi::vFloat r0;
+    if constexpr (is_fp32_dest_acc_en) {
+        const sfpi::vFloat ln2_lo = -1.42860677e-6f;
+        f0 = j0 * ln2_lo + f0;
+        if constexpr (TWO) {
+            f1 = j1 * ln2_lo + f1;
+        }
+        const sfpi::vFloat c5 = 1.974105835e-04f;
+        const sfpi::vFloat c4 = 1.393107930e-3f;
+        r0 = c5 * f0 + c4;
+        if constexpr (TWO) {
+            r1 = c5 * f1 + c4;
+        }
+        const sfpi::vFloat c3 = 8.333439939e-3f;
+        r0 = r0 * f0 + c3;
+        if constexpr (TWO) {
+            r1 = r1 * f1 + c3;
+        }
+        const sfpi::vFloat c2 = 4.166680202e-2f;
+        r0 = r0 * f0 + c2;
+        if constexpr (TWO) {
+            r1 = r1 * f1 + c2;
+        }
+        r0 = r0 * f0 + sfpi::vConstFloatPrgm2;  // c1
+        if constexpr (TWO) {
+            r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
+        }
+        const sfpi::vFloat c0 = 0.4999999701976776f;  // 0.5 - 2**-25
+        r0 = r0 * f0 + c0;
+        if constexpr (TWO) {
+            r1 = r1 * f1 + c0;
+        }
+    } else {
+        const sfpi::vFloat c3 = 8.361816406e-03f;
+        const sfpi::vFloat c2 = 4.177856445e-02f;
+        r0 = c3 * f0 + c2;
+        if constexpr (TWO) {
+            r1 = c3 * f1 + c2;
+        }
+        r0 = r0 * f0 + sfpi::vConstFloatPrgm2;  // c1
+        if constexpr (TWO) {
+            r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
+        }
+        const sfpi::vFloat w = 0.5f;
+        r0 = r0 * f0 + w;
+        if constexpr (TWO) {
+            r1 = r1 * f1 + w;
+        }
+    }
+    sfpi::dst_reg[0] = _sfpu_expm1_finish_<is_fp32_dest_acc_en>(r0, f0, j0);
+    if constexpr (TWO) {
+        sfpi::dst_reg[1] = _sfpu_expm1_finish_<is_fp32_dest_acc_en>(r1, f1, j1);
+    }
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_expm1() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat y = _sfpu_expm1_<is_fp32_dest_acc_en>(x);
-        if constexpr (!is_fp32_dest_acc_en) {
-            y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg[0] = y;
+    // Two rows a pass: a coefficient load serves both, and their chains fill each other's SFPMAD latency.
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        _sfpu_expm1_rows_<is_fp32_dest_acc_en, true>();
+        sfpi::dst_reg += 2;
+    }
+    if constexpr (ITERATIONS % 2) {
+        _sfpu_expm1_rows_<is_fp32_dest_acc_en, false>();
         sfpi::dst_reg++;
     }
 }
@@ -200,6 +240,7 @@ void expm1_init() {
         sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
         sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
     }
+    sfpi::vConstFloatPrgm3 = EXPM1_ROUNDING_BIAS;
 }
 
 }  // namespace ckernel::sfpu
