@@ -45,7 +45,11 @@ FUSED_TOPK = {"MOE_ROUTER_FUSED_TOPK": "1"}
 
 
 # the back's settings timed by the "back" variants (MOE_COMBINE_OPTS)
-BACK_SETTINGS = {"base": "0", "pairs": "1", "pairs + writer W": "3"}
+BACK_SETTINGS = {
+    k: v
+    for k, v in {"base": "0", "pairs": "1", "pairs + writer W": "3", "pairs + writer W + rows pipe": "7"}.items()
+    if v in os.environ.get("MOE_BACK_SETTINGS", "0_1_3_7").split("_")
+}
 
 
 def combine_pairs_on():
@@ -608,6 +612,11 @@ VARIANTS = {
         {"MOE_COMBINE_OPTS": "3"},
         lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
     ),
+    # and the rows read a tile ahead (bit 2)
+    "split_fuse_cpwp": with_env(
+        {"MOE_COMBINE_OPTS": "7"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
     # the split front, then the experts, the combine and the reduce-scatter in one program
     "split_experts_back": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
     # the same, the back starting per group of rows the experts finish (RS step order)
@@ -707,6 +716,7 @@ def pcc_rmse(got, want):
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
         "split_fuse,split_fuse_cp,split_fuse_cpw",
         "split_fuse,split_experts_back,split_experts_back2",
+        "split_fuse,split_fuse_cpw,split_fuse_cpwp",
     ],
     ids=[
         "baseline_stages",
@@ -722,6 +732,7 @@ def pcc_rmse(got, want):
         "back_opt",
         "backpairs",
         "beside",
+        "backpipe",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
@@ -760,7 +771,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     if variants == "base":
         stages = layer.stage_times()
-    elif "split_fuse_cp" in names:
+    elif "split_fuse_cp" in names or "split_fuse_cpwp" in names:
         stages = layer.back_stage_times()
     elif "split_experts_back2" in names:
         stages = layer.beside_stage_times()

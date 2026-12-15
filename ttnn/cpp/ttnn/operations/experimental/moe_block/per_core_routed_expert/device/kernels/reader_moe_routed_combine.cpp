@@ -81,6 +81,12 @@ constexpr bool PAIRS = get_named_compile_time_arg_val("pairs") != 0;
 constexpr bool WRITER_W = get_named_compile_time_arg_val("writer_w") != 0;
 constexpr uint32_t cb_hand = get_named_compile_time_arg_val("cb_hand");
 constexpr uint32_t PAIRS_PAGE = get_named_compile_time_arg_val("pairs_page_bytes");
+// rows_pipe (with pairs): a tile's rows are read (transaction id 1 + n % 2) while the previous tile's land, which are
+// pushed only then; the blocks' cb_rows slots addressed here (row_slots blocks, the whole CB), and a slot's rows that
+// are zero already (no routed row since its last zero read) are not read again
+constexpr bool ROWS_PIPE = get_named_compile_time_arg_val("rows_pipe") != 0;
+constexpr uint32_t ROW_SLOTS = get_named_compile_time_arg_val("row_slots");
+constexpr uint32_t TRID_PAIRS = 3;
 
 }  // namespace
 
@@ -231,8 +237,37 @@ void kernel_main() {
         const auto issue_pairs = [&](uint32_t set) {
             const uint32_t u = next_unit();
             set_group[set] = group;
-            noc.async_read(
-                pairs_acc, CoreLocalMem<uint32_t>(base + O_INDEX + set * INDEX_SET_BYTES), PAIRS_PAGE, {.page_id = u}, {});
+            if constexpr (ROWS_PIPE) {
+                noc.async_read<NocOptions::TXN_ID>(
+                    pairs_acc,
+                    CoreLocalMem<uint32_t>(base + O_INDEX + set * INDEX_SET_BYTES),
+                    PAIRS_PAGE,
+                    {.page_id = u},
+                    {},
+                    {.trid = TRID_PAIRS});
+            } else {
+                noc.async_read(
+                    pairs_acc,
+                    CoreLocalMem<uint32_t>(base + O_INDEX + set * INDEX_SET_BYTES),
+                    PAIRS_PAGE,
+                    {.page_id = u},
+                    {});
+            }
+        };
+        // rows_pipe: the blocks issued (pushed + pending: the previous tile's, not pushed yet), each slot's zero rows
+        [[maybe_unused]] const uint32_t rows_base = cbrows.get_write_ptr();
+        uint32_t pushed = 0, pending = 0, pending_trid = 0;
+        [[maybe_unused]] uint8_t filled[ROW_SLOTS];  // rows >= filled[slot] of the slot are zero
+        for (uint32_t q = 0; q < ROW_SLOTS; ++q) {
+            filled[q] = 32;
+        }
+        const auto flush_pending = [&]() {
+            if (pending > 0) {
+                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = pending_trid});
+                cbrows.push_back(pending * DB);
+                pushed += pending;
+                pending = 0;
+            }
         };
         if (total > 0) {
             issue_pairs(0);
@@ -241,6 +276,12 @@ void kernel_main() {
         }
         for (uint32_t n = 0; n < total; ++n) {
             DeviceZoneScopedN("CR-TILE");
+            if constexpr (ROWS_PIPE) {
+                if (n > 0) {  // this tile's pairs (read with the previous tile's rows)
+                    noc.async_read_barrier<NocOptions::TXN_ID>({.trid = TRID_PAIRS});
+                    asm volatile("fence" ::: "memory");
+                }
+            }
             const uint32_t set = n % 2;
             const uint32_t* page = reinterpret_cast<const uint32_t*>(base + O_INDEX + set * INDEX_SET_BYTES);
             const uint32_t npairs = page[0];
@@ -290,6 +331,44 @@ void kernel_main() {
             if constexpr (EXPERT_WAIT != 0) {
                 invalidate_l1_cache();
             }
+            if constexpr (ROWS_PIPE) {
+                DeviceZoneScopedN("CR-ROWS");
+                const uint32_t nb = (DT / DB) * S * kq;
+                if (pending + nb > ROW_SLOTS) {
+                    flush_pending();
+                }
+                cbrows.reserve_back((pending + nb) * DB);
+                const uint32_t trid = 1 + n % 2;
+                noc_async_read_set_trid(trid, noc_index);
+                uint32_t q = pushed + pending;
+                for (uint32_t b = 0; b < DT / DB; ++b) {
+                    for (uint32_t s = 0; s < S; ++s) {
+                        const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(2 + s), DT * 32 * 2);
+                        for (uint32_t tq = 0; tq < kq; ++tq, ++q) {
+                            const uint32_t slot = q % ROW_SLOTS;
+                            const uint32_t dst = rows_base + slot * (DB * 2048);
+                            const uint32_t real = npairs > tq * 32 ? (npairs - tq * 32 < 32 ? npairs - tq * 32 : 32) : 0;
+                            for (uint32_t i = 0; i < real; ++i) {
+                                noc.async_read<NocOptions::TXN_ID>(
+                                    y_acc,
+                                    CoreLocalMem<uint32_t>(dst + i * BLOCK_BYTES),
+                                    BLOCK_BYTES,
+                                    {.page_id = page[4 + 2 * (tq * 32 + i)] & 0xFFFFFF, .offset_bytes = b * BLOCK_BYTES},
+                                    {},
+                                    {.trid = trid});
+                            }
+                            for (uint32_t i = real; i < filled[slot]; ++i) {
+                                noc_async_read(zero_noc, dst + i * BLOCK_BYTES, BLOCK_BYTES);  // trid set above
+                            }
+                            filled[slot] = real;
+                        }
+                    }
+                }
+                flush_pending();  // the previous tile's rows (they landed while this tile's were issued)
+                pending = nb;
+                pending_trid = trid;
+                continue;
+            }
             {
                 DeviceZoneScopedN("CR-ROWS");
                 for (uint32_t b = 0; b < DT / DB; ++b) {
@@ -319,6 +398,7 @@ void kernel_main() {
             }
             asm volatile("fence" ::: "memory");  // the next tile's pairs landed with the barriers above
         }
+        flush_pending();
         return;
     }
     if (PIPE && total > 0) {

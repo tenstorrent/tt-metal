@@ -216,6 +216,9 @@ bool combine_pipelined_enabled();
 // MOE_COMBINE_OPTS (a bit mask, 0 when unset): see MoeRoutedCombineDeviceOperation::operation_attributes_t::opts.
 uint32_t combine_options();
 constexpr uint32_t COMBINE_OPT_WRITER_W = 2;
+// with combine_pairs: a token tile's rows read while the previous tile's land (NoC transaction ids), zero rows a
+// cb_rows slot already holds not read again
+constexpr uint32_t COMBINE_OPT_ROWS_PIPE = 4;
 
 // The pair lists moe_routing_index writes for the combine (combine_pairs): per 32-row tile of the indices [..., T, k]
 // (T a multiple of 32, rows flattened) one page of combine_pairs_page_words(k) u32: word 0 the tile's routed pairs n,

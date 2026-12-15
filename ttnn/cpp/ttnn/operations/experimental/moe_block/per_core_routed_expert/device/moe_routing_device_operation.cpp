@@ -1341,6 +1341,8 @@ ProgramDescriptor routed_combine_descriptor(
         {"writer_w", writer_w ? 1u : 0u},
         {"cb_hand", CB_HAND},
         {"pairs_page_bytes", pairs_page_bytes},
+        {"rows_pipe", pairs && (op.opts & COMBINE_OPT_ROWS_PIPE) != 0 ? 1u : 0u},
+        {"row_slots", 2 * row_chunks},
     };
 
     auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});
