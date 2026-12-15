@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,16 @@ ALLOWED_EXTERNAL_ERROR_PATTERNS = (
     "/sfpi/include/sfpi_",
     "/tt_metal/hw/inc/api/dataflow/endpoints.h:",
 )
+
+ALLOWED_COMPILERS = ("clang++-20", "clang++-21", "clang++-23", "clang++")
+
+
+def find_compiler():
+    for name in ALLOWED_COMPILERS:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
 
 
 def entry_argv(entry):
@@ -61,13 +72,12 @@ def extract_include_dirs(argv):
     return dirs
 
 
-def build_syntax_only_cmd(argv):
+def build_syntax_only_flags(argv):
     if not argv:
         return None
-    # Strip compiler launcher (e.g. ccache) if present.
-    i = 1 if os.path.basename(argv[0]) == "ccache" and len(argv) > 1 else 0
-    out = [argv[i]]
-    i += 1
+    # Strip compiler launcher (e.g. ccache) and compiler executable.
+    i = 2 if os.path.basename(argv[0]) == "ccache" and len(argv) > 1 else 1
+    out = []
     skip_next = {"-o", "-MF", "-MT", "-MQ"}
     drop_exact = {"-c", "-MD", "-MMD", "-MP"}
     while i < len(argv):
@@ -161,14 +171,24 @@ def main():
         ),
     ]
 
+    compiler_bin = find_compiler()
+    if compiler_bin is None:
+        print(f"ERROR: none of {ALLOWED_COMPILERS} found on PATH", file=sys.stderr)
+        return 1
+
     for label, entry, strict in smoke_targets:
         if entry is None:
             errors.append(f"Smoke-test target not found in compile_commands.json: {label}")
             continue
-        cmd = build_syntax_only_cmd(entry_argv(entry))
+        flags = build_syntax_only_flags(entry_argv(entry))
+        work_dir = Path(entry["directory"]).resolve()
+        if not work_dir.is_relative_to(repo_root):
+            errors.append(f"Entry directory outside repo root for [{label}]: {work_dir}")
+            continue
         proc = subprocess.run(
-            cmd,
-            cwd=entry["directory"],
+            [compiler_bin, *flags],
+            cwd=str(work_dir),
+            shell=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
