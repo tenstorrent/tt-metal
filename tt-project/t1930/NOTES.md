@@ -118,7 +118,7 @@ on the box /dev/shm/.t1930-l and $T/tmp/job/.t1930-h were written and removed in
   (`<root>...`, 646), srcs (`<root>+src`, 667). All carry the root. `build_key_` (548-563) does not.
 - Warm capture-first on one root (task 1925's rows, kernel root a29, trees 704f0b9454e0 and c43101b15110):
   arm 230 s and 246 s with 5001/5001 hits; lazy 99-112 s. So task 1926's 390 s = about 240 s warm order + about 150 s recompile.
-- Device job 1 of 3: sent 22:5x PST 12-14 with `ttp detach t1930-kroot` (log and rc in the run folder 7599):
+- Device job 1 of 3: sent 21:57 PST 12-14 (broker job 477) with `ttp detach t1930-kroot` (log and rc in the run folder 7599):
   `send.sh run yyz2-d30u08 1930 kroot-a29 570 ... -- bash $Q/bin/job1930.sh $T/t1926/tree-c17e9ede81bb c17e9ede81bb
   $T/build-91b739f8f40b first voice serving lx 0 0 $T/build-a29b7b89691c` (task 1926's tree and arm, kernel root a29).
   Before the send all 88 aa_snake_reader folders held state 15528304103617559540 (a29). Prediction: 0 compiled, arm about 240 s.
@@ -126,3 +126,11 @@ on the box /dev/shm/.t1930-l and $T/tmp/job/.t1930-h were written and removed in
 - Ledger entry #10741 for $T/t1930 (undo: rm -rf, ends in 6 days).
 - Next: read the job's rows (`grep "=== arm\|JIT cache stats\|ends after" job.log`, count `compiled ` lines in the run log),
   `bin/fasth3-box-hours add` if send.sh did not book it, two ROWS notes, result.json.
+
+## State at the 7th compaction (22:01 PST 12-14)
+
+- Job 477 runs (sender `t1930-kroot`, pid 973573). At 22:00 PST its arm log had 241 lines and 0 `compiled ` lines
+  (task 1926's arm had its first compile line inside the warm-up): the prediction holds so far.
+- Next: read `$T/t1930/out/kroot-a29/job.log` (`=== arm`, `JIT cache stats`, `ends after`), count `compiled ` in
+  `run-first-*.log`, check the box-hours row, send the two `ROWS capture-first kernels` notes, write result.json.
+- Wake check if the sender is not done: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7599/t1930-kroot.rc`.
