@@ -80,10 +80,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         with:
           sparse-checkout: .github
-          fetch-depth: 2
       - run: |
           # Test the script of the PR commit, without the test-only override of this branch.
-          git show HEAD~1:.github/scripts/utils/find-changed-files.sh > .github/scripts/utils/find-changed-files.sh
+          git fetch --depth 1 origin 03b091fc3806dc790e8effaa0c2b19c9a2ce4e85
+          git show FETCH_HEAD:.github/scripts/utils/find-changed-files.sh > .github/scripts/utils/find-changed-files.sh
+          git diff --stat
           pip3 install pytest
           python3 -m pytest --noconftest .github/scripts/utils/test_find_changed_files.py -q
   run-build-workflow:
