@@ -5,12 +5,14 @@
 #include "impl/buffers/drisc_l1_arena.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
+#include "impl/drisc_service/kernel/l1_layout.hpp"
 
 namespace tt::tt_metal {
 
@@ -23,6 +25,21 @@ DriscL1Arena::DriscL1Arena(ContextId context_id) {
 
     unreserved_base_ = hal.get_dev_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
     drisc_unreserved_size_ = hal.get_dev_size(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
+    const char* tp_x280 = std::getenv("TT_METAL_TP_X280_SERVICE");
+    if (tp_x280 != nullptr && tp_x280[0] == '1' && tp_x280[1] == '\0') {
+#if !defined(TT_METAL_BUILD_X280)
+        TT_THROW("TT_METAL_TP_X280_SERVICE=1 requires a build with -DTT_METAL_BUILD_X280=ON");
+#else
+        if (hal.get_arch() == tt::ARCH::BLACKHOLE) {
+            static_assert(kSenderStateZoneSize <= l1::TP_SENDER_STATE_SIZE);
+            // Under drisc_service, [0x7E00, 0x1FE00) is the 96 KB BounceArena and [0x5DC0, 0x79C0) holds
+            // STREAM_STATE + BATCH_WINDOWS. Place the 1 KB sender-state zone at l1::TP_SENDER_STATE_START
+            // (0x5880..0x5C80), strictly disjoint from drisc_service .text (enforced by DriscCore::load),
+            // TP signal slots, STREAM_STATE, and BounceArena.
+            unreserved_base_ = l1::TP_SENDER_STATE_START;
+        }
+#endif
+    }
     TT_FATAL(
         kSenderStateZoneSize < drisc_unreserved_size_,
         "DRISC L1 sender-state zone ({} B) must leave room for the above-zone kernel working region "

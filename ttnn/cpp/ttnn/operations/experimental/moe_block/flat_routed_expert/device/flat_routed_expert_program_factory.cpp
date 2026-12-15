@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tt-logger/tt-logger.hpp>
+#include <internal/drisc_service/client.hpp>
+#include <cstdlib>
 #include <set>
 #include <tracy/Tracy.hpp>
 #include "flat_routed_expert_program_factory.hpp"
@@ -28,8 +31,326 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include "ttnn/tensor/tensor_utils.hpp"
 #include <unordered_map>
+#include <sys/resource.h>
+#include <memory>
+#include <mutex>
+#include <cstdio>
+#include <optional>
+#include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
+namespace {
+namespace ds = tt::tt_metal::internal::drisc_service;
+using tt::tt_metal::CoreCoord;
+// DRISC service gate/up weight streaming (svc_gu): device-seat cache & 512B L1 staging buffer.
+struct SvcSeats {
+    std::vector<std::unique_ptr<ds::Client>> clients;
+    std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> pages;
+    // Same logical receivers, but DRISC slot addresses and seat coordinates are per chip.
+    std::vector<std::vector<ds::DeviceSeat>> seats;
+    std::vector<std::vector<uint32_t>> worker_xy;
+    std::vector<uint32_t> page_addr;
+    uint32_t persist_addr = 0;  // per-SvcSeats 64B Tensix-only persist line [call_base, seq], zeroed at attach
+};
+
+struct SvcSeatsKey {
+    const void* mesh = nullptr;
+    bool y_row_major = false;
+    bool fused = false;
+    uint32_t banks = 0;
+    uint32_t rg = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> gate_up_cores;
+
+    bool operator<(const SvcSeatsKey& o) const {
+        return std::tie(mesh, fused, y_row_major, banks, rg, gate_up_cores) <
+               std::tie(o.mesh, o.fused, o.y_row_major, o.banks, o.rg, o.gate_up_cores);
+    }
+};
+
+struct SvcSeatsCache {
+    std::mutex mu;
+    std::map<SvcSeatsKey, std::shared_ptr<SvcSeats>> entries;
+    std::set<const void*> close_hook_registered;
+};
+
+SvcSeatsCache& svc_held() {
+    static SvcSeatsCache cache;
+    return cache;
+}
+
+// A fused program is built while the large, temporary expert arena is live.
+// Regular L1 allocated then can sit below other programs' static CBs even
+// with a top-down allocator. Keep cross-call state in a shard per worker.
+std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> svc_buffer(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t bytes, bool fused) {
+    using namespace tt::tt_metal;
+    const auto grid = mesh_device.compute_with_storage_grid_size();
+    const CoreRangeSet cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    const uint32_t count = fused ? cores.num_cores() : mesh_device.allocator()->get_num_banks(BufferType::L1);
+    tt::tt_metal::distributed::DeviceLocalBufferConfig config{
+        .page_size = bytes, .buffer_type = fused ? BufferType::L1_SMALL : BufferType::L1};
+    if (fused) {
+        auto shard = ShardSpecBuffer(cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {count, 1});
+        config.sharding_args = BufferShardingArgs(std::move(shard), TensorMemoryLayout::HEIGHT_SHARDED);
+    } else {
+        config.bottom_up = true;
+    }
+    const uint64_t size = uint64_t{bytes} * count;
+    auto buffer = tt::tt_metal::distributed::MeshBuffer::create(tt::tt_metal::distributed::ReplicatedBufferConfig{.size = size}, config, &mesh_device);
+    std::vector<uint32_t> zeros(size / sizeof(uint32_t), 0);
+    for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (!mesh_device.is_local(coord)) { continue; }
+#pragma clang diagnostic pop
+        tt::tt_metal::distributed::WriteShard(mesh_device.mesh_command_queue(), buffer, zeros, coord, true);
+    }
+    return buffer;
+}
+
+std::shared_ptr<SvcSeats> svc_seats_for(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const std::vector<CoreCoord>& gate_up_cores,
+    const std::vector<CoreCoord>& lead_cores,
+    const std::vector<uint32_t>& lead_bank,
+    uint32_t banks,
+    uint32_t rg,
+    bool y_row_major,
+    bool fused) {
+    SvcSeatsKey key;
+    key.fused = fused;
+    key.mesh = &mesh_device;
+    key.y_row_major = y_row_major;
+    key.banks = banks;
+    key.rg = rg;
+    key.gate_up_cores.reserve(gate_up_cores.size());
+    for (const auto& c : gate_up_cores) {
+        key.gate_up_cores.emplace_back(static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y));
+    }
+
+    auto& cache = svc_held();
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        if (auto it = cache.entries.find(key); it != cache.entries.end() && it->second) {
+            return it->second;
+        }
+    }
+
+    // Never erase prior SvcSeats entries on this mesh while it is open: cached programs in TTNN's Program Cache
+    // still reference their DRISC slot, h->pages control page, and persist_addr until MeshDevice::close().
+    const auto devices = mesh_device.get_devices();
+    TT_FATAL(!devices.empty(), "svc_gu requires at least one local device");
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = std::min(limit.rlim_max, std::max<rlim_t>(limit.rlim_cur, 65536));
+        ::setrlimit(RLIMIT_NOFILE, &limit);
+    }
+
+    std::vector<std::vector<uint32_t>> in_bank(banks);
+    for (uint32_t d = 0; d < lead_cores.size(); ++d) {
+        in_bank[lead_bank[d]].push_back(d);
+    }
+    uint32_t max_b = 0;
+    for (const auto& v : in_bank) {
+        max_b = std::max<uint32_t>(max_b, v.size());
+    }
+    const uint32_t C = (max_b + 1) / 2;
+    auto h = std::make_shared<SvcSeats>();
+    // One control page per client, followed by the persistent sequence line.
+    h->pages = svc_buffer(mesh_device, 64u * (C + 1u), fused);
+    const uint32_t base = static_cast<uint32_t>(h->pages->address());
+    h->persist_addr = base + 64u * C;
+    std::set<std::pair<uint32_t, uint32_t>> used;
+    for (const auto& c : gate_up_cores) {
+        used.insert({c.x, c.y});
+    }
+    for (const auto& c : lead_cores) {
+        used.insert({c.x, c.y});
+    }
+    std::vector<CoreCoord> spare;
+    const auto g = mesh_device.compute_with_storage_grid_size();
+    for (uint32_t y = 0; y < g.y; ++y) {
+        for (uint32_t x = 0; x < g.x; ++x) {
+            if (!used.contains({x, y})) {
+                spare.emplace_back(x, y);
+            }
+        }
+    }
+    uint32_t next_spare = 0;
+    h->seats.reserve(devices.size());
+    h->page_addr.resize(lead_cores.size());
+    auto& cluster = ds::metal_umd_cluster();
+    std::vector<uint32_t> all_banks(banks);
+    for (uint32_t b = 0; b < banks; ++b) {
+        all_banks[b] = b;
+    }
+    for (auto* dev : devices) {
+        auto& seats = h->seats.emplace_back(lead_cores.size());
+        next_spare = 0;
+        for (uint32_t c = 0; c < C; ++c) {
+            std::map<std::pair<uint32_t, uint32_t>, std::pair<CoreCoord, int>> who;
+            for (uint32_t b = 0; b < banks; ++b) {
+                for (uint32_t noc = 0; noc < 2; ++noc) {
+                    const uint32_t i = 2 * c + noc;
+                    if (i < in_bank[b].size()) {
+                        who[{b, noc}] = {lead_cores[in_bank[b][i]], int(in_bank[b][i])};
+                    } else {
+                        who[{b, noc}] = {spare.at(next_spare++), -1};
+                    }
+                }
+            }
+            auto page = [&](uint32_t bank, uint32_t noc) -> std::optional<ds::DeviceControlPage> {
+                const auto v = dev->worker_core_from_logical_core(who.at({bank, noc}).first);
+                return ds::DeviceControlPage{base + 64ull * c, static_cast<uint32_t>((v.y << 6) | v.x)};
+            };
+            const char* no_mpfe = std::getenv("FLAT_SVC_NO_MPFE");
+            ds::MpfeWeights mpfe_weights = (no_mpfe != nullptr && std::strtoul(no_mpfe, nullptr, 0) != 0u)
+                                               ? ds::MpfeWeights{0, 0, 0}
+                                               : (y_row_major ? ds::MpfeWeights{1, 0, 2} : ds::MpfeWeights{1, 0, 0});
+            if (const char* mpfe_env = std::getenv("FLAT_SVC_MPFE"); mpfe_env != nullptr && *mpfe_env != '\0') {
+                unsigned int w0 = 0, w1 = 0, w2 = 0;
+                if (std::sscanf(mpfe_env, "%u,%u,%u", &w0, &w1, &w2) >= 2) {
+                    mpfe_weights =
+                        ds::MpfeWeights{static_cast<uint8_t>(w0), static_cast<uint8_t>(w1), static_cast<uint8_t>(w2)};
+                }
+            }
+            h->clients.push_back(
+                std::make_unique<ds::Client>(cluster, dev->id(), all_banks, ds::IssuePath::Window, mpfe_weights, page));
+            if (c == 0) {
+                std::string line = fmt::format(
+                    "svc_gu chip={} weights={{{},{},{}}} mpfe_status:",
+                    dev->id(),
+                    mpfe_weights[0],
+                    mpfe_weights[1],
+                    mpfe_weights[2]);
+                for (uint32_t b = 0; b < banks; ++b) {
+                    const auto st = h->clients.back()->seat(b, 1).mpfe_status();
+                    line += fmt::format(" b{}=({:#x},{:#x},{:#x})", b, st[0], st[1], st[2]);
+                }
+                log_info(tt::LogMetal, "{}", line);
+            }
+            for (const auto& [bn, cd] : who) {
+                if (cd.second < 0) {
+                    continue;
+                }
+                seats[cd.second] = h->clients.back()->seat(bn.first, bn.second).device_seat();
+                h->page_addr[cd.second] = base + 64 * c;
+            }
+        }
+    }
+
+    // A split pipeline stage builds all chip descriptors on both ranks.
+    // Only the host that owns the chip can acquire its DRISC seats.
+    namespace ccl_common = ttnn::operations::ccl::common;
+    const auto records = ccl_common::exchange_chip_records(
+        mesh_device, ccl_common::mesh_distributed_context(mesh_device),
+        9 * lead_cores.size() + gate_up_cores.size(),
+        [&](const auto& coord) {
+            auto* dev = mesh_device.get_device(coord[0], coord[1]);
+            const auto idx = std::find(devices.begin(), devices.end(), dev) - devices.begin();
+            std::vector<uint32_t> out;
+            for (const auto& st : h->seats.at(idx)) {
+                out.insert(out.end(), {st.drisc_x, st.drisc_y, st.command_queue_addr, st.doorbell_addr,
+                                       st.stream_desc_addr, st.bank_noc_xy_addr, st.stream_loads_addr,
+                                       st.stream_ack_base, st.gen});
+            }
+            for (auto core : gate_up_cores) {
+                const auto v = dev->worker_core_from_logical_core(core);
+                out.push_back(static_cast<uint32_t>((v.y << 6) | v.x));
+            }
+            return out;
+        });
+    h->seats.assign(records.size(), std::vector<ds::DeviceSeat>(lead_cores.size()));
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& rec = records[i];
+        size_t j = 0;
+        for (auto& st : h->seats[i]) {
+            st.drisc_x = rec[j++];
+            st.drisc_y = rec[j++];
+            st.command_queue_addr = rec[j++];
+            st.doorbell_addr = rec[j++];
+            st.stream_desc_addr = rec[j++];
+            st.bank_noc_xy_addr = rec[j++];
+            st.stream_loads_addr = rec[j++];
+            st.stream_ack_base = rec[j++];
+            st.gen = rec[j++];
+        }
+        h->worker_xy.emplace_back(rec.begin() + j, rec.end());
+    }
+    bool register_hook = false;
+    {
+        std::lock_guard<std::mutex> lock(cache.mu);
+        auto [it, inserted] = cache.entries.emplace(key, h);
+        if (!inserted) {
+            return it->second;
+        }
+        register_hook = cache.close_hook_registered.insert(&mesh_device).second;
+    }
+    if (register_hook) {
+        ds::at_mesh_close(mesh_device, [mesh = &mesh_device] {
+            auto& c = svc_held();
+            std::vector<std::shared_ptr<SvcSeats>> to_drop;
+            {
+                std::lock_guard<std::mutex> lock(c.mu);
+                for (auto it = c.entries.begin(); it != c.entries.end();) {
+                    if (it->first.mesh == mesh) {
+                        to_drop.push_back(std::move(it->second));
+                        it = c.entries.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                c.close_hook_registered.erase(mesh);
+            }
+            // Destroy outside the mutex so SeatClientImpl::~SeatClientImpl() never runs under lock.
+            to_drop.clear();
+        });
+    }
+    return h;
+}
+
+uint32_t svc_staging_for(tt::tt_metal::distributed::MeshDevice& mesh_device, bool fused) {
+    const auto key = std::make_pair(&mesh_device, fused);
+    static std::mutex mu;
+    static std::map<std::pair<tt::tt_metal::distributed::MeshDevice*, bool>, std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>> held;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (auto it = held.find(key); it != held.end() && it->second) {
+            return static_cast<uint32_t>(it->second->address());
+        }
+    }
+    auto b = svc_buffer(mesh_device, 512u, fused);
+    bool register_hook = false;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto [it, inserted] = held.emplace(key, b);
+        if (!inserted) {
+            return static_cast<uint32_t>(it->second->address());
+        }
+        register_hook = true;
+    }
+    if (register_hook) {
+        ds::at_mesh_close(mesh_device, [key] {
+            std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> drop;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (auto it = held.find(key); it != held.end()) {
+                    drop = std::move(it->second);
+                    held.erase(it);
+                }
+            }
+            drop.reset();
+        });
+    }
+    return static_cast<uint32_t>(b->address());
+}
+
+uint32_t bench_env_u32(const char* name, uint32_t dflt) {
+    const char* e = std::getenv(name);
+    return (e != nullptr && e[0] != '\0') ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : dflt;
+}
+}  // namespace
+
 namespace factory_detail {
 using tt::tt_metal::CoreCoord;
 // The flat expert's compile-time options by name (kernels/flat_options.hpp): every kernel of the program gets all of
@@ -136,7 +457,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t,
-    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table) {
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table, uint32_t mesh_index) {
+    const bool svc_port = p.gate_up_drisc_stream;
     using namespace tt::tt_metal;
     auto* device = &mesh_device;
     FlatProgramHandles sv;
@@ -609,7 +931,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                NOC::NOC_0,
                with_added(
                    options,
-                   {{"x_forward_depth", X_FWD_DEPTH},
+                   {{"gate_up_svc", svc_port ? 4u : 0u}, {"gate_up_svc_args_at", 10u}, {"x_forward_depth", X_FWD_DEPTH},
                     {"x_forward_depth_shallow", X_FWD_SHALLOW},
                     {"x_forward_deep_row_tiles", X_FWD_DEEP_ROW_TILES}}));
         TT_FATAL(
@@ -628,6 +950,87 @@ FlatProgramHandles add_flat_routed_expert_program(
         }
         program.kernels[kr].common_runtime_args =
             head_xy;  // (the down chain heads' xy: the same on every gate/up core)
+        std::vector<std::vector<uint32_t>> gu_svc_args;
+        if (svc_port) {
+            const uint32_t RG = p.gate_up_cores_per_weight_slot;
+            const uint32_t half = (RG + 1u) / 2u;  // (our seat 0 takes j < half, seat 1 the rest: the same split)
+            TT_FATAL(p.gate_up_weight_ring_blocks <= 0xffffu, "CMD_STREAM ring too large");
+            TT_FATAL(E <= 2u * ds::stream_max_loads, "cmd-stream port: {} local experts exceed load list capacity", E);
+            TT_FATAL(half <= ds::stream_max_recv, "cmd-stream port: {} receivers a seat", half);
+            std::vector<CoreCoord> lead_cores;
+            std::vector<uint32_t> lead_bank, lead_ci;
+            for (uint32_t r = 0; r < n_slots; ++r) {
+                for (const uint32_t j : {0u, half}) {
+                    if (j >= RG) {
+                        continue;
+                    }
+                    const uint32_t ci = p.gate_up_core_index(r, j);
+                    lead_cores.push_back(p.gate_up_cores[ci]);
+                    lead_bank.push_back(r);
+                    lead_ci.push_back(ci);
+                }
+            }
+            auto svc = svc_seats_for(mesh_device, p.gate_up_cores, lead_cores, lead_bank, n_slots, RG, cfg.y_row_major, cfg.y_l1);
+            TT_FATAL(cfg.y_l1 || mesh_device.num_devices() == 1,
+                     "svc_gu on a mesh requires per-chip combine descriptors");
+            const auto& seats = svc->seats.at(mesh_index);
+
+            const uint32_t staging = svc_staging_for(mesh_device, cfg.y_l1);
+            const uint32_t fan = bench_env_u32("FLAT_SVC_GU_FAN", 0u);
+            const uint32_t dma_cap = bench_env_u32("FLAT_SVC_GU_DMA_CAP", 2u);
+            log_info(
+                tt::LogOp,
+                "cmd-stream port: svc_gu on, RG {}, fan {}, dma_cap {}, ring {} / {} blocks",
+                RG,
+                fan,
+                dma_cap,
+                p.gate_up_weight_ring_blocks,
+                p.gate_up_k_blocks);
+            auto xy_of = [&](uint32_t ci) {
+                return svc->worker_xy.at(mesh_index).at(ci);
+            };
+            std::map<uint32_t, uint32_t> client_of;
+            for (uint32_t c = 0; c < lead_cores.size(); ++c) {
+                client_of[lead_ci[c]] = c;
+            }
+            gu_svc_args.resize(p.gate_up_cores.size());
+            for (uint32_t r = 0; r < n_slots; ++r) {
+                for (uint32_t j = 0; j < RG; ++j) {
+                    const uint32_t ci = p.gate_up_core_index(r, j);
+                    const uint32_t lead_j = (j < half) ? 0u : half;
+                    const uint32_t r_in_seat = j - lead_j;
+                    const uint32_t c = client_of.at(p.gate_up_core_index(r, lead_j));
+                    const auto& st = seats[c];
+                    std::vector<uint32_t> sa = {
+                        st.drisc_x,
+                        st.drisc_y,
+                        st.command_queue_addr,
+                        st.doorbell_addr,
+                        st.stream_desc_addr,
+                        svc->page_addr[c],
+                        st.bank_noc_xy_addr,
+                        xy_of(ci),
+                        staging};
+                    std::vector<uint32_t> recv;
+                    if (j == lead_j) {
+                        for (uint32_t k = lead_j; k < std::min(RG, lead_j + half); ++k) {
+                            recv.push_back(xy_of(p.gate_up_core_index(r, k)));
+                        }
+                    }
+                    sa.push_back(static_cast<uint32_t>(recv.size()));
+                    for (uint32_t k = 0; k < ds::stream_max_recv; ++k) {
+                        sa.push_back(k < recv.size() ? recv[k] : 0u);
+                    }
+                    sa.push_back(fan);
+                    sa.push_back(st.stream_loads_addr);
+                    sa.push_back(st.stream_ack_base + r_in_seat * 16u);
+                    sa.push_back(svc->persist_addr);
+                    sa.push_back(st.gen);
+                    sa.push_back(dma_cap);
+                    gu_svc_args[ci] = std::move(sa);
+                }
+            }
+        }
         for (uint32_t r = 0; r < n_slots; ++r) {
             for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
                 const uint32_t ci = p.gate_up_core_index(r, j);
@@ -654,6 +1057,12 @@ FlatProgramHandles add_flat_routed_expert_program(
                     .lit(xlink[ci].succ0)
                     .lit(xlink[ci].snake);
                 f.cat(gw);
+                if (svc_port) {
+                    TT_FATAL(f.v.size() == 10, "cmd-stream port: forwarder args end at {}", f.v.size());
+                    for (const uint32_t v : gu_svc_args[ci]) {
+                        f.lit(v);
+                    }
+                }
                 add_rt(k_x_forwarder, gc, f);
                 set_runtime_args(program.kernels[kc], gc, std::vector<uint32_t>{(cg_ * p.units_per_core) & 1u});
             }

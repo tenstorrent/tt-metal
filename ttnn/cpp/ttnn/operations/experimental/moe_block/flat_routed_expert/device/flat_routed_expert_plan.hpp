@@ -83,6 +83,7 @@ struct FlatRoutedExpertPlan {
     // that does (a ring that is not whole experts is a stream ring: block b of the stream in slot b % ring, kernels/
     // gate_up_compute.cpp)
     uint32_t gate_up_weight_ring_blocks = 1;
+    bool gate_up_drisc_stream = false;
     // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
     // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
     uint32_t pin = 0;

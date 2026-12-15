@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <memory>
 #include <vector>
 
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
@@ -71,6 +72,7 @@ struct FlatProgramHandles {
     std::vector<std::pair<tt::tt_metal::KernelHandle, tt::tt_metal::CoreCoord>> y_writers;
     uint32_t y_widx_arg = 0;    // the writers' own arg holding the writer index
     uint32_t y_report_arg = 0;  // the writers' report block's first arg (y_widx_arg + 1; kFlatReportArgs + L1 args)
+    std::shared_ptr<void> drisc_session;  // keeps DRISC service seats alive for the cached program lifetime
 };
 
 // Every FlatAddr source's address of `tensors`, by FlatAddr (0 for an absent one).
@@ -91,7 +93,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t,
-    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt);
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt,
+    uint32_t mesh_index = 0);
 
 // `cfg` for a combine overlap: row-major bf16 y, the report args after the writers' own (cmb_rt), cumulative
 // counts in slot order without a go handshake; `y_l1`: the writers hand rows to the combine's L1 instead of DRAM.

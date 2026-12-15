@@ -33,7 +33,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "expert_schedule.hpp"
 #include "flat_options.hpp"
+#include <type_traits>
 #include "gate_up_weight_read.hpp"
+#include "gate_up_svc_read.hpp"
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -54,7 +56,7 @@ void kernel_main() {
     constexpr uint32_t nb =
         flat_options::super_blocks_per_sub_block * flat_options::super_block_tiles / flat_options::x_block_k_tiles;
     // (ids 1 .. depth: below the weight reads' on this RISC, gate_up_weight_read.hpp)
-    static_assert(depth >= 1 && depth < kGateUpReadFirstTrid);
+    static_assert(depth >= 1 && (0u != 0 ? depth <= 15 : depth < kGateUpReadFirstTrid));
     constexpr uint32_t piece = x_bytes / xp;
     const uint32_t x_ring = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
@@ -86,7 +88,9 @@ void kernel_main() {
     uint32_t iss = 0, fwd = 0, rep = 0;  // pieces issued / acknowledged (+ XARR'd), blocks reported
     // gate/up weights read from here (gate_up_weight_read.hpp, RT 5..), into the landing slots the receiver (BRISC)
     // grants; the loads list comes from the receiver (its mailbox word, then the list in this RISC's half of CB 7)
-    GateUpWeightReads gr;
+    constexpr uint32_t svc_mode = get_named_compile_time_arg_val("gate_up_svc");
+    using Reads = std::conditional_t<svc_mode == 0, GateUpWeightReads, GateUpSvcReads>;
+    Reads gr;
     bool g_done = true;
     volatile tt_l1_ptr uint32_t* mailbox =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(schedule_scratch(ScratchOwner::Ncrisc));
@@ -95,16 +99,31 @@ void kernel_main() {
         while (*mailbox_set == 0) {
             invalidate_l1_cache();
         }
-        gr.init(
-            5,
-            flat_options::gate_up_block_bytes,
-            flat_options::gate_up_blocks_per_expert,
-            flat_options::gate_up_reads_in_flight,
-            mailbox[0],
-            mailbox + 1,
-            sem(flat_options::gate_up_grant_sem),
-            sem(flat_options::gate_up_data_sem));
-        g_done = gr.total == 0;
+        if constexpr (0u == 0 && svc_mode == 0) {
+            gr.init(
+                5,
+                flat_options::gate_up_block_bytes,
+                flat_options::gate_up_blocks_per_expert,
+                flat_options::gate_up_reads_in_flight,
+                mailbox[0],
+                mailbox + 1,
+                sem(flat_options::gate_up_grant_sem),
+                sem(flat_options::gate_up_data_sem));
+            g_done = gr.total == 0;
+        } else if constexpr (0u == 0) {
+            gr.init(
+                5,
+                get_named_compile_time_arg_val("gate_up_svc_args_at"),
+                flat_options::gate_up_block_bytes,
+                flat_options::gate_up_blocks_per_expert,
+                mailbox[0],
+                mailbox,
+                sem(flat_options::gate_up_grant_sem),
+                sem(flat_options::gate_up_data_sem));
+            g_done = gr.total == 0;
+        } else {
+            g_done = true;
+        }
     }
     // a short last sub-block: its blocks' pieces past its row tiles holding tokens carry nothing - counted (XARR), not
     // written. The entries (sub-blocks | last one's row tiles << 16) follow the loads list in the mailbox.
