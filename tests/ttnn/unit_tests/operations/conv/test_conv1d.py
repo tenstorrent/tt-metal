@@ -6,7 +6,12 @@ from loguru import logger
 
 import torch
 import pytest
-from tests.ttnn.utils_for_testing import assert_with_pcc, check_with_pcc, check_with_pcc_without_tensor_printout
+from tests.ttnn.utils_for_testing import (
+    assert_allclose,
+    assert_with_pcc,
+    check_with_pcc,
+    check_with_pcc_without_tensor_printout,
+)
 import ttnn
 from tests.ttnn.utils.docstring_support import (
     check_readable,
@@ -1232,8 +1237,13 @@ def _docstring_conv1d(
     assert output.dtype == output_dtype
     assert output.layout == output_layout
     result = ttnn.to_torch(output).float().reshape(_DOC_BATCH, output_length, _DOC_OUT_CHANNELS)
-    pcc = 0.98 if ttnn.bfloat8_b in (input_dtype, weights_dtype, output_dtype) else 0.99
-    assert_with_pcc(torch.nn.functional.conv1d(x, w, b, padding=1), result.permute(0, 2, 1), pcc)
+    expected, actual = torch.nn.functional.conv1d(x, w, b, padding=1), result.permute(0, 2, 1)
+    # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
+    # largest error by a fraction of the largest output.
+    pcc, tolerance = (0.995, 0.1) if ttnn.bfloat8_b in (input_dtype, weights_dtype, output_dtype) else (0.999, 0.04)
+    for channel in range(expected.shape[1]):
+        assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
+    assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
     return weights, bias
 
 
