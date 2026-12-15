@@ -4,10 +4,12 @@
 
 #include "tools/scaleout/validation/utils/ethernet_link_api.hpp"
 #include "tt_metal/impl/context/metal_context.hpp"
+#include "internal/tt-1xx/blackhole/eth_fw_api.h"
 #include <tt-metalium/execution/distributed.hpp>
 #include <llrt/tt_cluster.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <set>
 #include <utility>
 
@@ -187,15 +189,139 @@ std::vector<ResetLink> send_eth_msg_to_links(const std::vector<ResetLink>& links
     return failed_links;
 }
 
+// ============================================================================
+// Blackhole ERISC FW 2.0 helpers (a message starts an op, and the op ends later)
+// ============================================================================
+
+namespace {
+
+// In ERISC FW 2.0 a port action or a reinit only starts an op: the message answers SERVICE_RC_ACCEPTED at once,
+// and the op result comes later in the scheduler block. A cluster with no known ETH FW version takes the 1.x path.
+bool eth_fw_has_async_ops() {
+    const auto eth_fw = tt::tt_metal::MetalContext::instance().get_cluster().get_ethernet_firmware_version();
+    return eth_fw.has_value() && eth_fw->major >= 2;
+}
+
+bh_eth::eth_service_result_t read_service_result(ChipId chip_id, const CoreCoord& core) {
+    constexpr uint64_t last_result_addr = bh_eth::ETH_SCHED_ADDR + offsetof(bh_eth::eth_sched_t, last_result);
+    auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    bh_eth::eth_service_result_t result{};
+    cluster.read_core(&result, sizeof(result), tt_cxy_pair(chip_id, core), last_result_addr);
+    return result;
+}
+
+// The return code that base firmware writes to the first mailbox argument with ETH_MSG_DONE
+uint32_t read_eth_msg_rc(ChipId chip_id, const CoreCoord& core) {
+    auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
+    const auto& hal = tt::tt_metal::MetalContext::instance().hal();
+    std::vector<uint32_t> rc = {0};
+    cluster.read_core(rc, sizeof(uint32_t), tt_cxy_pair(chip_id, core), hal.get_eth_fw_mailbox_arg_addr(0, 0));
+    return rc[0];
+}
+
+// Sends an op-starting message to every link, then waits for the op to end on each link under one shared timeout.
+// Returns the links where the message was not accepted, or where the op did not end in want_state in time.
+std::vector<ResetLink> run_eth_op_on_links(
+    const std::vector<ResetLink>& links,
+    const BHEthMsg& eth_msg,
+    bh_eth::eth_async_op_e want_op,
+    bh_eth::eth_port_state_e want_state,
+    std::chrono::seconds op_timeout) {
+    struct PendingOp {
+        const ResetLink* link;
+        CoreCoord core;
+        uint32_t seq;  // last_result.seq after the answer
+    };
+
+    std::vector<ResetLink> failed_links = send_eth_msg_to_links(links, eth_msg);
+    std::set<std::pair<ChipId, uint32_t>> not_answered;
+    for (const auto& link : failed_links) {
+        not_answered.emplace(link.chip_id, link.channel);
+    }
+
+    std::vector<PendingOp> pending;
+    for (const auto& link : links) {
+        if (not_answered.contains({link.chip_id, link.channel})) {
+            continue;
+        }
+        const auto core = eth_virtual_core(link.chip_id, link.channel);
+        const uint32_t rc = read_eth_msg_rc(link.chip_id, core);
+        if (rc == bh_eth::SERVICE_RC_ACCEPTED) {
+            // The full call that answered started the op. A later full call shows that it ended.
+            pending.push_back({&link, core, read_service_result(link.chip_id, core).seq});
+        } else if (rc == bh_eth::SERVICE_RC_OK) {
+            // No op: the port is already in the requested state, for example a port down on a port that is down
+            const auto result = read_service_result(link.chip_id, core);
+            if (result.port_state != want_state) {
+                log_error(
+                    tt::LogDistributed,
+                    "Ethernet port state is {}, not {}: {}",
+                    static_cast<uint32_t>(result.port_state),
+                    static_cast<uint32_t>(want_state),
+                    link.log_message);
+                failed_links.push_back(link);
+            }
+        } else {
+            log_error(tt::LogDistributed, "Ethernet firmware answered return code {}: {}", rc, link.log_message);
+            failed_links.push_back(link);
+        }
+    }
+
+    log_warning(tt::LogDistributed, "Waiting for the ops to end on all links");
+    const auto deadline = std::chrono::steady_clock::now() + op_timeout;
+    while (!pending.empty()) {
+        std::vector<PendingOp> running;
+        for (const auto& op : pending) {
+            auto result = read_service_result(op.link->chip_id, op.core);
+            if (result.seq == op.seq || result.op != bh_eth::OP_NONE) {
+                running.push_back(op);
+                continue;
+            }
+            // Read again: the firmware can write the result while the host reads it
+            result = read_service_result(op.link->chip_id, op.core);
+            if (result.last_op != want_op || result.last_op_status != bh_eth::OP_STATUS_OK ||
+                result.port_state != want_state) {
+                log_error(
+                    tt::LogDistributed,
+                    "Ethernet op failed: last_op {}, last_op_status {}, last_op_postcode {}, port_state {}, "
+                    "train_status {}: {}",
+                    static_cast<uint32_t>(result.last_op),
+                    static_cast<uint32_t>(result.last_op_status),
+                    static_cast<uint32_t>(result.last_op_postcode),
+                    static_cast<uint32_t>(result.port_state),
+                    static_cast<uint32_t>(result.train_status),
+                    op.link->log_message);
+                failed_links.push_back(*op.link);
+            }
+        }
+        pending = std::move(running);
+        if (!pending.empty() && std::chrono::steady_clock::now() >= deadline) {
+            for (const auto& op : pending) {
+                const auto result = read_service_result(op.link->chip_id, op.core);
+                log_error(
+                    tt::LogDistributed,
+                    "Ethernet op did not end within {} s: op {}, op_postcode {}: {}",
+                    op_timeout.count(),
+                    static_cast<uint32_t>(result.op),
+                    static_cast<uint32_t>(result.op_postcode),
+                    op.link->log_message);
+                failed_links.push_back(*op.link);
+            }
+            break;
+        }
+    }
+    return failed_links;
+}
+
+}  // namespace
+
 bool reset_links_bh(const std::vector<ResetLink>& links_to_reset) {
     const auto& distributed_context = tt::tt_metal::MetalContext::instance().global_distributed_context();
 
     // Reinit retrains the link: ~8 s when it comes back up, ~70 s when training times out in firmware.
-    const BHEthMsg ETH_MSG_PORT_REINIT = {
-        tt_metal::FWMailboxMsg::ETH_MSG_PORT_REINIT_MACPCS,
-        {1, 2, 0},
-        "Sending ETH_MSG_PORT_REINIT_MACPCS to reinitialize MAC/PCS on all links",
-        std::chrono::seconds(120)};
+    constexpr auto reinit_timeout = std::chrono::seconds(120);
+    const std::vector<uint32_t> reinit_args = {1, 2, 0};
+    const std::string reinit_log = "Sending ETH_MSG_PORT_REINIT_MACPCS to reinitialize MAC/PCS on all links";
 
     // Send port down messages to all links
     const bool ports_down = send_port_down_msg_to_links(links_to_reset).empty();
@@ -204,8 +330,20 @@ bool reset_links_bh(const std::vector<ResetLink>& links_to_reset) {
     distributed_context.barrier();
 
     // Send port reinit messages to all links
-    const bool ports_reinit = send_eth_msg_to_links(links_to_reset, ETH_MSG_PORT_REINIT).empty();
-    return ports_down && ports_reinit;
+    std::vector<ResetLink> reinit_failed;
+    if (eth_fw_has_async_ops()) {
+        // ERISC FW 2.0: the ports are down, so no op holds the message, and the reinit timeout goes to the op.
+        const BHEthMsg eth_msg_port_reinit = {
+            tt_metal::FWMailboxMsg::ETH_MSG_PORT_REINIT_MACPCS, reinit_args, reinit_log, std::chrono::seconds(5)};
+        reinit_failed = run_eth_op_on_links(
+            links_to_reset, eth_msg_port_reinit, bh_eth::OP_FULL_REINIT, bh_eth::PORT_STATE_UP, reinit_timeout);
+    } else {
+        // ERISC FW 1.x: the firmware answers the message when the training ends
+        const BHEthMsg eth_msg_port_reinit = {
+            tt_metal::FWMailboxMsg::ETH_MSG_PORT_REINIT_MACPCS, reinit_args, reinit_log, reinit_timeout};
+        reinit_failed = send_eth_msg_to_links(links_to_reset, eth_msg_port_reinit);
+    }
+    return ports_down && reinit_failed.empty();
 }
 
 // ============================================================================
@@ -260,6 +398,12 @@ std::vector<ResetLink> send_port_down_msg_to_links(const std::vector<ResetLink>&
         {2, 0, 0},
         "Sending ETH_MSG_PORT_ACTION to bring ports down on all links",
         std::chrono::seconds(5)};
+    if (eth_fw_has_async_ops()) {
+        // ERISC FW 2.0: the message starts OP_PORT_DOWN, or answers SERVICE_RC_OK for a port that is already down.
+        // The op can wait for the RX EQ ack and the background EQ (about 22 s in the eth_fw_sm.h step timeouts).
+        return run_eth_op_on_links(
+            links_to_reset, eth_msg_port_down, bh_eth::OP_PORT_DOWN, bh_eth::PORT_STATE_DOWN, std::chrono::seconds(60));
+    }
     return send_eth_msg_to_links(links_to_reset, eth_msg_port_down);
 }
 

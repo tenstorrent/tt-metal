@@ -345,6 +345,12 @@ set(HW_JIT_API_HEADERS
     inc/internal/tt-1xx/blackhole/noc/noc_overlay_parameters.h
     inc/internal/tt-1xx/blackhole/noc/noc_parameters.h
     inc/internal/tt-1xx/blackhole/noc_nonblocking_api.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_boot_results.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_debug_buf.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_defs.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_l1_map.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_runtime.h
+    inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_sm.h
     inc/internal/tt-1xx/blackhole/stream_interface.h
     inc/internal/tt-1xx/blackhole/stream_io_map.h
     inc/internal/tt-1xx/blackhole/tdma_xmov.h

@@ -48,3 +48,9 @@ tests/tt_metal/tt_metal/test_kernels/misc/watcher_asserts.cpp
 tests/tt_metal/tt_metal/test_kernels/misc/watcher_pause.cpp
 tests/tt_metal/tt_metal/test_kernels/misc/watcher_ringbuf.cpp
 tests/tt_metal/tt_metal/test_kernels/misc/watcher_waypoints.cpp
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_boot_results.h
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_debug_buf.h
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_defs.h
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_l1_map.h
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_runtime.h
+tt_metal/hw/inc/internal/tt-1xx/blackhole/sien-bh/eth_fw_sm.h

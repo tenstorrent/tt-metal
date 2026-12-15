@@ -7,6 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 
+// All the ERISC FW interface headers, in namespace bh_eth, so that other files include only this file. The files in
+// sien-bh/ are copies of the bh_eth/ headers of sien-bh, which bh-erisc generates. Do not edit them here: copy them
+// again from sien-bh.
+// The definitions in this file are for ERISC FW 1.x. Code for ERISC FW 2.0 uses the bh_eth names.
+#include "sien-bh/eth_fw_boot_results.h"
+#include "sien-bh/eth_fw_debug_buf.h"
+#include "sien-bh/eth_fw_defs.h"
+#include "sien-bh/eth_fw_l1_map.h"
+#include "sien-bh/eth_fw_runtime.h"
+#include "sien-bh/eth_fw_sm.h"
+
 #define MEM_SYSENG_ETH_MSG_STATUS_MASK 0xFFFF0000
 #define MEM_SYSENG_ETH_MSG_CALL 0xCA110000
 #define MEM_SYSENG_ETH_MSG_DONE 0xD0E50000
@@ -23,7 +34,8 @@
 #define MEM_SYSENG_BOOT_RESULTS_BASE 0x7CC00
 #define MEM_SYSENG_ETH_DEBUG_BUF_ADDR 0x7C400
 #define MEM_SYSENG_ETH_DEBUG_BUF_SIZE 2048
-#define NUM_SERDES_LANES 8
+// A constexpr in eth_fw_l1_map.h. A macro with this name would break that header.
+using bh_eth::NUM_SERDES_LANES;
 
 #define ETH_RISC_CTRL_A_INTERRUPT_MODE_0__REG_ADDR 0xFFB14020  // NOLINT(bugprone-reserved-identifier)
 #define ETH_RISC_NUM_INTERRUPT_VECS 5
