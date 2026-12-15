@@ -249,14 +249,14 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     const int64_t P = static_cast<int64_t>(in.grid_x) * in.grid_y;
     int64_t chunk_target = CHUNK_TILES_TARGET;
     auto l1_budget = static_cast<int64_t>(in.l1_budget);
-    if (in.out_l1) {
+    if (in.out_l1 && !in.output_allocated) {
         TT_FATAL(in.l1_num_banks > 0, "group_norm: the device reports no L1 banks");
         TT_FATAL(in.l1_alignment > 0, "group_norm: the device reports no L1 alignment");
-        // The output's pages go round-robin over the L1 banks: tiles on TILE, whole C-channel sticks on ROW_MAJOR.
-        // The allocator reserves each page rounded up to the L1 alignment (calculate_bank_size_spread).
-        const int64_t out_pages = in.is_rm ? N * HW : N * Ht * Wt;
-        const int64_t out_page_bytes =
-            tt::round_up(in.is_rm ? C * fmt.in_elem : fmt.in_tile, static_cast<int64_t>(in.l1_alignment));
+        // An interleaved output is TILE whatever the input layout (compute_output_specs); its tiles go round-robin
+        // over the L1 banks. The allocator reserves each page rounded up to the L1 alignment
+        // (calculate_bank_size_spread).
+        const int64_t out_pages = N * Ht * Wt;
+        const int64_t out_page_bytes = tt::round_up(fmt.in_tile, static_cast<int64_t>(in.l1_alignment));
         const int64_t out_bank_bytes = tt::div_up(out_pages, in.l1_num_banks) * out_page_bytes;
         // The budget is the free window below the lowest live L1 buffer. An output larger than that window cannot be
         // allocated inside it, so it leaves the window to the CBs; the program factory checks the CBs against the
@@ -605,7 +605,8 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
     const ShardGeom s = shard_geom(in);
     const auto& fmt = in.fmt;
     const int64_t R = tt::div_up(gather_rows * s.unit_cores, GN_TILE_DIM);
-    const int64_t out_shard_bytes = in.in_place ? 0 : tt::round_up(s.sh * s.sw * fmt.in_elem, L1_BANK_ALIGN);
+    const int64_t out_shard_bytes =
+        (in.in_place || in.output_allocated) ? 0 : tt::round_up(s.sh * s.sw * fmt.in_elem, L1_BANK_ALIGN);
     const int64_t l1_budget = static_cast<int64_t>(in.l1_budget) - out_shard_bytes;
     const int64_t rows_nominal = tt::div_up(s.sh, s.tr);
 
@@ -897,7 +898,8 @@ std::mutex& budget_mutex() {
     return mutex;
 }
 
-// Most recently used first. Only warm-ups write it, so it stays small even in a long process.
+// Most recently compiled first: only a compile records a budget (a program-cache hit does not), so a signature that
+// keeps hitting the cache can still be evicted. Its capture then falls back to the live budget's cached program.
 std::list<BudgetSignature>& budget_store() {
     static std::list<BudgetSignature> store;
     return store;
@@ -908,6 +910,7 @@ PlanInputs signature_of(const PlanInputs& in) {
     key.l1_budget = 0;
     key.out_l1 = false;
     key.in_place = false;
+    key.output_allocated = false;
     key.l1_num_banks = 0;
     key.l1_alignment = 0;
     key.sharded = key.height_sharded = key.col_major = key.shard_in_l1 = false;
@@ -976,7 +979,16 @@ StableBudget stable_budget(const PlanInputs& live, bool capturing, uint64_t devi
         }
     }
     if (samples.empty()) {
-        return {live.l1_budget, false, false, {}};
+        // Nothing to hold steady: the caller tries the live budget, whose program must be in the program cache.
+        return {
+            live.l1_budget,
+            false,
+            true,
+            fmt::format(
+                "group_norm: no warm-up of this call was recorded before the trace capture and the program for the "
+                "free L1 in the capture ({} B) is not in the program cache; run the call once outside the capture "
+                "under the L1 occupancy the capture will see",
+                live.l1_budget)};
     }
     uint64_t least_need = samples.front().need;
     std::vector<uint64_t> fitting;

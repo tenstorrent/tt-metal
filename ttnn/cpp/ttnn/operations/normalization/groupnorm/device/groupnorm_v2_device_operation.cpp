@@ -87,10 +87,23 @@ std::string_view shard_fit(
     return (uint64_t{sh} * gy == rows && uint64_t{sw} * gx == C) ? "even" : "ragged";
 }
 
+// The kernels write output_tensor by address on the input's device; checked on cache hits too.
+void validate_output_placement(const GroupNormInputs& t) {
+    if (!t.output.has_value()) {
+        return;
+    }
+    const Tensor& out = *t.output;
+    TT_FATAL(
+        out.storage_type() == StorageType::DEVICE && out.is_allocated() && out.device() == t.input.device(),
+        "{}: output_tensor must be an allocated tensor on the input's device",
+        kOp);
+}
+
 void validate_output(const GroupNormParams& attrs, const GroupNormInputs& t) {
     if (!t.output.has_value()) {
         return;
     }
+    validate_output_placement(t);
     const Tensor& out = *t.output;
     const TensorSpec expected = GroupNormDeviceOperation::compute_output_specs(attrs, t);
     TT_FATAL(
@@ -172,6 +185,9 @@ GroupNormParams check_support(
     const std::optional<MemoryConfig>& memory_config,
     bool allow_padded_sticks) {
     // (1) Structural ValueErrors.
+    if (input.storage_type() != StorageType::DEVICE || !input.is_allocated()) {
+        throw std::invalid_argument(fmt::format("{}: input must be an allocated device tensor", kOp));
+    }
     const auto& shape = input.logical_shape();
     if (shape.rank() != 4) {
         throw std::invalid_argument(
@@ -190,6 +206,12 @@ GroupNormParams check_support(
          {std::pair<std::string_view, const std::optional<Tensor>*>{"gamma", &gamma},
           std::pair<std::string_view, const std::optional<Tensor>*>{"beta", &beta}}) {
         if (t->has_value()) {
+            // Every core reads gamma and beta by address on the input's device.
+            if ((*t)->storage_type() != StorageType::DEVICE || !(*t)->is_allocated() ||
+                (*t)->device() != input.device()) {
+                throw std::invalid_argument(
+                    fmt::format("{}: {} must be an allocated tensor on the input's device", kOp, name));
+            }
             const auto& s = (*t)->logical_shape();
             if (s.rank() != 4 || s[0] != 1 || s[1] != 1 || s[2] != 1 || s[3] != C) {
                 throw std::invalid_argument(
@@ -366,6 +388,7 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
 
 void GroupNormDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
+    validate_output_placement(t);
     validate_no_alias(t);
 }
 

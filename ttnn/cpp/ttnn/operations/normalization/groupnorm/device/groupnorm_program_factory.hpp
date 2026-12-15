@@ -20,9 +20,10 @@
 
 namespace ttnn::operations::normalization::group_norm {
 
-// The plan's L1 budget (attrs.l1_budget), measured by the entry before the prim allocates the output: a caller's
-// output_tensor in L1, unless it is the input, is excluded from the lowest-live-buffer scan.
-uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor>& output);
+// The plan's L1 budget (attrs.l1_budget): the free L1 below every live L1 buffer, measured by the entry before the prim
+// allocates the output. A caller's output_tensor is already live, so it is inside the scan
+// (PlanInputs::output_allocated).
+uint64_t l1_budget_before_output(const Tensor& input);
 
 // The plan inputs of a call (tensor geometry, formats, attributes, the entry's L1 budget). Shared by
 // compute_program_hash, validation and create_descriptor.

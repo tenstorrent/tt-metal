@@ -458,13 +458,8 @@ struct NoWarmedBudget {
 // Measures the free L1 for `params`' plan and sets params.l1_budget to it. Under trace capture the budget is held
 // steady (planner::stable_budget, the rank-th choice); `warmed` is set when it came from a recorded warm-up.
 void measure_budget(
-    GroupNormParams& params,
-    const GroupNormInputs& tensors,
-    const std::optional<Tensor>& excluded_output,
-    bool capturing,
-    uint32_t rank,
-    bool& warmed) {
-    params.l1_budget = l1_budget_before_output(tensors.input, excluded_output);
+    GroupNormParams& params, const GroupNormInputs& tensors, bool capturing, uint32_t rank, bool& warmed) {
+    params.l1_budget = l1_budget_before_output(tensors.input);
     if (!capturing) {
         return;
     }
@@ -526,11 +521,12 @@ std::optional<ResolvedCall> resolve_attempt(
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
+    call.params.output_supplied = output_tensor.has_value();
     const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
     bool warmed = false;
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
-    // allocates the output.
-    measure_budget(call.params, tensors, output_tensor, capturing, rank, warmed);
+    // allocates the output (a caller's output_tensor is already counted: PlanInputs::output_allocated).
+    measure_budget(call.params, tensors, capturing, rank, warmed);
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
@@ -538,12 +534,12 @@ std::optional<ResolvedCall> resolve_attempt(
     }
     if (call.sharded_fallback.has_value()) {
         // The interleaved run on the input's DRAM copy: check_support on that copy passes whatever the sharded input
-        // passed. A caller's output_tensor stays live while that run's CBs are placed, so it is not left out of the
-        // budget.
+        // passed. A caller's output_tensor stays live while that run's CBs are placed.
         call.params.in_place = false;
         call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
         call.params.out_l1 = false;
-        measure_budget(call.params, tensors, std::nullopt, capturing, rank, warmed);
+        call.params.output_supplied = false;
+        measure_budget(call.params, tensors, capturing, rank, warmed);
         // The prim runs on a DRAM copy of the input that does not exist yet, so its program cannot be looked up.
         return call;
     }
