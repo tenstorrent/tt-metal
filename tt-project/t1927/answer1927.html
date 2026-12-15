@@ -1,0 +1,23 @@
+<p><b>Rounding kernel, first-generation frames:</b> it confirms by the rule written before the job (RULE.txt below), on
+all three seeds and in both arms, at 0.25, 0.15 and 0.10. With the kernel the still wall is as rough as with no sharpen
+(arm a, mean of seeds 42-44: none 0.096, unsharp 0.25 0.140, kernel 0.25 0.096) and the flicker F is the none export's
+(0.067 against 0.084 with unsharp), while the sharpen's detail stays (share of the start picture's at frame 0: none 0.83,
+unsharp 1.21, kernel 1.15). Cause, checked on one frame: unsharp 0.25 is the same formula with the result floored
+(1 grey level lower on 18.9 % of pixels, never higher); the kernel rounds to nearest.</p>
+<p><b>What the kernel does not remove:</b> the roughness of the sweater knit and of the mouth rises with any sharpen
+(knit, arm a: none 0.87, unsharp 1.04, kernel 0.25 1.03, 0.15 0.96, 0.10 0.93). There the sharpen raises real texture,
+not rounding; only a lower strength or no sharpen lowers it.</p>
+<p><b>Teeth, LCM (arm b) beside Euler (arm a), by look</b> on six frames a seed (3x crops below, the same frame numbers
+in both arms): mixed. LCM is more even on 2 of 6 frames at seed 42, 0 of 6 at seed 43 (Euler more even on 1) and 1 of 6
+at seed 44; on the others the two are about the same or the mouths are in different states (the two arms' mouths move
+differently). The rule asked for 5 of 6 on each seed, so it does not name LCM more even. Rows: shimmer on teeth pixels
+over frames 24-238 is lower with LCM on each seed (a 6.30 / 8.82 / 7.69, b 4.69 / 6.38 / 4.76; the measure also
+contains mouth motion); the mouth box's roughness in the still tail is higher with LCM on each seed
+(a 0.402 / 0.244 / 0.269, b 0.427 / 0.343 / 0.290).</p>
+<p><b>Head, frames 1-8:</b> no down-shift in either arm on any seed (0 px). Brightness against the start picture, whole
+frame, frames 0 to 8: arm a about -6.1 rising to -5.1 grey levels, arm b about -6.7 rising to -6.1. Luma lines are read
+on raw clips; the serving host corrects them for users.</p>
+<p><b>Seconds</b> (this job's rows, not clean, host load 7.3-9.5): arm a 6.17 s, arm b 6.45 s a 10 s clip.</p>
+<p>No verdict here on what the serving boxes run: which export filter runs is the serving project's and the owner's
+call. Each clip: rendered 2026-12-14 about 18:53 PST on yyz2-d30u08 (broker job 442), tree ltx-rt 03e000630779;
+exported there on the CPU.</p>

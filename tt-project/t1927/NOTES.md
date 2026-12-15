@@ -99,3 +99,15 @@ Run 7579, from 18:36 PST 12-14.
   (4) table1927.py; (5) look at the three teeth sheets, write answer1927.html; (6) page1927.py once the diff videos
   exist; (7) ROWS notes, the note to the serving project (`ttp note --reply 29b59f3e15810926`); (8) remove the box
   folder, close ledger 10719, tp-commit --check, result.json.
+
+## 19:20 PST 12-14: results in, page written (8th compaction: hand off now)
+- fetch ended 19:13:48 PST rc 0 (30 files, sha256 equal the box's). table1927.py ran: the control holds in both arms
+  (unsharp 0.25 wall S 1.41-1.56 x none); kernels 0.25 / 0.15 / 0.10 confirm on every seed in both arms (wall S
+  0.96-1.09 x none, detail above none, F within 1.2 % of none). Rows: /home/smarton/fasth3/data/t1927/clips/table.json.
+- teeth1927.py ran: picks.json, teeth.jsonl, 36 crops, 3 sheets in /home/smarton/fasth3/data/t1927/crops. By look:
+  LCM more even on 2/6, 0/6, 1/6 frames (seeds 42, 43, 44): mixed by the rule. Teeth-pixel shimmer a 6.30 / 8.82 / 7.69,
+  b 4.69 / 6.38 / 4.76; mouth S a 0.402 / 0.244 / 0.269, b 0.427 / 0.343 / 0.290. Head shift 0 px in both arms.
+- diff videos: 30, done 19:17:05 PST. answer1927.html written; page1927.py: section written, 63 sources
+  (/home/smarton/fasth3/private/erosmax-fast-aliasing/index.html, files under its t1927/).
+- note to the serving project: 22615bfb835afc6d (reply to 29b59f3e15810926), 878 characters.
+- left: remove the box folder, close ledger 10719, tp-commit --check, result.json.
