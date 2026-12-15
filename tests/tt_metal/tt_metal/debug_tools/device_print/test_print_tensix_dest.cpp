@@ -288,6 +288,8 @@ struct DevicePrintDestTestConfig {
     std::string reader_kernel;
     std::string writer_kernel;
     std::string compute_kernel;
+    // Quasar only: read Int32 DEST through the RISC window's Int32 leg, which AIHWE-6061 breaks.
+    bool int32_dest_leg = false;
 
     size_t get_num_elements() const { return ELEMENTS_PER_TILE * num_tiles; }
     // Block formats are expanded by the unpacker, so DEST holds them as Float16_b.
@@ -624,6 +626,10 @@ static Program build_quasar_program(
         .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = enable_32_bit_dest, .unpack_modes = unpack_modes},
     };
 
+    if (config.int32_dest_leg) {
+        compute_spec.compiler_options.defines.emplace("DPRINT_TENSIX_DEST_INT32_LEG", "1");
+    }
+
     ProgramSpec spec{
         .name = "dprint_tensix_dest",
         .kernels = {reader_spec, writer_spec, compute_spec},
@@ -839,6 +845,23 @@ TEST_P(DevicePrintDestTest, RunTest) {
     const auto& params = GetParam();
     auto config = CreateTestConfig(params);
     RunDestPrintTest(config);
+}
+
+// AIHWE-6061: the DEST window's Int32 leg skips DEST's INT32 slice reorder and returns mag[30:16] byte-rotated.
+// Checks that printing Int32 DEST through that leg disagrees with the golden above 0xFFFF on affected hardware;
+// DevicePrintDestTests/DevicePrintDestTest.RunTest/Int32_NoRemapNoSwizzle is the workaround path. Disabled because it
+// fails on Quasar A0 and Trinity B0 by design.
+TEST_F(DevicePrintFixture, DISABLED_TensixQuasarDestPrintInt32LegAihwe6061) {
+    if (this->arch_ != ARCH::QUASAR) {
+        GTEST_SKIP() << "AIHWE-6061 is a Quasar RISC DEST window bug.";
+    }
+    auto config = DevicePrintDestTestConfigBuilder().set_data_format(tt::DataFormat::Int32).build();
+    config.int32_dest_leg = true;
+    this->RunTestOnDevice(
+        [&](DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+            run_test_with_config(fixture, mesh_device, config, this->arch_);
+        },
+        this->devices_[0]);
 }
 
 // Register the test cases

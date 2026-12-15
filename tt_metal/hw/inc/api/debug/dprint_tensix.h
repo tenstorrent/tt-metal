@@ -340,15 +340,21 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
         MATH(ckernel::dbg_thread_halt<ckernel::ThreadId::MathThreadId>());
     }
     MATH({
-        // Reading DEST at the wrong element width yields plausible-looking garbage rather than an
-        // obvious failure, so refuse formats this path has not been validated against. Note the
-        // rendezvous is still entered and left symmetrically -- returning early here would strand
-        // unpack in dbg_thread_halt.
-        // As on WH/BH, integers are printed as the raw bits DEST holds, rendered as two's complement. That
-        // is right for tensors the host wrote and a datacopy moved into DEST; sign-magnitude results of
-        // the FPU (e.g. integer matmul) print their negatives wrong, as they do on WH/BH. Int32 is read
-        // through the window's Float32 leg, which returns each 32-bit word unchanged.
+    // Reading DEST at the wrong element width yields plausible-looking garbage rather than an
+    // obvious failure, so refuse formats this path has not been validated against. Note the
+    // rendezvous is still entered and left symmetrically -- returning early here would strand
+    // unpack in dbg_thread_halt.
+    // As on WH/BH, integers are printed as the raw bits DEST holds, rendered as two's complement. That
+    // is right for tensors the host wrote and a datacopy moved into DEST; sign-magnitude results of
+    // the FPU (e.g. integer matmul) print their negatives wrong, as they do on WH/BH. Int32 is read
+    // through the window's Float32 leg, which returns each 32-bit word unchanged. AIHWE-6061: the window's
+    // Int32 leg skips DEST's INT32 slice reorder and returns mag[30:16] byte-rotated.
+    // DPRINT_TENSIX_DEST_INT32_LEG reads through the Int32 leg anyway, so a test can show the bug.
+#ifdef DPRINT_TENSIX_DEST_INT32_LEG
+        const DataFormat read_format = data_format;
+#else
         const DataFormat read_format = data_format == DataFormat::Int32 ? DataFormat::Float32 : data_format;
+#endif
         if (data_format != DataFormat::Float32 && data_format != DataFormat::Float16 &&
             data_format != DataFormat::Float16_b && data_format != DataFormat::Int32 &&
             data_format != DataFormat::Int8) {
@@ -356,7 +362,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
                 "dprint_tensix_dest_reg: unsupported data format {}, expected Float32, Float16, Float16_b, Int32 or "
                 "Int8\n",
                 (uint32_t)data_format);
-        } else if ((read_format == DataFormat::Float32) != DST_ACCUM_MODE) {
+        } else if ((read_format == DataFormat::Float32 || read_format == DataFormat::Int32) != DST_ACCUM_MODE) {
             // The format has to match the DEST mode: with a 32-bit DEST every datum is 32 bits (Float16,
             // Float16_b and block formats land as Float32, Int8 as Int32), and without one none is. WH/BH
             // read this from ALU_ACC_CTRL_Fp32_enabled; here it is the kernel's DST_ACCUM_MODE.
