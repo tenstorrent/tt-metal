@@ -155,6 +155,13 @@ column multicasts go on different NoCs (on one NoC they stall each other), and D
 NoC 1, the fabric routers' NoC (a read through the other NoC's DRAM endpoint can return stale data). Each
 data-movement kernel's header comment states its cores, RISC, NoC and responsibilities.
 
+Each column projects a contiguous range of expert tiles. The host gives every column the same base count
+and distributes the remainder one tile per column. When a row block has one chunk and every column has
+work, the extra tiles go in the middle. This keeps the first H senders light and reduces the time the
+row waits for the last columns to release X. For example, Kimi K3.1 splits 28 tiles across 11 columns
+as `2 2 3 3 3 3 3 3 2 2 2`. With multiple chunks or idle columns, the extra tiles go at the end.
+The weight reader and compute kernel use the same range boundaries.
+
 During router logits, each column lead can prefetch its entire slice of router weights into the unused shared
 expert arena starting at `wown` and ending before the earlier of `rx` and `xin`. Each K chunk gets its own NoC
 read transaction ID. The first iteration waits for that chunk before multicasting it. Later iterations reuse the

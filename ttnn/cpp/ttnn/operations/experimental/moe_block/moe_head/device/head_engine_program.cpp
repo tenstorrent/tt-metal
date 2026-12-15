@@ -294,11 +294,16 @@ std::vector<Args> ChipProgram::engine_destinations() const {
 std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs) {
     const uint32_t engine_columns = sizing.engine_columns, engine_rows = sizing.engine_rows,
                    row_tiles_per_core = sizing.row_tiles_per_core;
-    // Balance contiguous expert ranges across the columns. The first columns
-    // multicast H first, so give them the shorter router projections.
+    // Keep the shortest router projections at the front for the first H multicasts.
+    // A single chunk also waits for the far columns to release X after sending logits.
+    // Center the extra tiles in that case, keeping idle columns together on sparse layouts.
+    const uint32_t base_tiles = model.expert_tiles / engine_columns;
+    const uint32_t extra_columns = model.expert_tiles % engine_columns;
+    const uint32_t short_columns = engine_columns - extra_columns;
+    const uint32_t leading = sizing.row_chunks == 1 && base_tiles > 0 ? short_columns / 2 : short_columns;
     const auto expert_start = [&](uint32_t column) {
-        const uint32_t padding = sizing.router_expert_tiles_per_column * engine_columns - model.expert_tiles;
-        return column * sizing.router_expert_tiles_per_column - std::min(column, padding);
+        const uint32_t extra_tiles = std::clamp(column, leading, leading + extra_columns) - leading;
+        return column * base_tiles + extra_tiles;
     };
     const auto all_cores = model.engine_cores();
     Buffer* x_buffer = buffers[SOURCE_X];
