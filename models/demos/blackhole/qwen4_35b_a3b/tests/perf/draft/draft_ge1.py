@@ -53,6 +53,11 @@ ap.add_argument(
     help="device ranks = dflash2f.DraftFused with this FusedOpts spec ('v3' | 'v0' [,name | ,no_name | ,name=int]); '' = the stock-op DraftTT ranks",
 )
 ap.add_argument(
+    "--tiny",
+    action="store_true",
+    help="plumbing check on the simulator: the tp-4 fixture of draft_sim_check, a random draft / taps / 'trajectories' (the gates are not applied; the json goes to $CLAUDE_JOB_DIR/tmp)",
+)
+ap.add_argument(
     "--ref",
     default="",
     help="with --fused: a reference rank set (FusedOpts spec, e.g. v0) run on the same inputs; per-layer residual / final hidden PCC + proposal agreement vs it",
@@ -80,12 +85,51 @@ def say(*a):
     print(f"[{time.time() - t0:6.0f}s]", *a, flush=True)
 
 
-cfg = DraftConfig.from_json(f"{G0}/draft")
-recs = {r["user"]: r for r in json.load(open(f"{G0}/al_{args.set}_tap{args.tap}.json"))["records"]}
-emb, head = (
-    t.clone() for t in E.load_target_tables()
-)  # anonymous memory: ttnn.from_torch on the mmap'd safetensors view pins file pages for minutes (window 1 hung 30 min on it)
-raw = load_raw(f"{G0}/draft")
+if args.tiny:
+    import tempfile
+
+    from models.demos.blackhole.qwen4_35b_a3b.tests.draft_sim_check import CFG_TP4, PROGRAM
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import synth_draft
+
+    cfg = CFG_TP4
+    raw = load_raw(synth_draft(tempfile.mkdtemp(), cfg, seed=1, base_config=str(PROGRAM / "g0/draft/config.json")))
+    _g = torch.Generator().manual_seed(11)
+    emb = (torch.randn(cfg.vocab, cfg.hidden, generator=_g) * 0.5).to(torch.bfloat16)
+    head = (torch.randn(cfg.vocab, cfg.hidden, generator=_g) * 0.5).to(torch.bfloat16)
+    recs = {}
+else:
+    cfg = DraftConfig.from_json(f"{G0}/draft")
+    recs = {r["user"]: r for r in json.load(open(f"{G0}/al_{args.set}_tap{args.tap}.json"))["records"]}
+    emb, head = (
+        t.clone() for t in E.load_target_tables()
+    )  # anonymous memory: ttnn.from_torch on the mmap'd safetensors view pins file pages for minutes (window 1 hung 30 min on it)
+    raw = load_raw(f"{G0}/draft")
+
+
+def user_data(u):
+    """(ids [n], taps [5, n, H], rec) of user u: the CPU trajectory + taps (--tiny: synthetic, a random 'trajectory')."""
+    if not args.tiny:
+        ids, taps = E.load_taps(f"{G0}/taps_{args.set}/u{u:02d}.pt", args.tap)
+        return ids, taps, recs[u]
+    g = torch.Generator().manual_seed(100 + u)
+    n = 2 * cfg.window + 8 * args.rounds + 16
+    ids = torch.randint(0, 900, (n,), generator=g)
+    taps = (torch.randn(cfg.ntaps, n, cfg.hidden, generator=g) * 0.7).to(torch.bfloat16)
+    off, rounds = 0, []
+    for _ in range(args.rounds):
+        a = int(torch.randint(0, 8, (1,), generator=g))
+        rounds.append(
+            dict(
+                off=off,
+                a=a,
+                d=[int(x) for x in torch.randint(0, 900, (args.k,), generator=g)],
+                t=[int(x) for x in torch.randint(0, 900, (args.k,), generator=g)],
+            )
+        )
+        off += a + 1
+    return ids, taps, dict(p0=2 * cfg.window, rounds=rounds)
+
+
 if args.head_bf8:
     import ttnn as _ttnn
 
@@ -154,8 +198,7 @@ for g, grp in enumerate(args.groups.split(";")):
     live = len(users)
     data = []
     for u in lanes:
-        ids, taps = E.load_taps(f"{G0}/taps_{args.set}/u{u:02d}.pt", args.tap)
-        data.append((ids, taps, recs[u]))
+        data.append(user_data(u))
     p0 = [d[2]["p0"] for d in data]
     mir.new_rings(B)
     for lane, (ids, taps, rec) in enumerate(data):  # warm window: the (verified) mirror pipeline
@@ -235,12 +278,14 @@ al_dev, al_cpu = float(np.mean([r["a_dev"] + 1 for r in res])), float(np.mean([r
 # (cpu_dry_all16_fp32, set A tap A, all 16 users, 1137 lane-rounds: 0.916, AL 3.536; the bf16 mirror, i.e. the device algebra, 0.913, AL 3.531; CPU records AL 3.547).
 # Gate = at the floor (floor - 0.03) AND the AL within 0.05.
 FLOOR_EQ, SLACK = 0.916, 0.03
-ok = eq >= FLOOR_EQ - SLACK and abs(al_dev - al_cpu) <= 0.05
+ok = args.tiny or (eq >= FLOOR_EQ - SLACK and abs(al_dev - al_cpu) <= 0.05)
 num = {}
 if not args.cpu and refs:  # the silicon numerics gate of a changed config vs the reference config, same inputs
     num = cmp.summary(args.pcc_layer, args.pcc_final)
     num.update(ref=args.ref, proposals_equal_vs_ref=float(np.mean([e for row in ref_eq for e in row])))
-    ok = ok and num["ok"]
+    ok = ok and (
+        num["ok"] or args.tiny and min(num["layer_pcc_min"]) >= 0.99
+    )  # (the tiny fixture: the PCC floors of the real run do not apply, 0.99 does)
 out = dict(
     label=args.label,
     cpu_dry_run=args.cpu,
@@ -257,7 +302,15 @@ out = dict(
     gate_ok=ok,
     seconds=round(time.time() - t0),
 )
-json.dump(out, open(f"{G0}/ke_ge1_{args.label}.json", "w"))
+json.dump(
+    out,
+    open(
+        f"{os.environ.get('CLAUDE_JOB_DIR', '/tmp')}/tmp/ke_ge1_tiny.json"
+        if args.tiny
+        else f"{G0}/ke_ge1_{args.label}.json",
+        "w",
+    ),
+)
 print(
     f"SUMMARY ke_ge1 {args.label} cpu_dry_run={int(args.cpu)} lane_rounds={len(res)} proposals_equal={eq:.3f} (gate >= {FLOOR_EQ - SLACK:.3f}; fp32 floor {FLOOR_EQ}; plan 0.95 unreachable) "
     f"AL device {al_dev:.3f} vs CPU {al_cpu:.3f} (gate |d| <= 0.05) pos_agree={pos} {'PASS' if ok else 'FAIL'}"
