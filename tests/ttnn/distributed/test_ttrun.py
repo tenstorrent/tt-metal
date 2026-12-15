@@ -667,22 +667,26 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "binding, new_mode, mpi_args, numa, expected, warns",
         [
-            (None, True, [], "", "auto", False),
+            (None, True, [], "", "none", False),
+            ("auto", True, [], "", "auto", False),
             ("cores", True, [], "", "cores", False),
-            (None, True, ["--oversubscribe"], "", "none", True),
+            ("auto", True, ["--oversubscribe"], "", "none", True),
             ("auto", True, ["--bind-to", "core"], "", "none", True),
-            (None, True, [], "1", "none", True),
+            ("auto", True, [], "1", "none", True),
+            (None, True, ["--oversubscribe"], "1", "none", False),
             (None, False, [], "", None, False),
             ("auto", False, [], "", None, False),
             ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none", False),
             ("none", False, [], "", "none", False),
         ],
         ids=[
-            "new_mode_binds",
+            "new_mode_unbound_by_default",
+            "auto_binds",
             "cores",
             "auto_oversubscribe",
             "auto_bind_to",
             "auto_numa_affinity",
+            "default_ignores_overrides",
             "rank_binding_run",
             "auto_rank_binding_run",
             "opted_out",
@@ -700,12 +704,21 @@ class TestRankCpuBinding:
         [
             ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
             (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
-            ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
+            ("none", "1,2", True, [], "", "needs --rank-cpu-binding auto or cores"),
+            (None, "1,2", True, [], "", "needs --rank-cpu-binding auto or cores"),
             ("cores", None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
             ("cores", None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
             ("cores", "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
         ],
-        ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
+        ids=[
+            "cores_without_phase1",
+            "exclude_without_phase1",
+            "exclude_opted_out",
+            "exclude_by_default",
+            "bind_to",
+            "oversubscribe",
+            "numa",
+        ],
     )
     def test_resolve_binding_errors(
         self, monkeypatch, expect_error, binding, exclude, new_mode, mpi_args, numa, message
@@ -785,11 +798,12 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "ttrun_args, phase1_args",
         [
-            ([], []),
-            (["--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
+            ([], ["--no-cpu-binding"]),
+            (["--rank-cpu-binding", "auto"], []),
+            (["--rank-cpu-binding", "auto", "--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
             (["--rank-cpu-binding", "none"], ["--no-cpu-binding"]),
         ],
-        ids=["auto", "exclude", "opted_out"],
+        ids=["default_unbound", "auto", "exclude", "opted_out"],
     )
     def test_phase1_gets_the_cpu_args_of_the_mode(self, runner, temp_dir, ttrun_args, phase1_args):
         """Unbound ranks need no cores, so Phase 1 leaves them out and cannot fail over a host it has none for."""
