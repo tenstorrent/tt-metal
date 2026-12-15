@@ -450,28 +450,49 @@ Done in run 7653:
 - `author/calib1895a.sh` (new): the D-R calibration, model-free. `watch "CASE:HOST ..."` runs on the project host as
   detached job `calib-watch3` of run 7653 (`--step none`, nice 19; log and rc in state/runs/7653/). For each case whose
   render has DONE + 243 frames + export: sha256 list `R.sha256` in the render's folder, copy of R (frames,
-  authors-export.mp4, record.json) to `yyz2-d30u08:$K/author/<case>/R` (about 0.4 MB/s: 11 min a case from another box),
+  authors-export.mp4, record.json) to `yyz2-d30u08:$K/author/<case>/R` (264 MB; about 4 min a case from another box),
   three `acc1895author.py calib` runs + `eps` there (`calib1895a.sh box CASE`, nice 19, 4 threads, started under
   `ttp lock --cpu yyz2-d30u08` or without it after 5 min; log `box.log`), records pulled to
   `/home/smarton/fasth3/data/t1895-author/rows/<case>/` (calib1-3.json/.txt, eps.json, eps.txt, SHA256, R.sha256,
   FACTS.txt), one `ttp note` and one o937 progress line a case. A failure writes `rows/<case>/FAILED` (reason inside;
   delete it and start the watch again after the fix). About every 2 h it records an o937 progress line from each
   run.log (`calib1895a.sh status "CASE:HOST ..."` prints the same line by hand, read only). Nothing is written over.
-  `freeze` and `case` are NOT automated.
+  `freeze` and `case` are done by `author/final1895a.sh` (below).
 - `probe1895.sh <epoch>`: wakes on the watch's end, a FAILED file, a dead render job (detach check rc 4) or the epoch;
   a render's good end alone does not wake. Cap used: 1797379200 (16:00 PST 12-15).
 
+State at 05:12 PST 12-15 (end of run 7653):
+- ex4-s45's control is calibrated (05:05 PST): three runs on identical bytes, all values identical, nothing pending,
+  every margin 0 (`rows/ex4-s45/eps.json`, receipt sha256 1dea011f3f4631b8). D-R of ex4-s45, lossless: RGB PSNR mean
+  28.139 dB, minimum 21.229 dB at frame 231; luma PSNR 28.057 / 21.044 dB; luma PCC 0.977932 / 0.902402. Delivered:
+  RGB PSNR 27.998 / 21.215 dB; luma PSNR 28.050 / 21.053 dB; luma PCC 0.977540 / 0.902267. One calibration run takes
+  about 32 s; a case about 2 min after its 4 min copy. No A-R figure exists.
+- `calib-watch` and `calib-watch2` were stopped by me (occupancy gate; older code); `calib-watch3` is the watch.
+- `author/final1895a.sh` (new): detached job `final-wait` of run 7653 (`--step none`, nice 19). Every 5 min it looks
+  for six clean `rows/<case>/eps.json` (three runs, identical, nothing pending); then on yyz2-d30u08
+  (`final1895a.sh box`, under `ttp lock --cpu` or without it after 5 min, nice 19, 4 threads): `freeze` to
+  `$K/RULE-v2-author.json` (once, never written over), `case` for the six cases to `$K/author/final/<case>.json`
+  and `.txt`; it pulls them to `/home/smarton/fasth3/data/t1895-author/rows/final/` and writes `FINAL.txt` there (the
+  tool's result line per case, the D-R and A-R rows, each gate that is not a pass). It posts nothing. A control
+  that is not clean ends it with rc 6 and a STOP line in `state/runs/7653/final-wait.log`.
+- Ledger entries: 10785 on yyz2-c21u08 (the swap of ex4 s46 to 30 threads), 10790 on yyz2-d30u08 (copies and
+  calibration runs; self-closed).
+- `probe1895.sh <epoch>` now wakes on: `final-wait` ended (check rc 0 or 4), the watch ended with fewer than six
+  controls, a FAILED file, a dead render job, or the epoch. Cap used: 1797395400 (20:30 PST 12-15).
+
 Next wake:
-1. `tail -n 20 tt-project/state/runs/7653/calib-watch3.log`; `ls /home/smarton/fasth3/data/t1895-author/rows/*/`;
+1. `tail -n 5 tt-project/state/runs/7653/final-wait.log`; `cat /home/smarton/fasth3/data/t1895-author/rows/final/FINAL.txt`;
+   `tail -n 20 tt-project/state/runs/7653/calib-watch3.log`; `ls /home/smarton/fasth3/data/t1895-author/rows/*/`;
    `bash tt-project/t1895/author/calib1895a.sh status "ex5-s45:yyz2-c31u02 ex5-s46:yyz2-c31u02 ex2-s45:yyz2-d30u08 ex2-s46:yyz2-d30u08 ex4-s46:yyz2-c21u08"`.
 2. A FAILED file: read it, fix, delete it, start the watch again (same launch line, a new name, and that name in the probe).
+   `final-wait` ended with a STOP: read its log; after the fix start it again under a new name (and that name in the probe).
 3. A date moved against the 04:50 PST note: a new `ROWS arm A protocol, times:` note under 900 characters and the same
    by `ttp note --reply ea34e6db1dfd6bb1`.
-4. All six `eps.json` here: read each (`all_values_identical`, `pending`); then on yyz2-d30u08, in `$K/author`,
-   `$PY $K/acc1895author.py freeze ex4-s45/eps.json ex4-s46/eps.json ex2-s45/eps.json ex2-s46/eps.json ex5-s45/eps.json ex5-s46/eps.json $K/RULE-v2-author.json`
-   (once, never written over; check the argument order in the tool first), then per case
-   `case CASE D.yuv A.yuv D.mp4 A.mp4 $K/author/CASE/R/frames $K/author/CASE/R/authors-export.mp4 OUT.json $K/RULE-v2-author.json`
-   (A = the same name with `-d0`), pull the six records, `ROWS a-fl acceptance author:` note + reply (rows and pass or
-   miss by the frozen rule; no verdict of ours), `ttp obligation receipt o937` (six references exist, each with its sha256
-   list), hand-off done with the chat message.
+4. FINAL.txt is here: `ROWS a-fl acceptance author:` note under 900 characters + the same by
+   `ttp note --reply ea34e6db1dfd6bb1` (rows and pass or miss by the frozen rule; no verdict of ours),
+   `ttp obligation receipt o937` (six references exist, each with its sha256 list `R.sha256`), hand-off done with the
+   chat message. By hand, if `final-wait` did not do it: on yyz2-d30u08, in `$K/author`,
+   `$PY $K/acc1895author.py freeze ex4-s45/eps.json ex4-s46/eps.json ex2-s45/eps.json ex2-s46/eps.json ex5-s45/eps.json ex5-s46/eps.json $K/RULE-v2-author.json`,
+   then per case `case CASE D.yuv A.yuv D.mp4 A.mp4 $K/author/CASE/R/frames $K/author/CASE/R/authors-export.mp4 OUT.json $K/RULE-v2-author.json`
+   (A = the same name with `-d0`).
 5. Nothing new on yyz2-c31u02, yyz2-d26u08, yyz2-d35u02; no device job is needed.
