@@ -8,7 +8,7 @@ update downloads a CI run's measurements.json artifacts and updates goldens from
 measurements.json with its golden, or with another run.
 
   python -m tests.perf update --from-run <run-id> [--suite NAME] [--environment ENV] [--force]
-  python -m tests.perf update --from-run <run-id> --confirm-with-run <run-id> --ci-bot [--summary-out FILE]
+  python -m tests.perf update --from-run <run-id> --confirm-with-run <previous-run-id> [--suite NAME] [--environment ENV]
   python -m tests.perf report measurements.json [base_measurements.json] [--all]
 """
 
@@ -46,27 +46,8 @@ def _load_run(run_id: int, suite: str | None, environment: str | None) -> list[s
     ]
 
 
-def _format(value: float | None) -> str:
-    return "-" if value is None else f"{value:.4g}"
-
-
-def _summary_markdown(rows: list[tuple[str, str, cmp.CaseResult, float]]) -> str:
-    """A table of the written values, for the golden-update pull request."""
-    lines = ["| Suite | Environment | Case | Metric | Old | New | Change |", "|---|---|---|---|---:|---:|---:|"]
-    for suite, environment, result, new in rows:
-        change = "-" if not result.golden else f"{(new / result.golden - 1) * 100:+.1f}%"
-        lines.append(
-            f"| {suite} | {environment} | `{result.case}` | {result.metric} | {_format(result.golden)} "
-            f"| {_format(new)} | {change} |"
-        )
-    return "\n".join(lines) + "\n"
-
-
 def cmd_update(args) -> int:
-    if args.ci_bot and args.force:
-        print("--ci-bot cannot be combined with --force; regressions, new and missing cases need a person")
-        return 1
-    update.refuse_in_ci(ci_bot=args.ci_bot)
+    update.refuse_in_ci()
     suites = load_registry()
     records = _load_run(args.from_run, args.suite, args.environment)
     if not records:
@@ -80,12 +61,8 @@ def cmd_update(args) -> int:
     # All records are applied to in-memory goldens first, so one refusal leaves every golden file untouched.
     goldens: dict[str, Golden] = {}
     refused_any = False
-    rows = []
     for record in records:
         suite = suites[record.suite]
-        if args.ci_bot and not suite.policy.enforce:
-            print(f"{record.suite}/{record.environment}: skipped; the CI bot does not update report-only suites")
-            continue
         golden, comparison = session.evaluate(record, suite, goldens.get(suite.name))
         goldens[suite.name] = golden
         session.publish(record, suite, golden, comparison, show_all=False)
@@ -98,30 +75,18 @@ def cmd_update(args) -> int:
             _, other_comparison = session.evaluate(other, suite, golden)
             comparison = update.keep_confirmed_stale(comparison, other_comparison)
         try:
-            plan = session.update_golden(
-                record,
-                suite,
-                golden,
-                comparison,
-                force=args.force,
-                source=f"CI run {args.from_run}",
-                save=False,
-                ci_bot=args.ci_bot,
+            session.update_golden(
+                record, suite, golden, comparison, force=args.force, source=f"CI run {args.from_run}", save=False
             )
         except update.UpdateRefused as refused:
             print(f"{record.suite}/{record.environment}: refused: {refused}")
             refused_any = True
-            continue
-        cases = golden.environments[record.environment].cases if plan.written else {}
-        rows += [(record.suite, record.environment, r, cases[r.case][r.metric]) for r in plan.written]
     if refused_any:
         print("No golden files were written. Fix the refusals above, or pass --force to accept them.")
         return 1
     for name, golden in goldens.items():
         golden_io.save(golden, suites[name].golden)
     print(f"Saved {len(goldens)} golden files.")
-    if args.summary_out:
-        args.summary_out.write_text(_summary_markdown(rows))
     return 0
 
 
@@ -191,13 +156,7 @@ def main(argv=None) -> int:
     up.add_argument("--suite", help="only update this suite")
     up.add_argument("--environment", help="only update this environment")
     up.add_argument("--force", action="store_true", help="accept regressions, new and missing cases")
-    up.add_argument(
-        "--ci-bot",
-        action="store_true",
-        help="allow running in CI for the golden-update bot; cannot force and skips report-only suites",
-    )
     up.add_argument("--confirm-with-run", type=int, help="only write improvements that this other run also measured")
-    up.add_argument("--summary-out", type=Path, help="write a markdown table of the written values here")
     up.set_defaults(func=cmd_update)
     rep = sub.add_parser("report", help="compare a run against its golden, or against another run")
     rep.add_argument("run", type=Path)

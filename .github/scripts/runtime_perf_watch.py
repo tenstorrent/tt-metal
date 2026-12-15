@@ -6,15 +6,17 @@
 """Watches the scheduled (Runtime) Performance Tests runs on main.
 
   classify  compares a run's perf results, and the previous run's, with the goldens on main and writes
-            decision.json: which suites regressed in both runs, which recovered, and which can have their
-            goldens updated because the same cases were faster in both.
+            decision.json: which suites regressed in both runs, which recovered, which have the same cases
+            faster than their golden (STALE) in both, and which no longer have STALE cases.
   act       opens, updates and closes one issue per regressed suite and environment, starts a bisect on a
-            perf runner for a new one, and alerts Slack. With --dry-run it only reports what it would do.
+            perf runner for a new one, and alerts Slack. For STALE cases it opens, updates and closes a
+            separate issue with the command a person runs to update the golden; golden updates never run in
+            CI. With --dry-run it only reports what it would do.
   health    alerts Slack when no scheduled run passed in the last day.
-  metrics   summarizes green runs, time to detect, and bot PR outcomes.
+  metrics   summarizes green runs, time to detect, and autofix PR outcomes.
 
-Used by .github/workflows/runtime-perf-watch.yaml. A regression must repeat in two runs in a row, so one noisy
-run never opens an issue.
+Used by .github/workflows/runtime-perf-watch.yaml. A regression or STALE case must repeat in two runs in a row,
+so one noisy run never opens an issue.
 """
 
 from __future__ import annotations
@@ -44,7 +46,8 @@ from tests.perf import registry, runner, session  # noqa: E402
 PERF_WORKFLOW = "runtime-perf-tests.yaml"
 BISECT_WORKFLOW = "bisect-dispatch.yaml"
 ISSUE_LABEL = "runtime-perf-regression"
-GOLDEN_BRANCH = "auto/runtime-perf-goldens"
+STALE_LABEL = "runtime-perf-golden-update"
+LABEL_COLORS = {ISSUE_LABEL: "d93f0b", STALE_LABEL: "0e8a16"}
 AUTOFIX_BRANCH_PREFIX = "auto/runtime-perf-fix/"
 # Bisects run only where the goldens were recorded on bare metal; VM environments get the issue without one.
 BISECT_RUNNERS = {"wh_n300_perf": "N300-perf", "bh_p150_perf": "P150-perf"}
@@ -74,7 +77,8 @@ class Evaluation:
     suite: str
     environment: str
     gated: bool
-    # The CI bot would refuse an update: a case regressed, is new, missing or errored, or the setup changed.
+    # A golden update without --force would be refused: a case regressed, is new, missing or errored, or the
+    # setup changed.
     blocked: bool
     # (case, metric) -> {"status", "golden", "actual", "change_pct"}
     rows: dict[tuple[str, str], dict]
@@ -112,42 +116,52 @@ def evaluate(records: list[session.Record], suites: dict[str, registry.Suite]) -
     return evaluations
 
 
-def decide(
-    current: dict[Key, Evaluation], previous: dict[Key, Evaluation], skip_environments: set[str] = frozenset()
-) -> dict:
-    """What the two latest runs agree on. Report-only suites never open issues or golden PRs."""
-    regressions, recovered, golden_updates, passing = [], [], [], 0
+def case_rows(now: Evaluation, before: Evaluation, keys: set[tuple[str, str]]) -> list[dict]:
+    rows = []
+    for case, metric in sorted(keys):
+        row = now.rows[(case, metric)]
+        rows.append(
+            {
+                "case": case,
+                "metric": metric,
+                "golden": row["golden"],
+                "actual": row["actual"],
+                "change_pct": row["change_pct"],
+                "previous_actual": before.rows[(case, metric)]["actual"],
+            }
+        )
+    return rows
+
+
+def decide(current: dict[Key, Evaluation], previous: dict[Key, Evaluation]) -> dict:
+    """What the two latest runs agree on. Report-only suites never open issues."""
+    regressions, recovered, stale, stale_cleared, passing = [], [], [], [], 0
     for key in sorted(current):
         now, before = current[key], previous.get(key)
         if not now.gated:
             continue
         if before is None:
             continue
-        both = sorted(now.cases(cmp.REGRESSION) & before.cases(cmp.REGRESSION))
+        if not now.cases(cmp.STALE) and not before.cases(cmp.STALE):
+            stale_cleared.append(list(key))
+        both = now.cases(cmp.REGRESSION) & before.cases(cmp.REGRESSION)
         if both:
-            cases = []
-            for case, metric in both:
-                row = now.rows[(case, metric)]
-                cases.append(
-                    {
-                        "case": case,
-                        "metric": metric,
-                        "golden": row["golden"],
-                        "actual": row["actual"],
-                        "change_pct": row["change_pct"],
-                        "previous_actual": before.rows[(case, metric)]["actual"],
-                    }
-                )
-            regressions.append({"suite": key[0], "environment": key[1], "cases": cases})
+            regressions.append({"suite": key[0], "environment": key[1], "cases": case_rows(now, before, both)})
             continue
         if not now.cases(cmp.REGRESSION) and not before.cases(cmp.REGRESSION):
             recovered.append(list(key))
-        stale = now.cases(cmp.STALE) & before.cases(cmp.STALE)
-        if stale and not now.blocked and key[1] not in skip_environments:
-            golden_updates.append(list(key))
+        faster = now.cases(cmp.STALE) & before.cases(cmp.STALE)
+        if faster and not now.blocked:
+            stale.append({"suite": key[0], "environment": key[1], "cases": case_rows(now, before, faster)})
         elif not now.blocked and not now.cases(cmp.STALE):
             passing += 1
-    return {"regressions": regressions, "recovered": recovered, "golden_updates": golden_updates, "passing": passing}
+    return {
+        "regressions": regressions,
+        "recovered": recovered,
+        "stale": stale,
+        "stale_cleared": stale_cleared,
+        "passing": passing,
+    }
 
 
 def commit_range(key: Key, cases: list[str], history: list[tuple[Run, dict[Key, Evaluation]]]):
@@ -252,6 +266,61 @@ def issue_body(regression: dict, run: Run, previous: Run, first_red: str, bisect
     return "\n".join(lines) + "\n"
 
 
+def stale_marker(suite: str, environment: str) -> str:
+    return f"<!-- runtime-perf-stale:{suite}/{environment} -->"
+
+
+def stale_issue_title(suite: str, environment: str) -> str:
+    return f"[runtime perf] {suite} on {environment}: golden values need updating"
+
+
+def update_command(suite: str, environment: str, run: Run, previous: Run) -> str:
+    return (
+        f"python -m tests.perf update --from-run {run.id} --confirm-with-run {previous.id} "
+        f"--suite {suite} --environment {environment}"
+    )
+
+
+def stale_issue_body(stale: dict, run: Run, previous: Run) -> str:
+    suite, environment = stale["suite"], stale["environment"]
+    lines = [
+        stale_marker(suite, environment),
+        f"<!-- runtime-perf-cases:{cases_hash(stale['cases'])} -->",
+        "",
+        f"This is not a regression: `{suite}` on `{environment}` is faster than its golden by more than the suite's "
+        "improvement tolerance in two scheduled runs in a row, and its test fails as STALE until the golden is "
+        "updated.",
+        "",
+        "| Case | Metric | Golden | Latest | Previous run | Change |",
+        "|---|---|---:|---:|---:|---:|",
+    ]
+    for row in stale["cases"]:
+        change = "-" if row["change_pct"] is None else f"{row['change_pct']:+.1f}%"
+        lines.append(
+            f"| `{row['case']}` | {row['metric']} | {format_value(row['golden'])} | {format_value(row['actual'])} "
+            f"| {format_value(row['previous_actual'])} | {change} |"
+        )
+    lines += [
+        "",
+        f"Latest: [run {run.id}]({run.url}) at `{run.sha[:11]}`. "
+        f"Previous: [run {previous.id}]({previous.url}) at `{previous.sha[:11]}`.",
+        "",
+        "### What to do",
+        "From a tt-metal checkout, with `gh` signed in:",
+        "",
+        "```bash",
+        update_command(suite, environment, run, previous),
+        "```",
+        "",
+        "It runs on a laptop with no hardware: it downloads both runs' perf results and writes only the cases faster "
+        "than the golden in both. Review `git diff` and open a `[Test Only]` PR with the result.",
+        "",
+        "This issue is updated by `runtime-perf-watch.yaml` when the set of cases changes and closed when two runs in "
+        "a row have no STALE cases.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def parse_time(value: str) -> dt.datetime:
     return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
 
@@ -293,19 +362,12 @@ def metrics_markdown(runs: list[Run], issues: list[dict], prs: list[dict], days:
         f"| Regression issues opened | {len(issues)} ({sum(i['state'] == 'CLOSED' for i in issues)} closed) |",
         f"| Median time from first red run to issue | {'-' if detect is None else f'{detect:.1f} h'} |",
     ]
-    for title, prefix in (("Golden-update PRs", GOLDEN_BRANCH), ("Autofix PRs", AUTOFIX_BRANCH_PREFIX)):
-        group = [p for p in prs if p["headRefName"].startswith(prefix)]
-        merged = [p for p in group if p.get("mergedAt")]
-        closed = [p for p in group if p["state"] == "CLOSED"]
-        merge_time = median_hours((p["createdAt"], p["mergedAt"]) for p in merged)
-        timing = f", median {merge_time:.1f} h to merge" if merge_time is not None else ""
-        lines.append(f"| {title} | {len(group)} opened, {len(merged)} merged, {len(closed)} closed unmerged{timing} |")
-    goldens = sum(
-        len(re.findall(r"^\| \S+ \| \S+ \| `", p.get("body") or "", re.M))
-        for p in prs
-        if p.get("mergedAt") and p["headRefName"].startswith(GOLDEN_BRANCH)
-    )
-    lines.append(f"| Golden values updated by merged bot PRs | {goldens} |")
+    group = [p for p in prs if p["headRefName"].startswith(AUTOFIX_BRANCH_PREFIX)]
+    merged = [p for p in group if p.get("mergedAt")]
+    closed = [p for p in group if p["state"] == "CLOSED"]
+    merge_time = median_hours((p["createdAt"], p["mergedAt"]) for p in merged)
+    timing = f", median {merge_time:.1f} h to merge" if merge_time is not None else ""
+    lines.append(f"| Autofix PRs | {len(group)} opened, {len(merged)} merged, {len(closed)} closed unmerged{timing} |")
     return "\n".join(lines) + "\n"
 
 
@@ -361,14 +423,14 @@ class GitHub:
                 print(f"skipping {path}: {error}")
         return records
 
-    def open_issues(self) -> list[dict]:
+    def open_issues(self, label: str = ISSUE_LABEL) -> list[dict]:
         out = self.gh(
             "issue",
             "list",
             "--repo",
             self.repo,
             "--label",
-            ISSUE_LABEL,
+            label,
             "--state",
             "open",
             "--limit",
@@ -385,36 +447,32 @@ class GitHub:
         return json.loads(out or "[]")
 
     def bot_prs(self, since: str) -> list[dict]:
-        fields = "number,headRefName,state,createdAt,mergedAt,body"
-        prs = {}
-        for search in (f"head:{GOLDEN_BRANCH} created:>={since}", f'"autofix" in:title created:>={since}'):
-            out = self.gh(
-                "pr",
-                "list",
-                "--repo",
-                self.repo,
-                "--state",
-                "all",
-                "--limit",
-                "200",
-                "--search",
-                search,
-                "--json",
-                fields,
-            )
-            prs.update({p["number"]: p for p in json.loads(out or "[]")})
-        return list(prs.values())
+        out = self.gh(
+            "pr",
+            "list",
+            "--repo",
+            self.repo,
+            "--state",
+            "all",
+            "--limit",
+            "200",
+            "--search",
+            f'"autofix" in:title created:>={since}',
+            "--json",
+            "number,headRefName,state,createdAt,mergedAt,body",
+        )
+        return json.loads(out or "[]")
 
-    def ensure_label(self) -> None:
+    def ensure_label(self, label: str = ISSUE_LABEL) -> None:
         subprocess.run(
-            ["gh", "label", "create", ISSUE_LABEL, "--repo", self.repo, "--color", "d93f0b"]
+            ["gh", "label", "create", label, "--repo", self.repo, "--color", LABEL_COLORS[label]]
             + ["--description", "Opened by runtime-perf-watch.yaml"],
             check=False,
             capture_output=True,
         )
 
-    def create_issue(self, title: str, body: str) -> int:
-        url = self.gh("issue", "create", "--repo", self.repo, "--title", title, "--label", ISSUE_LABEL, "--body", body)
+    def create_issue(self, title: str, body: str, label: str = ISSUE_LABEL) -> int:
+        url = self.gh("issue", "create", "--repo", self.repo, "--title", title, "--label", label, "--body", body)
         return int(url.strip().rsplit("/", 1)[-1])
 
     def edit_issue(self, number: int, body: str) -> None:
@@ -516,22 +574,20 @@ def cmd_classify(args) -> int:
     run = gh.run(args.run_id)
     current = evaluate(gh.records(run.id, cache), suites)
     previous_run, previous = previous_with_results(gh, run, cache, suites) or (None, {})
-    skip = {e for e in args.skip_environments.split(",") if e}
     decision = {"run": dataclasses.asdict(run), "previous": previous_run and dataclasses.asdict(previous_run)}
-    decision.update(decide(current, previous, skip))
+    decision.update(decide(current, previous))
     Path(args.out).write_text(json.dumps(decision, indent=1) + "\n")
     write_outputs(
         **{
             "run-id": str(run.id),
             "previous-run-id": str(previous_run.id if previous_run else ""),
-            "golden-updates": json.dumps(decision["golden_updates"]),
             "regressions": str(len(decision["regressions"])),
         }
     )
     write_summary(
         f"Run [{run.id}]({run.url}) against "
         + (f"[{previous_run.id}]({previous_run.url})" if previous_run else "no earlier run with results")
-        + f": {len(decision['regressions'])} regressed, {len(decision['golden_updates'])} golden updates, "
+        + f": {len(decision['regressions'])} regressed, {len(decision['stale'])} need a golden update, "
         f"{decision['passing']} passing."
     )
     return 0
@@ -548,17 +604,21 @@ def cmd_act(args) -> int:
     suites = registry.load()
     dry = args.dry_run
     actions = []
-    open_issues = {}
+    open_issues, stale_issues = {}, {}
     try:
-        for issue in gh.open_issues():
+        for issue in gh.open_issues(ISSUE_LABEL):
             for value in markers_in(issue["body"], "runtime-perf"):
                 open_issues[value] = issue
+        for issue in gh.open_issues(STALE_LABEL):
+            for value in markers_in(issue["body"], "runtime-perf-stale"):
+                stale_issues[value] = issue
     except subprocess.CalledProcessError as error:
         if not dry:
             raise
         print(f"could not list issues in dry run: {error}")
     if not dry:
-        gh.ensure_label()
+        gh.ensure_label(ISSUE_LABEL)
+        gh.ensure_label(STALE_LABEL)
     runs = None
     for regression in decision["regressions"]:
         suite, environment = regression["suite"], regression["environment"]
@@ -607,9 +667,35 @@ def cmd_act(args) -> int:
                 issue["number"],
                 f"Passed in [run {previous.id}]({previous.url}) and [run {run.id}]({run.url}); closing.",
             )
-    title = "Would" if dry else "Did"
+    for stale in decision.get("stale", []):
+        suite, environment = stale["suite"], stale["environment"]
+        title = stale_issue_title(suite, environment)
+        body = stale_issue_body(stale, run, previous)
+        issue = stale_issues.get(f"{suite}/{environment}")
+        if issue is None:
+            actions.append(f"open a STALE issue for `{suite}` on `{environment}` ({len(stale['cases'])} cases)")
+            if not dry:
+                gh.create_issue(title, body, STALE_LABEL)
+            continue
+        if next(iter(markers_in(issue["body"], "runtime-perf-cases")), None) == cases_hash(stale["cases"]):
+            continue
+        actions.append(f"update STALE issue #{issue['number']}: the cases of `{suite}` on `{environment}` changed")
+        if not dry:
+            gh.edit_issue(issue["number"], body)
+            gh.comment(issue["number"], f"The STALE cases changed in [run {run.id}]({run.url}); see the table.")
+    for suite, environment in decision.get("stale_cleared", []):
+        issue = stale_issues.get(f"{suite}/{environment}")
+        if issue is None:
+            continue
+        actions.append(f"close STALE issue #{issue['number']}: `{suite}` on `{environment}` has no STALE cases")
+        if not dry:
+            gh.close(
+                issue["number"],
+                f"No STALE cases in [run {previous.id}]({previous.url}) and [run {run.id}]({run.url}); closing.",
+            )
+    heading = "Would" if dry else "Did"
     write_summary(
-        f"### {title}\n"
+        f"### {heading}\n"
         + ("\n".join(f"- {a}" for a in actions) if actions else "- nothing")
         + ("\n\nDry run: set the repository variable RUNTIME_PERF_WATCH_LIVE to true to act." if dry else "")
     )
@@ -650,7 +736,6 @@ def main(argv=None) -> int:
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--out", default="decision.json")
     p.add_argument("--cache", default="perf-artifacts")
-    p.add_argument("--skip-environments", default=os.environ.get("GOLDEN_PR_SKIP_ENVIRONMENTS", ""))
     p.set_defaults(func=cmd_classify)
     p = sub.add_parser("act", help="issues, Slack and bisects for decision.json")
     p.add_argument("--decision", default="decision.json")

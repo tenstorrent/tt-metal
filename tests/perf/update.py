@@ -5,8 +5,7 @@
 """Updates a golden from a comparison, all or nothing.
 
 Only cases outside tolerance are rewritten, so small drifts cannot accumulate into the golden. A regressed, new,
-missing or errored case refuses the whole update unless forced. Updates never run in CI, except in CI-bot mode,
-which cannot force and so only ever writes improvements, for a person to review in a pull request.
+missing or errored case refuses the whole update unless forced. Updates never run in CI.
 """
 
 from __future__ import annotations
@@ -33,9 +32,7 @@ class UpdatePlan:
         return not (self.written or self.removed or self.replaced_environment)
 
 
-def refuse_in_ci(*, ci_bot: bool = False) -> None:
-    if ci_bot:
-        return
+def refuse_in_ci() -> None:
     if os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"):
         raise UpdateRefused("golden updates are never run in CI; update from a CI run with `--from-run` locally")
 
@@ -70,12 +67,9 @@ def apply(
     provenance: dict[str, str],
     filtered: bool,
     force: bool,
-    ci_bot: bool = False,
 ) -> UpdatePlan:
     """Applies an update to ``golden`` in place and returns what changed. Raises UpdateRefused on refusal."""
-    if ci_bot and force:
-        raise UpdateRefused("the CI bot never forces; regressions, new and missing cases need a person")
-    refuse_in_ci(ci_bot=ci_bot)
+    refuse_in_ci()
     by_status: dict[str, list[CaseResult]] = {}
     for result in comparison.results:
         by_status.setdefault(result.status, []).append(result)

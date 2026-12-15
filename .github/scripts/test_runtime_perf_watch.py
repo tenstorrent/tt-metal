@@ -7,9 +7,13 @@
 Run with: python3 -m pytest --noconftest .github/scripts/test_runtime_perf_watch.py
 """
 
+import argparse
 import datetime as dt
+import json
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 import runtime_perf_watch as watch  # noqa: E402
@@ -17,13 +21,16 @@ import runtime_perf_watch as watch  # noqa: E402
 KEY = ("pgm_dispatch", "wh_n300_perf")
 
 
+ACTUALS = {"REGRESSION": 1.2, "STALE": 0.7}
+
+
 def evaluation(statuses, gated=True, blocked=None, suite=KEY[0], environment=KEY[1]):
     rows = {
         (case, "t"): {
             "status": status,
             "golden": 1.0,
-            "actual": 1.2 if status == "REGRESSION" else 1.0,
-            "change_pct": 20.0,
+            "actual": ACTUALS.get(status, 1.0),
+            "change_pct": (ACTUALS.get(status, 1.0) - 1.0) * 100,
         }
         for case, status in statuses.items()
     }
@@ -49,10 +56,13 @@ def test_one_noisy_run_opens_nothing():
     assert decision["regressions"] == [] and decision["recovered"] == []
 
 
-def test_report_only_suites_never_open_issues():
-    current = {KEY: evaluation({"a": "REGRESSION"}, gated=False)}
-    decision = watch.decide(current, {KEY: evaluation({"a": "REGRESSION"}, gated=False)})
-    assert decision == {"regressions": [], "recovered": [], "golden_updates": [], "passing": 0}
+EMPTY_DECISION = {"regressions": [], "recovered": [], "stale": [], "stale_cleared": [], "passing": 0}
+
+
+@pytest.mark.parametrize("status", ["REGRESSION", "STALE"])
+def test_report_only_suites_never_open_issues(status):
+    current = {KEY: evaluation({"a": status}, gated=False)}
+    assert watch.decide(current, {KEY: evaluation({"a": status}, gated=False)}) == EMPTY_DECISION
 
 
 def test_recovered_when_neither_run_regressed():
@@ -60,14 +70,29 @@ def test_recovered_when_neither_run_regressed():
     assert decision["recovered"] == [list(KEY)] and decision["passing"] == 1
 
 
-def test_golden_update_needs_the_same_stale_case_twice_and_an_unblocked_run():
-    stale = evaluation({"a": "STALE", "b": "PASS"})
-    assert watch.decide({KEY: stale}, {KEY: evaluation({"a": "STALE"})})["golden_updates"] == [list(KEY)]
-    assert watch.decide({KEY: stale}, {KEY: evaluation({"b": "STALE"})})["golden_updates"] == []
+def test_stale_needs_the_same_case_in_both_runs():
+    current = {KEY: evaluation({"a": "STALE", "b": "STALE", "c": "PASS"})}
+    decision = watch.decide(current, {KEY: evaluation({"a": "STALE", "b": "PASS", "c": "STALE"})})
+    (stale,) = decision["stale"]
+    assert (stale["suite"], stale["environment"]) == KEY
+    assert [(c["case"], c["golden"], c["actual"], c["previous_actual"]) for c in stale["cases"]] == [
+        ("a", 1.0, 0.7, 0.7)
+    ]
+    assert watch.decide({KEY: evaluation({"a": "STALE"})}, {KEY: evaluation({"a": "PASS"})})["stale"] == []
+
+
+def test_a_regression_blocks_stale():
+    current = {KEY: evaluation({"a": "STALE", "b": "REGRESSION"})}
+    assert watch.decide(current, {KEY: evaluation({"a": "STALE", "b": "PASS"})})["stale"] == []
     blocked = evaluation({"a": "STALE", "n": "NEW"}, blocked=True)
-    assert watch.decide({KEY: blocked}, {KEY: evaluation({"a": "STALE"})})["golden_updates"] == []
-    skipped = watch.decide({KEY: stale}, {KEY: evaluation({"a": "STALE"})}, skip_environments={KEY[1]})
-    assert skipped["golden_updates"] == []
+    assert watch.decide({KEY: blocked}, {KEY: evaluation({"a": "STALE"})})["stale"] == []
+
+
+def test_stale_cleared_only_when_both_runs_have_no_stale_cases():
+    passing = evaluation({"a": "PASS"})
+    assert watch.decide({KEY: passing}, {KEY: evaluation({"a": "PASS"})})["stale_cleared"] == [list(KEY)]
+    assert watch.decide({KEY: passing}, {KEY: evaluation({"a": "STALE"})})["stale_cleared"] == []
+    assert watch.decide({KEY: evaluation({"a": "STALE"})}, {KEY: passing})["stale_cleared"] == []
 
 
 def test_commit_range_is_last_good_to_first_bad_skipping_runs_without_results():
@@ -147,6 +172,106 @@ def test_issue_body_carries_markers_the_next_run_reads():
     assert "--suite pgm_dispatch --environment wh_n300_perf --force" in body
 
 
+STALE = {
+    "suite": KEY[0],
+    "environment": KEY[1],
+    "cases": [{"case": "a", "metric": "t", "golden": 1.0, "actual": 0.7, "change_pct": -30.0, "previous_actual": 0.72}],
+}
+
+
+def test_stale_issue_body_has_the_update_command_for_both_runs():
+    body = watch.stale_issue_body(STALE, run(3), run(2))
+    assert watch.markers_in(body, "runtime-perf-stale") == [f"{KEY[0]}/{KEY[1]}"]
+    assert watch.markers_in(body, "runtime-perf") == []
+    assert watch.markers_in(body, "runtime-perf-cases") == [watch.cases_hash(STALE["cases"])]
+    assert "not a regression" in body
+    assert "| `a` | t | 1 | 0.7 | 0.72 | -30.0% |" in body
+    assert (
+        "python -m tests.perf update --from-run 3 --confirm-with-run 2 --suite pgm_dispatch --environment wh_n300_perf"
+        in body.splitlines()
+    )
+    assert "[run 3](https://x/runs/3)" in body and "[run 2](https://x/runs/2)" in body
+    assert "no hardware" in body and "[Test Only]" in body
+
+
+class FakeGitHub:
+    """Stands in for GitHub in cmd_act: lists the given open issues and records every write."""
+
+    def __init__(self, issues=None):
+        self.issues = issues or {}
+        self.writes = []
+
+    def open_issues(self, label):
+        return self.issues.get(label, [])
+
+    def scheduled_runs(self, limit):
+        return []
+
+    def records(self, run_id, cache):
+        return []
+
+    def __getattr__(self, name):
+        if name in {"ensure_label", "create_issue", "edit_issue", "comment", "close", "dispatch_bisect"}:
+            return lambda *args: self.writes.append((name, *args))
+        raise AttributeError(name)
+
+
+def act(monkeypatch, tmp_path, decision, fake, dry_run):
+    monkeypatch.setattr(watch, "GitHub", lambda repo: fake)
+    monkeypatch.setattr(watch, "slack", lambda text: fake.writes.append(("slack", text)))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    path = tmp_path / "decision.json"
+    full = {"run": vars(run(3)), "previous": vars(run(2)), **EMPTY_DECISION, **decision}
+    path.write_text(json.dumps(full))
+    args = argparse.Namespace(repo="o/r", decision=str(path), cache=str(tmp_path / "cache"), dry_run=dry_run)
+    assert watch.cmd_act(args) == 0
+    return summary.read_text()
+
+
+def stale_issue(number, cases):
+    body = watch.stale_issue_body({**STALE, "cases": cases}, run(1), run(0))
+    return {"number": number, "title": "t", "body": body}
+
+
+def test_stale_issue_is_deduplicated_by_marker_and_updated_when_the_cases_change(monkeypatch, tmp_path):
+    fake = FakeGitHub({watch.STALE_LABEL: [stale_issue(7, STALE["cases"])]})
+    act(monkeypatch, tmp_path, {"stale": [STALE]}, fake, dry_run=False)
+    assert [w[0] for w in fake.writes] == ["ensure_label", "ensure_label"]
+
+    other = [{**STALE["cases"][0], "case": "b"}]
+    fake = FakeGitHub({watch.STALE_LABEL: [stale_issue(7, other)]})
+    act(monkeypatch, tmp_path, {"stale": [STALE]}, fake, dry_run=False)
+    assert [w[:2] for w in fake.writes[2:]] == [("edit_issue", 7), ("comment", 7)]
+    assert "--from-run 3 --confirm-with-run 2" in fake.writes[2][2]
+
+
+def test_new_stale_issue_gets_its_own_label_and_no_bisect_or_slack(monkeypatch, tmp_path):
+    fake = FakeGitHub()
+    act(monkeypatch, tmp_path, {"stale": [STALE]}, fake, dry_run=False)
+    assert fake.writes[2:] == [
+        (
+            "create_issue",
+            watch.stale_issue_title(*KEY),
+            watch.stale_issue_body(STALE, run(3), run(2)),
+            watch.STALE_LABEL,
+        )
+    ]
+
+
+def test_stale_issue_closes_when_both_runs_have_no_stale_cases(monkeypatch, tmp_path):
+    issues = {watch.STALE_LABEL: [stale_issue(7, STALE["cases"])], watch.ISSUE_LABEL: []}
+    fake = FakeGitHub(issues)
+    summary = act(monkeypatch, tmp_path, {"stale_cleared": [list(KEY)]}, fake, dry_run=True)
+    assert "- close STALE issue #7" in summary and fake.writes == []
+    act(monkeypatch, tmp_path, {"stale_cleared": [list(KEY)]}, fake, dry_run=False)
+    assert [w[:2] for w in fake.writes[2:]] == [("close", 7)]
+    # The regression issue's recovery never closes a STALE issue, and the other way round.
+    fake = FakeGitHub(issues)
+    act(monkeypatch, tmp_path, {"recovered": [list(KEY)]}, fake, dry_run=False)
+    assert fake.writes[2:] == []
+
+
 def test_cases_hash_ignores_order_and_values():
     a = [{"case": "a", "metric": "t", "actual": 1}, {"case": "b", "metric": "t", "actual": 2}]
     b = [{"case": "b", "metric": "t", "actual": 9}, {"case": "a", "metric": "t", "actual": 9}]
@@ -176,14 +301,20 @@ def test_metrics_markdown_counts_runs_issues_and_bot_prs():
             "body": "<!-- runtime-perf-first-red:2026-12-02T00:00:00Z -->",
         }
     ]
-    golden_body = "| Suite | Environment | Case |\n|---|---|---|\n| pgm_dispatch | wh_n300_perf | `a` | t |\n"
     prs = [
         {
-            "headRefName": "auto/runtime-perf-goldens",
+            "headRefName": "auto/runtime-perf-fix/11",
             "state": "MERGED",
             "createdAt": "2026-12-01T00:00:00Z",
             "mergedAt": "2026-12-01T10:00:00Z",
-            "body": golden_body,
+            "body": "",
+        },
+        {
+            "headRefName": "someone/autofix-unrelated",
+            "state": "OPEN",
+            "createdAt": "2026-12-01T00:00:00Z",
+            "mergedAt": None,
+            "body": "",
         },
         {
             "headRefName": "auto/runtime-perf-fix/12",
@@ -196,6 +327,5 @@ def test_metrics_markdown_counts_runs_issues_and_bot_prs():
     text = watch.metrics_markdown(runs, issues, prs, 7)
     assert "| Green scheduled runs | 1 of 2 (50%) |" in text
     assert "| Median time from first red run to issue | 6.0 h |" in text
-    assert "| Golden-update PRs | 1 opened, 1 merged, 0 closed unmerged, median 10.0 h to merge |" in text
-    assert "| Autofix PRs | 1 opened, 0 merged, 1 closed unmerged |" in text
-    assert "| Golden values updated by merged bot PRs | 1 |" in text
+    assert "| Autofix PRs | 2 opened, 1 merged, 1 closed unmerged, median 10.0 h to merge |" in text
+    assert "Golden" not in text
