@@ -167,8 +167,7 @@ relative to the preceding frame.
 The synthetic smoke runs above reuse one calibrated `lidar2img` matrix per camera for every frame.
 Real datasets may provide frame-dependent matrices, which change the visibility mask and the
 spatial cross-attention's rebatch, and can grow its capacity, which reallocates the plan. The recorded synthetic timings therefore may not
-represent real-sequence performance. Deterministic synthetic sequences with variable, valid
-projection geometry are tracked in [#55190](https://github.com/tenstorrent/tt-metal/issues/55190).
+represent real-sequence performance.
 
 The following schema fragment shows one representative frame. Identity `lidar2img` matrices are
 used only to keep the structure readable; real inference requires calibrated projection matrices.
@@ -291,8 +290,7 @@ The demo writes `detections.json` inside `--output-dir`, containing per-frame bo
 labels, optional class names, device latency, end-to-end latency, and a run summary. The preparation
 invocation and the initial temporal cold-start/warmup invocation are excluded from all reported
 metrics. The first output frame position is loaded again as measured frame 0. Manifest mode reloads
-the same stored images, while synthetic mode generates fresh deterministic random images. In both
-modes, all reported latencies describe the already-compiled temporal execution path.
+the same stored images, while synthetic mode generates fresh deterministic random images.
 
 Each frame records two latencies:
 

@@ -14,7 +14,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/experimental/device_quiesce.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/memory/buffer/distributed_host_buffer.hpp>
