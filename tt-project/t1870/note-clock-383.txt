@@ -1,0 +1,8 @@
+Job 383 clock (FastH3 task 1870, yyz2-d30u08 broker job 383, 16:31:44-16:33:25 PST 12-14, rc 0): its saved log shows reads only.
+Start line: "arm1870p p1 (arms D,R: one forward each; ref, voice, seed 42) starts 2026-12-15T00:31:44Z: ledger 0 of 2, load1 6.78, aiclk (count value) 32 800 , 554 s"
+End line: "arm1870p p1: pytest rc 0 after 100 s; ledger 2 of 2; load1 4.89, aiclk (count value) 32 800"
+Quiet row: "aiclk=800-800MHz/x32 aiclk_end=800-800MHz/x32". So 32 chips, each at 800, at both ends. The broker's record of the job reads "pre-job: none".
+Wrapper: arm1870p.sh, run under the kit's job.sh and quiet.sh. Env file: job.env.
+No FastH3 script wrote a clock setting: both scripts only read /sys/class/tenstorrent/*/tt_aiclk.
+Log on the box: /var/log/tt-device-broker/2026-12-15_002322_383.log, sha256 917d0608e8be9b3b...
+Sent 21:34 PST 12-14. [Authored by AI]

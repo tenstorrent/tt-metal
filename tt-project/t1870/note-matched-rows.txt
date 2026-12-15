@@ -1,0 +1,5 @@
+ROWS voice matched ref (FastH3 task 1870, 21:36 PST 12-14; constructed reference, never authors' run). One fp32 CPU forward (on yyz2-d26u08) of the authors' Flash transformer from job 383's saved forward-0 state (yyz2-d30u08, tree 0ef5cfaa8ead, 32 devices, clock read 800 x32): arm R's voice rows, the device's prompt, endpoint and noise rows, layout, time levels.
+Target audio velocity, rms(device - ref)/rms(ref): D 0.1731 (cos 0.98498), R 0.1605 (cos 0.98710); 1 - E_R/E_D = 0.0725. Target video: D 0.0612, R 0.0665; -0.0865. Sham = D's bytes, floor about 0.
+By your rule (>=50 %): repair not selected on this row. Old unmatched D rows: audio 0.2646, video 0.0622.
+Files: /home/smarton/fasth3/data/flash-fl-voice-packet/cpu-ref/MATCHED-REF.md (5 new files, in SHA256SUMS; packet not resent); forward in /home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/
+[Authored by AI]

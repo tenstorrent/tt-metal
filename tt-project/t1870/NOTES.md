@@ -690,3 +690,38 @@ then needs only E_D, E_R and `1 - E_R / E_D`, not these again. Hand-off of run 7
   CPU runs, and keep to it (the weight hash of the set-up step is CPU work too).
 - Hand-off wording: the daemon marks a claim like "nothing outside X was touched" as false when the run wrote elsewhere
   (run 7556). List the paths written outside the task folder instead, in each hand-off.
+
+## 21:45 PST 12-14 (run 7601): the matched forward ended; rows read, sent, packet file added, box cleaned
+
+The task is finished: nothing of it runs anywhere. Hand-off of run 7601: `done`.
+
+- `pullmatch1870.sh` rc 0: `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/` holds `matched-forward00.pt`
+  (57.6 MB, sha256 41ff64b786b2... equal on the box), `matched.json`, `rows-local.txt` / `.json` (recomputed here from the
+  pulled forward: equal to the job's own rows within 8.6e-13, saved forward hashes as the job recorded), `run.log`.
+  The forward: 15463 s (257.72 min), 24 threads, CPUs 40-63 of yyz2-d26u08, 17:07:45-21:26 PST, VmHWM 76.6 GB.
+- Rows (constructed reference, never authors' run; reference fed arm R's voice rows and the device's prompt, endpoint,
+  noise rows, layout, time levels of device job 383):
+  target audio velocity, rms(device - ref) / rms(ref): D 0.1731 (cos 0.98498), R 0.1605 (cos 0.98710),
+  1 - E_R / E_D = 0.0725; target video: D 0.0612 (cos 0.99816), R 0.0665 (cos 0.99781), -0.0865.
+  D against R on the device: audio rel 0.1401, video 0.0391. Sham = D's own bytes (floor about zero).
+- Reading by ltx-rt-mac's rule (>= 50 % reduction of the matched target-audio error, above the sham floor): 7.25 % is
+  far under it, so the encoder repair is not selected on this row. The D-Q / Q-R gate is not touched.
+  Beside the old unmatched rows (D: audio 26.46 %, video 6.22 %): matching the state took audio to 17.31 %, video
+  stays (6.12 %). 16-17 % audio and 6-7 % video remain between the device forward and the fp32 CPU forward from the
+  same state; cause not read (not this task's part; ltx-rt-mac owns the diagnosis).
+- Sent: rows to ltx-rt-mac as note 933ca807211ae355 (reply to e507442db34a726d, text `note-matched-rows.txt`, 881
+  characters); the clock reply as note aafa99dcd61663eb (reply to 584063c11dbf8b5f, text `note-clock-383.txt`, 869
+  characters): job 383's saved log shows reads only, `aiclk (count value) 32 800` at start (16:31:44 PST) and end
+  (16:33:24 PST), quiet row `aiclk=800-800MHz/x32 aiclk_end=800-800MHz/x32`, broker record `pre-job: none`; wrapper
+  `arm1870p.sh` under the kit's `job.sh` and `quiet.sh`, env file `job.env`; both scripts only `cat`
+  `/sys/class/tenstorrent/*/tt_aiclk`. Broker log sha256 917d0608e8be9b3b... Progress note `ROWS voice matched ref`
+  posted. Obligation o926 already reads `received`; one progress line filed (21:40 PST).
+- Packet: `cpu-ref/MATCHED-REF.md` (rows, what was fed, reading) and `cpu-ref/matched-R/{matched.json,
+  matched-start.json, rows-local.json, rows-local.txt}`; `gen1870.py` appends MATCHED-REF.md to the README (381 lines);
+  `gen1870.py --all` at 21:35 PST, SHA256SUMS 382 files, `sha256sum -c` all OK. The packet is not resent.
+- yyz2-d26u08: `/home/smarton/fasth3-t1870/dump-p1` and `ref-match-R-s42` removed at 21:38 PST after the forward's hash
+  read equal on both ends (no process of ours there: 0 `ref1870.py`); ledger 10697 closed. The folder
+  `/home/smarton/fasth3-t1870` itself stays under ledger 10312 (ends 2026-12-21).
+- Paths written outside the task folder in this run: `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/`
+  (the pulled forward and its records), `/home/smarton/fasth3/data/flash-fl-voice-packet/` (cpu-ref/MATCHED-REF.md,
+  cpu-ref/matched-R/ 4 files, README.md, index/, SHA256SUMS rewritten). Nothing in /tmp.
