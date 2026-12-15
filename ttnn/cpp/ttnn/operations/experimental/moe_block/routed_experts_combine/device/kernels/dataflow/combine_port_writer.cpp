@@ -545,7 +545,9 @@ void kernel_main() {
             if (combine_formats::ring_layout_tag(lw) != tag) {
                 return false;
             }
-            if (dep + cred[ci] - u < 1) {
+            constexpr uint32_t early = get_named_compile_time_arg_val("early_ring_credits");
+            const uint32_t implicit = dep > early ? dep - early : 0;
+            if (implicit + cred[ci] - u < 1) {
                 return false;
             }
             dst = combine_formats::ring_layout_first_slot(lw) + (u - u0[ci]) % dep;  // (my ring's slot)
