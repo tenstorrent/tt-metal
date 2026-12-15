@@ -145,7 +145,9 @@ class WanAttention(Module):
         )
 
         self.use_exp_ring_sdpa = (
-            self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
+            self.parallel_config.tensor_parallel.factor == 4
+            and self.parallel_config.sequence_parallel.factor == 32
+            and self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis) == ttnn.Topology.Ring
         )
 
         if self.use_exp_ring_sdpa:
