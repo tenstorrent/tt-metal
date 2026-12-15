@@ -87,8 +87,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     uint32_t packets_pushed =
         0;  // (the phases after the gather; the gather adds whole groups - the staging buffer stays aligned)
     // (a word a matmul core of my link: kMaxPortCores at most - head_shared_words.hpp, the host checks it)
-    uint32_t reduce_scatter_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores],
-        latent_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
+    uint32_t reduce_scatter_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
     uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks staged)
     for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
         // In a multi-chunk block, the second word counts the first chunk only.
@@ -170,8 +169,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
         const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
         if (reduce_scatter_chunks < reduce_scatter_target) {
             for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
-                latent_all_to_all_gather(
-                    args.latent_all_to_all, packets_pushed, reduce_scatter_chunks, latent_handoffs_seen);
+                latent_all_to_all_gather(args.latent_all_to_all, packets_pushed, reduce_scatter_chunks);
                 reduce_scatter_gather(
                     args.reduce_scatter, packets_pushed, reduce_scatter_chunks, reduce_scatter_handoffs_seen);
             }

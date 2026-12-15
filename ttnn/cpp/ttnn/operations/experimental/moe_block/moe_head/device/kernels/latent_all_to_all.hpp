@@ -16,32 +16,31 @@
 
 // A unit: one destination chip of my direction
 struct LatentAllToAllUnit {
-    uint32_t word;     // its block | my slot in its LATZ << 8 | its fabric chip id << 16
+    uint32_t word;     // my slot in its LATZ | its fabric chip id << 16
     uint32_t mesh_id;  // its mesh id
-    uint32_t block() const { return moe_head_port_words::kLatentUnitBlock.get(word); }
     uint32_t zone_slot() const { return moe_head_port_words::kLatentUnitZoneSlot.get(word); }
     uint16_t chip_id() const { return static_cast<uint16_t>(moe_head_port_words::kLatentUnitChipId.get(word)); }
 };
-// A matmul core of my link
-struct LatentAllToAllCore {
-    uint32_t word;       // NoC x | y << 8 | matmul core index << 16
-    uint32_t rows_word;  // its rows of each block: 4 bits a block (first row | rows << 2)
+// The sender and the stager walk the same nonempty transfers. A producer's
+// rows for different destinations stay together even when a shard splits them.
+struct LatentTransfer {
+    uint32_t word;
     uint32_t noc_x() const { return moe_head_port_words::kNocX.get(word); }
     uint32_t noc_y() const { return moe_head_port_words::kNocY.get(word); }
     uint32_t index() const { return moe_head_port_words::kLatentCoreIndex.get(word); }
-    uint32_t first_row(uint32_t block) const { return moe_head_port_words::latent_first_row(block).get(rows_word); }
-    uint32_t num_rows(uint32_t block) const { return moe_head_port_words::latent_num_rows(block).get(rows_word); }
+    uint32_t destination() const { return moe_head_port_words::kLatentDestination.get(word); }
+    uint32_t first_row() const { return moe_head_port_words::kLatentFirstRow.get(word); }
+    uint32_t num_rows() const { return moe_head_port_words::kLatentNumRows.get(word); }
+    uint32_t handoffs() const { return moe_head_port_words::kLatentHandoffs.get(word); }
 };
 
-// A fabric port's latent all-to-all block, the same in the stager's and the sender's args (head_gather_program.cpp
-// ChipProgram::latent_block): num_units, num_units x (unit word, mesh id), num_cores, num_cores x (core word, rows
-// word), the 8 words from latent_address on, then the chips told "started". Read once in kernel_main
-// (read_latent_all_to_all_args).
+// ChipProgram::latent_block writes the destination routes, transfer list,
+// eight fixed arguments and the ports to notify at startup.
 struct LatentAllToAllArgs {
     uint32_t num_units;
     volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, mesh id)
-    uint32_t num_cores;
-    volatile tt_l1_ptr uint32_t* cores;    // in place: num_cores x (word, rows word)
+    uint32_t num_transfers;
+    volatile tt_l1_ptr uint32_t* transfers;
     uint32_t latent_address;               // "lat": a core's latent block [row_tiles_per_core][max_column_tiles]
     uint32_t handoff_words_address;        // my hand-off words: x_gather_handoff_bytes apart, by matmul core index
     uint32_t latent_zone_address;          // "latz": the destination's LATZ (a slot a source chip)
@@ -52,7 +51,7 @@ struct LatentAllToAllArgs {
     FabricStartedTargets started_targets;  // the chips I tell "started" (their latent ports toward me)
 
     LatentAllToAllUnit unit(uint32_t i) const { return {units[2 * i], units[2 * i + 1]}; }
-    LatentAllToAllCore core(uint32_t i) const { return {cores[2 * i], cores[2 * i + 1]}; }
+    LatentTransfer transfer(uint32_t i) const { return {transfers[i]}; }
 };
 // (kernel_main) the block at arg `arg_index`, which it leaves past the block
 FORCE_INLINE LatentAllToAllArgs read_latent_all_to_all_args(uint32_t& arg_index) {
@@ -60,9 +59,9 @@ FORCE_INLINE LatentAllToAllArgs read_latent_all_to_all_args(uint32_t& arg_index)
     args.num_units = moe_block_args::arg(arg_index);
     args.units = moe_block_args::arg_pointer(arg_index + 1);
     arg_index += 1 + 2 * args.num_units;
-    args.num_cores = moe_block_args::arg(arg_index);
-    args.cores = moe_block_args::arg_pointer(arg_index + 1);
-    arg_index += 1 + 2 * args.num_cores;
+    args.num_transfers = moe_block_args::arg(arg_index);
+    args.transfers = moe_block_args::arg_pointer(arg_index + 1);
+    arg_index += 1 + args.num_transfers;
     args.latent_address = moe_block_args::arg(arg_index++);
     args.handoff_words_address = moe_block_args::arg(arg_index++);
     args.latent_zone_address = moe_block_args::arg(arg_index++);
@@ -76,57 +75,32 @@ FORCE_INLINE LatentAllToAllArgs read_latent_all_to_all_args(uint32_t& arg_index)
     return args;
 }
 
-// (the stager) per destination block of my direction, per core of my link holding rows of it: wait its hand-off on my
-// latent word of it, NoC-read its rows [first row, first row + rows) of its latent block in tiles_per_packet-tile
-// packets into the staging buffer (the batch rules of reduce_scatter_gather). Chunk m: its LAT at + m
-// latent_chunk_bytes bytes; the words' targets count up (handoffs_seen, the caller's), re-armed after the last live
-// chunk.
-FORCE_INLINE void latent_all_to_all_gather(
-    const LatentAllToAllArgs& args, uint32_t& packets_pushed, uint32_t chunk, uint32_t* handoffs_seen) {
-    if (args.num_units == 0) {
-        return;
-    }
+// Each producer packs the whole chunk before notifying its ports. Its first
+// transfer waits for all notifications to this port. The last live chunk can
+// reset the mailbox immediately because there are no more increments to come.
+FORCE_INLINE void latent_all_to_all_gather(const LatentAllToAllArgs& args, uint32_t& packets_pushed, uint32_t chunk) {
     const uint32_t latent_address = args.latent_address + chunk * latent_chunk_bytes;
-    const uint32_t tiles_per_row = args.max_column_tiles;
-    if (chunk == 0) {
-        for (uint32_t i = 0; i < args.num_cores; ++i) {
-            handoffs_seen[i] = 0;
-        }
-    }
     PacketStager stager{packets_pushed};
-    for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
-        const uint32_t block = args.unit(unit_index).block();
-        for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
-            const LatentAllToAllCore core = args.core(core_index);
-            const uint32_t first_row = core.first_row(block), tiles = core.num_rows(block) * tiles_per_row;
-            if (tiles == 0) {
-                continue;
+    for (uint32_t i = 0; i < args.num_transfers; ++i) {
+        const auto transfer = args.transfer(i);
+        if (transfer.handoffs()) {
+            auto* handoff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                args.handoff_words_address + x_gather_handoff_bytes * transfer.index());
+            stager.wait_for_handoff(handoff, (chunk + 1) * transfer.handoffs());
+            if (chunk + 1 == x_gather_num_live_chunks) {
+                *handoff = 0;
             }
-            volatile tt_l1_ptr uint32_t* handoff = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                args.handoff_words_address + x_gather_handoff_bytes * core.index());
-            const uint32_t target = ++handoffs_seen[core_index];
-            stager.wait_for_handoff(handoff, target);
-            const uint64_t source_noc_address = get_noc_addr(
-                core.noc_x(),
-                core.noc_y(),
-                latent_address + first_row * tiles_per_row * moe_block_tiles::kBf16TileBytes);
-            stager.stage(source_noc_address, tiles);
         }
-        stager.flush();
+        const uint32_t offset = transfer.first_row() * args.max_column_tiles * moe_block_tiles::kBf16TileBytes;
+        stager.stage(
+            get_noc_addr(transfer.noc_x(), transfer.noc_y(), latent_address + offset),
+            transfer.num_rows() * args.max_column_tiles);
     }
-    if (chunk + 1 < x_gather_num_live_chunks) {
-        return;
-    }
-    for (uint32_t i = 0; i < args.num_cores; ++i) {
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-            args.handoff_words_address + x_gather_handoff_bytes * args.core(i).index()) = 0;
-    }
+    stager.flush();
 }
 
-// (the sender) the stager's walk: packets into destination chip b's same core (multi-hop fabric unicast: the unit's
-// header, routed to b once - packet_headers[packets_per_group + 1 + unit]), the LATZ slot of my chip, its rows; a
-// core's last packet with the fused increment of its arrival counter. First the end-to-end fence: every destination
-// chip started this call (its LATZ is free; my neighbour's "ready" only fences the first hop).
+// Each destination owns a routed header. Its last packet for this producer
+// signals arrival. Wait for every destination to release its zone first.
 template <typename Connection, typename Header, typename Poll>
 FORCE_INLINE void latent_all_to_all_send(
     const LatentAllToAllArgs& args,
@@ -152,47 +126,40 @@ FORCE_INLINE void latent_all_to_all_send(
         batch_packets = 0;
         batch_capacity = packets_per_group - packets_popped % packets_per_group;
     };
-    for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
-        const LatentAllToAllUnit unit = args.unit(unit_index);
-        const uint32_t block = unit.block(), zone_slot = unit.zone_slot();
-        Header header = packet_headers[packets_per_group + 1 + unit_index];
-        for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
-            const LatentAllToAllCore core = args.core(core_index);
-            const uint32_t first_row = core.first_row(block), tiles = core.num_rows(block) * tiles_per_row;
-            if (tiles == 0) {
-                continue;
+    for (uint32_t i = 0; i < args.num_transfers; ++i) {
+        const auto transfer = args.transfer(i);
+        const uint32_t unit = transfer.destination();
+        const uint32_t zone_slot = args.unit(unit).zone_slot();
+        Header header = packet_headers[packets_per_group + 1 + unit];
+        const uint32_t first_row = transfer.first_row(), tiles = transfer.num_rows() * tiles_per_row;
+        const uint32_t noc_x = transfer.noc_x(), noc_y = transfer.noc_y();
+        const uint32_t destination_address = latent_zone_address + (zone_slot * row_tiles_per_core + first_row) *
+                                                                       tiles_per_row * moe_block_tiles::kBf16TileBytes;
+        for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
+            const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
+            const uint32_t packet_tiles = tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
+            const uint64_t destination_noc_address =
+                get_noc_addr(noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kBf16TileBytes);
+            noc_async_writes_flushed();  // (this unit's one header: its previous packet has left)
+            if (first_tile + tiles_per_packet >= tiles) {
+                header->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        destination_noc_address, get_noc_addr(noc_x, noc_y, args.arrival_counter_address), 1, true},
+                    packet_tiles * moe_block_tiles::kBf16TileBytes);
+            } else {
+                header->to_noc_unicast_write(
+                    tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address},
+                    packet_tiles * moe_block_tiles::kBf16TileBytes);
             }
-            const uint32_t noc_x = core.noc_x(), noc_y = core.noc_y();
-            const uint32_t destination_address = latent_zone_address + (zone_slot * row_tiles_per_core + first_row) *
-                                                                           tiles_per_row *
-                                                                           moe_block_tiles::kBf16TileBytes;
-            for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
-                const uint32_t packet_tiles =
-                    tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
-                const uint64_t destination_noc_address =
-                    get_noc_addr(noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kBf16TileBytes);
-                noc_async_writes_flushed();  // (this unit's one header: its previous packet has left)
-                if (first_tile + tiles_per_packet >= tiles) {
-                    header->to_noc_fused_unicast_write_atomic_inc(
-                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                            destination_noc_address, get_noc_addr(noc_x, noc_y, args.arrival_counter_address), 1, true},
-                        packet_tiles * moe_block_tiles::kBf16TileBytes);
-                } else {
-                    header->to_noc_unicast_write(
-                        tt::tt_fabric::NocUnicastCommandHeader{destination_noc_address},
-                        packet_tiles * moe_block_tiles::kBf16TileBytes);
-                }
-                connection.wait_for_empty_write_slot();
-                connection.send_current_slot_non_blocking(
-                    source_address, packet_tiles * moe_block_tiles::kBf16TileBytes, reinterpret_cast<uint32_t>(header));
-                if (++batch_packets == batch_capacity) {
-                    pop_batch();
-                }
+            connection.wait_for_empty_write_slot();
+            connection.send_current_slot_non_blocking(
+                source_address, packet_tiles * moe_block_tiles::kBf16TileBytes, reinterpret_cast<uint32_t>(header));
+            if (++batch_packets == batch_capacity) {
+                pop_batch();
             }
         }
-        if (batch_packets > 0) {
-            pop_batch();
-        }
+    }
+    if (batch_packets > 0) {
+        pop_batch();
     }
 }

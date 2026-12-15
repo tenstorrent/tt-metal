@@ -146,18 +146,15 @@ inline constexpr Field kFabricChipId{0, 16}, kFabricMeshId{kFabricChipId.end(), 
 // (a logits unit, an owner chip of my direction: its fabric chip id | my slot in its arrival zone << 16)
 inline constexpr Field kLogitsDestination{kNocY.end(), 16};
 inline constexpr Field kLogitsUnitChipId{0, 16}, kLogitsUnitSlot{kLogitsUnitChipId.end(), 16};
-// (a latent unit, a destination chip of my direction: its block | my slot in its LATZ << 8 | its fabric chip id << 16)
-inline constexpr Field kLatentUnitBlock{0, 8}, kLatentUnitZoneSlot{kLatentUnitBlock.end(), 8},
-    kLatentUnitChipId{kLatentUnitZoneSlot.end(), 16};
-// (a latent matmul core: NoC x | y << 8 | matmul core index << 16; its rows word, 4 bits a block: first row | rows
-// << 2)
-inline constexpr Field kLatentCoreIndex{kNocY.end(), 16};
-inline constexpr uint32_t kLatentRowsBits = 4;
-constexpr Field latent_first_row(uint32_t block) { return Field{kLatentRowsBits * block, 2}; }
-constexpr Field latent_num_rows(uint32_t block) { return Field{kLatentRowsBits * block + 2, 2}; }
+// Each latent destination has a fixed arrival slot and a route. Each transfer
+// describes one nonempty row range on one producer, in production order.
+inline constexpr Field kLatentUnitZoneSlot{0, 16}, kLatentUnitChipId{kLatentUnitZoneSlot.end(), 16};
+inline constexpr Field kLatentCoreIndex{kNocY.end(), 8}, kLatentDestination{kLatentCoreIndex.end(), 2},
+    kLatentFirstRow{kLatentDestination.end(), 2}, kLatentNumRows{kLatentFirstRow.end(), 2},
+    kLatentHandoffs{kLatentNumRows.end(), 2};
 
 static_assert(kNocXyY.end() == 32 && kFabricMeshId.end() == 32 && kLogitsUnitSlot.end() == 32, "16-bit halves");
-static_assert(kLatentUnitChipId.end() == 32 && kLatentCoreIndex.end() == 32, "the latent unit / core words");
+static_assert(kLatentUnitChipId.end() == 32 && kLatentHandoffs.end() == 32, "the latent unit / transfer words");
 
 }  // namespace moe_head_port_words
 

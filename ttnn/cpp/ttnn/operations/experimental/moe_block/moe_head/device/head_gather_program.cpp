@@ -167,13 +167,12 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
     for (uint32_t peer_position : peer_positions) {
         const auto destination_node = model.node(model.coord_of_position(coord, peer_position));
         out.push_back(
-            port_words::kLatentUnitBlock.pack(peer_position) |
             port_words::kLatentUnitZoneSlot.pack(position < peer_position ? position : position - 1) |
             port_words::kLatentUnitChipId.pack(u32(destination_node.chip_id)));
         out.push_back(u32(*destination_node.mesh_id));
     }
-    std::vector<uint32_t> core_words;
-    uint32_t num_cores = 0;
+    static_assert(moe_head_port_headers::kMaxLatentDestinations < port_words::kLatentHandoffs.limit());
+    std::vector<uint32_t> transfers;
     // Stage columns that finish the latent projection first so the port can
     // send them while the remaining columns are still producing H.
     std::vector<uint32_t> columns(sizing.engine_columns);
@@ -182,30 +181,34 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
         columns.begin(), columns.end(), [&](uint32_t x) { return sizing.gate_up_pass_latent[x].front() != 0; });
     for (uint32_t core_x : columns) {
         for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
-            if ((core_y * sizing.engine_columns + core_x) % model.gather_links != link) {
+            const auto core_index = core_y * sizing.engine_columns + core_x;
+            if (core_index % model.gather_links != link) {
                 continue;
             }
-            const auto engine_core = model.engine_virtual_core(core_x, core_y);
-            uint32_t rows = 0;
-            for (uint32_t owner = 0; owner < model.tp_size; ++owner) {
-                const auto [first_row, num_rows] = sizing.latent_rows(core_y, owner);
-                rows |= port_words::latent_first_row(owner).pack(first_row) |
-                        port_words::latent_num_rows(owner).pack(num_rows);
+            TT_FATAL(core_index < port_words::kLatentCoreIndex.limit(), "moe_head: latent core index {}", core_index);
+            const uint32_t producer =
+                noc_word(model.engine_virtual_core(core_x, core_y)) | port_words::kLatentCoreIndex.pack(core_index);
+            const auto first = transfers.size();
+            for (uint32_t unit = 0; unit < peer_positions.size(); ++unit) {
+                const auto [first_row, num_rows] = sizing.latent_rows(core_y, peer_positions[unit]);
+                if (num_rows) {
+                    transfers.push_back(
+                        producer | port_words::kLatentDestination.pack(unit) |
+                        port_words::kLatentFirstRow.pack(first_row) | port_words::kLatentNumRows.pack(num_rows));
+                }
             }
-            core_words.push_back(
-                noc_word(engine_core) | port_words::kLatentCoreIndex.pack(core_y * sizing.engine_columns + core_x));
-            core_words.push_back(rows);
-            ++num_cores;
+            // The producer posts once per destination after packing all its rows.
+            // Wait for the whole count on its first transfer, including split rows.
+            if (transfers.size() > first) {
+                transfers[first] |= port_words::kLatentHandoffs.pack(u32(transfers.size() - first));
+            }
         }
     }
-    out.push_back(num_cores);
-    out.insert(out.end(), core_words.begin(), core_words.end());
+    out.push_back(u32(transfers.size()));
+    out.insert(out.end(), transfers.begin(), transfers.end());
     const Arg fence = mailbox + model.handoff_bytes * sizing.engine_columns * sizing.engine_rows;
     std::vector<uint32_t> sends;
-    for (uint32_t peer_position = 0; peer_position < model.tp_size; ++peer_position) {
-        if (peer_position == position || latent_direction(position, peer_position) != direction) {
-            continue;
-        }
+    for (uint32_t peer_position : peer_positions) {
         add_peer_port(
             sends, model.coord_of_position(coord, peer_position), latent_direction(peer_position, position), link);
     }
