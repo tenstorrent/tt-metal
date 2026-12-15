@@ -28,7 +28,7 @@ yyz2-d26u08 7675 ref-ex2-s45u ex2-s45
 yyz2-d26u08 7675 ref-ex2-s46u ex2-s46
 LIST
 if [ -n "$gone" ]; then echo "task 1895: an author render job has ended or is dead:$gone"; exit 0; fi
-timeout 40 "$TTP" detach --check "$R/7675/copy1895.rc" >/dev/null 2>&1; rc=$?
+timeout 40 "$TTP" detach --check "$R/7675/copy1895b.rc" >/dev/null 2>&1; rc=$?
 if [ $rc -eq 0 ] || [ $rc -eq 4 ]; then echo "task 1895: the per-forward copy job has ended (check rc $rc)"; exit 0; fi
 if [ -n "$1" ] && [ "$(date +%s)" -ge "$1" ]; then echo "task 1895: time reached, read the renders"; exit 0; fi
 echo "task 1895: waits on its own author fp32 renders (ex2 pair on yyz2-d26u08, ex4 s46 on yyz2-c21u08) and on the free word for yyz2-c31u02 (ex5 decodes)"

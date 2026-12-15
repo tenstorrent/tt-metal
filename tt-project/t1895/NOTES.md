@@ -613,3 +613,34 @@ A-R rows on the delivered encode 3 h after all six; lossless rows wait on the cl
 ### Wake
 `bash tt-project/t1895/probe1895.sh <epoch>`: wakes on a FAILED file, a listed render job ended or dead (ex4 s46,
 ex2 pair), the copy job ended, or the epoch (12:45 PST 12-15 = 1797367500 as the fallback for the free word).
+
+## Addendum 10:55 PST 12-15 (run 7675, after the coordinator's update of 10:46 PST; adds to the 10:50 PST section and wins where they differ)
+
+- Copy job is `copy1895b` (run 7675, project host), not `copy1895`: `copy1895a.sh` now gives a box at most one failed
+  try a round (10 min). Its list is `author/copy1895a.list`; a render that moves box = change its line. States land
+  in `/home/smarton/fasth3/data/t1895-author/state/<case>/` with a `SHA256` file (`CASE FILE SHA256 HOST UNIX`).
+- yyz2-c31u02: NOTHING of ours starts there before the coordinator passes on Quad's free note (window about 10:25 to
+  12:30 PST; "A box that answers ssh inside the window is not free"). Only file copies (the copy job). After the
+  free note only cores 6-31 (4-5 and 36-41 stay free): `CPUS=6-17 THREADS=12 ... chain1895a.sh ex5 45` as
+  `ref-ex5-s45c`, `CPUS=18-31 THREADS=14 ... chain1895a.sh ex5 46` as `ref-ex5-s46c` (decode only, about 2 h), by
+  `ttp detach --remote yyz2-c31u02 --dir /mnt/raid/smarton/fasth3-t1895/detach`. ex2 s46 may move onto those cores
+  only after the ex5 decodes end (replacement first, then stop the yyz2-d26u08 job). If the box does not come back:
+  the ex5 decode on another box from the copied states (say so in a ROWS note). Task 1917's cut run restarts there
+  at the free note as well.
+- Ledger #10825: yyz2-d26u08 `/home/smarton/fasth3-t1895` (expires 2026-12-22).
+
+### Lossless clips made again (update's step 5; nothing staged or sent yet at 10:55 PST)
+Only through the broker on yyz2-c21u08, at most 600 s, `templates/device-lint.sh` first, a two-line ROWS note with
+the plan before the first device job (not waited on). Findings:
+- `box/job1895.sh` knows both lanes by hostname (line 70-73: bh-glx-803-c21u08 -> `/mnt/raid/smarton/fasth3-c21u08`),
+  so it runs unchanged on yyz2-c21u08. `box/r1895.sh` is hard-wired to the lost lane (`T=/mnt/raid/smarton/fasth3-d30u08`):
+  it needs a copy with the c21u08 lane; `stage1895.sh` and `chain1895.sh` as well (they carry a STOP guard now).
+- The c21u08 lane has READY, `build-a29b7b89691c`, `t1847/job.env`; MISSING: `t1847/tree-bd5ff4ccf50e` (job1895.sh
+  line 191: `W=$T/t1847/<T1593_TREE>`) and the kit in `t1895/` (empty). The tree is made by
+  `git archive bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae models tests tt_py_test_utils_common conftest.py pytest.ini`
+  plus a `COMMIT` file (as `tt-project/t1593/stage1593.sh tree` does), rsynced to the lane's `t1847/`.
+  /mnt/raid there is 96% full (37 G free); the 12 lossless clips need about 4.5 GB.
+- Hash check first: each frozen clip's sidecar json (project host, `a-fl-acceptance/`) holds `frames_sha256` and
+  `audio_sha256`; a re-made `.yuv` is the frozen clip only if its sha256 equals `frames_sha256`, and the mp4 only if
+  it equals `box-sha256.txt`. Equal: use them. Not equal: rows to ltx-rt-mac, which decides; do not use them.
+- Order: one scene first (ex4: warm clip, then D and A of seeds 45 and 46), check the hashes, then ex2 and ex5.
