@@ -933,7 +933,7 @@ State at 10:55 PST:
   If the box went down: `ROWS t1917` note at once, then restart from the newest saved block when it answers.
 - Do not start the r4a device rerun (update of 10:55 PST); ltx-rt-mac says if it wants it.
 
-## Run 7687 (12:13-12:30 PST 12-15): closed, hand-off done
+## Run 7687 (12:13-12:25 PST 12-15): closed, hand-off done
 
 - Woken by watcher t1917-watchc31 rc 0: fl107 half-precision forward 4 and final latent on the project host
   (`/home/smarton/fasth3/data/t1917/r4h/`, sha256 equal to yyz2-c31u02's), rows posted 12:10 and 12:11 PST
@@ -941,13 +941,13 @@ State at 10:55 PST:
 - Rows: forward 4 half against fp32 0.9939 / 0.110 (input 0.9988 / 0.049); final video latent 0.9916 / 0.129;
   sound forward 4 0.9335 / 0.363. Device beside them: 0.9897 / 0.143, 0.9852 / 0.172, sound 0.9533 / 0.304.
 - ROWS.md (`/home/smarton/fasth3/private/t1917/ROWS.md`, copy before this run: ROWS.md.before-7687): both marked
-  cells, the sound cell, the fl107 header, the reading's fl107 bullets and a state note of 12:25 PST filled in.
+  cells, the sound cell, the fl107 header, the reading's fl107 bullets and a state note of 12:20 PST filled in.
 - The run's decode stage on yyz2-c31u02 (after forward 4) was still computing at 12:17 PST and could not end before
   13:36 PST (the fp32 decode took 57 min on 12 threads). I stopped my own process there at 12:19 PST (SIGTERM to
   pid 1110633, rc 143; `$R/stop` left in place); nothing of task 1917 runs on that box. So: no half-precision
   fl107 clip, no fl107 pixel row (the device's fl107 clip is lost anyway; the fp32 frames are only on
   yyz2-d26u08, `/home/smarton/fasth3-t1917/ref-fl107-s42-fp32/frames`, 118 MB).
-- Coordinator update qwait-1917-own (12:18 PST) done: closing item note to ltx-rt-mac 960e3e14daec18ae (12:27 PST;
+- Coordinator update qwait-1917-own (12:18 PST) done: closing item note to ltx-rt-mac 960e3e14daec18ae (12:20 PST;
   922 characters, 22 over our own 900 limit), receipt on o942 recorded, timed beat t1917-beatf stopped through
   `ttp detach --stop`.
 - Not made: device against half precision at fl107 forward 4 and final latent (one r4a rerun through the broker on
