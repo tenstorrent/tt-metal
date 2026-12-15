@@ -129,7 +129,7 @@ the run's driver try again every 2 min.
 | --- | --- | --- |
 | blx04 | the project host; serves users | only what can run nowhere else, one job at a time |
 | exabox | above | none tonight (b05u08's chips do not open; the rest drained or held) |
-| yyz2-d30u08 | another FastH3 task is setting it up as the second box | (left to that task) |
+| yyz2-d30u08 | not ours since 12-15 (user msg 6293: handed to another company) | none: no job, check, copy or login there |
 | yyz2-c21u08 | Quad offers it; it waits for the user's machine list | (left to the coordinator) |
 | yyz2-c31u02 | Quad's row: no device, tray 4 PCIe fault until the data centre's repair (DIIM-916); CPU-only for us until 12-15 (checks spill) | no; host CPUs only |
 | yyz2-d26u08 | Quad's row: no device, tray 1 ASIC 5 (05:00.0) NOC data error until the data centre's repair (DIIM-915) | no |
@@ -141,4 +141,4 @@ Source: `ttp machines list`, `ttp config FastH3 machines.allowed`, Quad's
 In the registry but not FastH3's to use: blx06 (lent out, held), cs04, f101, f102 (serving), f201, f202, quad1-4,
 cirrascale, g05blx02, g13blx02, g15blx05 (no device broker), the sjc3 boxes (vision-models team), rel-a0* (drained
 for REL), the om-* x86 hosts (CPU spill only), and the yyz2 boxes Quad's owner took back (b20u08, b20u20, c21u02,
-c28u02, c28u08, c31u08, d26u02, d27u08, d30u20, d35u08; d35u02 is lent to SysEng).
+c28u02, c28u08, c31u08, d26u02, d27u08, d30u20, d35u08; d35u02 is not ours since 12-15, user msg 6293: no job, check, copy or login there).

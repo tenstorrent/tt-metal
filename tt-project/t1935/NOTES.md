@@ -20,3 +20,13 @@ Left:
 7. Upstream follow-up: task_update with resources + spec refused (coordinator.py ~3784-3941, db.py ~1639).
 8. Process list (read only), `ttp obligation receipt o947`, result.json with `message` and `no_push`.
 Process seen at 10:15 PST: pid 1210752, task 1895's watcher calib1895a.sh (theirs to stop).
+
+## State at 10:55 PST 12-15
+- Harness commits: 87e88d69 (lists, scripts, schedules, tests), 41bf21cd (prompts name both boxes only as not ours).
+- Settings: the coordinator removed resources_tasks.yyz2-d30u08 and resources_tasks.yyz2-d35u02 (10:41 PST) and set
+  delivery.checks_spill_hosts to ["yyz2-c31u02"]; a worker may not change them. The account's checks.no_spill_hosts
+  still names both boxes: it is a ban list of the account, it stays.
+- Ledger: 117 + 17 FastH3 entries ended without their undos. LOST-BOXES.md (this folder) is the record of what was lost.
+- tt-project/exabox/STAGED.md: the two spots that named the boxes now say not ours.
+- Left: `ttp checks --purpose harness` (detached as checks1935b; not run by 11:15 PST = named as not run), the reply to
+  tt-buddy's note 39a96c8a46c6b85c, the hand-off.
