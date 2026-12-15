@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # final1895a.sh: task 1895, the last model-free step of the author rows (run 7653, 2026-12-15).
 #   wait   (project host, detached) waits until all six D-R controls are calibrated here (rows/<case>/eps.json, all
 #          values identical, nothing pending), then does `run`. A control with other values ends it with rc 6:

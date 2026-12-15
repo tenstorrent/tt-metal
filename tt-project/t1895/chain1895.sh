@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # chain1895.sh [scene ...]: task 1895's cohort jobs on yyz2-d30u08, one broker job per scene of the frozen cohort:
 # the warm arm clip, then per seed (45, 46) the dense twin D and arm A from the same noise, in one process.
 # Each through the broker-box kit (send.sh run: device-lint, occupancy, submit, probe, collect), budget 570 s (the

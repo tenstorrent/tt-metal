@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # stage1895.sh [OUT]: copies task 1895's rig to yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1895 (small files only,
 # CPU only, plain rsync over ssh) and checks every copy by sha256. OUT (default the acceptance data folder) holds
 # what prep1895.py made: frames/*.png, cases1895.json, FIXTURES.json, and MANIFEST.json when it exists.

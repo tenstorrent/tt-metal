@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # task 1895: the Console line of the flicker rule on one named encode (diagnostic only, no pass line).
 # The four ex4 cohort clips (dense twin and arm, seeds 45 and 46) are encoded from the job's raw yuv420p frames with
 # task 1792's encoder in mode crf23 (libx264 defaults, crf 23: the encode of TT Console's clips, as task 1883 used

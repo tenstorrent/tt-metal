@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # calib1895a.sh (run 7653, 2026-12-15): the D-R calibration of one case of the arm A cohort, once the authors' fp32
 # render R of that case has ended: three runs of `acc1895author.py calib` (dense clip D against R, never an arm clip)
 # and the `eps` record of the three. No A-R figure, no freeze, no verdict: `freeze` and `case` stay with a model run.

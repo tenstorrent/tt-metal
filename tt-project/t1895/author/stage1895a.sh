@@ -14,7 +14,7 @@ R=/home/smarton/fasth3/tt-metal; X=$R/tt-project/t1895/author; D=/home/smarton/f
 B=$R/tt-project/t1446/bean; T=/mnt/raid/smarton/fasth3-t1895
 SSH="ssh -n -o BatchMode=yes -o ConnectTimeout=12"; TTP=$R/tt-project/harness/bin/ttp
 A=${2:?host}; ST=$D/stage/$A/fasth3-t1895
-case $A in yyz2-c21u08|yyz2-d26u08|yyz2-d30u08|yyz2-d35u02|yyz2-c31u02) ;; *) echo "host $A is not one of this task's boxes"; exit 2 ;; esac
+case $A in yyz2-c21u08|yyz2-d26u08|yyz2-c31u02) ;; *) echo "host $A is not one of this task's boxes"; exit 2 ;; esac
 S46=/home/smarton/fasth3/data/t1446/stage-bean/yyz2-c28u02/fasth3-ref1446; H3=/home/smarton/models/minimax-h3
 case ${1:-} in
 base)

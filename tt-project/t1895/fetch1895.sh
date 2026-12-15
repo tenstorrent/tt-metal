@@ -1,4 +1,5 @@
 #!/bin/bash
+echo "$0: STOP: yyz2-d30u08 is no longer ours (owner's word, 2026-12-15, message id 6290). This script names that box: give it a new box before it runs." >&2; exit 3
 # fetch1895.sh: copies task 1895's records, logs, rows and delivered clips (mp4, as exported, untouched) from
 # yyz2-d30u08 to blx04. Plain rsync reads over ssh, one at a time (the route is slow). The lossless frames stay on
 # the box (376 MB a clip): their sha256 is in each clip's record. One pass per call.

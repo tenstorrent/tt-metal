@@ -523,3 +523,93 @@ Next wake:
   yyz2-d30u08 (R with 243 frames, calib1-3, eps.json); swap job `ref-ex4-s46d`, `calib-watch3`, `final-wait` running;
   ex5 pair at forward 5 block 40/50. Note `ROWS a-fl acceptance author, times:` sent, its copy to ltx-rt-mac by
   `--reply ea34e6db1dfd6bb1`. The wake stays on the probe (cap 20:30 PST 12-15).
+
+## State at 10:50 PST 12-15 (run 7675; this section wins over every earlier one)
+
+**yyz2-d30u08 and yyz2-d35u02 are no longer ours** (owner's word through the owner's agent, message id 6290,
+09:52 PST 12-15; user's message id 6293). No connection of any kind to either box, also not through a sibling
+box; no new host key; their ledger entries stay as they are; nothing is asked of the data centre or Prodia.
+Every script here that connects to yyz2-d30u08 now stops at its second line (fetch1895.sh, console1895.sh,
+stage1895.sh, chain1895.sh, author/calib1895a.sh, author/final1895a.sh); author/stage1895a.sh no longer takes
+the two boxes. `calib-watch3` and `final-wait` (run 7653) are stopped. No process of ours names either box.
+
+### Lost with yyz2-d30u08
+- both ex2 author renders (s45, s46) with their three saved forwards each: no copy existed elsewhere;
+- the lossless frames (`.yuv`) and sound (`.audio.npy`) of all 12 cohort clips (6 dense, 6 arm A);
+- the device kit and tree (`/mnt/raid/smarton/fasth3-d30u08/t1895`), the calibration and final rig, the box's
+  copy of R of ex4 s45.
+
+### Held on the project host (blx04)
+- `/home/smarton/fasth3/data/flash-sol/a-fl-acceptance/`: the 12 delivered mp4s of the cohort (clips/), their
+  box hashes (`box-sha256.txt`), MANIFEST.json, RULE.json, RULE-v2.json, COHORT.frozen, FIXTURES.json, cal/,
+  cal-v2/, rows/ and rows-v2/ (the six frozen pair records each), frames/ (start and last pictures), jobs/, scorer/.
+- `/home/smarton/fasth3/data/t1895-author/`: inputs, the two noises, the text states of ex2, ex4, ex5, the tree
+  bd5ff4ccf50e, rows/ex4-s45/ (calib1-3.json, eps.json, FACTS.txt, R.sha256), and from this run
+  `state/<case>/` (the per-forward copies, each with a SHA256 list).
+- R of ex4 s45 in full is on yyz2-c21u08: `/mnt/raid/smarton/fasth3-t1895/ref-ex4-s45` (DONE).
+
+### Renders now (authors' fp32, CPU only)
+| case | box, job (run) | CPUs, threads | state at 10:40 PST |
+| --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08 | - | DONE, calibrated |
+| ex4 s46 | yyz2-c21u08, `ref-ex4-s46d` (7653) | 0,3-31, 30 | forward 3 of 6, block 24/50 at 10:22 PST; forwards 0-1 copied here |
+| ex2 s45 | yyz2-d26u08, `ref-ex2-s45u` (7675) | 0,3-16, 15 | restarted from forward 1 at 10:39 PST |
+| ex2 s46 | yyz2-d26u08, `ref-ex2-s46u` (7675) | 17-31, 15 | restarted from forward 1 at 10:39 PST |
+| ex5 s45 | yyz2-c31u02, job dead (Quad's reboot about 10:27 PST) | was 4-17, 14 | forwards 0-5 + final latents saved on the box, no decode |
+| ex5 s46 | yyz2-c31u02, job dead (same reboot) | was 18-31, 14 | forwards 0-5 + final latents saved on the box, no decode |
+
+Check a job: `tt-project/harness/bin/ttp detach --check --host <box> --mirror tt-project/state/runs/<run>
+/mnt/raid/smarton/fasth3-t1895/detach/<job>` (0 ended well, 1 running, 4 dead, 255 no ssh).
+yyz2-d26u08: rig `/mnt/raid/smarton/fasth3-t1895` (ledger 10481), caches under `/home/smarton/fasth3-t1895/home`
+(ledger 10825; `/mnt/raid/smarton/fasth3-t1895/home` is a link to it), venv and source read from task 1841's
+folder `/home/smarton/fasth3-t1841` (read only). The box is also the checks spill host; weka has CPUs 1-2.
+yyz2-c21u08: Quad's task 15905 holds the box's lock since 04:25 PST: nothing new can start there.
+
+### Copy rule (from this run on, all renders)
+`author/copy1895a.sh` runs detached on the project host as `copy1895` of run 7675 (log and rc in
+`tt-project/state/runs/7675/`). Every 10 minutes it reads `author/copy1895a.list` (lines `HOST CASE`) again,
+hashes on the box the saved states not yet here, copies them (resumable) to
+`/home/smarton/fasth3/data/t1895-author/state/<case>/` and checks the sha256 here. **A render that moves box:
+change its line in the list**, no restart. A file `state/copy.stop` ends it. It reads the boxes only.
+To restart a render from a copy: `rsync` `state/<case>/forward??.pt` (and the final latents) into
+`/mnt/raid/smarton/fasth3-t1895/ref-<scene>-s<seed>/` on the new box, check them against `state/<case>/SHA256`,
+then `chain1895a.sh <scene> <seed>` resumes after the newest saved forward.
+
+### Next steps, in order
+1. **On the coordinator's word that yyz2-c31u02 is free** (Quad's power test, 10:25 to about 12:30 PST; nothing
+   new there before that word, and task 1917 has a claim on its cores too): restart the two ex5 decodes there, the
+   states are on the box. Cores 4-5 and 36-41 stay free for the push-check stage:
+   `ttp detach --remote yyz2-c31u02 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex5-s45c -- env CPUS=6-17
+   THREADS=12 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex5 45` and `ref-ex5-s46c` with
+   `CPUS=18-31 THREADS=14 ... ex5 46`. About 2 h. Add the two jobs to `probe1895.sh`'s list (run id of that run).
+   If the box stays closed and the ex5 states are copied here (`state/ex5-s4?/`): a decode may run on another
+   box at once, but only yyz2-d26u08 has our rig and its cores hold the ex2 pair.
+2. **ex2 s46 to more threads**: at the free word, if cores are left on yyz2-c31u02 after step 1 and task 1917,
+   or on yyz2-c21u08 once ex4 s46 has ended (about 18:00 PST; `ttp lock --cpu yyz2-c21u08` only to start, never
+   wait over 5 minutes): copy its saved forwards from `state/ex2-s46/` there, start the replacement with 30
+   threads, and only then stop the yyz2-d26u08 job (`ttp detach --stop`); then give ex2 s45 the freed cores at
+   its next forward boundary (a non-empty `stop` file in its folder makes it leave after the forward; restart
+   it with `CPUS=0,3-31 THREADS=30`). At 15 threads a forward takes about 3.5 h (measured: 30 threads 101-115
+   min, 24 threads 131-149 min).
+3. **Calibration and final step need a new home** (both ran on the lost box). `acc1895author.py` needs numpy
+   and PyAV: the authors' venv on yyz2-c21u08 or yyz2-d26u08 has both; on the project host only through
+   `tt-project/harness/bin/fasth3-cpu`. Its two representations:
+   - delivered encode (our mp4 against R's `authors-export.mp4`): everything needed is on the project host;
+   - lossless (our `.yuv` against R's PNG frames): **the `.yuv` are lost**. They can only come back from a device:
+     the 12 clips made again on yyz2-c21u08 through its broker (jobs of at most 600 s, preemptable; source
+     bd5ff4ccf50e with task 1882's driver patch; kit `box/` staged by a re-homed `stage1895.sh`). Before any
+     use, the sha256 of each re-made delivered mp4 must equal `box-sha256.txt`; if one differs, say so to
+     ltx-rt-mac and do not use it: ltx-rt-mac decides. `calib` also checks D's bytes against `rows-v2/<case>.json`.
+   The frozen rule is not rewritten; rows that cannot be made stay PENDING with the reason.
+4. After each render's good end: touch `rows/<case>/ENDED-SEEN` once it is read (the probe then stops waking on
+   it), pull its `R.sha256`, calibrate it (three runs), `eps`; after all six: `freeze`, the six `case` records,
+   the rows note to ltx-rt-mac (no verdict of ours), receipt for obligation o937.
+
+### Times sent at 10:39 PST (own log, and to ltx-rt-mac as a reply to ea34e6db1dfd6bb1, filed f407cfc57e5d5815)
+ex5 pair 2 h after the free word (about 14:30 PST 12-15); ex4 s46 18:00 PST 12-15; ex2 pair and all six
+10:00 PST 12-16, or about 03:00 PST 12-16 if ex2 s46 gets 30 threads at the free word; freeze 2 h after all six;
+A-R rows on the delivered encode 3 h after all six; lossless rows wait on the clips made again on a device.
+
+### Wake
+`bash tt-project/t1895/probe1895.sh <epoch>`: wakes on a FAILED file, a listed render job ended or dead (ex4 s46,
+ex2 pair), the copy job ended, or the epoch (12:45 PST 12-15 = 1797367500 as the fallback for the free word).
