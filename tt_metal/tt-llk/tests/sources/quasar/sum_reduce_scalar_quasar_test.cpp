@@ -82,6 +82,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+// Both SFPU fills cover DEST rows 0 to 3 of face 0. Row 0 carries the scaler and then the sums.
+constexpr int FILL_ITERATIONS = 2;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -94,7 +97,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     const DataFormat math_format            = static_cast<DataFormat>(formats.math);
     // The copy leaves the input format in SrcA, and SrcB is configured to the same format.
-    const DataFormat src_format             = static_cast<DataFormat>(formats.unpack_A_dst);
+    const DataFormat src_format = static_cast<DataFormat>(formats.unpack_A_dst);
     // The scaler arrives as fp32 bits. Low mantissa bits in it make the SrcB fidelity phases matter.
     const float scaler = __builtin_bit_cast(float, SFPU_UNARY_SCALAR);
 
@@ -122,9 +125,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_math_mul_reduce_scalar_init_<MATH_FIDELITY>(src_format, src_format, tensor_shape);
             _llk_math_mul_reduce_scalar_move_dest_to_src_<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(0 /*tile_idx*/, tensor_shape);
             // Load the scaler into SrcB through DEST tile 0, then zero that tile for the sums.
-            _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_calculate_fill_<2 /*ITERATIONS*/>, 0 /*dst_index*/, VectorMode::RC_custom, scaler);
+            _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_calculate_fill_<FILL_ITERATIONS>, 0 /*dst_index*/, VectorMode::RC_custom, scaler);
             _llk_math_mul_reduce_scalar_move_dest_to_src_<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(0 /*tile_idx*/, tensor_shape);
-            _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_calculate_fill_<2 /*ITERATIONS*/>, 0 /*dst_index*/, VectorMode::RC_custom, 0.0f /*value*/);
+            _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::_calculate_fill_<FILL_ITERATIONS>, 0 /*dst_index*/, VectorMode::RC_custom, 0.0f /*value*/);
 
             _llk_math_mul_reduce_column_<MATH_FIDELITY>(0 /*dst_index*/, src_format, src_format, tensor_shape);
             for (std::uint32_t tile = 1; tile < TILE_CNT; tile++)

@@ -24,12 +24,6 @@
 
 namespace ckernel {
 
-#ifdef ARCH_QUASAR
-// Quasar keeps these in ckernel::trisc, and not every TRISC build has them in scope.
-using trisc::DstTileShape;
-using trisc::get_dest_max_tiles;
-#endif
-
 // clang-format off
 /**
  * Initializes the fused multiply-reduce-scalar operation.
@@ -69,6 +63,11 @@ template <
 ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb, uint32_t num_tiles, float scaler) {
     MATH(constexpr MathFidelity mul_f = program_fidelity ? MATH_FIDELITY : mul_fidelity);
     MATH(constexpr MathFidelity reduce_f = program_fidelity ? MATH_FIDELITY : reduce_fidelity);
+#ifdef ARCH_QUASAR
+    // Quasar keeps these in ckernel::trisc, and not every TRISC build has them in scope.
+    using trisc::DstTileShape;
+    using trisc::get_dest_max_tiles;
+#endif
     // The reduce tail's move_dest_to_src only encodes tiles 0..7, so 8 caps num_tiles even when DEST holds more.
     constexpr uint32_t dest_capacity =
         get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();

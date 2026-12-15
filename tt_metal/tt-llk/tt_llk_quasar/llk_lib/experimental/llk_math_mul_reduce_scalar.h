@@ -17,15 +17,6 @@
 // Every call takes what it needs as arguments, so nothing is shared between TRISCs of different Neos.
 
 /**
- * @brief Fidelity schedule of the pools for the formats in SrcA and SrcB.
- */
-template <ckernel::MathFidelity MATH_FIDELITY_TYPE>
-inline ckernel::math::MathFidelitySchedule mul_reduce_scalar_fidelity_(const DataFormat srca_format, const DataFormat srcb_format)
-{
-    return ckernel::math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format);
-}
-
-/**
  * @brief Pool one 16x16 face over @p num_phases fidelity phases, ending with @p last_addr_mod.
  */
 inline void mul_reduce_scalar_pool_(const std::uint32_t num_phases, const std::uint8_t last_addr_mod)
@@ -61,7 +52,7 @@ inline void _llk_math_mul_reduce_scalar_init_(const DataFormat srca_format, cons
     { return format == DataFormat::Float16 || format == DataFormat::Float16_b || format == DataFormat::Tf32 || format == DataFormat::Float32; };
     LLK_ASSERT(is_float_format(srca_format) && is_float_format(srcb_format), "mul_reduce_scalar pools float sources only");
 
-    const auto fidelity = mul_reduce_scalar_fidelity_<MATH_FIDELITY_TYPE>(srca_format, srcb_format);
+    const auto fidelity = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format);
 
     // Last phase of a pool, and every move
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_0);
@@ -101,13 +92,12 @@ inline void _llk_math_mul_reduce_scalar_move_dest_to_src_(const std::uint32_t ti
         // Wait for earlier pools and the SFPU to finish, and for math to own the SrcA bank.
         TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCA_VLD);
 
-        const TensorShape& shape           = tensor_shape;
-        const std::uint32_t face_dest_rows = padded_face_rows(shape);
-        if (shape.face_r_dim % ELTWISE_MATH_ROWS == 0)
+        const std::uint32_t face_dest_rows = padded_face_rows(tensor_shape);
+        if (tensor_shape.face_r_dim % ELTWISE_MATH_ROWS == 0)
         {
-            for (std::uint32_t face = 0; face < shape.total_num_faces(); face++)
+            for (std::uint32_t face = 0; face < tensor_shape.total_num_faces(); face++)
             {
-                for (std::uint32_t row = 0; row < shape.face_r_dim; row += ELTWISE_MATH_ROWS)
+                for (std::uint32_t row = 0; row < tensor_shape.face_r_dim; row += ELTWISE_MATH_ROWS)
                 {
                     TT_MOVD2A(0 /*dest_32b_lo*/, face * FACE_R_DIM + row /*src*/, ADDR_MOD_0, FPU_MOV_ROWS, face * face_dest_rows + row /*dst*/);
                 }
@@ -117,11 +107,11 @@ inline void _llk_math_mul_reduce_scalar_move_dest_to_src_(const std::uint32_t ti
         {
             // ttsim has no one row MOVD2A, so a short face goes row by row into spare SrcB rows and then
             // moves to SrcA as one row group. The unwritten SrcB rows are still zero from the unpacker.
-            LLK_ASSERT(shape.face_r_dim < ELTWISE_MATH_ROWS, "A short face must fit in one FPU row group");
+            LLK_ASSERT(tensor_shape.face_r_dim < ELTWISE_MATH_ROWS, "A short face must fit in one FPU row group");
             TTI_STALLWAIT(p_stall::STALL_MATH, 0 /*wait_res_idx_2*/, 0 /*wait_res_idx_1*/, p_stall::SRCB_VLD);
-            for (std::uint32_t face = 0; face < shape.total_num_faces(); face++)
+            for (std::uint32_t face = 0; face < tensor_shape.total_num_faces(); face++)
             {
-                for (std::uint32_t row = 0; row < shape.face_r_dim; row++)
+                for (std::uint32_t row = 0; row < tensor_shape.face_r_dim; row++)
                 {
                     TT_MOVD2B(
                         0 /*dest_32b_lo*/,
@@ -146,7 +136,7 @@ inline void _llk_math_mul_reduce_scalar_move_dest_to_src_(const std::uint32_t ti
  * @brief Add the column sums of the tile in SrcA to row 0 of DEST tile @p dst_index.
  *
  * @tparam MATH_FIDELITY_TYPE: Fidelity passed to the init.
- * @param dst_index: DEST tile that accumulates the column sums (normally 0).
+ * @param dst_index: DEST tile that accumulates the column sums. Must be 0, the tile the final pool reads.
  * @param srca_format: SrcA format passed to the init.
  * @param srcb_format: SrcB format passed to the init.
  * @param tensor_shape: Shape of the reduced tile.
@@ -156,7 +146,8 @@ inline void _llk_math_mul_reduce_column_(
     const std::uint32_t dst_index, const DataFormat srca_format, const DataFormat srcb_format, const ckernel::TensorShape& tensor_shape)
 {
     using namespace ckernel;
-    const std::uint32_t num_phases = mul_reduce_scalar_fidelity_<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
+    LLK_ASSERT(dst_index == 0, "mul_reduce_scalar accumulates in DEST tile 0, which the final pool reads");
+    const std::uint32_t num_phases = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
 
     // The pool adds into the row the SFPU just zeroed.
     TTI_STALLWAIT(p_stall::STALL_MATH, 0 /*wait_res_idx_2*/, 0 /*wait_res_idx_1*/, p_stall::WAIT_SFPU);
@@ -181,7 +172,7 @@ template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool EN_32BIT_DEST>
 inline void _llk_math_mul_reduce_scalar_(const DataFormat srca_format, const DataFormat srcb_format)
 {
     using namespace ckernel;
-    const std::uint32_t num_phases = mul_reduce_scalar_fidelity_<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
+    const std::uint32_t num_phases = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
 
     // Row 0 must be fully written before it is read back.
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
