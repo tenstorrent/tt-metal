@@ -37,7 +37,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale
                 pre-folded).
             chunk_start_idx: absolute global position of rank 0's query row 0
@@ -55,7 +55,7 @@ void bind_indexer_score(nb::module_& mod) {
                 L1; raise head_group_size (0 = all resident) for performance.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
@@ -137,7 +137,7 @@ void bind_indexer_score(nb::module_& mod) {
 
         Args:
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
-            k: [B, 1, T, D] bf16 or bfp8_b tiled, single shared head
+            k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             chunk_start_idx: absolute global position of rank 0's query row 0
                 (causality: key t visible to query s iff t <= chunk_start + s).
                 OMIT on a mesh -> deduced as T - sp_ring*Sq; single device: set to
@@ -157,7 +157,7 @@ void bind_indexer_score(nb::module_& mod) {
                 head_group_size; elements, tile-aligned). Defaults always fit L1.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
                 math_fidelity is honored (default: HiFi2, or LoFi when q and k
-                are both bfloat8_b); fp32_dest_acc_en / dst_full_sync_en must
+                are both block float); fp32_dest_acc_en / dst_full_sync_en must
                 stay false (the custom LLK is validated for bf16 DEST half-sync).
             cache_batch_idx: optional int. Selects the batch slot of a shared
                 [B, 1, T, D] k cache (which may then be ND-sharded across DRAM
