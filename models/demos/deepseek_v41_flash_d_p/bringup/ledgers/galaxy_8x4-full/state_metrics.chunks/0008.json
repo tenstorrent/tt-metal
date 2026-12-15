@@ -1,4 +1,18 @@
 {
+ "CP.1": {
+  "cp_4x2k_p262144_basic_steady_ms": 91.195,
+  "cp_4x2k_p262144_engine_steady_ms": 89.595,
+  "cp_4x2k_p262144_long_steady_ms": 90.355,
+  "cp_4x2k_p524288_basic_steady_ms": 100.715,
+  "cp_4x2k_p524288_engine_steady_ms": 95.205,
+  "cp_4x2k_p524288_long_steady_ms": 97.225,
+  "cp_8x1k_p131072_basic_steady_ms": 88.115,
+  "cp_8x1k_p131072_engine_steady_ms": 88.57,
+  "cp_8x1k_p131072_long_steady_ms": 88.13,
+  "cp_8x1k_p262144_basic_steady_ms": 93.345,
+  "cp_8x1k_p262144_engine_steady_ms": 92.905,
+  "cp_8x1k_p262144_long_steady_ms": 92.86
+ },
  "FK.1": {
   "err_final_hidden_c8192_from0": 0.138747,
   "err_final_hidden_c8192_from0_limit": 0.258611,

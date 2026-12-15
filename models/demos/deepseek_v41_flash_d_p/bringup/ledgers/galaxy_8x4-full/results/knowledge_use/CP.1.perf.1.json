@@ -1,0 +1,56 @@
+{
+ "used": [
+  {
+   "id": "DS41-577",
+   "how": "metrics recorded without the BRINGUP_POS_TOKENS text tag so the gate glob cp_*_steady_ms finds them (_record)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-331",
+   "how": "exposure taken from gather_hide device-clock stamps (test_gather_engine_ab._run stamps mode), not rt-profiled sections",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-576",
+   "how": "forced the long plan the way LF.1's fl side does (Hide._long_items -> True) and relied on LF.1 for byte consistency instead of re-checking accuracy",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that gather_hide's long-plan and engine thresholds key on the LONGEST segment history (OwnedRun = max start), so the estimate is independent of segment count and box (now DS41-579)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement-only probe; no padding, no kernel or model change"
+  }
+ ],
+ "cited_only": [
+  "DS41-336",
+  "DS41-579"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "CP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T17:01:01",
+  "head": "65e2472d75c",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CP.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/CP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"
+  ]
+ }
+}

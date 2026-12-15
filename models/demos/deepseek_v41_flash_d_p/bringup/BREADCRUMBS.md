@@ -782,3 +782,24 @@
   test_il2_qk_probe imports.
 - Re-run: `gate PT.1 --check` (devjob), or `resident submit --task PT.1 --cmd "BRINGUP_CHUNK=8192
   scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py"`.
+
+## CP.1 (perf role, measurement only): packed history-transfer plan cutoffs (basic / long hiding / gather engine)
+- Expected saving per chunk: none (device 0 ms, host 0 ms). This is a probe: no model code, setting or default changes.
+  ab_mode none: no probe record (core/probe.is_perf_pick, F304).
+- Load: needs every executed layer (0-20 under DECODER_SKIP=decode, BATCH_LAYERS="executed") because the plans move
+  the histories of sources 2 / 8 / 14 to readers up to layer 19. One load on the resident runner, through the gate.
+- CPU bands (test_cutoff_bands, `bands()`): every packing's items are OwnedGroups, and the estimate keys on the longest
+  segment history only. Long hiding from h >= 221184 (27 chunks, est 1.625 > 1.6 ms) and the engine from 393216, on
+  every box. Sums 4x2k 885k / 1.57M, 4x1792s 1.11M / 1.97M, 8x1k 1.77M / 3.15M.
+- Device (test_gather_cutoff_probe, gate unit CP.1, one load, 251 s): plans switched per chunk. basic = LONG_HIDE off
+  + gather_engine.force(False). long = LONG_HIDE on + engine off + Hide._long_items forced True (as LC.1's fl side).
+  engine = GATHER_ENGINE_ALWAYS=on. A wrapped Hide.__init__ asserts the plan each timed chunk took. Fresh traffic:
+  untimed previous chunk, lanes rotate, position +0/512/1024/1536. 0 builds, 0 wrong plans.
+- Result (results/CP.1_report.md): the engine is best or tied in every cell with h >= 262144: -0.6..-5.8 ms vs basic,
+  -0.4..-1.75 vs long. Basic wins at 8x1k 131072 (resumed +1.1 / +1.3 for long / engine, 7/8 rounds). Exposure under
+  basic follows the longest history, not the sum (DS41-579), so one cutoff on the sum cannot fit both packings. Long
+  hiding wins nowhere: two modes (basic / engine) on the longest history are enough on this evidence, and the
+  crossover lies in 131072..262144. No default changed (the owner decides).
+- Per-chunk values (rule 20): none (test only). Re-run: `gate CP.1 --check` (devjob), or `resident submit --cmd
+  "<gate env> scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"`.
+- Gotcha: the walls here (88-100 ms) are host-heavy (host enqueue 60-69 ms), so a device-side gain shows only partly.
