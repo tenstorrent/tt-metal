@@ -310,6 +310,17 @@ double output_ulp(tt::DataFormat format, double value) {
     return std::ldexp(1.0, std::ilogb(value) - mantissa_bits);
 }
 
+// Smallest normal magnitude of the output format. The device flushes a subnormal result to zero.
+double smallest_normal(tt::DataFormat format) {
+    if (format == tt::DataFormat::Float16) {
+        return std::ldexp(1.0, -14);
+    }
+    if (format == tt::DataFormat::Float16_b || format == tt::DataFormat::Float32) {
+        return std::numeric_limits<float>::min();
+    }
+    return 0.0;
+}
+
 // Allowed |device - golden| per element. MAX/MIN and the integer pools are exact. SUM/AVG fold in
 // fp32 and round once at the final store, so they get one ulp of the result plus fp32 fold headroom
 // (~1e-6 real error; the bound stays well below a result rounded to bf16 or tf32 precision).
@@ -501,7 +512,10 @@ void run_single_core_sfpu_reduce(
 
     for (size_t i = 0; i < golden.size(); ++i) {
         const double diff = std::abs(golden[i] - device[i]);
-        const double tolerance = reduce_tolerance(config, cols, golden[i]);
+        // A zero from the device also matches any golden whose result could have landed in the
+        // subnormal range and been flushed. A column AVG of Float16 can be that small.
+        const double flush_band = (device[i] == 0.0) ? smallest_normal(config.format) : 0.0;
+        const double tolerance = reduce_tolerance(config, cols, golden[i]) + flush_band;
         ASSERT_LE(diff, tolerance) << fmt::format(
             "mismatch at {}: golden={} device={} (tolerance={} seed={})", i, golden[i], device[i], tolerance, seed);
     }
