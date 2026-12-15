@@ -1120,7 +1120,7 @@ class Qwen4MTPForCausalLM:
         logger.error("[qwen4] last pre-indexer L1 probe: %s", _qp.L1_LAST[0])
         self._l1_note("at the prefill failure", dump=True)
 
-    def _bind_done(self, lane, tag, h, res):
+    def _bind_done(self, lane, tag, h, res, n=None):
         self._tags[lane] = tag
         if h is not None:
             try:
@@ -1137,6 +1137,9 @@ class Qwen4MTPForCausalLM:
             lane, tm.get("pre_s", 0.0), tm.get("begin_s", 0.0), tm.get("backend_begin_s", 0.0), tm.get("restore_s", 0.0),
             len(chunks), sum(chunks), tm.get("finish_s", 0.0), tm.get("ho_layers_s", 0.0), tm.get("ho_ple_s", 0.0), tm.get("head_s", 0.0), tm.get("req_s", 0.0), tm.get("total_s", 0.0),
         )  # fmt: skip
+        self._drafter(
+            "lane_prefilled", lane, n
+        )  # K-S: the lane's draft ring holds the prompt (a cold start otherwise); no-op unless the K-draft drafter has the method
         return int(res.first_token)
 
     def _bind_and_prefill(self, lane, ids, vision=None, tag=None, h=None, reserve=None):
@@ -1147,7 +1150,7 @@ class Qwen4MTPForCausalLM:
         except Exception:
             self._bind_failed(lane, ids, tag, h)
             raise
-        return self._bind_done(lane, tag, h, res)
+        return self._bind_done(lane, tag, h, res, len(ids))
 
     # ------------------------------------------------------------------------------------------------------------------ D-628 chunked prefill
     def _chunk_rows(self, request_ids, kwargs, N):
@@ -1276,7 +1279,7 @@ class Qwen4MTPForCausalLM:
         if not final:
             return 0  # an intermediate chunk samples nothing (the runner drops this placeholder)
         self._chunk.pop(rid, None)
-        return self._bind_done(ent.lane, ent.tag, ent.h, res)
+        return self._bind_done(ent.lane, ent.tag, ent.h, res, len(ent.ids))
 
     def _release_lane(self, lane):
         self._S_lane[lane] = 0
@@ -1289,6 +1292,7 @@ class Qwen4MTPForCausalLM:
         tag = self._tags.pop(lane, None)
         if tag is not None:
             self.driver.release(tag)
+        self._drafter("lane_released", lane)  # K-S: DLEN = 0, a request that takes the lane later never sees this ring
 
     # ------------------------------------------------------------------------------------------------------------------ decode
     def decode_forward(self, tokens, start_pos, page_table=None, kv_cache=None, enable_trace=True, read_from_device=True,
@@ -1595,10 +1599,22 @@ class Qwen4MTPForCausalLM:
             self.model.commit_wide(*c)
         self._pending = None
 
+    def _drafter(self, name, *args):
+        """K-S (serve_drafter.py): the drafter's optional lane-lifecycle hooks (``lane_prefilled`` / ``lane_released`` / ``warmup`` / ``flush_unproposed``); a no-op without the K-draft state or when the drafter has no such method
+        (the toy / test drafters, the width-2 path: nothing of serve_drafter.py is read)."""
+        w = self._wide
+        fn = getattr(None if w is None else w.drafter, name, None)
+        if fn is not None:
+            fn(*args)
+
     def _flush_wide(self, carry):
         """A round whose propose never ran is committed with no acceptance; ``carry``: also issue a carried (folded) commit now (a prefill is about to touch lanes, the warmup / shutdown ends)."""
         if self._pending is not None:
             self.stats.flushes += 1
+            p = self._pending
+            self._drafter(
+                "flush_unproposed", p["ro"], p["live_lane"], p["pos"]
+            )  # the ring follows the model by the anchor row (before the commit: the tap slots are the round's)
             self._commit_wide(np.ones(self.B, dtype=np.int64))
         if carry:
             self._apply_carry()
@@ -1624,6 +1640,9 @@ class Qwen4MTPForCausalLM:
                 )
                 self._commit_wide(np.ones(self.B, dtype=np.int64))
         self._apply_carry()
+        self._drafter(
+            "warmup", self.model
+        )  # K-S: the drafter's eager steps + trace captures AFTER the model's (D-738); it releases every lane when done
         if enable_trace:
             self.model.reset_state()
             self._sync()
@@ -1669,7 +1688,9 @@ class Qwen4MTPForCausalLM:
             self._sel = SimpleNamespace(prefetched=prefetched, adv=adv, next_pos=cand_pos[adv - 1, np.arange(B)])
         if T is not None:
             T.mark("pr_commit")
-        res = w.drafter.propose(ro, adv, live_lane, K)
+        res = w.drafter.propose(
+            ro, adv, live_lane, K, **({"pos": p["pos"]} if getattr(w.drafter, "wants_pos", False) else {})
+        )
         if T is not None:
             T.mark("pr_draft")
         ids = np.asarray(res.ids.numpy() if hasattr(res.ids, "numpy") else res.ids, dtype=np.int64)
