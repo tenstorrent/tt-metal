@@ -585,7 +585,9 @@ class QsaChipStock:
         self.ring_pos = bool(ring_pos) and fused and idx_tail and rows_per_user > 1
         if self.ring_pos:
             self.one_index = False
-        if rows_per_user > 2 and not self.ring_pos:  # (the flag check passed, but K2 needs the fused chain with the index tail: never fall back to the shared 4-slot ring at rpu >= 3)
+        if (
+            rows_per_user > 2 and not self.ring_pos
+        ):  # (the flag check passed, but K2 needs the fused chain with the index tail: never fall back to the shared 4-slot ring at rpu >= 3)
             raise ValueError(
                 f"rows_per_user {rows_per_user} > 2 runs the K2 index program only: it needs ring_pos=True with fused=True and idx_tail=True (got ring_pos={ring_pos}, fused={fused}, idx_tail={idx_tail})"
             )
@@ -1393,6 +1395,29 @@ class QsaChipStock:
                 self._free("ids")
 
             def f_s1_score():  # IDX: S1 (v1) over the lanes' pages, logical column order, WITHOUT the live bound (a stock top-k over the full row would pick stale columns)
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.qsa_q4 import score_rows
+
+                if (
+                    self.rpu > 1
+                    and self.nl % self.rpu == 0
+                    and paged_idx.v2_enabled()
+                    and score_rows.score_rows_enabled()
+                ):
+                    # K-H D-759 (QWEN4_QSA_SCORE_ROWS, default off): ONE pass over each user's keys scores its rpu rows (the table rows of a user are identical: ``PagedIdx.table_rows``)
+                    T["scores"] = score_rows.index_score_rows_paged(
+                        T["iqr"],
+                        self.index_gate,
+                        self.idx,
+                        self.pidx.table.table,
+                        I["valid_rows"],
+                        self.pidx.score_buf(self.dev, self.nl, self.s1_width),
+                        users=self.nl // self.rpu,
+                        rows=self.rpu,
+                        row0=self.row0,
+                        segments=1,
+                    )
+                    self._free("iqr")
+                    return
                 T["scores"] = qsa_q4.index_score_paged(
                     T["iqr"],
                     self.index_gate,
