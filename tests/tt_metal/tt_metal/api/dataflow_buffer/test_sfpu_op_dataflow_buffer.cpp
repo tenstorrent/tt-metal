@@ -83,7 +83,7 @@ struct SfpuOpDfbCase {
     uint32_t ring_entries;                      // capacity of every DFB
     uint32_t total_entries;                     // tiles sent through
     // Text defines of the compute kernel: the op tag and its values.
-    std::vector<std::pair<std::string, std::string>> defines = {};
+    std::vector<std::pair<std::string, std::string>> defines;
     // Unset: bfloat16 in [0, 1) and Int8 in [-127, 127], as the tests with a fixed kernel use.
     std::optional<SfpuOpInput> in = std::nullopt;
     std::optional<SfpuOpInput> in1 = std::nullopt;
@@ -594,8 +594,8 @@ struct SfpuOpTagSpec {
     std::string op;  // the tag, as the kernel names it
     int inputs;      // 0 is a fill
     SfpuOpGolden expected;
-    std::string tile_values = "";  // the run-time values tile() takes, as the kernel passes them
-    std::string init_values = "";  // the values init() takes
+    std::string tile_values;  // the run-time values tile() takes, as the kernel passes them
+    std::string init_values;  // the values init() takes
     std::optional<SfpuOpInput> in_range = std::nullopt;
     std::optional<SfpuOpInput> in1_range = std::nullopt;
     double grid_step = 0.0;
@@ -607,7 +607,7 @@ struct SfpuOpTagSpec {
     bool step_slack_is_in1 = false;
     std::optional<SfpuOpData> data = std::nullopt;          // the tile formats, where the layout does not give them
     std::optional<SfpuOpFormat> out_format = std::nullopt;  // the result format, where it is not the input one
-    std::string out_tile = "";  // the Dest tile of the result of a two-input op, where it must be stated
+    std::string out_tile;       // the Dest tile of the result of a two-input op, where it must be stated
     bool is_variant = false;    // another template argument of a tag that has a row already: Dest only, once
     bool is_dest_only = false;  // the tag has no SrcS op type
     bool is_sm32_only = false;  // an integer tag with no I32 math
@@ -906,6 +906,9 @@ int64_t floor_div(int64_t a, int64_t b) {
     const int64_t quotient = a / b;
     return (a % b != 0 && ((a < 0) != (b < 0))) ? quotient - 1 : quotient;
 }
+
+// The quotient rounded toward zero, as an integer division.
+int64_t trunc_div(int64_t a, int64_t b) { return a / b; }
 
 // The low 32 bits as a two's-complement value.
 double wrap32(int64_t value) { return static_cast<int32_t>(static_cast<uint32_t>(value)); }
@@ -1211,7 +1214,7 @@ std::vector<SfpuOpTagSpec> int_tag_specs() {
             .wide(),
         Spec{"op::DivInt32", 2, GOLDEN(x / y)}.in1(-20, 20, 1).out(SfpuOpFormat::Float32),
         Spec{"op::DivInt32Floor", 2, INT_GOLDEN(floor_div(a, b))}.in1(-20, 20, 1),
-        Spec{"op::DivInt32Trunc", 2, INT_GOLDEN(a / b)}.in1(-20, 20, 1),
+        Spec{"op::DivInt32Trunc", 2, INT_GOLDEN(trunc_div(a, b))}.in1(-20, 20, 1),
         Spec{"op::RsubInt", 2, INT_GOLDEN(b - a)}.u16(),
         Spec{"op::RsubScalarInt", 1, INT_GOLDEN(1000 - a)}.values("1000"),
         Spec{"op::Gcd", 2, INT_GOLDEN(std::gcd(a, b))},
