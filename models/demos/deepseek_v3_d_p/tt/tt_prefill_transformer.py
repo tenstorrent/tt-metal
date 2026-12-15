@@ -24,6 +24,8 @@ from transformers.configuration_utils import PretrainedConfig
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.tt.media_splice import ByPositionMediaSplicing
 from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing, ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -72,7 +74,7 @@ def rank_loads_embedding(is_first_rank: bool, is_last_rank: bool, mtp_levels: in
     return bool(is_first_rank or (mtp_levels and is_last_rank))
 
 
-class TtPrefillTransformer(LightweightModule):
+class TtPrefillTransformer(ByPositionMediaSplicing, LightweightModule):
     """
     Multi-layer prefill transformer for DeepSeek V3.
 
@@ -402,6 +404,9 @@ class TtPrefillTransformer(LightweightModule):
 
         self.is_balanced = is_balanced
         self.chunk_order = create_balanced_chunk_order(mesh_device.shape[sp_axis]) if is_balanced else None
+        # Image rows spliced over the first rank's token embeddings (tt/media_splice.py). Only a media runtime
+        # (TtMediaPrefillRuntime) sets the reader and arms the one-shot media_refs_hook; otherwise nothing splices.
+        self._init_media_splicing()
 
         self.sp_axis = sp_axis
         self.tp_axis = tp_axis
@@ -641,6 +646,19 @@ class TtPrefillTransformer(LightweightModule):
             ttnn.deallocate(kv_record)
         return h, indexer_indices
 
+    def _check_eager_media(self, media_refs, metadata, input_is_embedded: bool) -> None:
+        """Refuse media refs the eager splice cannot take, before any device work: off the first rank or on a balanced
+        layout (_check_media), a traced forward (``metadata``: its refs are staged into ``traced_media`` by the runtime
+        before the replay, never passed), and an MTP first rank, which embeds its rows itself (``input_is_embedded``).
+        """
+        self._check_media(media_refs)
+        if metadata is not None:
+            raise ValueError(
+                "a traced forward takes no media refs; the runtime stages them into traced_media before the replay"
+            )
+        if input_is_embedded:
+            raise ValueError("media refs need this rank's own embedding; input_is_embedded (MTP) does not take them")
+
     def forward(
         self,
         token_ids: ttnn.Tensor,
@@ -666,6 +684,7 @@ class TtPrefillTransformer(LightweightModule):
         chunks: Optional[list] = None,
         mtp_unions: Optional[list] = None,
         ack_records: Optional[list] = None,
+        media_refs=(),
     ):
         """
         Forward pass: [embed] -> [block x N]. The populated KV cache is the output.
@@ -724,6 +743,11 @@ class TtPrefillTransformer(LightweightModule):
                         ``ack_records``: d2h_service's persistent 12 B record per chunk position.
             mtp_unions: a packed forward's MTP input, one `MTPUnionEmbedding` per chunk position (see
                         forward_packed); `provided_levels` is then one count per chunk.
+            media_refs: first rank only, eager only: the chunk's MediaRefs (or the runtime's one-shot
+                        media_refs_hook). Their positions take stored image rows instead of the token
+                        embedding (ByPositionMediaSplicing). Empty leaves the embedding unchanged. A traced
+                        forward (``metadata``) takes none: with ``traced_media`` it splices the rows the runtime
+                        staged before the replay; without it, nothing.
 
         Returns:
             On a non-last rank: the hidden-state activation tensor to hand to the next rank.
@@ -741,6 +765,7 @@ class TtPrefillTransformer(LightweightModule):
             "d2h_service and on_layer_complete are mutually exclusive ack transports; the block takes "
             "d2h_service and would silently drop on_layer_complete"
         )
+        media_refs = self._take_media_hook(media_refs)
         if chunks is not None:
             assert (
                 metadata is None and mtp_union is None
@@ -760,8 +785,13 @@ class TtPrefillTransformer(LightweightModule):
                 input_is_embedded=input_is_embedded,
                 mtp_unions=mtp_unions,
                 provided_levels=provided_levels if mtp_unions is not None else None,
+                media_refs=media_refs,
             )
         assert mtp_unions is None, "mtp_unions is a packed forward's (chunks=...) MTP input"
+        if media_refs:
+            self._check_eager_media(media_refs, metadata, input_is_embedded)
+            if actual_start is None or actual_end is None:
+                raise ValueError("a media splice needs the chunk's host bounds (actual_start, actual_end)")
 
         if mtp_union is not None:
             assert self.mtp_predictor is not None, "MTP input passed but this transformer has no mtp_predictor"
@@ -790,6 +820,13 @@ class TtPrefillTransformer(LightweightModule):
         if self.is_first_rank and not input_is_embedded:
             h = self.embed(token_ids)  # [1, seq_per_chip, emb_dim/tp]
             h = ttnn.unsqueeze_to_4D(h)  # [1, 1, seq_per_chip, emb_dim/tp]
+            if media_refs:
+                embedded = h
+                h = self._splice_media(h, [PrefillChunk(cache_user_id, actual_start, actual_end)], media_refs)
+                if h is not embedded:
+                    ttnn.deallocate(embedded)
+            elif metadata is not None:
+                h = self._splice_traced(h)  # records the splice only when the runtime enabled traced media
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
                 intermediates["embed"] = self._to_host(h)
@@ -916,6 +953,7 @@ class TtPrefillTransformer(LightweightModule):
         active_chunks: Optional[int] = None,
         d2h_service=None,
         ack_records: Optional[list] = None,
+        media_refs=(),
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them): every layer runs its
         attention half once per non-empty chunk against that chunk's slot and offset, then its FFN half once
@@ -943,8 +981,14 @@ class TtPrefillTransformer(LightweightModule):
         ``active_chunks`` (traced form): only the first ``active_chunks`` positions run their trunk attention half;
         the empty tail passes through (TtPrefillBlock.forward_packed). The MTP layer still runs every position
         (empty ones in the scratch slot).
+
+        ``media_refs`` (first rank, eager form only): the forward's MediaRefs, as in forward(). The traced form splices
+        ``traced_media``'s staged rows when the runtime enabled it.
         """
         assert self.is_chunked, "a packed forward is chunked prefill; build with is_chunked=True"
+        media_refs = self._take_media_hook(media_refs)
+        if media_refs:
+            self._check_eager_media(media_refs, metadata, input_is_embedded)
         n = len(metadata) if metadata is not None else len(chunks)
         assert n == self.forward_chunks, f"{n} chunks for a model built for {self.forward_chunks}"
         assert (mtp_unions is not None) == (
@@ -959,6 +1003,13 @@ class TtPrefillTransformer(LightweightModule):
 
         if self.is_first_rank and not input_is_embedded:
             h = ttnn.unsqueeze_to_4D(self.embed(token_ids))  # [1, 1, forward_chunks * chunk_local, emb_dim/tp]
+            if media_refs:
+                embedded = h
+                h = self._splice_media(h, chunks, media_refs)
+                if h is not embedded:
+                    ttnn.deallocate(embedded)
+            elif metadata is not None:
+                h = self._splice_traced(h)
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
                 intermediates["embed"] = self._to_host(h)

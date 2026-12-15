@@ -313,10 +313,18 @@ keyword only when there are refs, and the D2D, D2H and indices records keep thei
 Positions are absolute positions in the chunk's slot, and a ref names the whole item even when only part of it falls
 in the chunk. The runtime replaces the token embeddings at the ref's positions inside the chunk with the item's
 rows; then set `supports_media = True`. The runner refuses `PREFILL_MEDIA_MAX_REFS > 0` without it, together with
-`PREFILL_USE_TRACE=1` or `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. The model-independent
+`PREFILL_MTP_LEVELS > 0`, and above what `prefill_chunk.H2D_METADATA_MAX_BYTES` (64 KiB of L1) holds; metadata over
+one H2D socket page goes as several. With `PREFILL_USE_TRACE=1` it needs fixed splice
+buffers the captures read, staged before each replay: `supports_traced_media` for packed forwards with D2H acks
+(Kimi-K3.1), or `supports_traced_one_chunk_media` at one chunk a forward (Mistral Large 4), where the runner passes the
+traced first rank the chunk's 12 B record without the refs. The model-independent
 parts are `media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
 `media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's
-`tt/tt_prefill_runtime.py` wires them in.
+`tt/tt_prefill_runtime.py` wires them in. An MLA model on `TtPrefillTransformer` (1D `TtParallelEmbedding`, Kimi-K3's
+by-position splice) builds `deepseek_v3_d_p/tt/media_prefill_runtime.py`'s `TtMediaPrefillRuntime` in its adapter's
+`_new_runtime`, with the reader from `tt/media_reader.py`, as Mistral Large 4 does (one ref per line of [IMG]
+tokens, the [IMG_BREAK] / [IMG_END] between lines in no ref); under trace its compile()
+allocates the splice's buffers before the capture and its prefill_chunk stages them.
 
 ---
 

@@ -160,6 +160,10 @@ class PrefillModelAdapter(ABC):
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
+    # With supports_media, whether the runtime also splices them under PREFILL_USE_TRACE=1 when it runs one chunk a
+    # forward (prefill_chunk: PREFILL_FORWARD_TOKENS_BUDGET at the chunk size, or a model without packed forwards): it
+    # stages each chunk's rows into fixed buffers its captures read. Packed traced media is supports_traced_media's.
+    supports_traced_one_chunk_media: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
     builds_missing_weight_cache: bool = False

@@ -32,6 +32,12 @@ MEDIA_KEY_BYTES = 32
 _REF_COUNT = struct.Struct("<I")
 _MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
 REF_BYTES = _MEDIA_REF.size
+# Most bytes the first rank's H2D metadata may take: the H2DStreamService's bound on metadata it sends as several
+# socket pages (kMaxMultiPageMetadataBytes), so the token page does not bound it; L1 does. The metadata lands in an L1 buffer on the service's
+# worker core, allocated lockstep (one address on every Tensix core of each first-rank chip), plus a CB slot on the
+# service core. 64 KiB is 1/24 of a Blackhole Tensix core's 1.5 MiB L1, and holds 1489 refs at one chunk a forward:
+# the 1280 a 2560-token chunk of one-token-wide image lines can need, with room.
+H2D_METADATA_MAX_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -74,9 +80,9 @@ def media_refs_size_bytes(max_refs: int) -> int:
     return _REF_COUNT.size + max_refs * REF_BYTES if max_refs else 0
 
 
-def media_refs_capacity(forward_chunks: int, page_bytes: int) -> int:
-    """Most refs whose H2D metadata fits ``page_bytes``, the socket page it must fit."""
-    return max(0, (page_bytes - metadata_size_bytes(forward_chunks) - _REF_COUNT.size) // REF_BYTES)
+def media_refs_capacity(forward_chunks: int, metadata_bytes: int = H2D_METADATA_MAX_BYTES) -> int:
+    """Most refs whose H2D metadata fits ``metadata_bytes``: by default H2D_METADATA_MAX_BYTES, the runner's bound."""
+    return max(0, (metadata_bytes - metadata_size_bytes(forward_chunks) - _REF_COUNT.size) // REF_BYTES)
 
 
 def metadata_size_bytes(forward_chunks: int, max_refs: int = 0) -> int:

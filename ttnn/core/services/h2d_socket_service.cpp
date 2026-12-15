@@ -122,6 +122,19 @@ constexpr uint32_t kSlotCap = 64;          // upper bound on data-CB slots ("fil
 // Host FIFO depth (in socket pages) when Config::fifo_size_bytes == 0 (auto). The DEVICE_PULL FIFO is
 // host pinned memory, so a generous default is cheap.
 constexpr uint32_t kAutoFifoSocketPages = 8;
+
+// Socket pages one transfer's metadata takes on the wire: none when disabled, one when it fits a socket page (every
+// existing caller), else enough whole pages to carry it. The reader stages them back to back into one metadata-CB
+// slot, so the multicast still sees one contiguous payload.
+// Most metadata sent as several socket pages. It lands in one CB slot on the service core and in a shard on every
+// worker core, which the L1 allocator places lockstep: one address range on every Tensix core of the chip. 64 KiB is
+// 1/24 of a Blackhole core's L1. Metadata that fits one socket page is not bound by this, as before.
+constexpr uint32_t kMaxMultiPageMetadataBytes = 64u * 1024;
+
+uint32_t metadata_pages_on_wire(uint32_t metadata_size_bytes, uint32_t socket_page_size) {
+    return metadata_size_bytes == 0 ? 0u : (metadata_size_bytes + socket_page_size - 1) / socket_page_size;
+}
+
 // The data CB (program allocator, bottom-up) and the service-core scratch (ServiceCoreManager,
 // top-down) share the unreserved L1 with no cross-allocator overflow check. We compute the CB budget
 // from svc.bytes_available() BEFORE constructing sockets (so the socket page is known in time to
@@ -261,9 +274,10 @@ struct MetadataArgs {
     bool enabled = false;
     uint32_t metadata_size_bytes = 0;    // user-specified size; multicast verbatim by the writer
     uint32_t metadata_l1_addr = 0;       // worker-grid L1 (mesh-wide L1-sharded Buffer)
-    uint32_t metadata_cb_page_size = 0;  // staged bytes / metadata-CB page (== align(metadata_size),
-                                         // << socket_page_size: reader reads only this much L1 of the
-                                         // full metadata socket page, then pops the whole page)
+    uint32_t metadata_cb_page_size = 0;  // staged bytes / metadata-CB page (== align(metadata_size)):
+                                         // the reader reads only this much L1 of the metadata socket
+                                         // pages, then pops them whole
+    uint32_t metadata_socket_pages = 0;  // socket pages the metadata takes on the wire (1 if it fits one)
 };
 
 // Writer DRAM-completion push CT-arg block. The writer pushes a per-transfer count to its
@@ -313,7 +327,8 @@ volatile uint32_t* completion_word(void* base, uint32_t offset) {
 //   [2] data_cb_index
 //   [3] metadata_enabled                  (uint32 0/1)
 //   [4] metadata_cb_index
-//   [5] metadata_read_size                (uint32, L1 bytes staged per metadata page; 0 if disabled)
+//   [5] metadata_read_size                (uint32, L1 bytes staged per transfer's metadata; 0 if disabled)
+//   [6] metadata_socket_pages             (uint32, socket pages the metadata takes; 0 if disabled)
 // Reader RT-arg layout:
 //   [0] socket_config_addr
 //   [1] termination_semaphore_addr
@@ -367,7 +382,8 @@ Program build_persistent_h2d_program(
     CreateCircularBuffer(program, recv_core, data_cb_cfg);
 
     // Metadata CB: one slot sized to the (aligned) metadata payload -- not a full socket page -- so a
-    // tiny metadata multicast doesn't reserve a large socket-page slot of L1. Only created when enabled.
+    // tiny metadata multicast doesn't reserve a large socket-page slot of L1, and metadata over several
+    // socket pages lands contiguous in it. Only created when enabled.
     if (metadata.enabled) {
         auto metadata_cb_cfg = CircularBufferConfig(metadata.metadata_cb_page_size, {{metadata_cb_index, data_format}})
                                    .set_page_size(metadata_cb_index, metadata.metadata_cb_page_size);
@@ -380,7 +396,8 @@ Program build_persistent_h2d_program(
         static_cast<uint32_t>(data_cb_index),
         static_cast<uint32_t>(metadata.enabled ? 1u : 0u),
         static_cast<uint32_t>(metadata_cb_index),
-        metadata.metadata_cb_page_size,  // [5] metadata_read_size: L1 bytes staged per metadata page
+        metadata.metadata_cb_page_size,  // [5] metadata_read_size: L1 bytes staged per transfer's metadata
+        metadata.metadata_socket_pages,  // [6] metadata_socket_pages
     };
     auto reader_kernel = CreateKernel(
         program,
@@ -526,14 +543,22 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
     num_socket_pages_ = plan.num_socket_pages;
     slot_count_ = plan.slot_count;
 
-    // Metadata travels as exactly one trailing socket page on the wire, and its (shrunk) CB slot
-    // must also fit within one socket page.
+    // Metadata travels as the transfer's trailing socket pages: one when it fits a socket page, else as
+    // many whole pages as it needs, up to kMaxMultiPageMetadataBytes. Its CB slot is reserved in the L1
+    // budget above and checked below; the worker-core shards are allocated by the L1 allocator.
     TT_FATAL(
-        cfg_.metadata_size_bytes <= socket_page_size_ && metadata_cb_page_size <= socket_page_size_,
-        "H2DStreamService: metadata_size_bytes={} (aligned CB page {}) exceeds derived socket_page_size={} "
-        "(single-metadata-page constraint). Either reduce metadata or increase the per-shard page size.",
+        cfg_.metadata_size_bytes <= socket_page_size_ || cfg_.metadata_size_bytes <= kMaxMultiPageMetadataBytes,
+        "H2DStreamService: metadata_size_bytes={} exceeds derived socket_page_size={} and the {} B bound on metadata "
+        "sent as several socket pages",
         cfg_.metadata_size_bytes,
+        socket_page_size_,
+        kMaxMultiPageMetadataBytes);
+    metadata_socket_pages_ = metadata_pages_on_wire(cfg_.metadata_size_bytes, socket_page_size_);
+    TT_FATAL(
+        metadata_cb_page_size <= static_cast<uint64_t>(metadata_socket_pages_) * socket_page_size_,
+        "H2DStreamService: aligned metadata CB page {} B exceeds its {} socket pages of {} B",
         metadata_cb_page_size,
+        metadata_socket_pages_,
         socket_page_size_);
 
     // Belt-and-suspenders L1 guard: the data CB (program allocator, bottom-up) and the service-core
@@ -655,7 +680,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
 
         // Zero-init so trailing padding is deterministic; only the leading
         // metadata_size_bytes are overwritten per call.
-        metadata_scratch_.assign(socket_page_size_, std::byte{0});
+        metadata_scratch_.assign(static_cast<size_t>(metadata_socket_pages_) * socket_page_size_, std::byte{0});
     }
 
     if (cfg_.preprocessor) {
@@ -722,6 +747,7 @@ H2DStreamService::H2DStreamService(const std::shared_ptr<distributed::MeshDevice
             metadata.metadata_size_bytes = cfg_.metadata_size_bytes;
             metadata.metadata_l1_addr = static_cast<uint32_t>(metadata_l1_addr_);
             metadata.metadata_cb_page_size = metadata_cb_page_size;
+            metadata.metadata_socket_pages = metadata_socket_pages_;
         }
 
         // Per-coord writer DRAM-completion counter: a slot in the shared host-pinned
@@ -813,8 +839,9 @@ H2DStreamService::H2DStreamService(
             completion_word(completion_shm_->ptr(), completion_completed_offset_ + i * completion_completed_stride_));
     }
 
+    metadata_socket_pages_ = metadata_pages_on_wire(cfg_.metadata_size_bytes, socket_page_size_);
     if (cfg_.metadata_size_bytes > 0) {
-        metadata_scratch_.assign(socket_page_size_, std::byte{0});
+        metadata_scratch_.assign(static_cast<size_t>(metadata_socket_pages_) * socket_page_size_, std::byte{0});
     }
 
     if (cfg_.preprocessor) {
@@ -1057,8 +1084,11 @@ void H2DStreamService::host_push_worker_loop(size_t worker_index) {
         std::exception_ptr error;
         try {
             if (job == HostPushJobKind::Metadata) {
-                for (size_t socket_index = state.socket_begin; socket_index < state.socket_end; ++socket_index) {
-                    sockets_[socket_index]->write(metadata_scratch_.data(), /*num_pages=*/1);
+                for (uint32_t i = 0; i < metadata_socket_pages_; ++i) {
+                    const size_t offset = static_cast<size_t>(i) * socket_page_size_;
+                    for (size_t socket_index = state.socket_begin; socket_index < state.socket_end; ++socket_index) {
+                        sockets_[socket_index]->write(metadata_scratch_.data() + offset, /*num_pages=*/1);
+                    }
                 }
             } else {
                 TT_FATAL(
@@ -1204,8 +1234,8 @@ StreamInputCounters H2DStreamService::get_input_counters(const distributed::Mesh
                 s->get_fifo_size(),
                 socket_page_size_);
             const CoreCoord core = get_service_core(coord);
-            // bytes_sent is the first word of the receiver's socket config; metadata takes one page.
-            const uint32_t pages = num_socket_pages_ + (cfg_.metadata_size_bytes > 0 ? 1 : 0);
+            // bytes_sent is the first word of the receiver's socket config; metadata takes its own pages.
+            const uint32_t pages = num_socket_pages_ + metadata_socket_pages_;
             return {
                 .arrived = {core, s->get_config_buffer_address(), pages * socket_page_size_},
                 .consumed = {core, get_consumed_counter_addr(coord), num_workers_},
@@ -1438,15 +1468,18 @@ void H2DStreamService::forward_to_tensor(const ttnn::Tensor& host_tensor, ttsl::
         }
     }
 
-    // Trailing metadata page: the kernel multicasts the leading metadata_size_bytes
-    // to every worker. Same bytes to every device.
+    // Trailing metadata pages: the kernel multicasts the leading metadata_size_bytes
+    // to every worker. Same bytes to every device; page-major like the payload.
     if (cfg_.metadata_size_bytes > 0) {
         std::memcpy(metadata_scratch_.data(), metadata.data(), metadata.size());
         if (!host_push_worker_states_.empty()) {
             write_metadata_with_host_push_workers();
         } else {
-            for (auto& s : sockets_) {
-                s->write(metadata_scratch_.data(), /*num_pages=*/1);
+            for (uint32_t i = 0; i < metadata_socket_pages_; ++i) {
+                const size_t offset = static_cast<size_t>(i) * socket_page_size_;
+                for (auto& s : sockets_) {
+                    s->write(metadata_scratch_.data() + offset, /*num_pages=*/1);
+                }
             }
         }
     }

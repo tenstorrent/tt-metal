@@ -19,7 +19,7 @@ from ttnn.stream_hang_detection import StreamHangDetector
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import DEFAULT_MODEL, PrefillRunParams, get_adapter
-from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
+from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES, H2D_METADATA_MAX_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import (
@@ -339,7 +339,9 @@ assert (
     not MEDIA_MAX_REFS or ADAPTER.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
 # Traced media: a model that splices under trace (supports_traced_media), packed forwards (the first rank's traced
-# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs.
+# record then takes the chunk metadata without the refs, _ack_metadata), and D2H acks, as kimi_k3_1_media.json runs;
+# or a model that splices one chunk a forward under trace (supports_traced_one_chunk_media) at one chunk a forward,
+# with either ack transport (its record is _ack_metadata's too).
 assert not (
     MEDIA_MAX_REFS
     and USE_TRACE
@@ -348,21 +350,22 @@ assert not (
         and FORWARD_CHUNKS > 1
         and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
     )
+    and not (getattr(ADAPTER, "supports_traced_one_chunk_media", False) and FORWARD_CHUNKS == 1)
 ), (
     f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_USE_TRACE=1 needs a model that splices under trace "
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}), packed forwards "
-    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1"
+    f"(PREFILL_FORWARD_TOKENS_BUDGET over PREFILL_CHUNK_SIZE) and PREFILL_LAYER_ACK_D2H=1, or one that splices "
+    f"one chunk a forward under trace ({getattr(ADAPTER, 'supports_traced_one_chunk_media', False)}) at "
+    f"PREFILL_FORWARD_TOKENS_BUDGET = PREFILL_CHUNK_SIZE"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
-# The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
-# one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
-_H2D_PAGE_BYTES = (
-    int(make_h2d_spec(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, FORWARD_CHUNKS).shape[-1])
-    * TOKEN_ID_BYTES
-)
-assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES), (
-    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata must fit one {_H2D_PAGE_BYTES} B socket page, "
-    f"which holds at most {media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES)} refs"
+# The H2D metadata is its own transfer to a fixed L1 address, not part of the token page: the service sends it as
+# ceil(size / socket page) trailing socket pages. Its L1 bounds it (H2D_METADATA_MAX_BYTES); this check names
+# PREFILL_MEDIA_MAX_REFS before the service is built.
+assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS), (
+    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata ({H2D_METADATA_SIZE_BYTES} B) must fit "
+    f"{H2D_METADATA_MAX_BYTES} B of L1, which holds at most {media_refs_capacity(FORWARD_CHUNKS)} refs at "
+    f"{FORWARD_CHUNKS} chunk(s) a forward"
 )
 
 check_packed_forward_support(
@@ -852,8 +855,9 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
-    chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
+    """Metadata passed as metadata_msg: on the first rank with media refs, one chunk per forward and D2H acks or a
+    trace, the chunk's 12 B record, refilled every forward (the received metadata also carries the refs; a traced
+    runtime copies metadata_msg into its persistent 12 B record, which the D2H ack and the D2D send read); otherwise the
     received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
     chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
     metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record."""
@@ -861,7 +865,12 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
         words = torch.tensor(forward_metadata_words(meta["chunks"], FORWARD_CHUNKS), dtype=torch.int32)
         _fill_record(sockets.ack_record, words.reshape(1, 1, 1, -1))
         return sockets.ack_record
-    if not (MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and d2h_service is not None and runtime.config.is_first_rank):
+    if not (
+        MEDIA_MAX_REFS
+        and FORWARD_CHUNKS == 1
+        and (d2h_service is not None or runtime.config.use_trace)
+        and runtime.config.is_first_rank
+    ):
         return sockets.metadata
     words = torch.tensor(forward_metadata_words(meta["chunks"], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
     # Refilling in place is safe: _socket_next's blocking metadata read already waited for the previous forward,
@@ -1397,8 +1406,13 @@ def run_request_loop(
     first = None
     extents = {}
     # Staging the traced runtime's metadata ahead of the host read puts its dispatch in the wait for
-    # the upstream rank instead of between the read and the replay.
-    stage_metadata = getattr(runtime, "stage_metadata", None) if FORWARD_CHUNKS == 1 else None
+    # the upstream rank instead of between the read and the replay. Not on a first rank with media: its received
+    # record also carries the refs, so prefill_chunk stages the chunk's words alone (_ack_metadata) after the read.
+    stage_metadata = (
+        getattr(runtime, "stage_metadata", None)
+        if FORWARD_CHUNKS == 1 and not (MEDIA_MAX_REFS and cfg.is_first_rank)
+        else None
+    )
 
     def forward_shutdown():
         if outbound.activation is not None:
@@ -2119,10 +2133,10 @@ def _serve_request(
             if traced and MTP_LEVELS and is_first_rank and outbound.activation is not None
             else None
         ),
-        # A traced packed first rank's media-free chunk record (_ack_metadata), allocated before the capture.
+        # A traced first rank's media-free chunk record (_ack_metadata), allocated before the capture.
         ack_record=(
             _make_socket_metadata_buffer(mesh_device, CHUNK_METADATA_SIZE_BYTES)
-            if traced and MEDIA_MAX_REFS and is_first_rank and FORWARD_CHUNKS > 1
+            if traced and MEDIA_MAX_REFS and is_first_rank
             else None
         ),
     )
