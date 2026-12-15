@@ -1250,3 +1250,42 @@ NEXT (in order):
    finite counts on the host, receipts of jobs 382 and 391, the line tying 5b8e5dee0004 to the tested
    heads; manifest with sha256 of each file; one reply `ttp note --reply 682c711ffde8f8c3`.
 6. `ttp obligation receipt o932`, result.json (no_push on this branch, landed commit(s) named).
+
+## Run 7555, state at 17:20 PST 12-14 (after the 5th compaction)
+
+Done since 17:10 PST:
+- Job s1 = broker job 398 on yyz2-d30u08 (tree-5b8e5dee0004, build-91b739f8f40b, ring set 4352 B / l1_small 32768 / 640 MiB,
+  LightX2V voice + first + last seed 42, 5 steps). Arm lazy (split off): frames cb3e5994dbb07653 / sound 6de36759eb4e705f,
+  wall 67.8 s. Arm lazys (split on by key): the same two hashes, wall 63.7 s. Arm first: no clip. Its kernel cache was cold,
+  the compile ran past the 570 s body limit and the broker ended the job at 661 s (preempted, SIGTERM, rc "6 661").
+  First error line: `TT_THROW: ncrisc build failed` at 01:10:00.945 UTC (the compiler was killed by the signal, no stall).
+  The broker's health gate then ran its own tt-smi -glx_reset (26 chips at the busy clock). My sizing miss. Not a hang
+  with the fix in (that arm ran split off). No second job sent. s1's clip rows carry no encode timing (`calls: {}`).
+  `out/s1` also holds files of an older 09:07 PST job with tag s1 (arms off/offd): not job 398's.
+- Serve line `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` line 1 moved 17:14 PST to 5b8e5dee0004 (temp + rename).
+- Notes sent: plain `ROWS serve line:` (text in tt-project/t1891/notes/rows-serve-line.txt); serving b45ef127a3790e11
+  (reply to 7879e336769ab439, text in notes/serving-s1.txt). Box hours: 501 (job 382), 422 (job 391), 661 (job 398).
+- One `sudo -n true` slipped into a read-only ssh command on yyz2-d30u08 (a no-op probe, nothing ran). Say so in the hand-off.
+
+Updates in force (newest first):
+- 17:15 PST (turn 7564.6): the serving project keeps its serve line at 03e000630779 with the key unset until my row on
+  today's serving device set is in. s1's rows with the new-voice encode seconds go as `ttp note --reply 94150c248a888034`.
+  Order of what is left: (1) s1 rows + serve line + note, (2) the Flash packet for ltx-rt-mac (thread 682c711ffde8f8c3,
+  no new device job), (3) the preset commit, never for Flash. Notes under 900 characters.
+- Order o945 (user msg 6143, task 1925's AdaLN arm): touches nothing here. Order o944 (ErosMax aliasing): nothing here.
+
+Preset commit findings (tmp/land2, head bc8cee8b9d9e, DRAFT, turns the split on for every model on 4x8):
+- `MiniMaxH3FlashPipeline.adopt` (pipeline_minimax_h3_flash.py:301) sets `pipeline.__class__` on a built base pipeline and
+  `release` (374) sets it back. `self.audio_t_shard` is read once in base `__init__` (line 1094), so a class attribute
+  alone would not keep Flash off for an adopted pipeline, and a kept audio encoder built with t_factor=8 would be reused.
+- Flash on the quad (4, 32) preset already has the split on: must stay as it is.
+- The rework must resolve the split per class at use time and rebuild or key the kept encoder on adopt/release.
+
+NEXT (exact order):
+1. `ttp note --reply 94150c248a888034` with s1's rows and the encode seconds on record (0.67 s off / 0.115 s on, job 362;
+   0.006-0.119 s on the landed head with the split on, job 391; s1 timed none).
+2. Packet: /home/smarton/fasth3/data/t1891/flashpacket-20261214/ (arrays of fA/dump-boff, fB/dump-off, fC/dump-on from
+   yyz2-d30u08 `$L/t1891/out`, rows, rc, job status text, finite counts, overlay check, bridge line, MANIFEST.sha256),
+   small files also under tt-project/t1891/flashpacket/. Then one reply `ttp note --reply 682c711ffde8f8c3`.
+3. Preset rework in tmp/land2 (or a followups entry with these findings), tell ltx-rt-mac first (aeee52ee9f426306).
+4. `ttp obligation receipt o932`, result.json.
