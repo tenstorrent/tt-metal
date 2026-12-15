@@ -602,7 +602,7 @@ cleanup() {
     echo "==================== ranklog tails ===================="
     find "${RANKLOGS}" -type f | sort | while read -r f; do
       echo "---- ${f#"${RANKLOGS}"/} ----"
-      grep -aE "SC4CLK|CLOCKMODE" "$f" || true
+      grep -aE "FINEINFO|FREQ1" "$f" || true
       tail -n 40 "$f" 2>/dev/null || true
     done
     emit_summary

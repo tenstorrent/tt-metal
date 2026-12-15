@@ -1666,8 +1666,7 @@ def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank
 
 
 def main() -> None:
-    from models.demos.common.prefill.runners.sc4_clocks import start
-    start()
+
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     # Stacks on SIGUSR1 and an uncaught-exception marker for run_multirank_pcc.sh's watchdogs.
@@ -2132,6 +2131,8 @@ def _serve_request(
         + ("runtime traced input (persistent, no per-chunk copy)" if sockets.tokens is not None else "per-chunk alloc")
     )
 
+    from models.demos.common.prefill.runners.clock_sampler import Monitor,post
+    monitor=Monitor(mesh_device)
     def _capture_trace() -> None:
         # Runs after the first record was drained into the persistent buffers, which is safe: capture_trace()
         # only reads _trace_input (via _forward_traced) and _forward_send_warmup works on its own
@@ -2170,6 +2171,7 @@ def _serve_request(
             if n_warm:
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
             layer_ack_service.start()
+        monitor.start(45,chips=16//layout.hosts_per_stage[stage],parallel=1,period_ns=200000)
 
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
@@ -2229,6 +2231,8 @@ def _serve_request(
             hang_detector.stop()
         import gc
 
+        if hasattr(monitor,'threads'):
+            post(monitor,rank)
         sockets.release_traces()
         if layer_ack_service is not None:
             layer_ack_service.stop()
