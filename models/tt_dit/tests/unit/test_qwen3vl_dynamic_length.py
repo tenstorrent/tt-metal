@@ -11,7 +11,13 @@ import torch
 
 import ttnn
 
-from ...encoders.qwen3vl.model_qwen3vl import Qwen3VlContext, Qwen3VlTextEncoder, _MatmulRotateHalf, _rotate_half
+from ...encoders.qwen3vl.model_qwen3vl import (
+    Qwen3VlContext,
+    Qwen3VlTextEncoder,
+    _fused_rope_compute_kernel_config,
+    _MatmulRotateHalf,
+    _rotate_half,
+)
 from ...utils.tensor import bf16_tensor, to_torch
 
 HEAD_DIM = 128
@@ -86,3 +92,9 @@ def test_fused_rope_tables_take_batch_1(expect_error) -> None:
     encoder._fused_rope, encoder._head_dim = True, HEAD_DIM
     with expect_error(ValueError, "fused_rope takes batch 1"):
         encoder.create_rope_tensors(2, 128, None)
+
+
+@pytest.mark.parametrize(("head_dim", "fp32_dest"), [(128, True), (256, False)])
+def test_fused_rope_fp32_dest_only_up_to_a_128_wide_head(head_dim: int, fp32_dest: bool) -> None:
+    config = _fused_rope_compute_kernel_config(ttnn.device.Arch.BLACKHOLE, head_dim)
+    assert config.fp32_dest_acc_en == fp32_dest

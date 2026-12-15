@@ -673,12 +673,7 @@ class Qwen3VlAttention(Module):
         self._fused_rope = ctx.fused_rope
         if ctx.fused_rope:
             self._rope_trans_mat = tensor.bf16_tensor(get_rot_transformation_mat(), device=ctx.device)
-            self._rope_compute_kernel_config = ttnn.init_device_compute_kernel_config(
-                ctx.device.arch(),
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-            )
+            self._rope_compute_kernel_config = _fused_rope_compute_kernel_config(ctx.device.arch(), head_dim)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
@@ -1053,6 +1048,13 @@ def prompt_warm_walk(
                 walk.append((unit, length))
                 pending.discard(length)
     return walk
+
+
+def _fused_rope_compute_kernel_config(arch, head_dim: int):
+    # rotary_embedding_llama refuses an fp32 dest above a 128-wide head.
+    return ttnn.init_device_compute_kernel_config(
+        arch, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=head_dim <= 128
+    )
 
 
 def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half) -> ttnn.Tensor:
