@@ -481,11 +481,21 @@ TEST_F(Mesh1x2ClipGradNormTpTest, RejectsInvalidArguments) {
     EXPECT_THAT(
         [&] { clip(with_l1, 1.0F); },
         ThrowsMessage<std::logic_error>(AllOf(HasSubstr("share one memory config"), HasSubstr("l1"))));
+}
 
-    auto with_2d = params;
-    xt::xarray<float> values_2d = xt::reshape_view(values, {32U, 32U});
-    with_2d["2d"] = make_param(distribute(values_2d, *mapper));
-    EXPECT_THAT([&] { clip(with_2d, 1.0F); }, ThrowsMessage<std::logic_error>(HasSubstr("gradient of 2d has rank 2")));
+// Gradients of any rank in one call: 1D and 2D ones sharded on their last dim, 1D, 3D and 5D ones replicated. The 1D
+// pieces leave all but one row of their tiles as padding.
+TEST_F(Mesh1x2ClipGradNormTpTest, GradientsOfAnyRankMatchHostReference) {
+    Grads grads;
+    add_grad(grads, "sharded_1d", scale_second_half(random_bf16_exact({96U * kTpSize}), 0, 2.0F), *shard_mapper(0));
+    add_grad(
+        grads, "sharded_2d", scale_second_half(random_bf16_exact({40U, 48U * kTpSize}), 1, 2.0F), *shard_mapper(1));
+    const auto replicated = replicate_mapper();
+    add_grad(grads, "replicated_1d", random_bf16_exact({100U}), *replicated);
+    add_grad(grads, "replicated_3d", random_bf16_exact({3U, 20U, 50U}), *replicated);
+    add_grad(grads, "replicated_5d", random_bf16_exact({2U, 1U, 2U, 33U, 40U}), *replicated);
+
+    clip_and_verify(grads);
 }
 
 // DP x TP: DP on mesh axis 0 and TP on axis 1, as after DDP gradient sync.
