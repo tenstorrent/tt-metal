@@ -153,6 +153,12 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             f"{BLOCK}.checkpoint.format 'hf' writes a full model, and a LoRA run's adapters are not merged into it: "
             "use 'peft' for the adapter or 'tt' for the dcp state"
         )
+    device = read_device(yaml_config)
+    if device.enable_fsdp and block.lora is not None:
+        raise ValueError(
+            f"LoRA under FSDP isn't supported yet: shard a full fine-tune (no {BLOCK}.lora), or train LoRA without "
+            "device_config.enable_fsdp"
+        )
     checkpoint = None
     if block.checkpoint is not None:
         if not isinstance(known.checkpoint_dir, str) or not known.checkpoint_dir:
@@ -182,7 +188,7 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             runner_type=transformer.runner_type,
             lora=block.lora,
         ),
-        device=read_device(yaml_config),
+        device=device,
         data=DataSettings(
             provider=block.data.provider,
             batch_size=known.batch_size,

@@ -68,12 +68,19 @@ transformer_config:
   runner_type: default              # memory_efficient: gradient checkpointing (recompute each block in backward)
   max_sequence_length: 64           # every batch is padded to it; a multiple of 32
 device_config:
-  mesh_shape: [1, 1]                # with enable_ddp, enable_tp, device_ids
+  mesh_shape: [1, 1]                # with enable_ddp or enable_fsdp (+ fsdp_replicate_params), enable_tp, device_ids
 ```
 
 As in GRPO, the architecture comes from the model's HuggingFace config: `transformer_config`'s other keys (the sizes of
-a from-scratch model) are not read. `device_config.enable_fsdp`, `enable_cp`, `enable_sp`, a MoE axis and multihost runs
-are refused before a device opens.
+a from-scratch model) are not read.
+
+`device_config` splits each batch over a data-parallel axis (`enable_ddp`) or an FSDP one (`enable_fsdp`), and the
+layers over a tensor-parallel one (`enable_tp`). FSDP also shards every weight but those `fsdp_replicate_params`
+matches, as `train.py` does: the model is built as metadata, each block and then the model are `fully_shard`ed, and its
+weights are allocated already sharded and loaded into their shards, so no device holds the whole model. It runs full
+fine-tunes (LoRA under FSDP isn't supported yet). `enable_ddp` with `enable_fsdp` (HSDP), `enable_tp` with
+`enable_fsdp` (no test runs it yet), `enable_cp`, `enable_sp`, a MoE axis and multihost runs are refused before a
+device opens.
 
 ## Components
 
@@ -249,8 +256,15 @@ A HuggingFace model of a type ttml doesn't build yet:
 
 A format that does not suit the run is refused before anything is downloaded or opened, and so are `peft` and `hf`
 for a model provider without an HF spec. A `tt` checkpoint converts on the host, with no device. A full fine-tune's
-becomes a HuggingFace directory with `ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir)`;
-a LoRA run's becomes a PEFT adapter with
+becomes the HuggingFace directory an `hf` checkpoint of its step holds:
+
+```bash
+python -m ttml.training.export runs/full/ckpt-step-100 exported/model   # --plugin for a model from a plug-in
+```
+
+`ttml.training.export.export_training_checkpoint(checkpoint, out_dir)` finds the model the run trained in the state's
+header and builds its provider again with no device, for the `hf_spec` and the config and tokenizer files. A LoRA
+run's becomes a PEFT adapter with
 `ttml.formats.peft.export_peft_from_checkpoint(<ckpt>/state, hf_spec, out_dir, base_model, target_modules, lora_alpha)`,
 given the run's `sft_config.lora.target_modules` and `alpha` and the base model's spec
 (`ttml.models.check_hf(model_dir, max_sequence_length=...).hf_spec`).
@@ -309,8 +323,9 @@ raises in any hook stops the run; `on_train_error` gets the exception, and `on_t
 
 The pieces the `hf` provider and the checkpoints use work on their own:
 
-- `ttml.models.from_hf(path, max_sequence_length=..., lora=ttml.models.HfLora(...), model_type=None)`: a model, its
-  LoRA, and its `hf_spec`; `model_type` picks a registered implementation other than the checkpoint's own. Every base weight comes from the checkpoint: a load that would leave one at its initial value is refused.
+- `ttml.models.from_hf(path, max_sequence_length=..., lora=ttml.models.HfLora(...), model_type=None, fsdp=None)`: a
+  model, its LoRA, and its `hf_spec`; `model_type` picks a registered implementation other than the checkpoint's own,
+  and `fsdp` (the patterns to keep replicated) shards the model over the mesh's `"fsdp"` axis as it builds it. Every base weight comes from the checkpoint: a load that would leave one at its initial value is refused.
 - `ttml.models.register_hf_model(model_type, HfArchitecture(...))`, `hf_model_types()`, `hf_architecture(model_type)`:
   the model types `from_hf` builds.
 - `ttml.formats.hf.export(model, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.

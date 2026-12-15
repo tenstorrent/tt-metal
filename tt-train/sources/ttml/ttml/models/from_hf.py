@@ -27,7 +27,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ttml.formats import hf as hf_format
 from ttml.formats.hf import HfCheckpoint, HfSpec
@@ -236,12 +236,24 @@ def from_hf(
     tp_strategy: Any = None,
     lora: HfLora | None = None,
     model_type: str | None = None,
+    fsdp: Sequence[str] | None = None,
     **overrides: Any,
 ) -> HfModel:
     """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights, and wrap it with LoRA
-    adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device."""
+    adapters on *lora*'s targets (all base weights frozen). Runs ``check_hf`` first; needs an open device.
+
+    *fsdp*, the patterns of parameters to keep replicated (``fully_shard``'s ``replicate``), shards the model over the
+    open mesh's ``"fsdp"`` axis: built lazily, each block and then the model ``fully_shard``ed, parameters allocated
+    already sharded, and weights streamed directly into their shards via ``ttml.formats.hf.load``. LoRA and tensor
+    parallel aren't supported with it yet."""
     from ttml.modules import LoraModel
 
+    if fsdp is not None and lora is not None:
+        raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
+    if fsdp is not None and tp_strategy is not None:
+        raise ValueError(
+            "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
+        )
     spec = check_hf(
         hf_dir,
         max_sequence_length=max_sequence_length,
@@ -254,12 +266,17 @@ def from_hf(
     assert architecture.spec is not None
     if tp_strategy is not None and architecture.check_tensor_parallel is not None:
         spec = replace(spec, config=replace(spec.config, tp_strategy=tp_strategy))
-    base = architecture.model(spec.config)
-    live_hf_spec = architecture.spec(spec.config, base.parameters())
-    if architecture.load is not None:
-        loaded = architecture.load(base, hf_dir, spec.config)
-    else:
+    if fsdp is not None:
+        base = _sharded(architecture, spec.config, fsdp)
+        live_hf_spec = architecture.spec(spec.config, base.parameters())
         loaded = hf_format.load(base, hf_dir, spec=live_hf_spec)
+    else:
+        base = architecture.model(spec.config)
+        live_hf_spec = architecture.spec(spec.config, base.parameters())
+        if architecture.load is not None:
+            loaded = architecture.load(base, hf_dir, spec.config)
+        else:
+            loaded = hf_format.load(base, hf_dir, spec=live_hf_spec)
     if loaded.left_at_init:
         names = "".join(f"\n  {name}" for name in loaded.left_at_init[:8])
         raise RuntimeError(
@@ -269,6 +286,20 @@ def from_hf(
     spec = replace(spec, hf_spec=live_hf_spec)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
+
+
+def _sharded(architecture: HfArchitecture, config: Any, replicate: Sequence[str]) -> Any:
+    """The model, its parameters allocated already sharded over the ``"fsdp"`` axis: built as metadata, each block
+    (``model.blocks``, when it has them) and then the model ``fully_shard``ed, then materialized."""
+    import ttml
+
+    with ttml.lazy_init():
+        model = architecture.model(config)
+    for block in getattr(model, "blocks", ()):
+        ttml.fsdp.fully_shard(block, replicate=list(replicate))
+    ttml.fsdp.fully_shard(model, replicate=list(replicate))
+    ttml.materialize_module(model)
+    return model
 
 
 # ── The built-in architectures ──
