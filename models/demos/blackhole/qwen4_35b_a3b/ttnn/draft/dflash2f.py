@@ -41,6 +41,18 @@ class FusedOpts:
     # + scale-mask-softmax + PV matmul (3 programs, N-split over the grid): ~3 x 10-18 us [E]; scores / probabilities fp32 when attn_fp32. G-E2b on silicon: no gain (v4 3.182 vs v3 3.159 ms) -> off
     attn_mm: bool = False
     attn_fp32: bool = True
+    # R2 (DRAFTER_LEVERS.md): flash-DECODE SDPA (``ttnn.transformer.scaled_dot_product_attention_decode``: ``is_causal=False`` + a per-row ``attn_mask``; the op parallelizes over the batch AND the key chunks, so the 5 x 150 us
+    # stock calls (4 busy cores of 110, 2080 keys walked serially) become ~13 chunk cores per lane [E: ~35 us each]). The lane rings [B, 1, RS, hd], the packed q rows [B, 1, 32, hd] and the mask [B, 1, 32, RS] are already the op's
+    # shapes (q / mask / output are re-viewed as [1, B, 32, .]); NOT bit-equal to the stock kernel (PCC gate ``tests/attn_decode_sim.py``). dec_k_chunk = keys per chunk (a multiple of 32 dividing RS = 2080: 160 / 416 / 2080),
+    # dec_cores = ``max_cores_per_head_batch``. Default OFF.
+    attn_decode: bool = False
+    dec_k_chunk: int = 160
+    dec_cores: int = 16
+    # D-749 R-T1 (host staging before trace A: G-E4 traced bench D 5.024 = 3.766 [a + merge + b] + words 0.252 + ~1.0 ms of host work in ``Drafter.step`` before the enqueue: ``build_tables`` + ~10 host -> device writes, each replicated
+    # to the 4 chips, ~23 us per device write, device idle). stage_pack: the round's tables go up as 4 writes (bf16 cos / sin rows, bf16 per-lane q rope rows, the mask, uint32 positions / ids) and are unpacked INSIDE trace A by 11 small
+    # slice / copy programs into the SAME persistent tensors (addresses unchanged); host_lean: ``build_tables`` skips the hit / keep tables the ring path never reads and builds the additive mask without float32 intermediates (bit-equal).
+    stage_pack: bool = False
+    host_lean: bool = False
     # G-E2 profile: the stock interleaved rms_norm of a [32, 2048] row block runs on ONE core, 33 us each x 12. norm_cores = N > 0: width-sharded over N cores in L1 (interleaved_to_sharded + sharded
     # rms_norm + sharded_to_interleaved, 3 programs); N is rounded down to a divisor of the tile count
     norm_cores: int = 16
@@ -66,6 +78,25 @@ class FusedOpts:
         return (cls.v0 if base == "v0" else cls)(**kw)
 
 
+def pack_round_host(T: RoundTables, ids, lanes: int, qh: int, hd: int, qs: float = 1.0):
+    """The host side of ``DraftFused.stage_round_packed`` (pure torch): (a [4 n, hd] = ctx_cos | ctx_sin | blk_cos | blk_sin rows, q [lanes, 1, 2 rows, hd] = per lane the q rope cos rows | sin rows (the lane's LANE_ROWS block
+    rows repeated for every head, x ``qs``), ints [1, 1, 8, POS_WORDS] int32 = p_ctx | p_blk | ids rows). ``unpack_round`` slices these back into the per-round tables of ``stage_round``.
+    """
+    dt = T.blk_cos.dtype
+    rep = (
+        lambda x: (x.reshape(lanes, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs)
+        .to(dt)
+        .reshape(lanes, 1, qh * LANE_ROWS, hd)
+    )  # noqa: E731
+    a = torch.cat([T.ctx_cos, T.ctx_sin, T.blk_cos, T.blk_sin], 0)
+    q = torch.cat([rep(T.blk_cos), rep(T.blk_sin)], 2)
+    ints = torch.zeros(8, POS_WORDS, dtype=torch.int32)
+    ints[0, : len(T.p_ctx)] = torch.as_tensor([int(x) for x in T.p_ctx], dtype=torch.int32)
+    ints[1, : len(T.p_blk)] = torch.as_tensor([int(x) for x in T.p_blk], dtype=torch.int32)
+    ints[2:4] = torch.as_tensor(ids).to(torch.int32).reshape(2, POS_WORDS)
+    return a, q, ints.reshape(1, 1, 8, POS_WORDS)
+
+
 class DraftFused(DraftTT):
     def __init__(self, *a, opts: FusedOpts | None = None, **kw):
         opts = opts or FusedOpts()
@@ -86,6 +117,11 @@ class DraftFused(DraftTT):
         self.pos_blk = self._pos_tensor()
         if self.o.ring:
             self._persistent_tables()
+        self.PK = None
+        if self.o.stage_pack:
+            if not (self.o.ring and self.o.attn) or self.n != 2 * POS_WORDS:
+                raise ValueError(f"stage_pack needs ring + attn and {2 * POS_WORDS} block rows (got n = {self.n})")
+            self._pack_tables()
         if self.o.attn:
             qd = self.qd
             self.shuf = HeadShuffle(self.dev, self.lanes, self.s.q_heads, cfg.hd, cores=self.o.shuf_cores)
@@ -98,6 +134,17 @@ class DraftFused(DraftTT):
             self.ckc_sdpa = (
                 self.ckc
             )  # HiFi4, fp32 dest accumulation: PCC 0.999996 against the fp32 softmax at the real shapes (ttsim)
+            if self.o.attn_decode:
+                kd = self.o.dec_k_chunk
+                if kd % 32 or rs % kd:
+                    raise ValueError(f"dec_k_chunk {kd}: must be a multiple of 32 dividing the ring slots {rs}")
+                self.sdpa_dpc = ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=(g.x, g.y),
+                    q_chunk_size=32,
+                    k_chunk_size=kd,
+                    exp_approx_mode=False,
+                    max_cores_per_head_batch=self.o.dec_cores,
+                )
         if self.o.d5:
             hd, L = cfg.hd, cfg.layers
             w = self.rank.w_kv_all.reshape(cfg.hidden, L, 2, hd)  # columns (layer, k | v, hd)
@@ -214,6 +261,48 @@ class DraftFused(DraftTT):
             self._stage("ids", ids)
         if anchors is not None:
             self._anchors(anchors)
+
+    def _pack_tables(self):
+        """The staging tensors of ``stage_round_packed`` (allocated once, before any capture): ``a`` = ctx_cos | ctx_sin | cosk | sink rows, ``q`` = per lane cosq rows | sinq rows, ``i`` = uint32 rows (pos_ctx, pos_blk, ids x 2, spare)."""
+        B, n, hd = self.lanes, self.n, self.cfg.hd
+        rows = self.s.q_heads * LANE_ROWS
+        self.PK = dict(
+            a=self._t(torch.zeros(1, 1, 4 * n, hd)),
+            q=self._t(torch.zeros(B, 1, 2 * rows, hd)),
+            i=self.place.put(torch.zeros(1, 1, 8, POS_WORDS, dtype=torch.int32), ttnn.uint32, RM),
+        )
+
+    def stage_round_packed(self, T: RoundTables, ids, anchors=None):
+        """``stage_round`` as FOUR host -> device writes (the tables of ``self.PK`` + the mask); trace A's first programs (``unpack_round``) move them into the persistent tensors the block reads."""
+        if ids is None:
+            raise ValueError("stage_round_packed: the block ids are part of the packed round")
+        qs = (
+            self.cfg.hd**-0.5 if self.o.attn_mm else 1.0
+        )  # (as ``stage_round``: attn_mm folds the softmax scale into the q rope tables)
+        a, q, ints = pack_round_host(T, ids, self.lanes, self.s.q_heads, self.cfg.hd, qs)
+        self._refill(self.PK["a"], a)
+        self._refill(self.PK["q"], q)
+        self.place.refill(self.PK["i"], ints, ttnn.uint32, RM)
+        self._stage("mask", T.mask)
+        if anchors is not None:
+            self._anchors(anchors)
+
+    def unpack_round(self):
+        """The device half of ``stage_round_packed`` (11 small programs: put it at the top of the traced stage): slices of the packed tensors into the persistent per-round tables, in place (``output_tensor``): the
+        tensors the block / append read keep their addresses, nothing is allocated that outlives the call."""
+        if self.PK is None:
+            return
+        B, n, hd = self.lanes, self.n, self.cfg.hd
+        rows = self.s.q_heads * LANE_ROWS
+        for j, name in enumerate(("ctx_cos", "ctx_sin", "cosk", "sink")):
+            ttnn.slice(self.PK["a"], (0, 0, j * n, 0), (1, 1, (j + 1) * n, hd), output_tensor=self.P[name])
+        ttnn.slice(self.PK["q"], (0, 0, 0, 0), (B, 1, rows, hd), output_tensor=self.P["cosq"])
+        ttnn.slice(self.PK["q"], (0, 0, rows, 0), (B, 1, 2 * rows, hd), output_tensor=self.P["sinq"])
+        ttnn.slice(self.PK["i"], (0, 0, 0, 0), (1, 1, 1, POS_WORDS), output_tensor=self.pos_ctx)
+        ttnn.slice(self.PK["i"], (0, 0, 1, 0), (1, 1, 2, POS_WORDS), output_tensor=self.pos_blk)
+        ids2 = ttnn.slice(self.PK["i"], (0, 0, 2, 0), (1, 1, 4, POS_WORDS))
+        ttnn.copy(ttnn.reshape(ids2, tuple(self.P["ids"].shape)), self.P["ids"])
+        ttnn.deallocate(ids2)
 
     # ------------------------------------------------------------------------------------------------------------------------ device position tables
     def _pos_tensor(self):
@@ -437,6 +526,25 @@ class DraftFused(DraftTT):
         ttnn.deallocate(pr)
         return o
 
+    def sdpa_decode(self, q4, k, v, mask):
+        """R2: the stock SDPA call of ``attention`` replaced by the flash-decode op. q4 [B, 1, 32, hd] (4 heads x 8 rows of lane u, NOT pre-scaled), k / v the lane rings [B, 1, RS, hd], mask [B, 1, 32, RS] additive bf16.
+        The leading dims (B, 1) <-> (1, B) of the tile tensors are views (the last two dims are unchanged); returns [B, 1, 32, hd].
+        """
+        B, hd, rs = self.lanes, self.cfg.hd, self.cfg.ring_slots
+        rows = q4.shape[2]
+        o = ttnn.transformer.scaled_dot_product_attention_decode(
+            ttnn.reshape(q4, (1, B, rows, hd)),
+            k,
+            v,
+            is_causal=False,
+            attn_mask=ttnn.reshape(mask, (1, B, rows, rs)),
+            scale=hd**-0.5,
+            program_config=self.sdpa_dpc,
+            compute_kernel_config=self.ckc_sdpa,
+            memory_config=DRAM,
+        )
+        return ttnn.reshape(o, (B, 1, rows, hd))
+
     def attention(self, l, xs, T: dict):
         """Attention PARTIAL of this rank on the attention layout (16 programs, stock 35): q | v matmul, k matmul, head_shuffle split, q norm + rope on [B, 1, nh * 8, hd], k norm + rope,
         ONE ring write (V read in place from the q | v output), stock SDPA over the lane's ring with the additive mask, head_shuffle merge, o_proj.
@@ -460,20 +568,23 @@ class DraftFused(DraftTT):
             row_layout=0,
             cores=self.o.ring_cores,
         ).write(k, qv, 0, self.qd // 32)
-        o4 = (
-            self.sdpa_mm(q4, self.ringK[l], self.ringV[l], T["mask"])
-            if self.o.attn_mm
-            else ttnn.transformer.scaled_dot_product_attention(
-                q4,
-                self.ringK[l],
-                self.ringV[l],
-                attn_mask=T["mask"],
-                is_causal=False,
-                scale=cfg.hd**-0.5,
-                program_config=self.sdpa_pc,
-                compute_kernel_config=self.ckc_sdpa,
+        if self.o.attn_decode:
+            o4 = self.sdpa_decode(q4, self.ringK[l], self.ringV[l], T["mask"])
+        else:
+            o4 = (
+                self.sdpa_mm(q4, self.ringK[l], self.ringV[l], T["mask"])
+                if self.o.attn_mm
+                else ttnn.transformer.scaled_dot_product_attention(
+                    q4,
+                    self.ringK[l],
+                    self.ringV[l],
+                    attn_mask=T["mask"],
+                    is_causal=False,
+                    scale=cfg.hd**-0.5,
+                    program_config=self.sdpa_pc,
+                    compute_kernel_config=self.ckc_sdpa,
+                )
             )
-        )
         o = self.shuf.merge(o4)
         out = self.mm(o, W["wo"])
         for t in (qv, kk, q4, k, o4, o):

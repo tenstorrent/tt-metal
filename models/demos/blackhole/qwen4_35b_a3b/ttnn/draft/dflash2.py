@@ -67,7 +67,9 @@ def _hit_keep(rows_lane, rows_slot, lanes, rs, dt=torch.bfloat16):
     return hit.to(dt), keep.to(dt)
 
 
-def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=torch.bfloat16, lo=None) -> RoundTables:
+def build_tables(
+    cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=torch.bfloat16, lo=None, lean: bool = False
+) -> RoundTables:
     """p_ctx [lanes]: anchor positions of the verify round whose taps are appended (D5); p_blk [lanes]: anchors p' of the draft block (p' = p + ADV); lo [lanes]: first position each lane's ring holds keys
     for (None = 0; a cold lane that started generating at P passes P, see ``ring.vis_mask``)."""
     rs, n = cfg.ring_slots, lanes * LANE_ROWS
@@ -75,9 +77,15 @@ def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=to
     bpos = np.array([p_blk[r // LANE_ROWS] + r % LANE_ROWS for r in range(n)])  # lane-major
     cc, cs = R.rope_rows(cpos, cfg.hd, cfg.theta, dt)
     bc, bs = R.rope_rows(bpos, cfg.hd, cfg.theta, dt)
-    ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
-    bh, bk = _hit_keep([r // LANE_ROWS for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
-    mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
+    if (
+        lean
+    ):  # D-749 R-T1: the ring path (``DraftFused(ring=True)``) computes its slots on the device and never reads the hit / keep tables (~0.5 ms of host numpy per round: 2 x [lanes, 1, RS, 32] fp32): None
+        ch = ck = bh = bk = None
+        mask = R.additive_mask_fast(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
+    else:
+        ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
+        bh, bk = _hit_keep([r // LANE_ROWS for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
+        mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
     return RoundTables(cc, cs, ch, ck, bc, bs, bh, bk, mask, tuple(int(x) for x in p_ctx), tuple(int(x) for x in p_blk))
 
 

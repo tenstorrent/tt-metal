@@ -252,6 +252,9 @@ class MeshDrafter(LockstepDrafter):
 
     # ------------------------------------------------------------------------------------------------------------------------------ the round
     def _block(self, taps):
+        for r in self.ranks:
+            if getattr(r.o, "stage_pack", False):
+                r.unpack_round()  # D-749 R-T1: the packed round tables -> the persistent tensors (inside the capture when traced)
         if taps is not None:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import cat_taps
 

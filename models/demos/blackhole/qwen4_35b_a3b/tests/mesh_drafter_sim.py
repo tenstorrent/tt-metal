@@ -45,6 +45,11 @@ def main(argv=None):
         help="D-738 2b: the top-16 merge on the device (devmerge; the views stand-in concatenates the chips' keys on the one device) / both, compared per round",
     )
     ap.add_argument("--fused", default="v3")
+    ap.add_argument(
+        "--ref-fused",
+        default=None,
+        help="D-749: the FusedOpts spec of the REFERENCE drafter (default: --fused). E.g. --fused v3,stage_pack,host_lean --ref-fused v3: the packed / lean staging against the stock staging, bit-equal",
+    )
     ap.add_argument("--k", type=int, default=0, help="one K for every round (so a traced stage reaches its capture)")
     ap.add_argument(
         "--trace",
@@ -76,6 +81,7 @@ def main(argv=None):
     dev = open_ring(128 if a.trace else 0) if a.mode == "mesh4" else open_dev()
     per = CFG_.vocab // tp
     opts = FusedOpts.from_spec(a.fused)
+    ref_opts = FusedOpts.from_spec(a.ref_fused) if a.ref_fused else opts
     emb_t = ttnn.from_torch(
         embed, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
@@ -88,7 +94,7 @@ def main(argv=None):
                 lanes=B,
                 embed=emb_t,
                 lm_head_shard=head[r * per : (r + 1) * per],
-                opts=opts,
+                opts=ref_opts,
                 place=Mesh(dev) if a.mode == "mesh4" else None,
             )
             for r in range(tp)

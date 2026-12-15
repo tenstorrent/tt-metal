@@ -204,6 +204,9 @@ class LockstepDrafter(Drafter):
         """The device part of a round after ``stage_round``: the D5 append of the taps rows (none when ``taps`` is None) and the block of every rank in lockstep -> HID [1, 1, 32, hidden]. Nothing here reads the host or
         allocates a persistent object: a traced subclass captures exactly this (the selector merge that follows reads the host).
         """
+        for r in self.ranks:
+            if getattr(r.o, "stage_pack", False):
+                r.unpack_round()  # D-749 R-T1: the packed round tables -> the persistent tensors (inside the capture when traced)
         if taps is not None:
             cat = cat_taps(taps, self.cfg)
             for r in self.ranks:
@@ -226,12 +229,20 @@ class LockstepDrafter(Drafter):
             live, pos, self.dlen
         )  # a dead lane writes at its own DLEN (garbage at positions >= DLEN: invisible)
         p_blk = p_ctx + adv
-        T = build_tables(cfg, B, p_ctx, p_blk, self.ranks[0].s.q_heads, lo=self.lo)
+        T = build_tables(
+            cfg,
+            B,
+            p_ctx,
+            p_blk,
+            self.ranks[0].s.q_heads,
+            lo=self.lo,
+            lean=bool(getattr(self.ranks[0].o, "host_lean", False)),
+        )
         x = np.asarray(rnd.x_next, np.int64)
         ids = torch.full((B, LANE_ROWS), cfg.mask_id, dtype=torch.long)
         ids[:, 0] = torch.as_tensor(x)
         for r in self.ranks:
-            r.stage_round(T, ids.reshape(-1))
+            (r.stage_round_packed if getattr(r.o, "stage_pack", False) else r.stage_round)(T, ids.reshape(-1))
         words = self._round(taps, x, k)
         self.dlen += adv
         return DraftOutput(words, B, k, live, self.ranks[0].place.read)
