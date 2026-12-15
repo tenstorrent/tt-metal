@@ -472,14 +472,7 @@ TEST(GroupNormPlanner, BrokenInputsAreFatalNotRefused) {
     no_tile.fmt.in_tile = 0;
     EXPECT_ANY_THROW(planner::solve_plan(no_tile));
     for (const auto& broken : {zero_groups, uneven}) {
-        bool refused = false;
-        try {
-            planner::solve_plan(broken);
-        } catch (const PlanNotImplemented&) {
-            refused = true;
-        } catch (...) {
-        }
-        EXPECT_FALSE(refused) << "a broken input must not read as an L1 refusal";
+        EXPECT_ANY_THROW(planner::try_solve_plan(broken)) << "a broken input must not read as an L1 refusal";
     }
     planner::PlanInputs sharded_uneven = sharded(1, 4096, 320, 30, true, 128, 320, 8, 4, 1 * MiB);
     EXPECT_ANY_THROW(planner::sharded_lanes_exceed(sharded_uneven));
