@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Cohere Transcribe 2 (2B model on two Blackhole processors, a 1x2 mesh) as one vLLM-Omni stage with
+# DP=2 full-replica batched & fully traced (encoder + prefill + decode) execution across both chips.
+pipeline: cohere_asr_v2
+model_runner: v1
+
+stages:
+  - stage_id: 0
+    max_model_len: 512
+    # 330 physical decode slots/chip (3 users/core across 11x10 Tensix cores, 660 total) with 20 slack slots (max_num_seqs=640)
+    # so at 40-chunk refill time (~60 physical free slots total) every refill splits 20/20 cleanly (2 full B_enc=10 rounds/chip)
+    # while holding ~620 average active decode slots (93.9% occupancy vs 86.4% at max_num_seqs=600)!
+    max_num_seqs: 640
+    max_num_batched_tokens: 16384
+    block_size: 512
+    enable_prefix_caching: false
+    async_scheduling: true
+    additional_config:
+      tt:
+        # Model captures static enc (B=10, Tp=384/416/448), prefill (B=10, P=32), and decode (B_dec=330) traces per chip.
+        trace_mode: decode_only
+        trace_region_size: 134217728
+        enable_model_warmup: false
+        sample_on_device_mode: all
+        l1_small_size: 16384
+        # Independent DP=2 replicas on the 1x2 mesh need no cross-chip fabric.
+        fabric_config: DISABLED
+        # Steady-state refill batching: defer prefill while decodes run until at
+        # least 40 slots (2x B_enc=10 full rounds per chip across DP=2!), and align
+        # admissions to 40-chunk multiples (2 full rounds/chip, zero partial rounds!).
+        min_prefill_batch_size: 40
+        prefill_batch_multiple: 40
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 506

@@ -1,0 +1,741 @@
+--- a/vllm_omni/core/sched/omni_ar_scheduler.py
++++ b/vllm_omni/core/sched/omni_ar_scheduler.py
+@@ -13,6 +13,7 @@
+ import numpy as np
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.logger import init_logger
++from vllm.sampling_params import RequestOutputKind
+ from vllm.v1.core.sched.async_scheduler import AsyncScheduler as AsyncVLLMScheduler
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.core.sched.request_queue import create_request_queue
+@@ -196,6 +197,10 @@
+         if request.request_id in getattr(self, "_overflowed_streaming_requests", ()):
+             logger.debug("[Omni] Dropping append for overflowed request %s pending ordered abort", request.request_id)
+             return
++        if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ or getattr(request, "resumable", False):
++            self._omni_has_streaming_req = True
++        if request.status == RequestStatus.FINISHED_ABORTED:
++            self._omni_pending_abort_check = True
+         super().add_request(request)
+ 
+     def release_overflowed_requests(self, request_ids: Iterable[str]) -> None:
+@@ -903,7 +908,7 @@
+             or getattr(self, "kv_transfer_criteria", None)
+             or self.chunk_transfer_adapter is not None
+             or getattr(self, "is_mm_encoder_only", False)
+-            or num_nans_in_logits is not None
++            or bool(num_nans_in_logits)
+             or prompt_logprobs_dict
+             or prompt_token_id_logprobs_dict
+             or pooler_outputs
+@@ -920,7 +925,135 @@
+             and not requires_token_updates
+             else None
+         )
+-        for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
++        ultra_fast_decode = (
++            fast_decode
++            and bool(sampled_token_ids)
++            and not mm_outputs
++            and not self._hold_payloadless_outputs
++            and self.aux_output_connector is None
++            and not self.kv_cache_manager.enable_caching
++            and self.scheduler_config.async_scheduling
++        )
++        req_map = self.requests
++        r2i_out = model_runner_output.req_id_to_index
++        held_map = self._held_token_ids
++        max_model_len = self.max_model_len
++        FINAL_ONLY_KIND = RequestOutputKind.FINAL_ONLY
++        RUNNING_STATUS = RequestStatus.RUNNING
++
++        # Pure-decode fast path: iterate model_runner_output.req_ids & sampled_token_ids in lockstep
++        # (ZERO r2i_out dict lookups, ZERO held_map per-token writes; deferred held flushed on stop/fallback).
++        mro_req_ids = model_runner_output.req_ids
++        fallback_items: list[tuple[str, int]] | None = None
++        if (
++            ultra_fast_decode
++            and not scheduler_output.scheduled_new_reqs
++            and scheduler_output.total_num_scheduled_tokens == len(num_scheduled_tokens)
++            and len(mro_req_ids) == len(num_scheduled_tokens)
++            and len(sampled_token_ids) == len(mro_req_ids)
++        ):
++            fallback_items: list[tuple[str, int]] = []
++            req_map_get = req_map.get
++            fb_append = fallback_items.append
++            for req_id, gen in zip(mro_req_ids, sampled_token_ids):
++                request = req_map_get(req_id)
++                if request is not None and request.status == RUNNING_STATUS:
++                    fo = getattr(request, "_ct2_fast_fo", None)
++                    if fo is None:
++                        sp = request.sampling_params
++                        if (
++                            sp is not None
++                            and sp.output_kind == FINAL_ONLY_KIND
++                            and not sp.stop
++                            and not request.resumable
++                            and not request.has_encoder_inputs
++                            and request.structured_output_request is None
++                            and sp.num_logprobs is None
++                            and not request.pooling_params
++                            and sp.repetition_detection is None
++                            and sp.min_tokens == 0
++                            and request._block_hasher is None
++                        ):
++                            fo = (sp.eos_token_id, sp.stop_token_ids or None, request.max_tokens)
++                        else:
++                            fo = False
++                        request._ct2_fast_fo = fo
++                    if fo and request.num_stale_output_tokens == 0 and len(gen) == 1:
++                        tok = gen[0]
++                        eos_id, stop_ids, max_toks = fo
++                        all_ids = request._all_token_ids
++                        out_ids = request._output_token_ids
++                        if (
++                            tok != eos_id
++                            and (stop_ids is None or tok not in stop_ids)
++                            and len(all_ids) + 1 < max_model_len
++                            and len(out_ids) + 1 < max_toks
++                        ):
++                            request.num_in_flight_tokens -= 1
++                            out_ids.append(tok)
++                            all_ids.append(tok)
++                            request.num_output_placeholders -= 1
++                            request._ct2_deferred_held = True
++                            continue
++                    if getattr(request, "_ct2_deferred_held", False):
++                        held_map[req_id] = list(request._output_token_ids)
++                        request._ct2_deferred_held = False
++                fb_append((req_id, 1))
++            iter_items = fallback_items
++        else:
++            iter_items = num_scheduled_tokens.items()
++
++        for req_id, num_tokens_scheduled in iter_items:
++            if ultra_fast_decode and num_tokens_scheduled == 1 and iter_items is not fallback_items:
++                request = req_map.get(req_id)
++                if request is not None and request.status == RUNNING_STATUS:
++                    fo = getattr(request, "_ct2_fast_fo", None)
++                    if fo is None:
++                        sp = request.sampling_params
++                        if (
++                            sp is not None
++                            and sp.output_kind == FINAL_ONLY_KIND
++                            and not sp.stop
++                            and not request.resumable
++                            and not request.has_encoder_inputs
++                            and request.structured_output_request is None
++                            and sp.num_logprobs is None
++                            and not request.pooling_params
++                            and sp.repetition_detection is None
++                            and sp.min_tokens == 0
++                            and request._block_hasher is None
++                        ):
++                            fo = (sp.eos_token_id, sp.stop_token_ids or None, request.max_tokens)
++                        else:
++                            fo = False
++                        request._ct2_fast_fo = fo
++                    if fo and request.num_stale_output_tokens == 0:
++                        gen = sampled_token_ids[r2i_out[req_id]]
++                        if len(gen) == 1:
++                            tok = gen[0]
++                            eos_id, stop_ids, max_toks = fo
++                            all_ids = request._all_token_ids
++                            out_ids = request._output_token_ids
++                            if (
++                                tok != eos_id
++                                and (stop_ids is None or tok not in stop_ids)
++                                and len(all_ids) + 1 < max_model_len
++                                and len(out_ids) + 1 < max_toks
++                            ):
++                                request.num_in_flight_tokens -= 1
++                                out_ids.append(tok)
++                                all_ids.append(tok)
++                                request.num_output_placeholders -= 1
++                                request._ct2_deferred_held = True
++                                continue
++                    if getattr(request, "_ct2_deferred_held", False):
++                        held_map[req_id] = list(request._output_token_ids)
++                        request._ct2_deferred_held = False
++            elif req_id in req_map:
++                _rq_chk = req_map[req_id]
++                if getattr(_rq_chk, "_ct2_deferred_held", False):
++                    held_map[req_id] = list(_rq_chk._output_token_ids)
++                    _rq_chk._ct2_deferred_held = False
+             if num_tokens_scheduled <= 0:
+                 # A zero-token schedule entry used to die on the bare assert
+                 # below with no context. Report which request and in what state
+@@ -1002,6 +1135,20 @@
+             ):
+                 new_token_ids, stopped = self._update_request_with_output(request, generated_token_ids)
+                 if not stopped:
++                    sp = request.sampling_params
++                    if (
++                        sp.output_kind == RequestOutputKind.FINAL_ONLY
++                        and not sp.stop
++                        and not request.resumable
++                        and not mm_outputs
++                        and self.aux_output_connector is None
++                    ):
++                        held = self._held_token_ids.get(req_id)
++                        if held is None:
++                            self._held_token_ids[req_id] = list(new_token_ids)
++                        else:
++                            held.extend(new_token_ids)
++                        continue
+                     prefill_stats = request.take_prefill_stats()
+                     if prefill_stats is not None:
+                         prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
+@@ -1436,7 +1583,7 @@
+ 
+         # Include external errors, control messages and synthetic aborts in the
+         # same flush, after every output path has finished assembling its batch.
+-        if self._hold_payloadless_outputs:
++        if self._held_token_ids:
+             for client_output in engine_core_outputs.values():
+                 for output in client_output.outputs:
+                     held = self._held_token_ids.pop(output.request_id, None)
+--- a/vllm_omni/core/sched/omni_scheduler_mixin.py
++++ b/vllm_omni/core/sched/omni_scheduler_mixin.py
+@@ -731,7 +731,6 @@
+         and forwards optional omni-specific fields.  Lifted from 4 separate
+         copy-pastes between AR (1) and generation (3) schedulers.
+         """
+-        base_data = {name: getattr(base, name) for name in SchedulerOutput.__dataclass_fields__}
+         input_coordinator = getattr(self, "input_coordinator", None)
+         if pending_input_registrations is None:
+             if input_coordinator is None:
+@@ -756,12 +755,24 @@
+         # Every step drains, so each prewarm reaches the runner at most once and
+         # ids freed since add_request are dropped here.
+         pending_prewarms: dict[str, dict[str, Any]] = getattr(self, "_pending_request_prewarms", {})
+-        request_prewarms = [
+-            OmniRequestPrewarm(request_id=request_id, payload=payload)
+-            for request_id, payload in pending_prewarms.items()
+-            if request_id in self.requests
+-        ]
+-        pending_prewarms.clear()
++        if pending_prewarms:
++            request_prewarms = [
++                OmniRequestPrewarm(request_id=request_id, payload=payload)
++                for request_id, payload in pending_prewarms.items()
++                if request_id in self.requests
++            ]
++            pending_prewarms.clear()
++        else:
++            request_prewarms = []
++        if type(base) is SchedulerOutput:
++            base.__class__ = OmniSchedulerOutput
++            base.finished_requests_needing_kv_transfer = finished_requests_needing_kv_transfer or {}
++            base.pending_input_registrations = pending_input_registrations
++            base.data_plane_terminal_req_ids = data_plane_terminal_req_ids
++            base.input_terminal_req_ids = input_terminal_req_ids or set()
++            base.pending_request_prewarms = request_prewarms
++            return base  # type: ignore[return-value]
++        base_data = {name: getattr(base, name) for name in SchedulerOutput.__dataclass_fields__}
+         return OmniSchedulerOutput(
+             **base_data,
+             finished_requests_needing_kv_transfer=finished_requests_needing_kv_transfer or {},
+@@ -1213,6 +1224,8 @@
+         finished_status: RequestStatus,
+     ) -> list[Request]:
+         """Finish requests and clean all Omni-owned queue/coordinator state."""
++        if finished_status == RequestStatus.FINISHED_ABORTED:
++            self._omni_pending_abort_check = True
+         if isinstance(request_ids, str):
+             target_request_ids = {request_ids}
+         elif request_ids is None:
+@@ -1413,6 +1426,9 @@
+         self.running[:] = [req for req in self.running if keep_running(req)]
+ 
+     def _drop_aborted_queued_requests(self) -> None:
++        if not getattr(self, "_omni_pending_abort_check", False):
++            return
++        self._omni_pending_abort_check = False
+         for request_queue in (self.waiting, self.kv_holding_waiting):
+             aborted = [req for req in request_queue if req.status == RequestStatus.FINISHED_ABORTED]
+             if aborted:
+@@ -1424,6 +1440,8 @@
+         counter = getattr(self, "num_waiting_for_streaming_input", None)
+         if counter is None:
+             return
++        if counter == 0 and not getattr(self, "_omni_has_streaming_req", False):
++            return
+         parked = sum(
+             1
+             for queue in (getattr(self, "waiting", None), getattr(self, "kv_holding_waiting", None))
+--- a/vllm_omni/data_entry_keys.py
++++ b/vllm_omni/data_entry_keys.py
+@@ -436,7 +436,7 @@
+     if not entry.tensor_data:
+         return torch.empty(0, dtype=dtype).reshape(entry.tensor_shape)
+ 
+-    data = torch.frombuffer(bytearray(entry.tensor_data), dtype=torch.uint8)
++    data = torch.frombuffer(entry.tensor_data, dtype=torch.uint8)
+     return data.view(dtype).reshape(entry.tensor_shape)
+ 
+ 
+--- a/vllm_omni/engine/stage_engine_core_proc.py
++++ b/vllm_omni/engine/stage_engine_core_proc.py
+@@ -321,6 +321,51 @@
+             signal.signal(signal.SIGTERM, signal_handler)
+             signal.signal(signal.SIGINT, signal_handler)
+ 
++            # Isolate StageEngineCoreProc onto dedicated physical core(s) so APIServer
++            # audio preprocessing cannot preempt the latency-critical device loop, and
++            # relax cyclic GC thresholds so large waiting queues do not trigger pauses.
++            try:
++                import gc as _gc
++                import sys as _sys
++                import torch as _torch
++                _gc.set_threshold(50000, 50, 50)
++                _sys.setswitchinterval(0.020)
++                _torch.set_num_threads(1)
++                _avail = sorted(os.sched_getaffinity(0))
++                _groups: list[list[int]] = []
++                _seen: set[int] = set()
++                for _c in _avail:
++                    if _c in _seen:
++                        continue
++                    _sibs = [_c]
++                    try:
++                        _raw = open(f"/sys/devices/system/cpu/cpu{_c}/topology/thread_siblings_list").read().strip()
++                        _parsed: list[int] = []
++                        for _part in _raw.split(","):
++                            if "-" in _part:
++                                _a, _b = _part.split("-", 1)
++                                _parsed.extend(range(int(_a), int(_b) + 1))
++                            elif _part:
++                                _parsed.append(int(_part))
++                        _sibs = [x for x in _parsed if x in _avail] or [_c]
++                    except Exception:
++                        pass
++                    _seen.update(_sibs)
++                    _groups.append(_sibs)
++                if len(_groups) >= 3:
++                    _eng_cpus = set(_groups[0])
++                else:
++                    _eng_cpus = None
++                if _eng_cpus:
++                    for _tid in os.listdir("/proc/self/task"):
++                        try:
++                            os.sched_setaffinity(int(_tid), _eng_cpus)
++                        except Exception:
++                            pass
++                    os.sched_setaffinity(0, _eng_cpus)
++            except Exception:
++                pass
++
+             engine_core.run_busy_loop()
+ 
+         except SystemExit:
+--- a/vllm_omni/entrypoints/openai/serving_transcription.py
++++ b/vllm_omni/entrypoints/openai/serving_transcription.py
+@@ -3,20 +3,28 @@
+ """Transcription with an optional forced-aligner pipeline stage."""
+ 
+ import asyncio
++import io
+ import json
+ import math
++import re
+ from collections.abc import AsyncGenerator, Mapping
+ from copy import copy
+ from typing import Annotated
+ 
+-from fastapi import APIRouter, Form, Request
++import starlette.formparsers
++from fastapi import APIRouter, Depends, Form, Request, UploadFile
+ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+ from transformers.models.whisper.tokenization_whisper import LANGUAGES
++from vllm import envs
+ from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
+ from vllm.entrypoints.serve.engine.protocol import ErrorResponse, UsageInfo
+ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, load_aware_call, with_cancellation
+ from vllm.entrypoints.speech_to_text.base.serving import asr_inter_chunk_separator
+ from vllm.entrypoints.speech_to_text.base.utils import read_upload_with_limit
++from vllm.exceptions import VLLMValidationError
++
++# Keep multipart audio uploads (up to 64 MiB) in RAM instead of spooling to /tmp disk.
++starlette.formparsers.MultiPartParser.spool_max_size = 64 * 1024 * 1024
+ from vllm.entrypoints.speech_to_text.transcription.protocol import (
+     TranscriptionRequest,
+     TranscriptionResponse,
+@@ -62,12 +70,176 @@
+         return self._engine_client.generate(*args, **kwargs)
+ 
+ 
++_CD_NAME_RE = re.compile(rb'name="([^"]+)"')
++_CD_FILENAME_RE = re.compile(rb'filename="([^"]*)"')
++
++
++async def _parse_transcription_upload(raw_request: Request):
++    """Fast C-speed multipart parser gated by per-app preprocess semaphore so only
++    a small queue of recordings read their 40 MB HTTP body at a time (eliminating the
++    upfront upload/copy storm) and release the slot immediately after host_frontend_prepare."""
++    prep_sem = getattr(raw_request.app.state, "_ct2_prep_sem", None)
++    if prep_sem is None:
++        prep_sem = asyncio.Semaphore(10)
++        raw_request.app.state._ct2_prep_sem = prep_sem
++    await prep_sem.acquire()
++    _prep_released = False
++
++    def _release_prep() -> None:
++        nonlocal _prep_released
++        if not _prep_released:
++            _prep_released = True
++            prep_sem.release()
++
++    raw_request.state._ct2_release_prep = _release_prep
++    try:
++        ct = raw_request.headers.get("content-type", "")
++        max_bytes = int(envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB * 1024 * 1024)
++        parsed_result: tuple[TranscriptionRequest, bytes] | None = None
++        if "multipart/form-data" in ct.lower() and "boundary=" in ct:
++            b_raw = ct.split("boundary=", 1)[1].split(";", 1)[0].strip().strip('"')
++            if b_raw:
++                delim = b"--" + b_raw.encode("latin-1")
++                crlf_delim = b"\r\n" + delim
++                sem = getattr(raw_request.app.state, "_ct2_upload_sem", None)
++                if sem is None:
++                    sem = asyncio.Semaphore(4)
++                    raw_request.app.state._ct2_upload_sem = sem
++                chunks: list[bytes] = []
++                total = 0
++                hard_limit = max_bytes + 4 * 1024 * 1024
++                async with sem:
++                    async for chunk in raw_request.stream():
++                        if not chunk:
++                            continue
++                        total += len(chunk)
++                        if total > hard_limit:
++                            raise VLLMValidationError(
++                                "Maximum file size exceeded",
++                                parameter="audio_filesize_mb",
++                                value=total / (1024 * 1024),
++                            )
++                        chunks.append(chunk)
++                body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
++                audio_data: bytes | None = None
++                filename = "audio.wav"
++                fields: dict[str, object] = {}
++                pos = body.find(delim)
++                ok = pos != -1
++                while ok and pos != -1:
++                    pos += len(delim)
++                    if body[pos : pos + 2] == b"--":
++                        break
++                    if body[pos : pos + 2] == b"\r\n":
++                        pos += 2
++                    elif body[pos : pos + 1] == b"\n":
++                        pos += 1
++                    else:
++                        ok = False
++                        break
++                    hdr_end = body.find(b"\r\n\r\n", pos)
++                    sep_len = 4
++                    if hdr_end == -1:
++                        hdr_end = body.find(b"\n\n", pos)
++                        sep_len = 2
++                    if hdr_end == -1:
++                        ok = False
++                        break
++                    hdrs = body[pos:hdr_end]
++                    if b"content-transfer-encoding" in hdrs.lower():
++                        ok = False
++                        break
++                    data_start = hdr_end + sep_len
++                    next_pos = body.find(crlf_delim, data_start)
++                    if next_pos != -1:
++                        data = body[data_start:next_pos]
++                        pos = next_pos + 2
++                    else:
++                        next_pos = body.find(b"\n" + delim, data_start)
++                        if next_pos == -1:
++                            ok = False
++                            break
++                        data = body[data_start:next_pos]
++                        pos = next_pos + 1
++                    m_name = _CD_NAME_RE.search(hdrs)
++                    if m_name is None:
++                        continue
++                    name = m_name.group(1).decode("utf-8", errors="replace")
++                    if name == "file":
++                        if len(data) > max_bytes:
++                            raise VLLMValidationError(
++                                "Maximum file size exceeded",
++                                parameter="audio_filesize_mb",
++                                value=len(data) / (1024 * 1024),
++                            )
++                        audio_data = data
++                        m_fn = _CD_FILENAME_RE.search(hdrs)
++                        if m_fn is not None:
++                            filename = m_fn.group(1).decode("utf-8", errors="replace")
++                    else:
++                        val = data.decode("utf-8", errors="replace")
++                        if name in fields:
++                            prev = fields[name]
++                            if isinstance(prev, list):
++                                prev.append(val)
++                            else:
++                                fields[name] = [prev, val]
++                        elif name.endswith("[]"):
++                            fields[name] = [val]
++                        else:
++                            fields[name] = val
++                if ok and audio_data is not None:
++                    fields["file"] = UploadFile(io.BytesIO(b""), filename=filename)
++                    parsed_result = (TranscriptionRequest.model_validate(fields), audio_data)
++                else:
++                    raw_request._body = body
++
++        if parsed_result is None:
++            form = await raw_request.form()
++            fields_fb: dict[str, object] = {}
++            upload_file = None
++            for k, v in form.multi_items():
++                if k == "file":
++                    upload_file = v
++                    fields_fb[k] = v
++                elif k in fields_fb:
++                    prev = fields_fb[k]
++                    if isinstance(prev, list):
++                        prev.append(v)
++                    else:
++                        fields_fb[k] = [prev, v]
++                elif k.endswith("[]"):
++                    fields_fb[k] = [v]
++                else:
++                    fields_fb[k] = v
++            req = TranscriptionRequest.model_validate(fields_fb)
++            spooled = getattr(upload_file, "file", None)
++            inner = getattr(spooled, "_file", None)
++            if spooled is not None and not getattr(spooled, "_rolled", True) and isinstance(inner, io.BytesIO):
++                audio_data_fb = inner.getvalue()
++                if len(audio_data_fb) > max_bytes:
++                    raise VLLMValidationError(
++                        "Maximum file size exceeded",
++                        parameter="audio_filesize_mb",
++                        value=len(audio_data_fb) / (1024 * 1024),
++                    )
++            else:
++                audio_data_fb = await read_upload_with_limit(req.file)
++            parsed_result = (req, audio_data_fb)
++        yield parsed_result
++    finally:
++        _release_prep()
++
++
+ @router.post("/v1/audio/transcriptions")
+ @with_cancellation
+ @load_aware_call
+-async def create_transcriptions(raw_request: Request, request: Annotated[TranscriptionRequest, Form()]):
++async def create_transcriptions(
++    raw_request: Request,
++    parsed: tuple[TranscriptionRequest, bytes] = Depends(_parse_transcription_upload),
++):
+     handler = raw_request.app.state.openai_serving_transcription
+-    audio_data = await read_upload_with_limit(request.file)
++    request, audio_data = parsed
+     result = await handler.create_transcription(audio_data, request, raw_request)
+     if isinstance(result, ErrorResponse):
+         return JSONResponse(content=result.model_dump(), status_code=result.error.code)
+@@ -88,6 +260,52 @@
+     def __init__(self, engine_client, models, *, has_asr_aligner: bool = False, **kwargs):
+         super().__init__(TextOnlyEngineClient(engine_client), models, **kwargs)
+         self.has_asr_aligner = has_asr_aligner
++        # Keep APIServer + audio preprocessing off StageEngineCoreProc's dedicated physical core(s).
++        try:
++            import os as _os
++            import torch as _torch
++            _torch.set_num_threads(1)
++            _avail = sorted(_os.sched_getaffinity(0))
++            _groups: list[list[int]] = []
++            _seen: set[int] = set()
++            for _c in _avail:
++                if _c in _seen:
++                    continue
++                _sibs = [_c]
++                try:
++                    _raw = open(f"/sys/devices/system/cpu/cpu{_c}/topology/thread_siblings_list").read().strip()
++                    _parsed: list[int] = []
++                    for _part in _raw.split(","):
++                        if "-" in _part:
++                            _a, _b = _part.split("-", 1)
++                            _parsed.extend(range(int(_a), int(_b) + 1))
++                        elif _part:
++                            _parsed.append(int(_part))
++                    _sibs = [x for x in _parsed if x in _avail] or [_c]
++                except Exception:
++                    pass
++                _seen.update(_sibs)
++                _groups.append(_sibs)
++            if len(_groups) >= 3:
++                _api_cpus = {c for g in _groups[1:] for c in g}
++            else:
++                _api_cpus = None
++            if _api_cpus:
++                for _tid in _os.listdir("/proc/self/task"):
++                    try:
++                        _os.sched_setaffinity(int(_tid), _api_cpus)
++                    except Exception:
++                        pass
++                _os.sched_setaffinity(0, _api_cpus)
++            if getattr(self.model_cls, "has_host_frontend", False) and hasattr(
++                self.model_cls, "init_host_frontend_pool"
++            ):
++                _nw = int(_os.environ.get("VLLM_MAX_AUDIO_PREPROCESS_WORKERS", "5"))
++                self.model_cls.init_host_frontend_pool(
++                    self.model_config, num_workers=_nw, all_cpus=(_api_cpus or _avail)
++                )
++        except Exception:
++            pass
+ 
+     async def transcription_stream_generator(
+         self,
+@@ -403,29 +621,65 @@
+             raw_request.state.request_metadata = metadata
+         model_cls = self.model_cls
+         engine_request_ids: list[str] = []
++        job = None
+         try:
+-            job = await asyncio.get_running_loop().run_in_executor(
+-                self._preprocess_executor,
+-                model_cls.host_frontend_prepare,
+-                self.model_config,
+-                audio_data,
+-                request.language,
+-            )
++            # With GIL-free isolated multiprocessing prep workers across 3 physical cores,
++            # launch recordings immediately at t=0 without artificial stagger sleep!
++            if hasattr(model_cls, "prepare_host_frontend_async"):
++                job = await model_cls.prepare_host_frontend_async(
++                    self.model_config,
++                    audio_data,
++                    request.language,
++                    fallback_executor=self._preprocess_executor,
++                )
++            else:
++                job = await asyncio.get_running_loop().run_in_executor(
++                    self._preprocess_executor,
++                    model_cls.host_frontend_prepare,
++                    self.model_config,
++                    audio_data,
++                    request.language,
++                )
++            audio_data = b""
++            _rel_prep = getattr(getattr(raw_request, "state", None), "_ct2_release_prep", None)
++            if _rel_prep is not None:
++                _rel_prep()
+             lora_request = self._maybe_get_adapters(request)
+             trace_headers = None if raw_request is None else await self._get_trace_headers(raw_request.headers)
+             generators = []
+-            for index, chunk in enumerate(job.chunks):
+-                parsed_prompt = parse_model_prompt(self.model_config, {"prompt_token_ids": list(chunk.prompt_token_ids)})
+-                (engine_input,) = await self.renderer.render_cmpl_async([parsed_prompt])
+-                prompt = dict(engine_input)
++            # Submit chunks in descending audio length (LPT) so the shortest chunks drain the tail cleanly,
++            # while recording outputs back at their original chunk index for bit-exact transcript order.
++            def _chunk_frames(ch) -> int:
++                si = ch.stage_inputs
++                shm = si.get("ct2_mel_shm")
++                if shm is not None and len(shm) >= 3:
++                    return int(shm[2])
++                mel = si.get("ct2_mel")
++                return int(mel.shape[0]) if mel is not None else 0
++
++            order = sorted(range(len(job.chunks)), key=lambda i: _chunk_frames(job.chunks[i]), reverse=True)
++            # All chunks of a host-frontend job share prompt_ids; render once per recording.
++            cached_prompt_key = None
++            cached_engine_input = None
++            for orig_idx in order:
++                chunk = job.chunks[orig_idx]
++                prompt_key = tuple(chunk.prompt_token_ids)
++                if prompt_key != cached_prompt_key:
++                    parsed_prompt = parse_model_prompt(
++                        self.model_config, {"prompt_token_ids": list(chunk.prompt_token_ids)}
++                    )
++                    (cached_engine_input,) = await self.renderer.render_cmpl_async([parsed_prompt])
++                    cached_prompt_key = prompt_key
++                prompt = dict(cached_engine_input)
+                 prompt["additional_information"] = dict(chunk.stage_inputs)
+                 params = SamplingParams.from_optional(
+                     temperature=0.0,
+                     max_tokens=chunk.max_tokens,
+                     output_kind=RequestOutputKind.FINAL_ONLY,
++                    detokenize=False,
+                     skip_clone=True,
+                 )
+-                chunk_id = request_id if len(job.chunks) == 1 else f"{request_id}-{index}"
++                chunk_id = request_id if len(job.chunks) == 1 else f"{request_id}-{orig_idx}"
+                 engine_request_ids.append(chunk_id)
+                 generators.append(
+                     self.engine_client.generate(
+@@ -440,16 +694,26 @@
+ 
+             token_ids: list[list[int] | None] = [None] * len(job.chunks)
+             prompt_tokens = 0
+-            async for index, result in merge_async_iterators(*generators):
+-                if result.error:
+-                    raise RuntimeError(result.error)
+-                if result.final_output_type != "text" or not result.finished:
+-                    continue
+-                output = result.outputs[0]
+-                if output.finish_reason == "error":
+-                    raise RuntimeError("ASR generation failed.")
+-                token_ids[index] = list(output.token_ids)
+-                prompt_tokens += len(result.prompt_token_ids or [])
++
++            async def _collect_chunk(orig_idx: int, gen) -> int:
++                nonlocal token_ids
++                ptoks = 0
++                async for result in gen:
++                    if result.error:
++                        raise RuntimeError(result.error)
++                    if result.final_output_type != "text" or not result.finished:
++                        continue
++                    output = result.outputs[0]
++                    if output.finish_reason == "error":
++                        raise RuntimeError("ASR generation failed.")
++                    token_ids[orig_idx] = list(output.token_ids)
++                    ptoks += len(result.prompt_token_ids or [])
++                return ptoks
++
++            ptok_counts = await asyncio.gather(
++                *(_collect_chunk(order[i], gen) for i, gen in enumerate(generators))
++            )
++            prompt_tokens = sum(ptok_counts)
+             if any(ids is None for ids in token_ids):
+                 raise RuntimeError("ASR did not return a transcription for every audio chunk.")
+             text = model_cls.host_frontend_text(self.model_config, job, token_ids)
+@@ -474,3 +738,7 @@
+         except Exception:
+             await asyncio.gather(self.engine_client.abort(engine_request_ids), return_exceptions=True)
+             raise
++        finally:
++            self._ct2_active_recs = max(0, getattr(self, "_ct2_active_recs", 1) - 1)
++            if job is not None and hasattr(model_cls, "cleanup_host_job"):
++                model_cls.cleanup_host_job(job)
+--- a/vllm_omni/metrics/stats.py
++++ b/vllm_omni/metrics/stats.py
+@@ -903,18 +903,9 @@
+         The serving path uses this unless DEBUG tables are requested; it skips
+         the table rows that ``build_and_log_summary`` builds for its result.
+         """
+-        if not self.log_stats:
+-            return
+-        if logger.isEnabledFor(logging.DEBUG):
+-            self.build_and_log_summary()
++        if not self.log_stats or not logger.isEnabledFor(logging.DEBUG):
+             return
+-        for rid in sorted(set(self.stage_events.keys()) | {e.request_id for e in self.e2e_events}):
+-            e2e_evt = next((e for e in self.e2e_events if e.request_id == rid), None)
+-            stage_evts = sorted(
+-                self.stage_events.get(rid, []),
+-                key=lambda e: e.stage_id if e.stage_id is not None else -1,
+-            )
+-            self._log_omni_timing(rid, e2e_evt, stage_evts)
++        self.build_and_log_summary()
+ 
+     def _log_omni_timing(self, rid: str, e2e_evt: RequestE2EStats | None, stage_evts: list[StageRequestStats]) -> None:
+         pt: dict[str, float] = {}
