@@ -128,11 +128,11 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 44
+      timeout: 42
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
-      timeout: 44
+      timeout: 40
   team: ttnn
   budget_type: sanity
   owner_id: U09BX3N0N95 # Mateusz Nowak
@@ -173,7 +173,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 41
+      timeout: 40
     sim_wh_n150:
       timeout: 60
     sim_bh_p150:
@@ -188,7 +188,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 59
+      timeout: 50
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -199,7 +199,7 @@
     bh_p100:
       timeout: 50
     bh_p150b_civ2:
-      timeout: 59
+      timeout: 62
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -306,7 +306,7 @@
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
-      timeout: 44
+      timeout: 48
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
