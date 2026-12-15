@@ -8,6 +8,9 @@
 #    sequence with the split on by its key, serving's line fabric set. Stops at the first job that is not clean.
 # Kernel sources stay tree-c1386094baad (the kernel cache is keyed by that path). Task 1908's jobs go first (o939).
 # usage: chainpost.sh <landed commit> <build key> [<git dir with the commit>]
+# CHAINPOST_SKIP="p1": a tag that is not read and not sent, so the job goes as its next name (p1r2). p1 (job 377)
+# ran 15 of 18 clips clean and was cut by the clip-start rule after a start with 566 kernels to compile.
+# CHAINPOST_SLACK=<s>: the seconds p1 keeps off the broker's deadline (8; 0 is safe: a clip starts only with 95 s left).
 set -u
 FULL=${1:?landed commit}; K=${2:?build key}; G=${3:-$(cd "$(dirname "$0")/../.." && pwd)}
 D=$(cd "$(dirname "$0")" && pwd)
@@ -66,6 +69,7 @@ job() { # <tag> <arm> <clips> <least clips> <title>: as chainfix.sh's job (a job
   local t i r
   for i in "" r2 r3; do
     t=$1$i
+    case " ${CHAINPOST_SKIP:-} " in *" $t "*) echo "CHAINPOST $t: skipped by CHAINPOST_SKIP"; continue ;; esac
     if [ -n "$(rc "$t")" ]; then echo "CHAINPOST $t: already ran, not sent again"; else
       wait1908
       CHAINH_BUILD=$B CHAINH_QUIET=1 bash "$D/chainh.sh" "$t" $T $SHA "$2" 0 "$5" $SEQ T1891_CLIPS=$3 "T1891_KEYS=$KEYS,T1891_MESH=line"
@@ -80,6 +84,6 @@ job() { # <tag> <arm> <clips> <least clips> <title>: as chainfix.sh's job (a job
 }
 job p0 off 1 0 "t1891 p0: the landed head $SHA on build $K, serving's line fabric set, split off, one clip: the kernel cache of the new build"
 [ "$(clips p0)" -ge 1 ] 2>/dev/null || job p0b off 1 1 "t1891 p0b: the landed head $SHA, split off, one clip (p0 ended before its clip)"
-SEQ="$SEQ T1891_DL_SLACK=8" # clip 18 needs 95 s left at 14.3 s a clip on the line fabric (f2 ran 17 of 18 with the default 30)
+SEQ="$SEQ T1891_DL_SLACK=${CHAINPOST_SLACK:-8}" # clip 18 needs 95 s left at 14.3 s a clip on the line fabric (f2 ran 17 of 18 with the default 30)
 job p1 on1 18 18 "t1891 p1: the landed head $SHA on build $K, split on by its key, serving's line fabric set, the 18-clip sequence"
 echo "CHAINPOST done"
