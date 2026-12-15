@@ -601,7 +601,7 @@ the saved forwards in `.../full`.
 - Run 7571 was woken at 17:35 PST by the probe with its on_pass_cmd not run, because the spec had changed (the
   16:40 PST update): the daemon then hands the wait to the task.
 
-### Added 18:12 PST 12-14 (run 7571): the 18:03 PST update, and the first-5-s rows for the final note
+### Added 18:08 PST 12-14 (run 7571): the 18:03 PST update, and the first-5-s rows for the final note
 
 - Quad's kill test on yyz2-d26u08: 17:45 PST to about 21:45 PST at the latest; a host restart is possible at any
   point in it. On a restart: go on from the last saved forward (`bash ~/fasth3-t1841/bin/upd26-1841.sh` on the box)
