@@ -800,7 +800,7 @@ void kernel_main() {
             if (!defer_write) {
                 if constexpr (is_output_writer) {
 #ifdef FUSE_SWIGLU
-                    write_block_sync_granular<M_block_tiles, out_N_block_tiles>(
+                    write_block_sync_granular<M_block_tiles, out_N_block_tiles, out_piece_tiles>(
                         noc_obj,
                         std::get<0>(outputs_tuple),
                         out_shape_swiglu,

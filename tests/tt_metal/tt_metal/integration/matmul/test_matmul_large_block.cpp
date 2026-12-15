@@ -8,7 +8,6 @@
 #include <gtest/gtest.h>
 #include <sys/types.h>
 #include <tt-metalium/data_formats/bfloat16.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <algorithm>
 #include <array>
@@ -23,14 +22,13 @@
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "mesh_dispatch_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "matmul_test_utils.hpp"
 #include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/deprecated/tensor.hpp"
@@ -57,7 +55,11 @@ void set_math_fid_masks(uint16_t& math_fid_mask, MathFidelity math_fidelity = Ma
         }
         case MathFidelity::HiFi2:
         case MathFidelity::LoFi: {
-            math_fid_mask = 0xFFFE;
+            // Quasar's multiplier precision is higher,
+            // so math fidelity masking of the golden is not needed.
+            if (MetalContext::instance().get_cluster().arch() != ARCH::QUASAR) {
+                math_fid_mask = 0xFFFE;
+            }
             break;
         }
         default: {
@@ -67,142 +69,101 @@ void set_math_fid_masks(uint16_t& math_fid_mask, MathFidelity math_fidelity = Ma
     }
 }
 
-void create_CBs_for_fused_matmul(
-    distributed::MeshWorkload& workload,
-    const std::shared_ptr<distributed::MeshDevice>& /*mesh_device*/,
-    CoreCoord core,
+using matmul_test::make_dm_config;
+
+// Declares the DFBs of the fused matmul and binds them to the compute kernel. in0, in1 and out are bound to the
+// reader / writer by the caller. Which intermediate buffers exist depends on the mode; the compute kernel both fills
+// and drains each of them (a self-loop), so each is bound to it as producer under its name and as consumer under
+// its name with an "_in" suffix.
+std::vector<DataflowBufferSpec> create_DFBs_for_fused_matmul(
+    tt::ARCH arch,
+    KernelSpec& compute_spec,
+    const DFBSpecName& in0_dfb,
+    const DFBSpecName& in1_dfb,
+    const DFBSpecName& out_dfb,
     bool activations_rm,
     bool output_rm,
     uint32_t M,
     uint32_t N,
-    uint32_t in0_block_w,
-    uint32_t /*out_subblock_h*/) {
+    uint32_t in0_block_w) {
     uint32_t num_bytes_for_df = 2;
 
-    uint32_t in0_cb = 0;
-    uint32_t in1_cb = 1;
-    uint32_t tilize_mode_tilized_in0_cb = 24;
-    uint32_t matmul_partials_cb = 25;
-    uint32_t untilize_mode_final_matmul_partials_cb = 26;
-    uint32_t untilize_mode_reblock_cb = 27;
-    uint32_t out0_cb = 16;
+    const DFBSpecName TILIZED_IN0_DFB{"tilize_mode_tilized_in0_dfb"};
+    const DFBSpecName PARTIALS_DFB{"matmul_partials_dfb"};
+    const DFBSpecName FINAL_PARTIALS_DFB{"untilize_mode_final_matmul_partials_dfb"};
+    const DFBSpecName REBLOCK_DFB{"untilize_mode_reblock_dfb"};
 
     uint32_t single_tile_size = num_bytes_for_df * 1024;
 
     uint32_t num_output_tiles = M * N;
-    CoreRangeSet cores(std::set<CoreRange>{CoreRange(core, core)});
 
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    auto& program = workload.get_programs().at(device_range);
+    std::vector<DataflowBufferSpec> dfb_specs;
+    // Reserve so that the references returned by make_dfb stay valid (at most 7 buffers are made below).
+    dfb_specs.reserve(7);
+    auto make_dfb = [&](const DFBSpecName& name, uint32_t num_tiles) -> DataflowBufferSpec& {
+        return dfb_specs.emplace_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = single_tile_size,
+            .num_entries = num_tiles,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        });
+    };
+    auto bind = [&](const DFBSpecName& name, const std::string& accessor, DFBEndpointType endpoint) {
+        compute_spec.dfb_bindings.push_back(
+            {.dfb_spec_name = name,
+             .accessor_name = accessor,
+             .endpoint_type = endpoint,
+             .access_pattern = DFBAccessPattern::STRIDED});
+    };
+    auto bind_self_loop = [&](const DFBSpecName& name, const std::string& accessor) {
+        bind(name, accessor, DFBEndpointType::PRODUCER);
+        bind(name, accessor + "_in", DFBEndpointType::CONSUMER);
+    };
 
     // Invariants
     uint32_t cb0_tiles = M * in0_block_w * 2;
-    tt_metal::CircularBufferConfig cb_in0_config =
-        tt_metal::CircularBufferConfig(cb0_tiles * single_tile_size, {{in0_cb, tt::DataFormat::Float16_b}})
-            .set_page_size(in0_cb, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_in0_config);
+    make_dfb(in0_dfb, cb0_tiles);
+    bind(in0_dfb, "in0", DFBEndpointType::CONSUMER);
 
     uint32_t cb1_tiles = N * in0_block_w * 2;
-    tt_metal::CircularBufferConfig cb_in1_config =
-        tt_metal::CircularBufferConfig(cb1_tiles * single_tile_size, {{in1_cb, tt::DataFormat::Float16_b}})
-            .set_page_size(in1_cb, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_in1_config);
+    make_dfb(in1_dfb, cb1_tiles);
+    bind(in1_dfb, "in1", DFBEndpointType::CONSUMER);
 
-    std::map<uint8_t, tt::DataFormat> partials_and_out_data_format_spec = {
-        {matmul_partials_cb, tt::DataFormat::Float16_b}, {out0_cb, tt::DataFormat::Float16_b}};
+    // Used for placing tilized activations
+    if (activations_rm) {
+        make_dfb(TILIZED_IN0_DFB, output_rm ? num_output_tiles : cb0_tiles);
+        bind_self_loop(TILIZED_IN0_DFB, "tilized_in0");
+    }
 
-    if (not activations_rm and not output_rm) {  // no tilize, no untilize
-        // Partials share same L1 address space as output
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, partials_and_out_data_format_spec)
-                .set_page_size(matmul_partials_cb, single_tile_size)
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, cores, cb_matmul_partials_config);
+    auto& partials_spec = make_dfb(PARTIALS_DFB, num_output_tiles);
+    bind_self_loop(PARTIALS_DFB, "partials");
 
-    } else if (not activations_rm and output_rm) {  // no tilize, just untilize
+    auto& out_spec = make_dfb(out_dfb, num_output_tiles);
+    bind(out_dfb, "out", DFBEndpointType::PRODUCER);
 
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        // Need a new CB to push output block to since other
+    if (not output_rm) {
+        // Partials share same L1 address space as output on Wormhole/Blackhole (DFB aliasing), as the single
+        // two-index CircularBuffer of the Gen 1 test did. On Quasar they are separate allocations: the partials
+        // buffer is an intra-Tensix (packer -> unpacker) DFB there.
+        if (arch != tt::ARCH::QUASAR) {
+            partials_spec.advanced_options.alias_with = {out_dfb};
+            out_spec.advanced_options.alias_with = {PARTIALS_DFB};
+        }
+    } else {
+        // Need a new buffer to push output block to since other
         // intermediate read pointer changes in enable reload
         // block
-        tt_metal::CircularBufferConfig cb_final_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size,
-                {{untilize_mode_final_matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_final_matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_final_matmul_partials_config);
+        make_dfb(FINAL_PARTIALS_DFB, num_output_tiles);
+        bind_self_loop(FINAL_PARTIALS_DFB, "final_partials");
 
-        // Supposed to be a small CB only responsible for reorganizing
+        // Supposed to be a small buffer only responsible for reorganizing
         // the output blocks to fill the whole "per core output block width"
         uint32_t reblock_cb_tiles = N;  // Only space for one row
-        tt_metal::CircularBufferConfig cb_reblock_config =
-            tt_metal::CircularBufferConfig(
-                reblock_cb_tiles * single_tile_size, {{untilize_mode_reblock_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_reblock_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_reblock_config);
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
-
-    } else if (activations_rm and not output_rm) {  // just tilize, no untilize
-
-        tt_metal::CircularBufferConfig cb_src0_tilized_config =
-            tt_metal::CircularBufferConfig(
-                cb0_tiles * single_tile_size, {{tilize_mode_tilized_in0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(tilize_mode_tilized_in0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src0_tilized_config);
-
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, partials_and_out_data_format_spec)
-                .set_page_size(matmul_partials_cb, single_tile_size)
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-    } else {  // tilize activations and untilize output
-
-        // Used for placing tilized activations
-        tt_metal::CircularBufferConfig cb_src0_tilized_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{tilize_mode_tilized_in0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(tilize_mode_tilized_in0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_src0_tilized_config);
-
-        tt_metal::CircularBufferConfig cb_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size, {{matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_matmul_partials_config);
-
-        // Shares same address space as matmul partials
-        tt_metal::CircularBufferConfig cb_final_matmul_partials_config =
-            tt_metal::CircularBufferConfig(
-                num_output_tiles * single_tile_size,
-                {{untilize_mode_final_matmul_partials_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_final_matmul_partials_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_final_matmul_partials_config);
-
-        // Supposed to be a small CB only responsible for reorganizing
-        // the output blocks to fill the whole "per core output block width"
-        uint32_t reblock_cb_tiles = N;  // Only space for one row
-        tt_metal::CircularBufferConfig cb_reblock_config =
-            tt_metal::CircularBufferConfig(
-                reblock_cb_tiles * single_tile_size, {{untilize_mode_reblock_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(untilize_mode_reblock_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_reblock_config);
-
-        tt_metal::CircularBufferConfig cb_output_config =
-            tt_metal::CircularBufferConfig(num_output_tiles * single_tile_size, {{out0_cb, tt::DataFormat::Float16_b}})
-                .set_page_size(out0_cb, single_tile_size);
-        tt_metal::CreateCircularBuffer(program, core, cb_output_config);
+        make_dfb(REBLOCK_DFB, reblock_cb_tiles);
+        bind_self_loop(REBLOCK_DFB, "reblock");
     }
+
+    return dfb_specs;
 }
 
 bool matmul_large_block(
@@ -213,14 +174,8 @@ bool matmul_large_block(
     MathFidelity math_fidelity = MathFidelity::HiFi4) {
     bool pass = true;
 
-    distributed::MeshWorkload workload;
-    auto zero_coord = distributed::MeshCoordinate(0, 0);
-    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
-    Program program = tt_metal::CreateProgram(*mesh_device);
-    workload.add_program(device_range, std::move(program));
-    auto& program_ = workload.get_programs().at(device_range);
-
-    CoreCoord core = {0, 0};
+    const auto arch = mesh_device->arch();
+    const NodeCoord node{0, 0};
     uint32_t M = 4;
     uint32_t K = 2;
     uint32_t N = K;
@@ -266,51 +221,92 @@ bool matmul_large_block(
         distributed::MeshBuffer::create(buffer_config_weights, local_config_weights, mesh_device.get());
     auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config_dst, local_config_dst, mesh_device.get());
 
-    const std::array mm_reader_rt_args{
-        (std::uint32_t)src0_dram_buffer->address(),
-        (std::uint32_t)0,
-        (std::uint32_t)src1_dram_buffer->address(),
-        (std::uint32_t)0,
-        (std::uint32_t)(K / in0_block_w),     // num_blocks
-        M * in0_block_w,                      // input 0 block num tiles
-        N * in0_block_w,                      // input 1 block num tiles
-        M * in0_block_w * single_tile_size,   // input 0 block bytes
-        N * in0_block_w * single_tile_size};  // input 1 block bytes
+    const DFBSpecName IN0_DFB{"in0_dfb"};
+    const DFBSpecName IN1_DFB{"in1_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    std::vector<uint32_t> writer_rt_args;
-    std::string writer_kernel;
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_with_bias_blocked_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings =
+            {{.dfb_spec_name = IN0_DFB,
+              .accessor_name = "in0",
+              .endpoint_type = DFBEndpointType::PRODUCER,
+              .access_pattern = DFBAccessPattern::STRIDED},
+             {.dfb_spec_name = IN1_DFB,
+              .accessor_name = "in1",
+              .endpoint_type = DFBEndpointType::PRODUCER,
+              .access_pattern = DFBAccessPattern::STRIDED}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"src0_addr",
+                  "src0_dram_bank_id",
+                  "src1_addr",
+                  "src1_dram_bank_id",
+                  "num_blocks",
+                  "in0_block_tile_cnt",
+                  "in1_block_tile_cnt",
+                  "in0_block_size_bytes",
+                  "in1_block_size_bytes"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
+    auto reader_rt_args = MakeRuntimeArgsForSingleNode(
+        node,
+        {{"src0_addr", (std::uint32_t)src0_dram_buffer->address()},
+         {"src0_dram_bank_id", (std::uint32_t)0},
+         {"src1_addr", (std::uint32_t)src1_dram_buffer->address()},
+         {"src1_dram_bank_id", (std::uint32_t)0},
+         {"num_blocks", (std::uint32_t)(K / in0_block_w)},
+         {"in0_block_tile_cnt", M * in0_block_w},                         // input 0 block num tiles
+         {"in1_block_tile_cnt", N * in0_block_w},                         // input 1 block num tiles
+         {"in0_block_size_bytes", M * in0_block_w * single_tile_size},    // input 0 block bytes
+         {"in1_block_size_bytes", N * in0_block_w * single_tile_size}});  // input 1 block bytes
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
+    KernelRunArgs::RuntimeArgValues writer_rt_args;
     if (output_rm) {
-        writer_kernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp";
-        writer_rt_args = {dst_dram_buffer->address(), 0, uint(M * N)};
+        writer_spec.source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp";
+        writer_spec.runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}};
+        writer_rt_args = MakeRuntimeArgsForSingleNode(
+            node, {{"dst_addr", dst_dram_buffer->address()}, {"bank_id", 0u}, {"num_tiles", uint(M * N)}});
     } else {
-        writer_kernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unswizzle.cpp";
-        writer_rt_args = {
-            dst_dram_buffer->address(),
-            0,
-            (std::uint32_t)out_subblock_h,      // num tiles per sub block m
-            (std::uint32_t)out_subblock_w,      // num tiles per sub block n
-            (std::uint32_t)M / out_subblock_h,  // num sub blocks m
-            (std::uint32_t)N / out_subblock_w,  // num sub blocks n
-            (std::uint32_t)out_subblock_w * single_tile_size *
-                (N / out_subblock_w),  // bytes offset to next row within sub-block
-            (std::uint32_t)out_subblock_h * out_subblock_w * single_tile_size *
-                (N / out_subblock_w),                           // bytes offset to next row of sub-blocks
-            (std::uint32_t)out_subblock_w * single_tile_size};  // bytes offset to next sub-block
+        writer_spec.source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unswizzle_2_0.cpp";
+        writer_spec.runtime_arg_schema = {
+            .runtime_arg_names = {
+                "dst_addr",
+                "dst_bank_id",
+                "inner_r",
+                "inner_c",
+                "num_sub_blocks_m",
+                "num_sub_blocks_n",
+                "stride_r",
+                "stride_subblock_r",
+                "stride_subblock_c"}};
+        writer_rt_args = MakeRuntimeArgsForSingleNode(
+            node,
+            {{"dst_addr", dst_dram_buffer->address()},
+             {"dst_bank_id", 0u},
+             {"inner_r", (std::uint32_t)out_subblock_h},               // num tiles per sub block m
+             {"inner_c", (std::uint32_t)out_subblock_w},               // num tiles per sub block n
+             {"num_sub_blocks_m", (std::uint32_t)M / out_subblock_h},  // num sub blocks m
+             {"num_sub_blocks_n", (std::uint32_t)N / out_subblock_w},  // num sub blocks n
+             // bytes offset to next row within sub-block
+             {"stride_r", (std::uint32_t)out_subblock_w * single_tile_size * (N / out_subblock_w)},
+             // bytes offset to next row of sub-blocks
+             {"stride_subblock_r",
+              (std::uint32_t)out_subblock_h * out_subblock_w * single_tile_size * (N / out_subblock_w)},
+             // bytes offset to next sub-block
+             {"stride_subblock_c", (std::uint32_t)out_subblock_w * single_tile_size}});
     }
-
-    auto mm_reader_kernel = tt_metal::CreateKernel(
-        program_,
-        "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_matmul_blocked.cpp",
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = tt_metal::NOC::RISCV_1_default});
-
-    auto unary_writer_kernel = tt_metal::CreateKernel(
-        program_,
-        writer_kernel,
-        core,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0, .noc = tt_metal::NOC::RISCV_0_default});
 
     int num_blocks = (K / in0_block_w);
 
@@ -326,9 +322,6 @@ bool matmul_large_block(
 
     int in0_subblock_h = (in0_block_num_tiles / in0_num_subblocks) / in0_block_w;
 
-    create_CBs_for_fused_matmul(
-        workload, mesh_device, core, activations_rm, output_rm, M, N, in0_block_w, out_subblock_h);
-
     TT_FATAL(
         in0_subblock_h * in0_block_w * in0_num_subblocks == in0_block_num_tiles,
         "Parameter mismatch {} {} {} {}",
@@ -338,33 +331,57 @@ bool matmul_large_block(
         in0_block_num_tiles);
     TT_FATAL(in0_block_w == K, "Parameter mismatch {} {}", in0_block_w, K);
 
-    vector<uint32_t> compute_kernel_args = {
-        uint(in0_block_w),
-        uint(in0_num_subblocks),
-        uint(in0_block_num_tiles),
-        uint(in0_subblock_num_tiles),
-        uint(in0_subblock_h),
+    // The tilize / untilize modes select which intermediate buffers the kernel has, so they are compile defines.
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_large_block.cpp",
+        .num_threads = 1,
+        .compiler_options =
+            {.defines = {{"TILIZE_IN", activations_rm ? "1" : "0"}, {"UNTILIZE_OUT", output_rm ? "1" : "0"}}},
+        .compile_time_args =
+            {{"in0_block_w", uint(in0_block_w)},
+             {"in0_num_subblocks", uint(in0_num_subblocks)},
+             {"in0_block_num_tiles", uint(in0_block_num_tiles)},
+             {"in0_subblock_num_tiles", uint(in0_subblock_num_tiles)},
+             {"in0_subblock_h", uint(in0_subblock_h)},
 
-        uint(in1_num_subblocks),
-        uint(in1_block_num_tiles),
-        uint(in1_per_core_w),
+             {"in1_num_subblocks", uint(in1_num_subblocks)},
+             {"in1_block_num_tiles", uint(in1_block_num_tiles)},
+             {"in1_per_core_w", uint(in1_per_core_w)},
 
-        uint(num_blocks),
+             {"num_blocks", uint(num_blocks)},
 
-        uint(out_subblock_h),
-        uint(out_subblock_w),
-        uint(out_subblock_num_tiles),
+             {"out_subblock_h", uint(out_subblock_h)},
+             {"out_subblock_w", uint(out_subblock_w)},
+             {"out_subblock_num_tiles", uint(out_subblock_num_tiles)}},
+        .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity},
+    };
 
-        uint(activations_rm),
-        uint(output_rm)};
+    auto dfb_specs = create_DFBs_for_fused_matmul(
+        arch, compute_spec, IN0_DFB, IN1_DFB, OUT_DFB, activations_rm, output_rm, M, N, in0_block_w);
 
-    std::string compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_large_block.cpp";
+    WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
 
-    tt_metal::CreateKernel(
-        program_,
-        compute_kernel,
-        core,
-        tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = compute_kernel_args});
+    ProgramSpec spec{
+        .name = "matmul_large_block",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = dfb_specs,
+        .work_units = {wu},
+    };
+
+    distributed::MeshWorkload workload;
+    auto zero_coord = distributed::MeshCoordinate(0, 0);
+    auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
+    workload.add_program(device_range, Program(*mesh_device, spec));
+    auto& program_ = workload.get_programs().at(device_range);
+
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{.kernel = READER, .runtime_arg_values = reader_rt_args},
+        ProgramRunArgs::KernelRunArgs{.kernel = WRITER, .runtime_arg_values = writer_rt_args},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+    };
+    program_.set_program_run_args(params);
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Execute Application
@@ -389,12 +406,6 @@ bool matmul_large_block(
     auto weights_tile_layout = convert_layout_tile_swizzled_to_tile_nfaces(ttsl::make_const_span(identity_tilized));
     auto weights = pack_bfloat16_vec_into_uint32_vec(weights_tile_layout);
     fixture->WriteBuffer(mesh_device, src1_dram_buffer, weights);
-
-    tt_metal::SetRuntimeArgs(program_, mm_reader_kernel, core, mm_reader_rt_args);
-
-    tt_metal::SetRuntimeArgs(program_, unary_writer_kernel, core, writer_rt_args);
-
-    [[maybe_unused]] CoreCoord debug_core = {1, 1};
 
     fixture->RunProgram(mesh_device, workload);
     std::vector<uint32_t> result_vec;
