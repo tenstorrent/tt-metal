@@ -109,9 +109,11 @@ constexpr float GELU_CDF_CORE_C11 = -3.2186508179e-06f;  // bf16
 constexpr float GELU_CDF_CORE_C13 = 6.3329935074e-08f;   // bf16
 
 // Exp region: H(x) = ½·erfc(|x|/√2) = 2^(Q(x) - 127), Q quadratic in x (log2 error 1.7e-3).
-constexpr float GELU_EXP_Q0 = 1.2540007019e+02f;   // Prgm3, as Q0 · 2²³
+constexpr float GELU_EXP_Q0 = 1.2540007019e+02f;   // Prgm3, as Q0 · 2^GELU_EXP_SCALE_LOG2
 constexpr float GELU_EXP_Q1 = 5.7226562500e-01f;   // bf16
 constexpr float GELU_EXP_Q2 = -6.9091796875e-01f;  // fp16a
+// Q is evaluated as Q · 2²³, so its integer cast is exp_21f's exponent and mantissa bits.
+constexpr int GELU_EXP_SCALE_LOG2 = 23;
 // 2^frac ≈ 1 + C1·m + C2·m², m the 23-bit mantissa as an integer.
 constexpr float GELU_EXP_C1 = 7.8231096268e-08f;  // bf16
 constexpr float GELU_EXP_C2 = 4.7739590059e-15f;  // bf16
@@ -136,7 +138,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x, sfpi::vFloat i
         // RNE cast to an integer is exact: the same bits _float_to_int32_for_exp_21f_ builds with exexp,
         // exman and a shift, in one instruction instead of three.
         sfpi::vFloat q = x * GELU_EXP_Q2 + GELU_EXP_Q1;
-        sfpi::vFloat x23 = sfpi::addexp(x, 23);
+        sfpi::vFloat x23 = sfpi::addexp(x, GELU_EXP_SCALE_LOG2);
         sfpi::vFloat x4 = x2 * x2;
         q = x23 * q + sfpi::vConstFloatPrgm3;
         sfpi::vFloat even = GELU_CDF_CORE_C9 + x4 * GELU_CDF_CORE_C13;
@@ -161,10 +163,8 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x, sfpi::vFloat i
         // this reproduces torch's exact float32 erfc staircase (0 BF16 ULP); above -4.828 the
         // 2⁻²⁵ grid is far finer than BF16 so rounding is lossless. One constant serves the
         // whole exp region — no separate branch or multiply.
-        // x · phi is computed for every lane between the two adds, so the second add does not wait.
         constexpr float ROUND_TO_GRID = 0.375f;
         sfpi::vFloat Hs = H + ROUND_TO_GRID;
-        sfpi::vFloat x_phi = x * phi;
         Hs = Hs - ROUND_TO_GRID;
         result = x * Hs;
 
@@ -173,7 +173,7 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x, sfpi::vFloat i
         // itself on Quasar (issue #50208), and each fit is closed at its own end anyway: the H-form
         // covers (-5.54259443, -3.125] and the core polynomial [-3.125, 2.78125].
         v_and(x > -3.125f);
-        result = x_phi;
+        result = x * phi;
 
         // Identity region x > 2.78125.
         v_and(x > identity_threshold);
@@ -315,7 +315,7 @@ inline void gelu_init() {
         sfpi::vConstFloatPrgm0 = GELU_CDF_CORE_C1;
         sfpi::vConstFloatPrgm1 = GELU_CDF_CORE_C3;
         sfpi::vConstFloatPrgm2 = GELU_CDF_CORE_C5;
-        sfpi::vConstFloatPrgm3 = GELU_EXP_Q0 * 8388608.0f;  // Q0 · 2²³, exact
+        sfpi::vConstFloatPrgm3 = GELU_EXP_Q0 * static_cast<float>(1 << GELU_EXP_SCALE_LOG2);  // exact
     }
 }
 
@@ -325,7 +325,7 @@ inline void gelu_init() {
  * @tparam APPROXIMATION_MODE: Select the LUT path, values = <true/false>
  * @tparam is_fp32_dest_acc_en: 32-bit Dest; selects the fp32 rational-erf path and skips the
  *         round-to-nearest-bf16 conversion the 16-bit Dest store needs.
- * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest face.
+ * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest face; must be even when is_fp32_dest_acc_en.
  * @note Call @ref gelu_init with matching template args first.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
