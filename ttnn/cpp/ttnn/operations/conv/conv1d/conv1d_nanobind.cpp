@@ -33,7 +33,7 @@ void bind_conv1d(nb::module_& mod) {
         convolution runs in L1. With a DRAM slice config, or with no `slice_config` and an input on the host or in DRAM,
         it slices the input and the output through DRAM along the length; a DRAM slice config needs an input on the host
         or in DRAM. A convolution with `kernel_size` 1, stride 1, no padding and dilation 1 runs as a matmul instead,
-        whatever the slice config.
+        whatever the slice config, unless `conv_config.shard_layout` is WIDTH_SHARDED.
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, L, C] or [N, 1, L, C] format, on the host or on the device.
@@ -90,9 +90,8 @@ void bind_conv1d(nb::module_& mod) {
                * - BFLOAT8_B
                  - TILE
 
-            The output layout is `conv_config.output_layout`, TILE by default. A ROW_MAJOR output needs a kernel other
-            than size 1 with stride 1, no padding and dilation 1, and the convolution to run in L1 or in two or more DRAM
-            slices.
+            The output layout is `conv_config.output_layout`, TILE by default. A ROW_MAJOR output needs the convolution
+            not to run as a matmul, and to run in L1 or in two or more DRAM slices.
 
             Supported weight dtypes and layouts, on the host:
 
