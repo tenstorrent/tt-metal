@@ -1,0 +1,61 @@
+{
+ "what": "entries the next bound manifest of the author rows takes over (task 1895, order 6316); the frozen files are not changed",
+ "written": "2026-12-15 12:40 PST, run 7684",
+ "render_tool": {
+  "before_order_6316": {
+   "ref1517.py": "ae6ea518f9d35ceeacbdabf10c88d16329fca980a2f8af56c4275bc5164fcfb4",
+   "job1895a.sh": "3cc9e786d7aef6aa63776d07d8610623d1ade531351ad8f9f1503159e3cf1250",
+   "renders": [
+    "ex4-s45 (whole)",
+    "ex4-s46 (whole, unless it is resumed)",
+    "ex5-s45 (six forwards)",
+    "ex5-s46 (whole)"
+   ]
+  },
+  "from_order_6316": {
+   "ref1517.py": "e3c4f9ffd4f8a302d0b5e79f74355046de88004f33454539abf94c7ba10c3182",
+   "job1895a.sh": "c72389d493c3e4fd0d18bbf6eedb08ac1d6bcbd1ddd0fe14419bc34f6bf599cb",
+   "option": "--block-state 1",
+   "renders": [
+    "ex2-s45 (whole)",
+    "ex2-s46 (whole)",
+    "ex5-s45 (decode from its six saved forwards)",
+    "every later start or resume"
+   ],
+   "change": "a state is saved after every transformer block and a forward can go on after the newest saved block; the arithmetic of a block is not touched"
+  }
+ },
+ "resumes": [
+  {
+   "case": "ex2-s45",
+   "forward": 1,
+   "after_block": 1,
+   "when": "2026-12-15 12:24:55 PST",
+   "state": "blockstate-f1-b01.pt",
+   "state_tensor_sha256": "1a6fb1ef8ea8bedacf13146d61bc582ebdb667bda85c0a870b7479ca4f2a55ca",
+   "why": "the proof order 6316 asks for, not a loss",
+   "record": "ref-ex2-s45/RESUMED.txt on yyz2-d26u08"
+  }
+ ],
+ "resume_proof": {
+  "case": "ex2-s45",
+  "forward": 1,
+  "block": 2,
+  "box": "yyz2-d26u08",
+  "threads": 15,
+  "straight": {
+   "saved": "2026-12-15 12:23:34 PST",
+   "tensor_sha256": "a96835f732377e010b2a740a82036f19711f916ff668c79a3e867f0c389b8971",
+   "file_sha256": "ea8854f73f3d0c58c67f1cb3bb62935d4223dd00195563fb95b20f09bb16b52d",
+   "kept_as": "ref-ex2-s45/proof/blockstate-f1-b02.pt"
+  },
+  "after_resume": {
+   "saved": "2026-12-15 12:29:31 PST",
+   "tensor_sha256": "a96835f732377e010b2a740a82036f19711f916ff668c79a3e867f0c389b8971",
+   "file_sha256": "ea8854f73f3d0c58c67f1cb3bb62935d4223dd00195563fb95b20f09bb16b52d"
+  },
+  "cmp_of_the_two_files": "equal bytes",
+  "result": "equal"
+ },
+ "rule": "every later resume is added to resumes from ref-<case>/RESUMED.txt before the manifest is bound; delivered-encode and lossless labels stay as they are"
+}
