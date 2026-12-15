@@ -22,7 +22,7 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     Flux3KleinRequest,
     _transformer_state_key,
 )
-from ....utils.test import ring_params_8k
+from ....utils.test import line_params_8k, ring_params_8k
 
 PROMPT = "A man in a red jacket walks a golden retriever along a snowy forest path at sunrise, photorealistic"
 # A traced image vs the eager one where they are not bit-identical
@@ -79,17 +79,32 @@ def test_pipeline(*, mesh_device: ttnn.MeshDevice, model: str, dbcache: bool) ->
     pipeline.close()
 
 
+_TRACED = {"l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}
+
+
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
-    "device_params",
-    [{**ring_params_8k, "l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}],
-    indirect=True,
+    ("mesh_device", "device_params", "sp_axis", "tp_axis", "topology"),
+    [
+        ((4, 8), {**ring_params_8k, **_TRACED}, 1, 0, None),  # SP8 x TP4 on the whole Galaxy
+        ((4, 2), {**ring_params_8k, **_TRACED}, 0, 1, None),  # a DP4 group
+        (
+            (2, 2),
+            {**line_params_8k, **_TRACED},
+            0,
+            1,
+            ttnn.Topology.Linear,
+        ),  # a DP8 group: its TP pair rings the fused proj_out
+    ],
+    indirect=["mesh_device", "device_params"],
+    ids=["sp8_tp4", "sp4_tp2", "sp2_tp2"],
 )
-@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
-def test_traced_request_matches_eager(*, mesh_device: ttnn.MeshDevice) -> None:
+def test_traced_request_matches_eager(
+    *, mesh_device: ttnn.MeshDevice, sp_axis: int, tp_axis: int, topology: ttnn.Topology | None
+) -> None:
     """A text-only distilled 1024 request: traced, its image matches the eager one, and its second request replays with
     no new programs."""
-    pipeline = Flux3KleinPipeline.create(mesh_device, trace=True)
+    pipeline = Flux3KleinPipeline.create(mesh_device, sp_axis=sp_axis, tp_axis=tp_axis, topology=topology, trace=True)
     try:
         pipeline.warmup(sizes=(1024,))
         request = Flux3KleinRequest(PROMPT, width=1024, height=1024, seed=0)
