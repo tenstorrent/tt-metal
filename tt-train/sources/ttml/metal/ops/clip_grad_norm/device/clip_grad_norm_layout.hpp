@@ -30,6 +30,15 @@ enum SegmentWord : uint32_t {
     kSegmentWords,      // the word count
 };
 
+// clip_grads reads the first kPartialSlotBytes bytes of each partial-sum tile, whose element 0 holds the partial, into
+// the next slot of an fp32 tile: kPartialsPerSumTile partials per tile.
+inline constexpr uint32_t kPartialSlotBytes = 64U;
+inline constexpr uint32_t kPartialsPerSumTile = 32U * 32U * sizeof(float) / kPartialSlotBytes;
+
+// The clip coefficient as fp32 bits when nothing is clipped: exactly 1. clip_grads' compute, reader and writer all
+// skip the scale pass on it, so the three must test the same bits, or one waits forever for the others.
+inline constexpr uint32_t kNoClipCoefBits = 0x3F800000U;
+
 constexpr uint32_t pack_valid_rows_cols(uint32_t rows, uint32_t cols) {
     return rows << 8U | cols;
 }

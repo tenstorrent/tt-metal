@@ -29,7 +29,6 @@ from ttml.modules import (
 from ttml.common.utils import round_up_to_tile
 
 from .. import EmbeddingPlacement, RunnerType, WeightTyingType, memory_efficient_runner
-from .autograd_ops import SliceLastDim
 from ttml.parallel import SEQUENCE_DIM, TPStrategy, mark_partial
 from .transformer import LlamaBlock, RMSNormLayer, compute_swiglu_intermediate_size
 
@@ -406,7 +405,7 @@ class Llama(AbstractModuleBase):
                     logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
                 )
             else:
-                logits = SliceLastDim.apply(logits, self.config.vocab_size)
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
         return logits
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:
