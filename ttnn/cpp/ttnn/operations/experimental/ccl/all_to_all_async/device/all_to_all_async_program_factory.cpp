@@ -8,13 +8,13 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "ttnn/operations/math.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <algorithm>
 #include <sstream>
 #include <type_traits>
@@ -282,7 +282,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
     create_receiver_buffer(desc, receiver_worker_core_range, pages_per_packet, page_size, data_format);
 
     const auto [chunk_granularity, chunk_num_tiles, num_chunks_per_shard] = calculate_chunk_params(
-        tensor_args.input_tensor.buffer()->num_pages() /
+        tensor_args.input_tensor.mesh_buffer().num_pages() /
             operation_attributes.ring_size,  // number of pages sent between each pair of devices
         pages_per_packet);
 
@@ -302,7 +302,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
     const uint32_t receiver_cb_index = tt::CB::c_in0;
 
     // Tensor Info
-    const auto input_tensor_num_pages = tensor_args.input_tensor.buffer()->num_pages();
+    const auto input_tensor_num_pages = tensor_args.input_tensor.mesh_buffer().num_pages();
 
     const uint32_t N_DRAM_BANKS = device->num_dram_channels();
 
@@ -324,7 +324,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         num_targets_forward,             // num_targets_forward_direction
         num_targets_backward             // num_targets_backward_direction
     };
-    tt::tt_metal::TensorAccessorArgs(tensor_args.input_tensor.buffer()).append_to(reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.input_tensor.mesh_tensor()).append_to(reader_compile_args);
     log_trace(tt::LogOp, "Reader Compile Args:");
     for ([[maybe_unused]] const auto& arg : reader_compile_args) {
         log_trace(tt::LogOp, "\t{}", arg);
@@ -354,9 +354,9 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         contig_pages_advanced,           // contig_pages_advanced
         N_DRAM_BANKS                     // num_dram_banks
     };
-    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_intermediate_buffer.buffer())
+    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_intermediate_buffer.mesh_tensor())
         .append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_output_buffer.buffer()).append_to(writer_compile_args);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_output_buffer.mesh_tensor()).append_to(writer_compile_args);
     for ([[maybe_unused]] const auto& arg : writer_compile_args) {
         log_trace(tt::LogOp, "\t{}", arg);
     }
@@ -379,7 +379,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         num_chunks_per_shard,
         op_config.get_page_size(),
         receiver_cb_index};
-    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_output_buffer.buffer())
+    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_output_buffer.mesh_tensor())
         .append_to(receiver_writer_compile_args);
     tt::tt_metal::KernelDescriptor receiver_writer_kernel;
     receiver_writer_kernel.kernel_source =
@@ -401,8 +401,8 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         receiver_cb_index,
         pages_per_packet,
         N_DRAM_BANKS};
-    tt::tt_metal::TensorAccessorArgs(tensor_args.input_tensor.buffer()).append_to(receiver_reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_intermediate_buffer.buffer())
+    tt::tt_metal::TensorAccessorArgs(tensor_args.input_tensor.mesh_tensor()).append_to(receiver_reader_compile_args);
+    tt::tt_metal::TensorAccessorArgs(tensor_args.persistent_intermediate_buffer.mesh_tensor())
         .append_to(receiver_reader_compile_args);
     tt::tt_metal::KernelDescriptor receiver_reader_kernel;
     receiver_reader_kernel.kernel_source =
@@ -449,13 +449,14 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         (contig_pages_advanced * N_DRAM_BANKS * (final_packet_global_id / N_DRAM_BANKS));
     const uint32_t final_packet_second_tile_id = final_packet_first_tile_id + N_DRAM_BANKS;
     TT_FATAL(
-        final_packet_second_tile_id < tensor_args.persistent_intermediate_buffer.buffer()->num_pages(),
+        final_packet_second_tile_id < tensor_args.persistent_intermediate_buffer.mesh_buffer().num_pages(),
         "Final packet would overflow intermediate buffer. This is unexpected and dangerous. "
-        "final_packet_first_tile_id: {}, final_packet_second_tile_id: {}, intermediate_buffer.buffer()->num_pages(): "
+        "final_packet_first_tile_id: {}, final_packet_second_tile_id: {}, "
+        "intermediate_buffer.mesh_buffer().num_pages(): "
         "{}",
         final_packet_first_tile_id,
         final_packet_second_tile_id,
-        tensor_args.persistent_intermediate_buffer.buffer()->num_pages());
+        tensor_args.persistent_intermediate_buffer.mesh_buffer().num_pages());
 
     // Kernel Runtime Args
     const uint32_t receiver_core_x = device->worker_core_from_logical_core(receiver_worker_cores[ring_index]).x;
@@ -474,7 +475,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         // Set reader runtime args
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt_args;
         reader_rt_args.reserve(9);
-        reader_rt_args.push_back(tensor_args.input_tensor.buffer());
+        reader_rt_args.push_back(tensor_args.input_tensor.mesh_tensor());
         reader_rt_args.push_back(in_row_tiles);
         reader_rt_args.push_back(in_col_tiles);
         reader_rt_args.push_back(input_row_device_stride);
@@ -484,7 +485,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         reader_rt_args.push_back(out_row_start);
         reader_rt_args.push_back(out_col_start);
         log_trace(tt::LogOp, "Reader Runtime Args:");
-        log_trace(tt::LogOp, "\t{}", tensor_args.input_tensor.buffer()->address());
+        log_trace(tt::LogOp, "\t{}", tensor_args.input_tensor.mesh_buffer().address());
         log_trace(tt::LogOp, "\t{}", in_row_tiles);
         log_trace(tt::LogOp, "\t{}", in_col_tiles);
         log_trace(tt::LogOp, "\t{}", input_row_device_stride);
@@ -517,8 +518,8 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         };
 
         log_trace(tt::LogOp, "Writer Runtime Args:");
-        log_trace(tt::LogOp, "\t{}", tensor_args.persistent_intermediate_buffer.buffer()->address());
-        log_trace(tt::LogOp, "\t{}", tensor_args.persistent_output_buffer.buffer()->address());
+        log_trace(tt::LogOp, "\t{}", tensor_args.persistent_intermediate_buffer.mesh_buffer().address());
+        log_trace(tt::LogOp, "\t{}", tensor_args.persistent_output_buffer.mesh_buffer().address());
         for (size_t arg_idx = kSenderWriterSemaphoreAddr; arg_idx < writer_rt_args.size(); ++arg_idx) {
             log_trace(tt::LogOp, "\t{}", writer_rt_args[arg_idx]);
         }
@@ -536,8 +537,8 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         }
         tt::tt_metal::KernelDescriptor::RTArgList writer_rt_arg_list;
         writer_rt_arg_list.reserve(writer_rt_args.size());
-        writer_rt_arg_list.push_back(tensor_args.persistent_intermediate_buffer.buffer());
-        writer_rt_arg_list.push_back(tensor_args.persistent_output_buffer.buffer());
+        writer_rt_arg_list.push_back(tensor_args.persistent_intermediate_buffer.mesh_tensor());
+        writer_rt_arg_list.push_back(tensor_args.persistent_output_buffer.mesh_tensor());
         for (size_t arg_idx = kSenderWriterSemaphoreAddr; arg_idx < writer_rt_args.size(); ++arg_idx) {
             writer_rt_arg_list.push_back(writer_rt_args[arg_idx]);
         }
@@ -562,8 +563,8 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
         // Set receiver runtime args
         tt::tt_metal::KernelDescriptor::RTArgList receiver_reader_rt_args;
         receiver_reader_rt_args.reserve(15);
-        receiver_reader_rt_args.push_back(tensor_args.persistent_intermediate_buffer.buffer());
-        receiver_reader_rt_args.push_back(tensor_args.input_tensor.buffer());
+        receiver_reader_rt_args.push_back(tensor_args.persistent_intermediate_buffer.mesh_tensor());
+        receiver_reader_rt_args.push_back(tensor_args.input_tensor.mesh_tensor());
         // clang-format off
         receiver_reader_rt_args.push_back(
             static_cast<uint32_t>(semaphore.address()));  // smuggled-rta-ok: caller GlobalSemaphore excluded from compute_program_hash; re-applied by override_runtime_arguments
@@ -584,7 +585,7 @@ tt::tt_metal::ProgramDescriptor AllToAllAsyncProgram::create_descriptor(
 
         tt::tt_metal::KernelDescriptor::RTArgList receiver_writer_rt_args;
         receiver_writer_rt_args.reserve(13);
-        receiver_writer_rt_args.push_back(tensor_args.persistent_output_buffer.buffer());
+        receiver_writer_rt_args.push_back(tensor_args.persistent_output_buffer.mesh_tensor());
         receiver_writer_rt_args.push_back(in_row_tiles);
         receiver_writer_rt_args.push_back(in_col_tiles);
         receiver_writer_rt_args.push_back(receiver_input_row_device_stride);
@@ -612,9 +613,9 @@ void AllToAllAsyncProgram::override_runtime_arguments(
     (void)tensor_return_value;
     (void)coord;
 
-    const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
-    const uint32_t intermediate_addr = tensor_args.persistent_intermediate_buffer.buffer()->address();
-    const uint32_t output_addr = tensor_args.persistent_output_buffer.buffer()->address();
+    const uint32_t input_addr = tensor_args.input_tensor.mesh_buffer().address();
+    const uint32_t intermediate_addr = tensor_args.persistent_intermediate_buffer.mesh_buffer().address();
+    const uint32_t output_addr = tensor_args.persistent_output_buffer.mesh_buffer().address();
     const uint32_t semaphore_addr = static_cast<uint32_t>(operation_attributes.semaphore.address());
 
     auto& sender_reader_args_by_core = tt::tt_metal::GetRuntimeArgs(program, kWorkerSenderReaderKernelIdx);

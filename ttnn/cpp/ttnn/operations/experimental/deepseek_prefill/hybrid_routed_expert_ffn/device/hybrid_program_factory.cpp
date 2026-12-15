@@ -27,22 +27,82 @@
 #include <utility>
 #include <vector>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt_stl/assert.hpp>
 #include "ttnn/operations/experimental/deepseek_prefill/moe_fused_swiglu/device/moe_fused_swiglu_geometry.hpp"
 #include <initializer_list>
 #include <map>
 #include <tuple>
 #include <unordered_map>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <limits>
 #include "hybrid_half_merge.hpp"
+
+namespace ttnn::operations::experimental::deepseek_prefill::hybrid_routed_expert_ffn {
+namespace {
+
+// Every buffer base the dataflow kernels of both halves read, as ONE block of COMMON runtime args: [0] x, [1] counts,
+// [2] global_expert_idx_table, [3] start (expert_region_offsets, or what the half reads in its place), [4] output,
+// [5] expert_offsets (0 here; the routed expert overlapped with combine sets it, see append_far_run), then from
+// kCommonWeightsBase the per-expert weight and bias bases, role-major with experts_per_chip per role: gate, up, down,
+// and (fuse_bias) gate, up and down bias. The kernels read the same layout; the per-core slots these used to take
+// stay, zeroed, so no other offset moved.
+//
+// Common rather than per core because every core reads the same addresses. Per core they were ~11k buffer bindings
+// a program, every one re-patched on each program-cache hit, and the routed expert overlapped with combine carries a
+// copy of the program per chip: untraced, that patching made the overlap host-bound. One block serves both halves
+// of the merged kernel; see merge_kernel.
+//
+// weights_from_table leaves the three weight roles out, so the bias roles start at kCommonWeightsBase: the union
+// kernel reads the weight bases from its weight table, and common args sit in the same kernel-config ring that
+// table keeps them out of. Both halves of one union pass the same flag, so their blocks stay identical.
+constexpr uint32_t kCommonWeightsBase = 6;
+
+tt::tt_metal::KernelDescriptor::RTArgList routed_expert_common_args(
+    const tt::tt_metal::MeshTensor& x,
+    const tt::tt_metal::MeshTensor& counts,
+    const tt::tt_metal::MeshTensor& global_expert_idx_table,
+    const tt::tt_metal::MeshTensor& start,
+    const tt::tt_metal::MeshTensor& output,
+    const std::vector<Tensor>& gate,
+    const std::vector<Tensor>& up,
+    const std::vector<Tensor>& down,
+    const std::vector<Tensor>& gate_biases,
+    const std::vector<Tensor>& up_biases,
+    const std::vector<Tensor>& down_biases,
+    bool fuse_bias,
+    bool weights_from_table) {
+    tt::tt_metal::KernelDescriptor::RTArgList args;
+    args.reserve(kCommonWeightsBase + (((weights_from_table ? 0 : 3) + (fuse_bias ? 3 : 0)) * gate.size()));
+    for (const auto* tensor : {&x, &counts, &global_expert_idx_table, &start, &output}) {
+        args.push_back(*tensor);
+    }
+    args.push_back(0u);  // expert_offsets, set by append_far_run
+    if (!weights_from_table) {
+        for (const auto* role : {&gate, &up, &down}) {
+            for (const auto& tensor : *role) {
+                args.push_back(tensor.mesh_tensor());
+            }
+        }
+    }
+    if (fuse_bias) {
+        for (const auto* role : {&gate_biases, &up_biases, &down_biases}) {
+            for (const auto& tensor : *role) {
+                args.push_back(tensor.mesh_tensor());
+            }
+        }
+    }
+    return args;
+}
+
+}  // namespace
+}  // namespace ttnn::operations::experimental::deepseek_prefill::hybrid_routed_expert_ffn
 
 namespace ttnn::operations::experimental::deepseek_prefill::hybrid_routed_expert_ffn::fused {
 namespace {
@@ -476,14 +536,14 @@ void append_to_descriptor(
 
     const bool direct_write = tensor_arguments.expert_region_offsets.has_value();
     const Tensor& start_tensor = direct_write ? *tensor_arguments.expert_region_offsets : tensor_arguments.counts;
-    const uint32_t dram_alignment = hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*device).dram_alignment();
     const uint32_t idx_page =
-        std::max<uint32_t>(tensor_arguments.global_expert_idx_table.buffer()->aligned_page_size(), dram_alignment);
-    const uint32_t start_page = std::max<uint32_t>(start_tensor.buffer()->aligned_page_size(), dram_alignment);
+        std::max<uint32_t>(tensor_arguments.global_expert_idx_table.mesh_buffer().aligned_page_size(), dram_alignment);
+    const uint32_t start_page = std::max<uint32_t>(start_tensor.mesh_buffer().aligned_page_size(), dram_alignment);
     // aligned_page_size() is a 64-bit DeviceAddr, and a narrowing conversion inside a braced-init
     // list is ill-formed, so the cast is what lets the three bounds share one std::max.
     const uint32_t counts_page = std::max<uint32_t>(
-        {static_cast<uint32_t>(tensor_arguments.counts.buffer()->aligned_page_size()), dram_alignment, start_page});
+        {static_cast<uint32_t>(tensor_arguments.counts.mesh_buffer().aligned_page_size()), dram_alignment, start_page});
     const bool phase_alias = blocking.phase_cb_alias(output_tile);
     const uint64_t l1_need = blocking.l1_bytes(activations_are_row_major, output_tile, true);
     TT_FATAL(
@@ -570,9 +630,9 @@ void append_to_descriptor(
         activations_are_row_major,
         phase_alias,
         direct_write,
-        tensor_arguments.activations.buffer()->page_size(),
+        tensor_arguments.activations.mesh_buffer().page_size(),
         activation_slice,
-        std::max<uint32_t>(tensor_arguments.counts.buffer()->aligned_page_size(), dram_alignment),
+        std::max<uint32_t>(tensor_arguments.counts.mesh_buffer().aligned_page_size(), dram_alignment),
         idx_page,
         static_cast<uint32_t>(tensor_arguments.counts.logical_shape()[-1]),
         start_page,
@@ -583,14 +643,14 @@ void append_to_descriptor(
         wd);
     append(reader_ct, x_mcast_ct);
     append(reader_ct, h_mcast_ct);
-    for (auto* buffer :
-         {tensor_arguments.activations.buffer(),
-          tensor_arguments.w_gates[0].buffer(),
-          tensor_arguments.w_downs[0].buffer(),
-          tensor_arguments.counts.buffer(),
-          tensor_arguments.global_expert_idx_table.buffer(),
-          start_tensor.buffer()}) {
-        TensorAccessorArgs(buffer).append_to(reader_ct);
+    for (const auto* tensor :
+         {&tensor_arguments.activations,
+          &tensor_arguments.w_gates.front(),
+          &tensor_arguments.w_downs.front(),
+          &tensor_arguments.counts,
+          &tensor_arguments.global_expert_idx_table,
+          &start_tensor}) {
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(reader_ct);
     }
     // Bias CB ids then the three bias accessors, appended last so every offset the reader already
     // derives is unmoved. Only present when fuse_bias, which is in the program cache key.
@@ -598,11 +658,11 @@ void append_to_descriptor(
         reader_ct.push_back(geo::CB_GATE_BIAS);
         reader_ct.push_back(geo::CB_UP_BIAS);
         reader_ct.push_back(geo::CB_DOWN_BIAS);
-        for (auto* buffer :
-             {tensor_arguments.gate_biases[0].buffer(),
-              tensor_arguments.up_biases[0].buffer(),
-              tensor_arguments.down_biases[0].buffer()}) {
-            TensorAccessorArgs(buffer).append_to(reader_ct);
+        for (const auto* tensor :
+             {&tensor_arguments.gate_biases.front(),
+              &tensor_arguments.up_biases.front(),
+              &tensor_arguments.down_biases.front()}) {
+            TensorAccessorArgs(tensor->mesh_tensor()).append_to(reader_ct);
         }
     }
 
@@ -617,9 +677,9 @@ void append_to_descriptor(
         output_tile,
         wg,
         wd);
-    for (auto* buffer :
-         {tensor_arguments.w_ups[0].buffer(), tensor_return_value.buffer(), tensor_arguments.w_downs[0].buffer()}) {
-        TensorAccessorArgs(buffer).append_to(writer_ct);
+    for (const auto* tensor :
+         {&tensor_arguments.w_ups.front(), &std::as_const(tensor_return_value), &tensor_arguments.w_downs.front()}) {
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(writer_ct);
     }
     auto compute_ct = make_compute_ct(blocking, experts_per_chip, activations_are_row_major);
 
@@ -705,13 +765,14 @@ void append_to_descriptor(
             const auto x_mcast_args = rotating_mcast_args(device, NOC::NOC_0, 0, OY + y, hgroups - 1, OY + y);
             reader_args.reserve(
                 17 + 2 * kgroups + x_mcast_args.size() + h_mcast_rect.size() +
-                h_group_rect_args[y / blocking.mgroup_rows].size() + 2u * experts_per_chip);
+                h_group_rect_args[y / blocking.mgroup_rows].size());
+            // Slots 1-5 and 16 once held buffer bases, which are common runtime args now (see
+            // routed_expert_common_args). Kept, zeroed, so the offsets after them stay put; plain values, so no
+            // binding re-patches them on a program-cache hit.
             reader_args.push_back(0u);  // reserved runtime slot
-            reader_args.push_back(tensor_arguments.activations.buffer());
-            reader_args.push_back(tensor_arguments.w_gates[0].buffer());
-            reader_args.push_back(tensor_arguments.w_downs[0].buffer());
-            reader_args.push_back(tensor_arguments.counts.buffer());
-            reader_args.push_back(tensor_arguments.global_expert_idx_table.buffer());
+            for (uint32_t slot = 1; slot <= 5; ++slot) {
+                reader_args.push_back(0u);
+            }
             reader_args.push_back(blocking.kr_sizes[y]);
             reader_args.push_back(blocking.kr_starts[y]);
             reader_args.push_back(blocking.hn_starts[x]);
@@ -722,7 +783,7 @@ void append_to_descriptor(
             reader_args.push_back(blocking.ec_group_starts[group_index]);
             reader_args.push_back(x);
             reader_args.push_back(y);
-            reader_args.push_back(start_tensor.buffer());
+            reader_args.push_back(0u);  // 16, start: a common runtime arg
             for (uint32_t row = 0; row < kgroups; ++row) {
                 const auto [vx, vy] = virtual_core(device, x, OY + row);
                 reader_args.push_back(vx);
@@ -735,35 +796,15 @@ void append_to_descriptor(
             for (const uint32_t arg : h_group_rect_args[y / blocking.mgroup_rows]) {
                 reader_args.push_back(arg);
             }
-            // Per-expert weight bases, role-major, at the END of the list: every earlier offset the
-            // kernels derive from HGROUPS/KGROUPS stays where it was, so only one new constexpr
-            // offset per kernel tracks this table.
-            if (!operation_arguments.weights_from_table) {
-                for (const auto& w_gate : tensor_arguments.w_gates) {
-                    reader_args.push_back(w_gate.buffer());
-                }
-                for (const auto& w_down : tensor_arguments.w_downs) {
-                    reader_args.push_back(w_down.buffer());
-                }
-            }
-            // Per-expert bias bases, role-major, after the weight table for the same reason it sits
-            // last: one new constexpr offset in the reader and nothing above it moves.
-            if (operation_arguments.fuse_bias) {
-                for (const auto* list :
-                     {&tensor_arguments.gate_biases, &tensor_arguments.up_biases, &tensor_arguments.down_biases}) {
-                    for (const auto& bias : *list) {
-                        reader_args.push_back(bias.buffer());
-                    }
-                }
-            }
             reader_descriptor.emplace_runtime_args(core, reader_args);
 
             KernelDescriptor::RTArgList writer_args;
-            writer_args.reserve(17 + 2 * kgroups + 4 + 2u * experts_per_chip);
+            writer_args.reserve(17 + 2 * kgroups + 4);
             writer_args.push_back(0u);  // reserved runtime slot
-            writer_args.push_back(tensor_arguments.w_ups[0].buffer());
-            writer_args.push_back(tensor_return_value.buffer());
-            writer_args.push_back(tensor_arguments.w_downs[0].buffer());
+            // Slots 1-3 once held buffer bases (2 the output), common runtime args now; kept, zeroed.
+            writer_args.push_back(0u);
+            writer_args.push_back(0u);
+            writer_args.push_back(0u);
             writer_args.push_back(blocking.kr_sizes[y]);
             writer_args.push_back(blocking.kr_starts[y]);
             writer_args.push_back(blocking.hn_starts[x]);
@@ -786,14 +827,6 @@ void append_to_descriptor(
             for (uint32_t arg = 0; arg < 4; ++arg) {
                 writer_args.push_back(h_mcast_noc1_args[arg]);
             }
-            if (!operation_arguments.weights_from_table) {
-                for (const auto& w_up : tensor_arguments.w_ups) {
-                    writer_args.push_back(w_up.buffer());
-                }
-                for (const auto& w_down : tensor_arguments.w_downs) {
-                    writer_args.push_back(w_down.buffer());
-                }
-            }
             writer_descriptor.emplace_runtime_args(core, writer_args);
 
             compute_descriptor.emplace_runtime_args(
@@ -807,6 +840,23 @@ void append_to_descriptor(
                  y});
         }
     }
+
+    const auto common_args = routed_expert_common_args(
+        tensor_arguments.activations.mesh_tensor(),
+        tensor_arguments.counts.mesh_tensor(),
+        tensor_arguments.global_expert_idx_table.mesh_tensor(),
+        start_tensor.mesh_tensor(),
+        tensor_return_value.mesh_tensor(),
+        tensor_arguments.w_gates,
+        tensor_arguments.w_ups,
+        tensor_arguments.w_downs,
+        tensor_arguments.gate_biases,
+        tensor_arguments.up_biases,
+        tensor_arguments.down_biases,
+        operation_arguments.fuse_bias,
+        operation_arguments.weights_from_table);
+    reader_descriptor.emplace_common_runtime_args(common_args);
+    writer_descriptor.emplace_common_runtime_args(common_args);
 
     descriptor.kernels.push_back(std::move(reader_descriptor));
     descriptor.kernels.push_back(std::move(writer_descriptor));
@@ -1154,13 +1204,13 @@ void validate(const OperationArguments& operation_arguments, const TensorArgumen
         }
         for (const auto& [name, tensor] : alias_candidates) {
             TT_FATAL(
-                output.buffer()->address() != tensor->buffer()->address(),
+                output.mesh_buffer().address() != tensor->mesh_buffer().address(),
                 "moe_fused_swiglu: output must not alias {}; device readers can overlap output writeback",
                 name);
         }
         if (tensor_arguments.expert_region_offsets.has_value()) {
             TT_FATAL(
-                output.buffer()->address() != tensor_arguments.expert_region_offsets->buffer()->address(),
+                output.mesh_buffer().address() != tensor_arguments.expert_region_offsets->mesh_buffer().address(),
                 "moe_fused_swiglu: output must not alias expert_region_offsets");
         }
     }
@@ -1673,19 +1723,19 @@ void append_to_descriptor(
     // per weight role covers every expert (identical shape/layout), and the
     // kernels build a per-expert accessor from that descriptor + the per-expert
     // base address (passed as a runtime-arg).
-    auto* x_buffer = t.x.buffer();
-    auto* gate_buffer = t.gate_projs[0].buffer();
-    auto* up_buffer = t.up_projs[0].buffer();
-    auto* down_buffer = t.down_projs[0].buffer();
-    auto* counts_buffer = t.counts.buffer();
-    auto* idx_buffer = t.global_expert_idx_table.buffer();
-    auto* out_buffer = tensor_return_value.buffer();
+    const auto& x_tensor = t.x.mesh_tensor();
+    const auto& gate_tensor = t.gate_projs[0].mesh_tensor();
+    const auto& up_tensor = t.up_projs[0].mesh_tensor();
+    const auto& down_tensor = t.down_projs[0].mesh_tensor();
+    const auto& counts_tensor = t.counts.mesh_tensor();
+    const auto& idx_tensor = t.global_expert_idx_table.mesh_tensor();
+    const auto& out_tensor = tensor_return_value.mesh_tensor();
 
     // expert_region_offsets is a mandatory input (validated in the device op):
     // the writer always writes an expert's output straight into the shared
     // output buffer at start[global_id]/TILE tile-rows (fusing ttnn::insert),
     // and the reader always reads x from the same region.
-    auto* start_buffer = t.expert_region_offsets->buffer();
+    const auto& start_tensor = t.expert_region_offsets->mesh_tensor();
     // dst_M_tiles bounds destination writes: the shared output buffer's
     // tile-row count.
     const uint32_t dst_M_tiles = tensor_return_value.padded_shape()[-2] / TILE;
@@ -1947,7 +1997,7 @@ void append_to_descriptor(
     const uint32_t counts_num_entries = static_cast<uint32_t>(t.counts.logical_shape()[-1]);
     const uint32_t idx_num_entries = static_cast<uint32_t>(t.global_expert_idx_table.logical_shape()[-1]);
     uint32_t counts_scratch_bytes = std::max<uint32_t>(
-        static_cast<uint32_t>(counts_buffer->aligned_page_size()),
+        static_cast<uint32_t>(counts_tensor.mesh_buffer().aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
     // The start-chunk table lands past the counts, 64-byte aligned because it is read straight from DRAM.
     const uint32_t far_ext_off = (counts_scratch_bytes + 63u) & ~63u;
@@ -1956,7 +2006,7 @@ void append_to_descriptor(
             far_ext_off + ((counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)) + 63u) & ~63u);
     }
     const uint32_t idx_scratch_bytes = std::max<uint32_t>(
-        static_cast<uint32_t>(idx_buffer->aligned_page_size()),
+        static_cast<uint32_t>(idx_tensor.mesh_buffer().aligned_page_size()),
         idx_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
     descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = counts_scratch_bytes,
@@ -1988,7 +2038,7 @@ void append_to_descriptor(
     // size it to the real per-call requirement (lands the tensor's page and holds
     // every region-offset entry) rather than the old fixed MAX_GLOBAL_EXPERTS floor.
     const uint32_t start_scratch_bytes = std::max<uint32_t>(
-        static_cast<uint32_t>(start_buffer->aligned_page_size()),
+        static_cast<uint32_t>(start_tensor.mesh_buffer().aligned_page_size()),
         counts_num_entries * static_cast<uint32_t>(sizeof(uint32_t)));
     descriptor.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = start_scratch_bytes,
@@ -2079,16 +2129,16 @@ void append_to_descriptor(
         gu_shard_w,  // 34
         d_shard_w,   // 35
     };
-    tt::tt_metal::TensorAccessorArgs(x_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(gate_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(counts_buffer).append_to(reader_ct_args);
-    tt::tt_metal::TensorAccessorArgs(idx_buffer).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(x_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(gate_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(up_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(down_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(counts_tensor).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(idx_tensor).append_to(reader_ct_args);
     // `start` (= expert_region_offsets) accessor — appended last, matching the
     // reader's accessor stream. Always read: x is the shared dispatched buffer
     // and each expert's rows begin at start[global_id].
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(reader_ct_args);
+    tt::tt_metal::TensorAccessorArgs(start_tensor).append_to(reader_ct_args);
 
     // FUSE_BIAS: after the `start` accessor, append the 3 bias CB ids then the 3
     // bias tensor accessors (gate, up, down). The reader reads them at the
@@ -2106,9 +2156,9 @@ void append_to_descriptor(
         reader_ct_args.push_back(CB_DOWN_BIAS);
         // Representative expert-0 bias buffers describe the layout; per-expert
         // bias base addresses are passed as runtime-arg arrays below.
-        tt::tt_metal::TensorAccessorArgs(t.gate_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.up_biases[0].buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(t.down_biases[0].buffer()).append_to(reader_ct_args);
+        tt::tt_metal::TensorAccessorArgs(t.gate_biases[0].mesh_tensor()).append_to(reader_ct_args);
+        tt::tt_metal::TensorAccessorArgs(t.up_biases[0].mesh_tensor()).append_to(reader_ct_args);
+        tt::tt_metal::TensorAccessorArgs(t.down_biases[0].mesh_tensor()).append_to(reader_ct_args);
         reader_defines["FUSE_BIAS"] = "1";
     }
     tt::tt_metal::KernelDescriptor reader_descriptor{
@@ -2180,12 +2230,12 @@ void append_to_descriptor(
     };
     // Accessor compile-arg stream order MUST match the writer kernel:
     // out, then start, then up (UP_SPLIT).
-    tt::tt_metal::TensorAccessorArgs(out_buffer).append_to(writer_ct_args);
-    tt::tt_metal::TensorAccessorArgs(start_buffer).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(out_tensor).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(start_tensor).append_to(writer_ct_args);
     // up accessor follows start; used only when the writer handles `up`.
-    tt::tt_metal::TensorAccessorArgs(up_buffer).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(up_tensor).append_to(writer_ct_args);
     // DOWN_SPLIT: down accessor follows up in the writer's compile-arg stream.
-    tt::tt_metal::TensorAccessorArgs(down_buffer).append_to(writer_ct_args);
+    tt::tt_metal::TensorAccessorArgs(down_tensor).append_to(writer_ct_args);
 
     tt::tt_metal::KernelDescriptor writer_descriptor{
         .kernel_source =
@@ -2428,11 +2478,11 @@ void append_to_descriptor(
         //  30..36: COUNTS_BCAST (is_counts_reader, rect x0,y0,x1,y1, sem, receivers)
         //  37..38: DOWN_SPLIT go/done sem ids
         //  39..39+2*GRID_X-1: M-row NoC coord table (GRID_X pairs of x, y)
-        //  39+2*GRID_X: start_addr (expert_region_offsets)
+        //  39+2*GRID_X: 0 (start: common runtime arg 3)
         tt::tt_metal::KernelDescriptor::RTArgList reader_args;
-        reader_args.push_back(x_buffer);
-        reader_args.push_back(counts_buffer);
-        reader_args.push_back(idx_buffer);
+        // 0-2 and the start slot once held buffer bases, common runtime args now (see routed_expert_common_args).
+        // Kept, zeroed, so no offset moves; plain values, so no binding re-patches them on a program-cache hit.
+        reader_args.append(std::vector<uint32_t>{0u, 0u, 0u});
         reader_args.append(std::vector<uint32_t>{
             my_mt,
             my_nt_gu,
@@ -2494,67 +2544,31 @@ void append_to_descriptor(
             reader_args.push_back(static_cast<uint32_t>(noc.x));
             reader_args.push_back(static_cast<uint32_t>(noc.y));
         }
-        // start_addr — reader arg at M_ROW_NOC_RT_OFFSET + 2*GRID_X (see layout
-        // comment). Same buffer the writer gets. Always read (x is the shared
-        // buffer; each expert's rows begin at start[global_id]).
-        reader_args.push_back(start_buffer);
-        // Per-expert weight base addresses, appended after start_addr in three
-        // contiguous blocks of experts_per_chip each: gate[0..N), up[0..N),
-        // down[0..N).
-        // Left out when the union kernel reads them from its weight table instead.
-        for (uint32_t e = 0; e < experts_per_chip && !weights_from_table; ++e) {
-            reader_args.push_back(t.gate_projs[e].buffer());
-        }
-        for (uint32_t e = 0; e < experts_per_chip && !weights_from_table; ++e) {
-            reader_args.push_back(t.up_projs[e].buffer());
-        }
-        for (uint32_t e = 0; e < experts_per_chip && !weights_from_table; ++e) {
-            reader_args.push_back(t.down_projs[e].buffer());
-        }
-        // FUSE_BIAS: per-expert bias base addresses in three further blocks
-        // (gate_bias[0..N), up_bias[0..N), down_bias[0..N)) after the weights.
-        if (fuse_bias) {
-            for (uint32_t e = 0; e < experts_per_chip; ++e) {
-                reader_args.push_back(t.gate_biases[e].buffer());
-            }
-            for (uint32_t e = 0; e < experts_per_chip; ++e) {
-                reader_args.push_back(t.up_biases[e].buffer());
-            }
-            for (uint32_t e = 0; e < experts_per_chip; ++e) {
-                reader_args.push_back(t.down_biases[e].buffer());
-            }
-        }
+        // The start slot, at M_ROW_NOC_RT_OFFSET + 2*GRID_X: its base is a common runtime arg now.
+        reader_args.push_back(0u);
         reader_descriptor.emplace_runtime_args(core, reader_args);
 
         // Writer runtime arg layout (must match unified_routed_expert_ffn_writer.cpp):
-        //   0: output_addr  1: my_mt  2: my_nt_d
-        //   3: start_addr (expert_region_offsets)
+        //   0: 0 (output: common runtime arg 4)  1: my_mt  2: my_nt_d
+        //   3: 0 (start: common runtime arg 3)
         //   4: my_nt_gu  5: is_up_sender (gy==0)
         //   6: up_go_sem_id  7: up_done_sem_id  (UP_SPLIT local same-core handshake)
-        //   8..8+N-1: per-expert `up` base addresses
+        //   8, 9: down_go/down_done sem ids  10..18: IN1_WRITER_MCAST
+        // The per-expert `up` and `down` bases are common runtime args; see expert_weight_common_args.
         tt::tt_metal::KernelDescriptor::RTArgList writer_args;
-        writer_args.push_back(out_buffer);  // 0
+        writer_args.push_back(0u);  // 0, output: a common runtime arg
         writer_args.append(std::vector<uint32_t>{
             my_mt,    // 1
             my_nt_d,  // 2
         });
-        writer_args.push_back(start_buffer);  // 3
+        writer_args.push_back(0u);  // 3, start: a common runtime arg
         writer_args.append(std::vector<uint32_t>{
             my_nt_gu,                              // 4
             static_cast<uint32_t>(is_in1_sender),  // 5 is_up_sender
             up_go_sem_id,                          // 6
             up_done_sem_id,                        // 7
         });
-        // Per-expert `up` base addresses (UP_SPLIT). Both blocks are left out when the union kernel
-        // reads them from its weight table instead.
-        for (uint32_t e = 0; e < experts_per_chip && !weights_from_table; ++e) {
-            writer_args.push_back(t.up_projs[e].buffer());
-        }
-        // DOWN_SPLIT: per-expert down base addresses follow the up block (DOWN_RT),
-        // then the two dedicated go/done sem ids.
-        for (uint32_t e = 0; e < experts_per_chip && !weights_from_table; ++e) {
-            writer_args.push_back(t.down_projs[e].buffer());
-        }
+        // DOWN_SPLIT: the two dedicated go/done sem ids.
         writer_args.push_back(down_go_sem_id);
         writer_args.push_back(down_done_sem_id);
         // IN1_WRITER_MCAST (9): the NoC-0 rectangle (the writer swaps the corners for
@@ -2592,6 +2606,23 @@ void append_to_descriptor(
              GRID_X,                                                    // 3 tilize-once: M-row width
              gy});                                                      // 4 tilize-once: own row
     }
+
+    const auto common_args = routed_expert_common_args(
+        x_tensor,
+        counts_tensor,
+        idx_tensor,
+        start_tensor,
+        out_tensor,
+        t.gate_projs,
+        t.up_projs,
+        t.down_projs,
+        t.gate_biases,
+        t.up_biases,
+        t.down_biases,
+        fuse_bias,
+        weights_from_table);
+    reader_descriptor.emplace_common_runtime_args(common_args);
+    writer_descriptor.emplace_common_runtime_args(common_args);
 
     descriptor.kernels.push_back(std::move(reader_descriptor));
     descriptor.kernels.push_back(std::move(writer_descriptor));
@@ -3104,7 +3135,8 @@ void validate_arguments(const HybridRoutedExpertFfnParams& op, const HybridRoute
         // alignment, so anything but exactly that layout reads the wrong words.
         const auto& table = *t.weight_table;
         const uint32_t entries = 3 * op.experts_per_chip;
-        const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+        const uint32_t dram_alignment =
+            tt::tt_metal::experimental::get_device_properties(*t.x.device()).dram_alignment();
         const uint32_t read_bytes =
             (entries * static_cast<uint32_t>(sizeof(uint32_t)) + dram_alignment - 1) / dram_alignment * dram_alignment;
         TT_FATAL(
@@ -3198,6 +3230,7 @@ tt::tt_metal::ProgramDescriptor create_hybrid_program_descriptor(
         .buffer = weights_from_table ? t.weight_table->buffer() : nullptr, .experts_per_chip = op.experts_per_chip};
     MergeReport report;
     auto merged = merge_halves(
+        *t.x.device(),
         std::move(fused_descriptor),
         std::move(unified_descriptor),
         merged_kernel_sources(),

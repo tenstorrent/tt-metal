@@ -6,11 +6,11 @@
 
 #include <string>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "hostdevcommon/common_values.hpp"
 #include "llrt.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -146,7 +146,7 @@ inline bool move_tiles_to_dram(
     bool pass = true;
     int tile_size = 512;  // 32*32 packed into uint32_t
     int start_index = 0;
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     std::vector<uint32_t> tile;
     std::vector<uint32_t> tiles;
     for (int i = 0; i < tiles_r; i++) {

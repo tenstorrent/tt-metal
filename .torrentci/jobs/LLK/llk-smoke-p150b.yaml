@@ -1,0 +1,128 @@
+---
+# PR Gate llk-smoke-tests blackhole on one p150b each, as its three pytest-split groups.
+# least_duration has no recorded durations here, so the groups may be unbalanced.
+# 20Gi: anon peaked at 15.2 GiB over nine runs at 8 CPUs; at 16 CPUs xdist workers were killed at 24 GiB.
+jobs:
+  - id: llk-smoke-p150b-g1
+    name: LLK smoke p150b (1/3)
+    description: Run PR Gate LLK smoke tests group 1/3 on one p150b
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: group-1
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests;
+              pytest -q --override-ini=log_cli=false -n auto -x --dist=worksteal -m "$PYTEST_MARKERS"
+              --splits 3 --group 1 --splitting-algorithm least_duration
+              --timeout=60 --durations=25 .
+  - id: llk-smoke-p150b-g2
+    name: LLK smoke p150b (2/3)
+    description: Run PR Gate LLK smoke tests group 2/3 on one p150b
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: group-2
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests;
+              pytest -q --override-ini=log_cli=false -n auto -x --dist=worksteal -m "$PYTEST_MARKERS"
+              --splits 3 --group 2 --splitting-algorithm least_duration
+              --timeout=60 --durations=25 .
+  - id: llk-smoke-p150b-g3
+    name: LLK smoke p150b (3/3)
+    description: Run PR Gate LLK smoke tests group 3/3 on one p150b
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: p150b
+        resources:
+          requests:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 20Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: blackhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: group-3
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests;
+              pytest -q --override-ini=log_cli=false -n auto -x --dist=worksteal -m "$PYTEST_MARKERS"
+              --splits 3 --group 3 --splitting-algorithm least_duration
+              --timeout=60 --durations=25 .

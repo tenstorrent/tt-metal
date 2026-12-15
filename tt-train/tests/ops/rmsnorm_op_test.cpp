@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <utility>
 #include <vector>
@@ -23,6 +25,7 @@
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
+#include "metal/ops/common/rmsnorm_common.hpp"
 #include "metal/ops/rmsnorm_bw/device/rmsnorm_bw_device_operation.hpp"
 #include "metal/ops/rmsnorm_fw/device/rmsnorm_fw_device_operation.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
@@ -32,6 +35,7 @@
 
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
+using ttml::metal::ops::rmsnorm::kMaxRowSlices;
 
 class RMSNormOpTest : public ::testing::Test {
 protected:
@@ -416,7 +420,7 @@ static void CompareKernelVsComposite(const std::vector<uint32_t>& shape, const b
 //
 // - Memory usage patterns: L1 cache fit vs overflow
 // - Width alignment: C % 32 == 0 vs not (masking required)
-// - Block sizes: 1 and 2 in both passes; the forward also uses 3 when 3 divides Wt (NanoLlama, Wt = 12)
+// - Block sizes: 1 and 2 in both passes; the forward also uses 3 when 3 divides a core's tiles of the row
 // - Scale testing: small to very large tensor dimensions
 // - Training scenarios: realistic model shapes (NanoLlama, etc.)
 // ============================================================================
@@ -425,8 +429,9 @@ TEST_F(RMSNormOpTest, RMSNorm_Compare_Basic_Small) {
     CompareKernelVsComposite({1U, 1U, 2U, 32U});
 }
 
-// Which L1 path a width takes on Blackhole: the backward keeps the row in L1 up to about C = 7.4K; the forward
+// Which L1 path a whole row takes on Blackhole: the backward keeps the row in L1 up to about C = 7.4K; the forward
 // keeps everything in L1 up to about C = 11K and everything but gamma up to about C = 22K. Wider rows stream.
+// Most single tile-rows below are cut into 16 slices that stay in L1; RMSNormModes' _WholeRows cases keep whole rows.
 
 // Test aligned dimensions (C % 32 == 0) that fit in L1 cache
 TEST_F(RMSNormOpTest, RMSNorm_Compare_Aligned_FitsInL1) {
@@ -437,21 +442,21 @@ TEST_F(RMSNormOpTest, RMSNorm_Compare_Aligned_FitsInL1) {
     CompareKernelVsComposite({1U, 1U, 1U, 4096U});
 }
 
-// Regression: Qwen3-32B hidden size. C = 5120 (Wt = 160) previously tripped the backward's
-// under-counted L1 fit-check into the "everything fits in L1" path and then OOM'd on CB allocation.
+// Qwen3-32B hidden size, C = 5120 (Wt = 160): its single tile-row is split into column slices. RMSNormModes keeps
+// the whole-row regression of this width.
 TEST_F(RMSNormOpTest, RMSNorm_Compare_Aligned_Qwen3_32B_Hidden) {
     CompareKernelVsComposite({1U, 1U, 32U, 5120U});
 }
 
-// Test aligned dimensions (C % 32 == 0) where the forward fits in L1 and the backward does not
+// Test aligned dimensions (C % 32 == 0) where a whole row fits in L1 for the forward and not for the backward
 TEST_F(RMSNormOpTest, RMSNorm_Compare_Aligned_BwDoesNotFitInL1) {
-    // C = 8192 (1 << 13), the forward keeps everything in L1, the backward streams
+    // C = 8192 (1 << 13): as 16 slices of 16 tiles both passes stay in L1. Plain_1x32x1x8191_WholeRows covers the row.
     CompareKernelVsComposite({1U, 1U, 1U, 8192U});
 }
 
-// Test aligned dimensions (C % 32 == 0) where the forward fits in L1 except for gamma
+// Test aligned dimensions (C % 32 == 0) where a whole row fits in the forward's L1 except for gamma
 TEST_F(RMSNormOpTest, RMSNorm_Compare_Aligned_FwL1ExceptGamma) {
-    // C = 16384 (1 << 14), the forward keeps everything but gamma in L1, the backward streams
+    // C = 16384 (1 << 14): as 16 slices of 32 tiles both passes stay in L1. Plain_1x32x1x16384_WholeRows covers rows.
     CompareKernelVsComposite({1U, 1U, 1U, 16384U});
 }
 
@@ -470,9 +475,9 @@ TEST_F(RMSNormOpTest, RMSNorm_Compare_Unaligned_FitsInL1) {
     CompareKernelVsComposite({1U, 1U, 1U, 4095U});
 }
 
-// Test unaligned dimensions (C % 32 != 0) where the forward fits in L1 except for gamma
+// Test unaligned dimensions (C % 32 != 0) where a whole row fits in the forward's L1 except for gamma
 TEST_F(RMSNormOpTest, RMSNorm_Compare_Unaligned_FwL1ExceptGamma) {
-    // C = 16383 ((1 << 14) - 1), requires masking, the forward keeps everything but gamma in L1, the backward streams
+    // C = 16383 ((1 << 14) - 1): 16 slices of 32 tiles that stay in L1, and only the last masks.
     CompareKernelVsComposite({1U, 1U, 1U, 16383U});
 }
 
@@ -485,22 +490,23 @@ TEST_F(RMSNormOpTest, RMSNorm_Compare_Unaligned_VeryLargeC) {
     CompareKernelVsComposite({1U, 1U, 1U, 1048558U});
 }
 
-// Test block_size = 1: Wt has no divisor 2 or 3
+// Test block_size = 1: a core's tiles of the row have no divisor 2 or 3. RMSNormModes also streams 24540 whole.
 TEST_F(RMSNormOpTest, RMSNorm_Compare_BlockSize1) {
-    CompareKernelVsComposite({1U, 1U, 1U, 160U});  // C = 160, Wt = 5
-    CompareKernelVsComposite({1U, 1U, 1U, 223U});  // C = 223, Wt = 7, requires masking
-    // C = 12500, Wt = 391, requires masking: the forward keeps everything but gamma in L1, the backward streams
+    CompareKernelVsComposite({1U, 1U, 1U, 160U});  // C = 160, Wt = 5, kept whole
+    // C = 223, Wt = 7, requires masking: 4 slices of 2 tiles (block size 2), the last overlapping 1
+    CompareKernelVsComposite({1U, 1U, 1U, 223U});
+    // C = 12500, Wt = 391, requires masking: 16 slices of 25 tiles, the last overlapping 9
     CompareKernelVsComposite({1U, 1U, 1U, 12500U});
-    // C = 24540, Wt = 767, requires masking: both passes stream
+    // C = 24540, Wt = 767, requires masking: 16 slices of 48 tiles (block sizes 3 and 2), the last overlapping 1
     CompareKernelVsComposite({1U, 1U, 1U, 24540U});
 }
 
-// Test the forward's block_size = 3 on the two paths that don't keep everything in L1. NanoLlama (Wt = 12) covers it on
-// the everything-in-L1 path.
+// Test the forward's block_size = 3 on a sliced row. Plain_1x32x1x12480_WholeRows covers it on the paths that don't
+// keep everything in L1.
 TEST_F(RMSNormOpTest, RMSNorm_Compare_FwBlockSize3) {
-    // C = 12480, Wt = 390: the forward keeps everything but gamma in L1, the backward streams with block size 2
+    // C = 12480, Wt = 390: 16 slices of 25 tiles (block size 1), the last overlapping 10
     CompareKernelVsComposite({1U, 1U, 1U, 12480U});
-    // C = 24480, Wt = 765: both passes stream, the backward with block size 1
+    // C = 24480, Wt = 765: 16 slices of 48 tiles, the forward's block size 3, the last overlapping 3
     CompareKernelVsComposite({1U, 1U, 1U, 24480U});
 }
 
@@ -516,13 +522,14 @@ TEST_F(RMSNormOpTest, RMSNorm_Compare_BlockSize2_EvenC) {
     CompareKernelVsComposite({1U, 1U, 1U, 126U});  // C = 126 (even)
 }
 
-// Frozen gamma (e.g. under LoRA): the backward skips dL/dgamma, on the resident and the streaming path. add_grad drops
+// Frozen gamma (e.g. under LoRA): the backward skips dL/dgamma, on whole rows and on a sliced row. add_grad drops
 // the gradient of a frozen gamma by itself, so the program cache is what shows the skip: after a trained run of the
 // same shape, the frozen run compiles exactly one program, the backward without dL/dgamma.
 TEST_F(RMSNormOpTest, RMSNorm_Compare_FrozenGamma) {
     auto* device = &ttml::autograd::ctx().get_device();
     device->clear_program_cache();
-    for (const auto& shape : {std::vector<uint32_t>{1U, 1U, 32U, 1024U}, std::vector<uint32_t>{1U, 1U, 1U, 16384U}}) {
+    for (const auto& shape :
+         {std::vector<uint32_t>{1U, 1U, 4096U, 512U}, std::vector<uint32_t>{1U, 1U, 1U, 16384U}}) {
         CompareKernelVsComposite(shape, /* train_gamma */ true);
         const auto num_programs = device->num_program_cache_entries();
         CompareKernelVsComposite(shape, /* train_gamma */ false);
@@ -624,14 +631,35 @@ xt::xarray<float> as_stored(const xt::xarray<float>& a, const ttnn::DataType dty
     return ttml::core::to_xtensor(to_device(a, dtype));
 }
 
-// Heads get RMS spread over 2^-2 .. 2^3, so normalizing over the wrong columns cannot pass. The gate reaches into
-// both saturation tails of sigmoid.
+// Plain mode: dy += a * out, with a = 1 and 2 on alternate tile-rows, so sum(out * dy) dominates dx and a dropped,
+// doubled or another tile-row's slice partial in the backward moves dx several times past kDxTol.
+void add_output_multiple(Inputs& in, const Shape& s) {
+    const uint32_t C = s.head_dim;
+    for (uint32_t b = 0; b < s.batch; ++b) {
+        for (uint32_t t = 0; t < s.seq; ++t) {
+            const size_t row = s.head_major_index(b, 0U, t, 0U);
+            double sum_sq = 0.0;
+            for (uint32_t c = 0; c < C; ++c) {
+                sum_sq += static_cast<double>(in.x.data()[row + c]) * in.x.data()[row + c];
+            }
+            const double inv = 1.0 / std::sqrt(sum_sq / C + kEps);
+            const double a = (t / tt::constants::TILE_HEIGHT) % 2U == 0U ? 1.0 : 2.0;
+            for (uint32_t c = 0; c < C; ++c) {
+                in.dy.data()[row + c] += static_cast<float>(a * in.x.data()[row + c] * in.gamma.data()[c] * inv);
+            }
+        }
+    }
+}
+
+// Heads and tile-rows get RMS spread over 2^-2 .. 2^3, so normalizing over the wrong columns, or with the sum of x^2
+// of another tile-row, cannot pass. The gate reaches into both saturation tails of sigmoid.
 Inputs make_inputs(const Shape& s, const uint32_t seed, const ttnn::DataType x_dtype, const bool gated) {
     auto x = ttml::test_utils::make_uniform_xarray<float>(s.head_major(), -1.0F, 1.0F, seed);
     for (uint32_t b = 0; b < s.batch; ++b) {
         for (uint32_t h = 0; h < s.heads; ++h) {
-            const float scale = std::exp2(static_cast<float>(static_cast<int>(h % 6U) - 2));
             for (uint32_t t = 0; t < s.seq; ++t) {
+                const uint32_t tile_row = t / tt::constants::TILE_HEIGHT;
+                const float scale = std::exp2(static_cast<float>(static_cast<int>((h + tile_row) % 6U) - 2));
                 for (uint32_t c = 0; c < s.head_dim; ++c) {
                     x.data()[s.head_major_index(b, h, t, c)] *= scale;
                 }
@@ -642,13 +670,18 @@ Inputs make_inputs(const Shape& s, const uint32_t seed, const ttnn::DataType x_d
     if (gated) {
         gate = as_stored(ttml::test_utils::make_uniform_xarray<float>(s.head_merged(), -20.0F, 20.0F, seed + 1U));
     }
-    return Inputs{
+    Inputs in{
         .x = as_stored(x, x_dtype),
         .gate = std::move(gate),
         .gamma = as_stored(ttml::test_utils::make_uniform_xarray<float>(
             std::vector<uint32_t>{1U, 1U, 1U, s.head_dim}, 0.5F, 1.5F, seed + 2U)),
-        .dy = as_stored(ttml::test_utils::make_uniform_xarray<float>(s.head_merged(), -1.0F, 1.0F, seed + 3U)),
+        .dy = ttml::test_utils::make_uniform_xarray<float>(s.head_merged(), -1.0F, 1.0F, seed + 3U),
     };
+    if (!gated) {
+        add_output_multiple(in, s);
+    }
+    in.dy = as_stored(in.dy);
+    return in;
 }
 
 double sigmoid(const double z) {
@@ -758,13 +791,16 @@ struct RMSNormCase {
     Shape shape;
     bool gated = false;
     ttnn::DataType dtype = ttnn::DataType::BFLOAT16;
+    uint32_t max_row_slices = ttml::metal::ops::rmsnorm::kMaxRowSlices;
+    bool nightly = false;
 };
 
 std::string rmsnorm_case_name(const ::testing::TestParamInfo<RMSNormCase>& info) {
     const auto& c = info.param;
-    return std::string(c.gated ? "Gated_" : "Plain_") + std::to_string(c.shape.batch) + "x" +
-           std::to_string(c.shape.seq) + "x" + std::to_string(c.shape.heads) + "x" + std::to_string(c.shape.head_dim) +
-           (c.dtype == ttnn::DataType::FLOAT32 ? "_fp32" : "_bf16");
+    return std::string(c.nightly ? "NIGHTLY_" : "") + (c.gated ? "Gated_" : "Plain_") +
+           std::to_string(c.shape.batch) + "x" + std::to_string(c.shape.seq) + "x" + std::to_string(c.shape.heads) +
+           "x" + std::to_string(c.shape.head_dim) + (c.dtype == ttnn::DataType::FLOAT32 ? "_fp32" : "_bf16") +
+           (c.max_row_slices == 1U ? "_WholeRows" : "");
 }
 
 std::vector<RMSNormCase> rmsnorm_cases() {
@@ -788,10 +824,37 @@ std::vector<RMSNormCase> rmsnorm_cases() {
     const std::vector<Shape> plain_shapes = {
         // C % 32 != 0 masks the last tile.
         Shape{1, 32, 1, 1000},
-        // With fp32 input the forward keeps everything but gamma in L1 and the backward streams.
-        Shape{1, 32, 1, 8192},
+        // The Qwen3.8 hidden norm: 32 tile-rows of 160 tiles are split into column slices over several cores each; on
+        // 11x10, 6 slices of 27 whose last moves back over 2 tiles of the one before it.
+        Shape{1, 1024, 1, 5120},
+        // 37 tile-rows of 77 tiles: on 11x10, 5 slices of 16 (block size 2) whose last overlaps 3 tiles across two
+        // blocks, row-groups of 2 and of 1 rows in two core groups, and only the last slice masks.
+        Shape{1, 1184, 1, 2463},
+        // One tile-row of 27 tiles: 7 slices of 4 tiles, the last overlapping 1 tile and masked.
+        Shape{1, 32, 1, 863},
+        // 131 tile-rows of 74 tiles: 3 slices of 25 whose last overlaps 1 tile (block size 1), with row-groups of 4
+        // and of 3 rows in two core groups.
+        Shape{1, 4192, 1, 2368},
+        // One tile-row of 512 tiles as 16 slices of 32, the most the planner makes: each partial is 1/16 of the sum.
+        Shape{1, 32, 1, 16384},
+    };
+    // As 5120, with only the last slice masking the partial last tile, which 1000, 2463 and 863 also cover.
+    const std::vector<Shape> nightly_plain_shapes = {
+        Shape{1, 1024, 1, 5119},
+    };
+    // These widths would be sliced, so they keep whole rows to cover the whole-row paths.
+    const std::vector<Shape> whole_row_shapes = {
+        // Regression: the Qwen3-32B hidden size tripped the backward's under-counted L1 fit-check into the "everything
+        // fits in L1" path and then OOM'd on CB allocation.
+        Shape{1, 32, 1, 5120},
+        // With fp32 input the forward keeps everything but gamma in L1 and the backward streams; C % 32 != 0 masks.
+        Shape{1, 32, 1, 8191},
         // With fp32 input both stream.
         Shape{1, 32, 1, 16384},
+        // Forward block size 3 (Wt = 390): bf16 keeps everything but gamma in L1, fp32 streams. The backward streams.
+        Shape{1, 32, 1, 12480},
+        // Wt = 767 has no divisor 2 or 3: both passes stream with block size 1, and C % 32 != 0 masks.
+        Shape{1, 32, 1, 24540},
     };
     std::vector<RMSNormCase> cases;
     for (const auto dtype : {ttnn::DataType::BFLOAT16, ttnn::DataType::FLOAT32}) {
@@ -800,6 +863,12 @@ std::vector<RMSNormCase> rmsnorm_cases() {
         }
         for (const auto& s : plain_shapes) {
             cases.push_back({.shape = s, .gated = false, .dtype = dtype});
+        }
+        for (const auto& s : nightly_plain_shapes) {
+            cases.push_back({.shape = s, .gated = false, .dtype = dtype, .nightly = true});
+        }
+        for (const auto& s : whole_row_shapes) {
+            cases.push_back({.shape = s, .gated = false, .dtype = dtype, .max_row_slices = 1U});
         }
     }
     return cases;
@@ -818,18 +887,24 @@ TEST_P(RMSNormOpParamTest, MatchesReference) {
     const auto gamma = to_device(in.gamma);
     const auto dy = to_device(in.dy);
 
-    const auto fw = ttml::metal::rmsnorm_fw(x, gamma, /* return_intermediates */ true, kEps, gate);
-    expect_close(ttml::core::to_xtensor(fw[0].value()), ref.out, "out");
-    expect_close(ttml::core::to_xtensor(fw[1].value()), ref.rms, "rms");
+    // Only the prims take max_row_slices, so dL_dgamma is summed from its components here instead of by rmsnorm_bw.
+    const auto fw =
+        ttnn::prim::ttml_rmsnorm_fw(x, gamma, gate, /* return_intermediates */ true, kEps, c.max_row_slices);
+    ASSERT_EQ(fw.size(), 2U);
+    expect_close(ttml::core::to_xtensor(fw[0]), ref.out, "out");
+    expect_close(ttml::core::to_xtensor(fw[1]), ref.rms, "rms");
 
     for (const bool compute_dgamma : {true, false}) {
         const std::string suffix = compute_dgamma ? "" : " without dgamma";
-        const auto bw = ttml::metal::rmsnorm_bw(x, gamma, fw[1].value(), dy, compute_dgamma, gate);
+        const auto bw =
+            ttnn::prim::ttml_rmsnorm_bw(x, gamma, fw[1], dy, gate, {.grad_gamma = compute_dgamma}, c.max_row_slices);
         ASSERT_EQ(bw.size(), 3U);
         expect_close(ttml::core::to_xtensor(bw[0].value()), ref.dx, "dx" + suffix, kDxTol);
         ASSERT_EQ(bw[1].has_value(), compute_dgamma);
         if (compute_dgamma) {
-            expect_close(ttml::core::to_xtensor(bw[1].value()), ref.dgamma, "dgamma");
+            const xt::xarray<double> components = xt::cast<double>(ttml::core::to_xtensor(bw[1].value()));
+            const xt::xarray<double> dgamma = xt::sum(components, {0, 1, 2}, xt::keep_dims);
+            expect_close(dgamma, ref.dgamma, "dgamma");
         }
         ASSERT_EQ(bw[2].has_value(), c.gated);
         if (c.gated) {
@@ -878,14 +953,22 @@ TEST_F(RMSNormOpTest, GatedPreallocatedOutputsOnCachedProgram) {
             compute_dgamma ? std::make_optional(ttml::core::zeros(ttnn::Shape(s.head_major()), device)) : std::nullopt;
         const auto first_dgate = ttml::core::zeros(ttnn::Shape(s.head_merged()), device);
         ttnn::prim::ttml_rmsnorm_fw(
-            first_x, first_gamma, first_gate, /* return_intermediates */ true, kEps, first_rms, first_out);
+            first_x,
+            first_gamma,
+            first_gate,
+            /* return_intermediates */ true,
+            kEps,
+            kMaxRowSlices,
+            first_rms,
+            first_out);
         ttnn::prim::ttml_rmsnorm_bw(
             first_x,
             first_gamma,
             first_rms,
             first_dy,
             first_gate,
-            compute_dgamma,
+            {.grad_gamma = compute_dgamma},
+            kMaxRowSlices,
             first_da,
             first_dgamma_components,
             first_dgate);
@@ -907,22 +990,23 @@ TEST_F(RMSNormOpTest, GatedPreallocatedOutputsOnCachedProgram) {
         const auto gamma = to_device(in.gamma);
         const auto dy = to_device(in.dy);
 
-        const auto fw = ttnn::prim::ttml_rmsnorm_fw(x, gamma, gate, /* return_intermediates */ true, kEps, rms, out);
-        const auto bw =
-            ttnn::prim::ttml_rmsnorm_bw(x, gamma, rms, dy, gate, compute_dgamma, da, dgamma_components, dgate);
+        const auto fw =
+            ttnn::prim::ttml_rmsnorm_fw(x, gamma, gate, /* return_intermediates */ true, kEps, kMaxRowSlices, rms, out);
+        const auto bw = ttnn::prim::ttml_rmsnorm_bw(
+            x, gamma, rms, dy, gate, {.grad_gamma = compute_dgamma}, kMaxRowSlices, da, dgamma_components, dgate);
         EXPECT_EQ(device->num_program_cache_entries(), num_programs) << suffix;
 
-        EXPECT_EQ(fw[0].buffer()->address(), out.buffer()->address());
-        EXPECT_EQ(fw[1].buffer()->address(), rms.buffer()->address());
-        EXPECT_EQ(bw[0]->buffer()->address(), da.buffer()->address());
-        EXPECT_EQ(bw[2]->buffer()->address(), dgate.buffer()->address());
+        EXPECT_EQ(fw[0].mesh_buffer().address(), out.mesh_buffer().address());
+        EXPECT_EQ(fw[1].mesh_buffer().address(), rms.mesh_buffer().address());
+        EXPECT_EQ(bw[0]->mesh_buffer().address(), da.mesh_buffer().address());
+        EXPECT_EQ(bw[2]->mesh_buffer().address(), dgate.mesh_buffer().address());
         expect_close(ttml::core::to_xtensor(out), ref.out, "preallocated out" + suffix);
         expect_close(ttml::core::to_xtensor(rms), ref.rms, "preallocated rms" + suffix);
         expect_close(ttml::core::to_xtensor(da), ref.dx, "preallocated dx" + suffix, kDxTol);
         expect_close(ttml::core::to_xtensor(dgate), ref.dgate, "preallocated dgate" + suffix);
         ASSERT_EQ(bw[1].has_value(), compute_dgamma);
         if (compute_dgamma) {
-            EXPECT_EQ(bw[1]->buffer()->address(), dgamma_components->buffer()->address());
+            EXPECT_EQ(bw[1]->mesh_buffer().address(), dgamma_components->mesh_buffer().address());
             const xt::xarray<double> components = xt::cast<double>(ttml::core::to_xtensor(*dgamma_components));
             const xt::xarray<double> dgamma = xt::sum(components, {0, 1, 2}, xt::keep_dims);
             expect_close(dgamma, ref.dgamma, "preallocated dgamma");
@@ -930,36 +1014,47 @@ TEST_F(RMSNormOpTest, GatedPreallocatedOutputsOnCachedProgram) {
     }
 }
 
-// add_grad drops the gradient of a frozen gamma by itself, so the program cache is what shows that the frozen iteration
-// ran the backward without dL/dgamma: it compiles exactly the one program the trained iteration did not.
-TEST_F(RMSNormOpTest, GatedAutogradSkipsFrozenGamma) {
+// add_grad drops the gradient of a frozen tensor by itself, so the program cache is what shows that a frozen iteration
+// ran the backward without the frozen grads: each compiles exactly the one program the fully trained iteration did not.
+// A frozen gamma skips dL/dgamma. A frozen input skips dL/dinput, and with a frozen gamma also du, leaving only
+// dL/dgate.
+TEST_F(RMSNormOpTest, GatedAutogradSkipsFrozenInputs) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
     device->clear_program_cache();
-    for (const bool train_gamma : {true, false}) {
+    struct Trained {
+        bool x;
+        bool gamma;
+    };
+    for (const Trained train :
+         {Trained{true, true}, Trained{true, false}, Trained{false, true}, Trained{false, false}}) {
+        const std::string label =
+            std::string(train.x ? "trained" : "frozen") + " x, " + (train.gamma ? "trained" : "frozen") + " gamma";
         const Shape s{1, 64, 3, 128};
         const auto in = make_inputs(s, 37U, ttnn::DataType::FLOAT32, /* gated */ true);
-        auto x = autograd::create_tensor(to_device(in.x, ttnn::DataType::FLOAT32), /* requires_grad */ true);
+        auto x = autograd::create_tensor(to_device(in.x, ttnn::DataType::FLOAT32), /* requires_grad */ train.x);
         auto gate = autograd::create_tensor(to_device(*in.gate), /* requires_grad */ true);
-        auto gamma = autograd::create_tensor(to_device(in.gamma), /* requires_grad */ train_gamma);
+        auto gamma = autograd::create_tensor(to_device(in.gamma), /* requires_grad */ train.gamma);
 
         const auto num_programs = device->num_program_cache_entries();
         auto out = ops::gated_rmsnorm(x, gate, gamma, kEps);
         out->backward();
-        if (!train_gamma) {
-            EXPECT_EQ(device->num_program_cache_entries(), num_programs + 1U);
+        if (!train.x || !train.gamma) {
+            EXPECT_EQ(device->num_program_cache_entries(), num_programs + 1U) << label;
         }
 
         const xt::xarray<float> ones = xt::ones<float>(s.head_merged());  // backward() seeds dL/dout with ones
         const auto ref = reference(in, ones, s);
-        expect_close(core::to_xtensor(out->get_value()), ref.out, "autograd out");
-        ASSERT_TRUE(x->is_grad_initialized());
-        ASSERT_TRUE(gate->is_grad_initialized());
-        expect_close(core::to_xtensor(x->get_grad()), ref.dx, "autograd dx", kDxTol);
-        expect_dgate_close(core::to_xtensor(gate->get_grad()), ref.dgate, "autograd dgate");
-        ASSERT_EQ(gamma->is_grad_initialized(), train_gamma);
-        if (train_gamma) {
-            expect_close(core::to_xtensor(gamma->get_grad()), ref.dgamma, "autograd dgamma");
+        expect_close(core::to_xtensor(out->get_value()), ref.out, "autograd out, " + label);
+        ASSERT_EQ(x->is_grad_initialized(), train.x) << label;
+        ASSERT_TRUE(gate->is_grad_initialized()) << label;
+        ASSERT_EQ(gamma->is_grad_initialized(), train.gamma) << label;
+        if (train.x) {
+            expect_close(core::to_xtensor(x->get_grad()), ref.dx, "autograd dx, " + label, kDxTol);
+        }
+        expect_dgate_close(core::to_xtensor(gate->get_grad()), ref.dgate, "autograd dgate, " + label);
+        if (train.gamma) {
+            expect_close(core::to_xtensor(gamma->get_grad()), ref.dgamma, "autograd dgamma, " + label);
         }
         autograd::ctx().reset_graph();
     }
@@ -977,7 +1072,7 @@ TEST_F(RMSNormOpTest, GatedRejectsMismatchedBackwardTensors) {
 
     // In gated mode dL_dout follows the gate's layout, not the input's.
     EXPECT_THAT(
-        ([&] { return ttml::metal::rmsnorm_bw(x, gamma, rms, x, /* compute_dgamma */ true, gate); }),
+        ([&] { return ttml::metal::rmsnorm_bw(x, gamma, rms, x, gate); }),
         ThrowsMessage<std::runtime_error>(HasSubstr("dL_dout shape")));
     // dL_dgate only exists in gated mode.
     EXPECT_THAT(
@@ -988,7 +1083,8 @@ TEST_F(RMSNormOpTest, GatedRejectsMismatchedBackwardTensors) {
                 rms,
                 x,
                 /* gate */ std::nullopt,
-                /* compute_dgamma */ true,
+                /* outputs */ {},
+                kMaxRowSlices,
                 std::nullopt,
                 std::nullopt,
                 ttml::core::zeros(ttnn::Shape(s.head_merged()), device));
@@ -1003,12 +1099,110 @@ TEST_F(RMSNormOpTest, GatedRejectsMismatchedBackwardTensors) {
                 rms,
                 dy,
                 gate,
-                /* compute_dgamma */ false,
+                {.grad_gamma = false},
+                kMaxRowSlices,
                 std::nullopt,
                 ttml::core::zeros(ttnn::Shape(s.head_major()), device),
                 std::nullopt);
         }),
-        ThrowsMessage<std::runtime_error>(HasSubstr("compute_dgamma is false")));
+        ThrowsMessage<std::runtime_error>(HasSubstr("outputs.grad_gamma is false")));
+}
+
+TEST_F(RMSNormOpTest, RejectsMaxRowSlicesOutOfRange) {
+    const Shape s{1, 32, 1, 1024};
+    const auto in = make_inputs(s, 47U, ttnn::DataType::BFLOAT16, /* gated */ false);
+    const auto x = to_device(in.x);
+    const auto gamma = to_device(in.gamma);
+    const auto dy = to_device(in.dy);
+    const auto rms = ttml::metal::rmsnorm_fw(x, gamma)[1].value();
+
+    for (const uint32_t max_row_slices : {0U, kMaxRowSlices + 1U}) {
+        const std::string label = "max_row_slices = " + std::to_string(max_row_slices);
+        EXPECT_THAT(
+            ([&] {
+                return ttnn::prim::ttml_rmsnorm_fw(
+                    x, gamma, /* gate */ std::nullopt, /* return_intermediates */ true, kEps, max_row_slices);
+            }),
+            ThrowsMessage<std::runtime_error>(HasSubstr("max_row_slices must be in")))
+            << label;
+        EXPECT_THAT(
+            ([&] {
+                return ttnn::prim::ttml_rmsnorm_bw(
+                    x, gamma, rms, dy, /* gate */ std::nullopt, /* outputs */ {}, max_row_slices);
+            }),
+            ThrowsMessage<std::runtime_error>(HasSubstr("max_row_slices must be in")))
+            << label;
+    }
+}
+
+namespace {
+
+// The tests that use these shapes only cover the sliced or the whole-row path if the planner splits their rows the way
+// they expect. Every slice they get is far inside L1, so every fit check passes.
+struct RowSplitExpectation {
+    const char* label;
+    std::vector<uint32_t> shape;
+    bool sliced;
+};
+
+const std::vector<RowSplitExpectation>& row_split_expectations() {
+    static const std::vector<RowSplitExpectation> expectations = {
+        {"Plain_1x32x1x1000", {1U, 1U, 32U, 1000U}, true},
+        {"Plain_1x1024x1x5120", {1U, 1U, 1024U, 5120U}, true},
+        {"NIGHTLY_Plain_1x1024x1x5119", {1U, 1U, 1024U, 5119U}, true},
+        {"Plain_1x1184x1x2463", {1U, 1U, 1184U, 2463U}, true},
+        {"Plain_1x32x1x863", {1U, 1U, 32U, 863U}, true},
+        {"Plain_1x4192x1x2368", {1U, 1U, 4192U, 2368U}, true},
+        // The _WholeRows cases force whole rows because these widths would be sliced.
+        {"Plain_1x32x1x5120_WholeRows, RMSNorm_Compare_Aligned_Qwen3_32B_Hidden", {1U, 1U, 32U, 5120U}, true},
+        {"Plain_1x32x1x8191_WholeRows", {1U, 1U, 32U, 8191U}, true},
+        {"Plain_1x32x1x16384, Plain_1x32x1x16384_WholeRows", {1U, 1U, 32U, 16384U}, true},
+        {"Plain_1x32x1x12480_WholeRows", {1U, 1U, 32U, 12480U}, true},
+        {"Plain_1x32x1x24540_WholeRows", {1U, 1U, 32U, 24540U}, true},
+        {"RMSNorm_Compare_FrozenGamma, whole rows", {1U, 1U, 4096U, 512U}, false},
+        {"RMSNorm_Compare_FrozenGamma, sliced row", {1U, 1U, 1U, 16384U}, true},
+        {"DistinctKeys, sliced tile row", {1U, 1U, 32U, 1024U}, true},
+    };
+    return expectations;
+}
+
+ttml::metal::ops::rmsnorm::RowSlicePlan plan_row_split(
+    const tt::tt_metal::CoreCoord grid, const std::vector<uint32_t>& shape) {
+    const uint32_t tile_rows =
+        shape[0] * shape[1] * ((shape[2] + tt::constants::TILE_HEIGHT - 1U) / tt::constants::TILE_HEIGHT);
+    const uint32_t Wt = (shape[3] + tt::constants::TILE_WIDTH - 1U) / tt::constants::TILE_WIDTH;
+    return ttml::metal::ops::rmsnorm::plan_row_slices(
+        grid, tile_rows, Wt, kMaxRowSlices, [](uint32_t, uint32_t) { return true; });
+}
+
+}  // namespace
+
+// The expectations hold on a 13x10 grid, so they don't depend on the machine the tests run on. The planner itself is
+// pinned on several grids by rmsnorm_planner_test.cpp.
+TEST_F(RMSNormOpTest, TestShapesGetTheirIntendedRowSplit) {
+    const tt::tt_metal::CoreCoord grid{13U, 10U};
+    for (const auto& e : row_split_expectations()) {
+        const auto plan = plan_row_split(grid, e.shape);
+        EXPECT_EQ(plan.num_slices > 1U, e.sliced)
+            << e.label << ": " << plan.num_slices << " slices on a " << grid.x << "x" << grid.y << " grid";
+    }
+}
+
+// On a smaller grid some of the shapes meant to be sliced run whole rows: still correct, but the sliced path they are
+// there for goes untested. Says so with a skip; never fails.
+TEST_F(RMSNormOpTest, TestShapesAreSlicedOnThisDevice) {
+    const auto grid = ttml::autograd::ctx().get_device().compute_with_storage_grid_size();
+    std::string uncovered;
+    for (const auto& e : row_split_expectations()) {
+        if (e.sliced && plan_row_split(grid, e.shape).num_slices == 1U) {
+            uncovered += std::string(uncovered.empty() ? "" : "; ") + "on this " + std::to_string(grid.x) + "x" +
+                         std::to_string(grid.y) + " grid " + e.label +
+                         " runs whole rows, so the sliced path is not covered";
+        }
+    }
+    if (!uncovered.empty()) {
+        GTEST_SKIP() << uncovered;
+    }
 }
 
 // ============================================================================
@@ -1281,6 +1475,7 @@ void run_rmsnorm_fw_preallocated(bool return_intermediates) {
             /*gate=*/std::nullopt,
             return_intermediates,
             kCacheTestEps,
+            kMaxRowSlices,
             preallocated_rms,
             preallocated_output);
         const auto entries_after = device->num_program_cache_entries();
@@ -1325,6 +1520,7 @@ void run_rmsnorm_fw_preallocated(bool return_intermediates) {
                     /*gate=*/std::nullopt,
                     /*return_intermediates=*/false,
                     kCacheTestEps,
+                    kMaxRowSlices,
                     preallocated_rms,
                     /*preallocated_output=*/std::nullopt);
             }),
@@ -1398,12 +1594,15 @@ TEST_F(RMSNormCacheHitTest, Forward_NoIntermediates_PreallocatedOutputsAcrossOpt
 // outputs are off. The one-tile-row shapes go first, so that a program reused for the two-core-group shape
 // leaves most of its rows unwritten, and the launch without rms goes before the one with it, so that a launch
 // reusing the other's program leaves its rms unwritten rather than writing one through the rms slot's address 0.
-// The last launches repeat earlier keys and must hit their programs, the single-core one included.
+// The last launches repeat earlier keys and must hit their programs, the single-core one included. A tile row of 32
+// tiles is split into column slices, and max_row_slices = 1 keeps it whole on one core, so the knob is a key of its
+// own.
 TEST_F(RMSNormCacheHitTest, Forward_DistinctKeysCompileDistinctPrograms_TwoCoreGroups) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
     const std::vector<uint32_t> one_tile_row = {1U, 1U, 32U, kCacheTestC};
     const std::vector<uint32_t> one_tile_row_masked = {1U, 1U, 32U, kMaskedC};
+    const std::vector<uint32_t> one_wide_tile_row = {1U, 1U, 32U, 1024U};
     const auto two_core_groups = test_utils::two_core_group_rows_shape(kCacheTestC);
     KeptTensors kept;
 
@@ -1412,30 +1611,42 @@ TEST_F(RMSNormCacheHitTest, Forward_DistinctKeysCompileDistinctPrograms_TwoCoreG
         std::vector<uint32_t> shape;
         bool return_intermediates;
         bool new_key;
+        uint32_t max_row_slices = kMaxRowSlices;
     };
     const std::vector<Launch> launches = {
         {"one tile row", one_tile_row, true, true},
         {"one tile row, C = 40", one_tile_row_masked, true, true},
         {"two core groups, no rms", two_core_groups, false, true},
         {"two core groups", two_core_groups, true, true},
+        {"sliced tile row, no rms", one_wide_tile_row, false, true},
+        {"sliced tile row", one_wide_tile_row, true, true},
+        {"wide tile row, whole", one_wide_tile_row, true, true, 1U},
         {"one tile row, C = 40 again", one_tile_row_masked, true, false},
         {"two core groups again", two_core_groups, true, false},
         {"two core groups, no rms again", two_core_groups, false, false},
+        {"sliced tile row again", one_wide_tile_row, true, false},
+        {"wide tile row, whole again", one_wide_tile_row, true, false, 1U},
     };
     for (uint32_t launch = 0; launch < launches.size(); ++launch) {
         const auto& spec = launches[launch];
         const std::string label = "launch " + std::to_string(launch) + " (" + spec.label + ")";
         const auto in = make_forward_inputs(spec.shape, launch, x_range_of_launch(launch));
         const auto entries_before = device->num_program_cache_entries();
-        const auto result = metal::rmsnorm_fw(in.x.tensor, in.gamma.tensor, spec.return_intermediates, kCacheTestEps);
+        const auto result = ttnn::prim::ttml_rmsnorm_fw(
+            in.x.tensor,
+            in.gamma.tensor,
+            /*gate=*/std::nullopt,
+            spec.return_intermediates,
+            kCacheTestEps,
+            spec.max_row_slices);
         expect_cache(entries_before, spec.new_key ? CacheExpectation::Miss : CacheExpectation::Hit, label);
-        ASSERT_TRUE(result[0].has_value()) << label;
-        ASSERT_EQ(result[1].has_value(), spec.return_intermediates) << label;
-        expect_rmsnorm_fw_matches_reference(*result[0], result[1], in, kCacheTestEps, label);
+        ASSERT_EQ(result.size(), spec.return_intermediates ? 2U : 1U) << label;
+        const auto rms = spec.return_intermediates ? std::make_optional(result[1]) : std::nullopt;
+        expect_rmsnorm_fw_matches_reference(result[0], rms, in, kCacheTestEps, label);
         kept.add_inputs(in, label);
-        kept.add(*result[0], label + " output");
-        if (spec.return_intermediates) {
-            kept.add(*result[1], label + " rms");
+        kept.add(result[0], label + " output");
+        if (rms.has_value()) {
+            kept.add(*rms, label + " rms");
         }
     }
 
@@ -1517,7 +1728,8 @@ TEST_F(RMSNormCacheHitTest, Backward_PreallocatedOutputsAcrossOptionalPresence_T
                 in.rms.tensor,
                 in.dL_dout.tensor,
                 /*gate=*/std::nullopt,
-                /*compute_dgamma=*/true,
+                {.grad_gamma = true},
+                kMaxRowSlices,
                 preallocated_dL_da,
                 preallocated_dL_dgamma_components),
             label);
@@ -1546,12 +1758,14 @@ TEST_F(RMSNormCacheHitTest, Backward_PreallocatedOutputsAcrossOptionalPresence_T
 }
 
 // The backward counterpart of Forward_DistinctKeysCompileDistinctPrograms_TwoCoreGroups, over the input shape:
-// the logical width at an equal padded width, then the number of tile rows, then both again.
+// the logical width at an equal padded width, then the number of tile rows, then a sliced tile row and the same row
+// kept whole, then all again.
 TEST_F(RMSNormCacheHitTest, Backward_DistinctKeysCompileDistinctPrograms_TwoCoreGroups) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
     const std::vector<uint32_t> one_tile_row = {1U, 1U, 32U, kCacheTestC};
     const std::vector<uint32_t> one_tile_row_masked = {1U, 1U, 32U, kMaskedC};
+    const std::vector<uint32_t> one_wide_tile_row = {1U, 1U, 32U, 1024U};
     const auto two_core_groups = test_utils::two_core_group_rows_shape(kCacheTestC);
     KeptTensors kept;
 
@@ -1559,13 +1773,18 @@ TEST_F(RMSNormCacheHitTest, Backward_DistinctKeysCompileDistinctPrograms_TwoCore
         const char* label;
         std::vector<uint32_t> shape;
         bool new_key;
+        uint32_t max_row_slices = kMaxRowSlices;
     };
     const std::vector<Launch> launches = {
         {"one tile row", one_tile_row, true},
         {"one tile row, C = 40", one_tile_row_masked, true},
         {"two core groups", two_core_groups, true},
+        {"sliced tile row", one_wide_tile_row, true},
+        {"wide tile row, whole", one_wide_tile_row, true, 1U},
         {"one tile row, C = 40 again", one_tile_row_masked, false},
         {"two core groups again", two_core_groups, false},
+        {"sliced tile row again", one_wide_tile_row, false},
+        {"wide tile row, whole again", one_wide_tile_row, false, 1U},
     };
     for (uint32_t launch = 0; launch < launches.size(); ++launch) {
         const auto& spec = launches[launch];
@@ -1574,7 +1793,13 @@ TEST_F(RMSNormCacheHitTest, Backward_DistinctKeysCompileDistinctPrograms_TwoCore
         const auto entries_before = device->num_program_cache_entries();
         const auto result = plain_backward_outputs(
             ttnn::prim::ttml_rmsnorm_bw(
-                in.x.tensor, in.gamma.tensor, in.rms.tensor, in.dL_dout.tensor, /*gate=*/std::nullopt),
+                in.x.tensor,
+                in.gamma.tensor,
+                in.rms.tensor,
+                in.dL_dout.tensor,
+                /*gate=*/std::nullopt,
+                {.grad_gamma = true},
+                spec.max_row_slices),
             label);
         expect_cache(entries_before, spec.new_key ? CacheExpectation::Miss : CacheExpectation::Hit, label);
         expect_rmsnorm_bw_matches_reference(result[0], result[1], in, label);
@@ -1842,6 +2067,7 @@ TEST_F(RMSNormCacheHitTest, GatedForward_PreallocatedOutputsAcrossOptionalPresen
             in.gate,
             /*return_intermediates=*/true,
             kEps,
+            kMaxRowSlices,
             preallocated_rms,
             preallocated_output);
         const auto entries_after = device->num_program_cache_entries();
@@ -1916,7 +2142,8 @@ TEST_F(RMSNormCacheHitTest, GatedBackward_PreallocatedOutputsAcrossOptionalPrese
             in.rms,
             in.dL_dout,
             in.gate,
-            /*compute_dgamma=*/true,
+            {.grad_gamma = true},
+            kMaxRowSlices,
             preallocated_dL_da,
             preallocated_dL_dgamma_components,
             preallocated_dL_dgate);
@@ -2020,8 +2247,8 @@ TEST_F(RMSNormCacheHitTest, Backward_GateHeadCountAndDgammaCompileDistinctProgra
         const auto in = upload_mode_inputs(
             two_core_group_gated_shape(gated ? spec.heads : 1U), launch, ttnn::DataType::BFLOAT16, gated);
         const auto entries_before = device->num_program_cache_entries();
-        const auto result =
-            ttnn::prim::ttml_rmsnorm_bw(in.x, in.gamma, in.rms, in.dL_dout, in.gate, spec.compute_dgamma);
+        const auto result = ttnn::prim::ttml_rmsnorm_bw(
+            in.x, in.gamma, in.rms, in.dL_dout, in.gate, {.grad_gamma = spec.compute_dgamma});
         expect_cache(entries_before, spec.new_key ? CacheExpectation::Miss : CacheExpectation::Hit, label);
         expect_mode_bw_matches_reference(result, in, spec.compute_dgamma, label);
         keep_backward_inputs(kept, in, label);
@@ -2039,7 +2266,8 @@ TEST_F(RMSNormCacheHitTest, Backward_GateHeadCountAndDgammaCompileDistinctProgra
                 plain.rms,
                 plain.dL_dout,
                 /*gate=*/std::nullopt,
-                /*compute_dgamma=*/true,
+                {.grad_gamma = true},
+                kMaxRowSlices,
                 std::nullopt,
                 std::nullopt,
                 preallocated_dL_dgate);
@@ -2055,16 +2283,265 @@ TEST_F(RMSNormCacheHitTest, Backward_GateHeadCountAndDgammaCompileDistinctProgra
                 gated.rms,
                 gated.dL_dout,
                 gated.gate,
-                /*compute_dgamma=*/false,
+                {.grad_gamma = false},
+                kMaxRowSlices,
                 std::nullopt,
                 preallocated_dL_dgamma_components,
                 std::nullopt);
         }),
-        ThrowsMessage<std::runtime_error>(HasSubstr("compute_dgamma is false")));
+        ThrowsMessage<std::runtime_error>(HasSubstr("outputs.grad_gamma is false")));
     EXPECT_TRUE(xt::all(xt::equal(core::to_xtensor(preallocated_dL_dgate), kNotWritten)))
         << "the rejected launch wrote the preallocated dL_dgate";
     EXPECT_TRUE(xt::all(xt::equal(core::to_xtensor(preallocated_dL_dgamma_components), kNotWritten)))
         << "the rejected launch wrote the preallocated dL_dgamma_components";
 
     kept.expect_unchanged();
+}
+
+// dL/dinput skipped, against the reference: plain on both kernel paths (fits in L1 with a masked last tile, and
+// streaming), and gated with dL/dgamma (du is kept) and without it (only dL/dgate is computed).
+class RMSNormOpSkipDxTest : public RMSNormOpTest, public ::testing::WithParamInterface<RMSNormCase> {};
+
+TEST_P(RMSNormOpSkipDxTest, MatchesReference) {
+    const auto& c = GetParam();
+    const auto in = make_inputs(c.shape, 13U, c.dtype, c.gated);
+    const auto ref = reference(in, in.dy, c.shape);
+    const auto x = to_device(in.x, c.dtype);
+    const auto gate = to_device(in.gate);
+    const auto gamma = to_device(in.gamma);
+    const auto dy = to_device(in.dy);
+    const auto rms = ttml::metal::rmsnorm_fw(x, gamma, /* return_intermediates */ true, kEps, gate)[1].value();
+
+    // Only the prim takes max_row_slices, so dL_dgamma is summed from its components here instead of by rmsnorm_bw.
+    for (const bool compute_dgamma : {true, false}) {
+        if (!c.gated && !compute_dgamma) {
+            continue;  // plain mode then has nothing to compute
+        }
+        const std::string suffix = compute_dgamma ? " without dx" : " without dx and dgamma";
+        const auto bw = ttnn::prim::ttml_rmsnorm_bw(
+            x, gamma, rms, dy, gate, {.grad_input = false, .grad_gamma = compute_dgamma}, c.max_row_slices);
+        ASSERT_EQ(bw.size(), 3U);
+        EXPECT_FALSE(bw[0].has_value()) << suffix;
+        ASSERT_EQ(bw[1].has_value(), compute_dgamma);
+        if (compute_dgamma) {
+            const xt::xarray<double> components = xt::cast<double>(ttml::core::to_xtensor(bw[1].value()));
+            const xt::xarray<double> dgamma = xt::sum(components, {0, 1, 2}, xt::keep_dims);
+            expect_close(dgamma, ref.dgamma, "dgamma" + suffix);
+        }
+        ASSERT_EQ(bw[2].has_value(), c.gated);
+        if (c.gated) {
+            expect_dgate_close(ttml::core::to_xtensor(bw[2].value()), ref.dgate, "dgate" + suffix);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    RMSNormSkipDx,
+    RMSNormOpSkipDxTest,
+    ::testing::Values(
+        // C % 32 != 0 masks the last tile.
+        RMSNormCase{.shape = Shape{1, 32, 1, 1000}},
+        // With fp32 input a whole row streams even without gamma; the planner would otherwise slice it to fit in L1.
+        RMSNormCase{.shape = Shape{1, 32, 1, 16384}, .dtype = ttnn::DataType::FLOAT32, .max_row_slices = 1U},
+        RMSNormCase{.shape = Shape{1, 64, 3, 128}, .gated = true},
+        // A single head with a partial last tile.
+        RMSNormCase{.shape = Shape{2, 64, 1, 80}, .gated = true, .dtype = ttnn::DataType::FLOAT32},
+        // The Qwen3.8 TP=4 layout: both core groups run and every core processes more than one row.
+        RMSNormCase{.shape = Shape{1, 1024, 12, 128}, .gated = true}),
+    rmsnorm_case_name);
+
+// ============================================================================
+// Section 6: Skipping grads in the RMSNorm backward kernel
+// ============================================================================
+// rmsnorm_bw takes a flag for each of dL_dinput (compute_da) and dL_dgamma (compute_dgamma). A skipped grad is
+// nullopt; the kernel drops its compute, its output CB and, for dL_dinput, the scale reduction and, in plain mode,
+// gamma. Plain rows cover each flag on both kernel paths: everything in L1 (several rows per core, so gamma is read
+// once and reused) and not (gamma re-read every row). Gated rows always write dL_dgate and cover dL_dinput skipped with
+// and without dL_dgamma.
+// ============================================================================
+
+namespace {
+
+struct RMSNormBwSkipCase {
+    std::string name;
+    std::vector<uint32_t> shape;  // of the input; head-major [B * heads, 1, S, head_dim] when gated
+    bool compute_da = true;
+    bool compute_dgamma = true;
+    uint32_t heads = 0U;  // 0: plain. Otherwise gated: the gate and dL_dout are head-merged [B, 1, S, heads * head_dim]
+    uint32_t max_row_slices = ttml::metal::ops::rmsnorm::kMaxRowSlices;
+};
+
+// gtest prints a failing row's parameter through this; without it the row prints as raw bytes.
+void PrintTo(const RMSNormBwSkipCase& c, std::ostream* os) {
+    *os << c.name;
+}
+
+struct RMSNormBwInputs {
+    ttnn::Tensor input;
+    ttnn::Tensor gamma;
+    ttnn::Tensor rms;
+    ttnn::Tensor dL_dout;
+    std::optional<ttnn::Tensor> gate;  // nullopt in plain mode
+};
+
+// With heads > 0, gated inputs: `shape` is the head-major input, and the gate and dL_dout are head-merged.
+RMSNormBwInputs make_rmsnorm_bw_inputs(const std::vector<uint32_t>& shape, uint32_t seed, uint32_t heads = 0U) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    const std::vector<uint32_t> gamma_shape{1U, 1U, 1U, shape[3]};
+    const std::vector<uint32_t> dL_dout_shape =
+        heads > 0U ? std::vector<uint32_t>{shape[0] / heads, 1U, shape[2], heads * shape[3]} : shape;
+    auto input = core::from_xtensor(test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed), device);
+    auto gamma = core::from_xtensor(test_utils::make_uniform_xarray<float>(gamma_shape, 0.0F, 1.0F, seed + 1U), device);
+    auto dL_dout =
+        core::from_xtensor(test_utils::make_uniform_xarray<float>(dL_dout_shape, -1.0F, 1.0F, seed + 2U), device);
+    std::optional<ttnn::Tensor> gate;
+    if (heads > 0U) {
+        // Reaches into both saturation tails of sigmoid, as make_inputs does.
+        gate =
+            core::from_xtensor(test_utils::make_uniform_xarray<float>(dL_dout_shape, -20.0F, 20.0F, seed + 3U), device);
+    }
+    auto rms = metal::rmsnorm_fw(input, gamma, /* return_intermediates */ true, kEps, gate)[1].value();
+    return {input, gamma, rms, dL_dout, gate};
+}
+
+}  // namespace
+
+class RMSNormBwSkipTest : public RMSNormOpTest, public ::testing::WithParamInterface<RMSNormBwSkipCase> {};
+
+// Each requested grad must equal the one from the full backward bit for bit: the kernel does the same per-tile
+// arithmetic either way. The flags are compile-time, so the first skipping run must compile its own program; a second
+// run with other live inputs must hit that program and read and write the new buffers.
+TEST_P(RMSNormBwSkipTest, RequestedGradsMatchFullBackward) {
+    using namespace ttml;
+    const RMSNormBwSkipCase& c = GetParam();
+    auto* device = &autograd::ctx().get_device();
+    device->enable_program_cache();
+
+    // Both sets stay alive, so the second cannot land at the first's addresses.
+    const RMSNormBwInputs first = make_rmsnorm_bw_inputs(c.shape, 1U, c.heads);
+    const RMSNormBwInputs second = make_rmsnorm_bw_inputs(c.shape, 11U, c.heads);
+
+    // Only the prim takes max_row_slices, so dL_dgamma is compared as its per-row components.
+    const auto run = [&c](const RMSNormBwInputs& in, bool compute_da, bool compute_dgamma) {
+        return ttnn::prim::ttml_rmsnorm_bw(
+            in.input,
+            in.gamma,
+            in.rms,
+            in.dL_dout,
+            in.gate,
+            {.grad_input = compute_da, .grad_gamma = compute_dgamma},
+            c.max_row_slices);
+    };
+    const auto full_first = run(first, true, true);
+    const auto full_second = run(second, true, true);
+    // [dL_dinput, dL_dgamma_components, dL_dgate], as the prim returns them.
+    const std::array<bool, 3> requested{c.compute_da, c.compute_dgamma, c.heads > 0U};
+    const std::array<const char*, 3> grad_names{"dL_dinput", "dL_dgamma_components", "dL_dgate"};
+
+    const auto entries_before = device->num_program_cache_entries();
+    const auto skip_first = run(first, c.compute_da, c.compute_dgamma);
+    const auto entries_after_first = device->num_program_cache_entries();
+    EXPECT_EQ(entries_after_first, entries_before + 1U)
+        << c.name << ": the skipping run must compile exactly one program of its own";
+    const auto skip_second = run(second, c.compute_da, c.compute_dgamma);
+    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first)
+        << c.name << ": the second skipping run at identical shapes missed the program cache";
+
+    for (const auto* grads : {&skip_first, &skip_second}) {
+        ASSERT_EQ(grads->size(), 3U) << c.name;
+        for (size_t i = 0; i < requested.size(); ++i) {
+            ASSERT_EQ((*grads)[i].has_value(), requested[i]) << c.name << ": " << grad_names[i] << " presence";
+        }
+    }
+    for (size_t i = 0; i < requested.size(); ++i) {
+        if (!requested[i]) {
+            continue;
+        }
+        EXPECT_TRUE(
+            xt::all(xt::equal(core::to_xtensor(skip_first[i].value()), core::to_xtensor(full_first[i].value()))))
+            << c.name << ": " << grad_names[i] << " differs from the full backward";
+        EXPECT_TRUE(
+            xt::all(xt::equal(core::to_xtensor(skip_second[i].value()), core::to_xtensor(full_second[i].value()))))
+            << c.name << ": cache-hit " << grad_names[i]
+            << " differs from the full backward on the second inputs (stale address?)";
+    }
+}
+
+// C = 127: Wt = 4 with masking; 256 tile rows give every core more than one row on Wormhole and Blackhole.
+// C = 16383: Wt = 512, so input and dL_dout alone (2 MB) exceed L1 even without gamma. The planner would split it
+// into column slices that fit, so these rows keep whole rows to reach the streaming path.
+// C = 96: an odd Wt for block size 1.
+// The gated rows skip dL_dinput, with and without dL_dgamma, at the shapes RMSNormSkipDx checks against the reference:
+// several heads, a single head with a partial last tile, and the Qwen3.8 TP=4 layout, where both core groups run and
+// every core processes more than one row.
+INSTANTIATE_TEST_SUITE_P(
+    RMSNormBwSkipCases,
+    RMSNormBwSkipTest,
+    ::testing::Values(
+        RMSNormBwSkipCase{.name = "InputOnly_FitsInL1", .shape = {1U, 1U, 8192U, 127U}, .compute_dgamma = false},
+        RMSNormBwSkipCase{.name = "InputOnly_BlockSize1", .shape = {1U, 1U, 8192U, 96U}, .compute_dgamma = false},
+        RMSNormBwSkipCase{.name = "GammaOnly_FitsInL1", .shape = {1U, 1U, 8192U, 127U}, .compute_da = false},
+        RMSNormBwSkipCase{
+            .name = "InputOnly_DoesNotFitInL1_WholeRows",
+            .shape = {1U, 1U, 64U, 16383U},
+            .compute_dgamma = false,
+            .max_row_slices = 1U},
+        RMSNormBwSkipCase{
+            .name = "GammaOnly_DoesNotFitInL1_WholeRows",
+            .shape = {1U, 1U, 64U, 16383U},
+            .compute_da = false,
+            .max_row_slices = 1U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GammaAndGate_3Heads", .shape = {3U, 1U, 64U, 128U}, .compute_da = false, .heads = 3U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GateOnly_3Heads",
+            .shape = {3U, 1U, 64U, 128U},
+            .compute_da = false,
+            .compute_dgamma = false,
+            .heads = 3U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GammaAndGate_1HeadPartialTile",
+            .shape = {2U, 1U, 64U, 80U},
+            .compute_da = false,
+            .heads = 1U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GateOnly_1HeadPartialTile",
+            .shape = {2U, 1U, 64U, 80U},
+            .compute_da = false,
+            .compute_dgamma = false,
+            .heads = 1U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GammaAndGate_Qwen38TP4", .shape = {12U, 1U, 1024U, 128U}, .compute_da = false, .heads = 12U},
+        RMSNormBwSkipCase{
+            .name = "Gated_GateOnly_Qwen38TP4",
+            .shape = {12U, 1U, 1024U, 128U},
+            .compute_da = false,
+            .compute_dgamma = false,
+            .heads = 12U}),
+    [](const ::testing::TestParamInfo<RMSNormBwSkipCase>& info) { return info.param.name; });
+
+// Without a gate the kernel writes only dL_dinput and dL_dgamma, so a call that requests neither must be refused, as
+// must a preallocated dL_dinput that would not be written.
+TEST_F(RMSNormOpTest, BackwardRejectsNoRequestedGrad) {
+    const RMSNormBwInputs in = make_rmsnorm_bw_inputs({1U, 1U, 32U, 64U}, 1U);
+    EXPECT_THAT(
+        ([&in] {
+            return ttml::metal::rmsnorm_bw(
+                in.input, in.gamma, in.rms, in.dL_dout, /* gate */ std::nullopt, {.input = false, .gamma = false});
+        }),
+        ThrowsMessage<std::runtime_error>(HasSubstr("nothing to compute")));
+    EXPECT_THAT(
+        ([&in] {
+            return ttnn::prim::ttml_rmsnorm_bw(
+                in.input,
+                in.gamma,
+                in.rms,
+                in.dL_dout,
+                /* gate */ std::nullopt,
+                {.grad_input = false},
+                kMaxRowSlices,
+                ttml::core::zeros_like(in.input));
+        }),
+        ThrowsMessage<std::runtime_error>(HasSubstr("outputs.grad_input is false")));
 }

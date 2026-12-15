@@ -88,6 +88,10 @@ def test_declares_the_contract_rail(adapter):
     assert caps["supports_chunked_prefill"] is True
     assert caps["supports_async_decode"] is False
     assert caps["supports_async_spec_decode"] is False
+    # Device grammar is the plain class's; neither spec rail takes a grammar mask.
+    assert adapter.Gemma4ForCausalLM.model_capabilities["supports_device_grammar"] is True
+    assert caps["supports_device_grammar"] is False
+    assert adapter.Gemma4MTPContractForCausalLM.model_capabilities["supports_device_grammar"] is False
 
     # -- the MTP rail: declares the contract rail
     caps = adapter.Gemma4MTPContractForCausalLM.model_capabilities
@@ -107,6 +111,11 @@ def test_declares_the_contract_rail(adapter):
     # Prefix caching is the base's env-driven value: sessions key on slot + generation, not block ids.
     assert caps["supports_prefix_caching"] == adapter.Gemma4ForCausalLM.model_capabilities["supports_prefix_caching"]
     assert adapter.Gemma4MTPContractForCausalLM._SPEC_N == adapter.Gemma4MTPContractForCausalLM._SPEC_DRAFT_LEN + 1
+    # GEMMA4_SPEC_SAMPLED_VERIFY: the MTP rail alone declares spec_ids_are_sampled, off by default (the knob is
+    # unset at import), and the instance follows the served knob; dFlash never declares it
+    assert caps["spec_ids_are_sampled"] is False
+    assert "spec_ids_are_sampled" not in adapter.Gemma4DFlashContractForCausalLM.model_capabilities
+    assert "spec_ids_are_sampled" not in adapter.Gemma4ForCausalLM.model_capabilities
     # -- the MTP rail: the deferred-verify declaration is inherited by the composed classes and not by dflash
     for name in (
         "Gemma4MTPContractVisionForConditionalGeneration",
@@ -683,9 +692,8 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
     mh._start_solo(mtp)
     assert _names(mtp, "refresh") == [("refresh", [[[10, 11, 0, 0]], [[10, 11, 0, 0]]])]
     mh._verify(mtp, [mh._block(150, [101, 102, 103, 104, 105])], [mh._positions(3, 6)], [5], [10])
-    # the change check reads no table whose storage and version the last install already saw, and compares a
-    # new object of the same content once per distinct object (both layers share the step's one table): an
-    # unchanged step costs a key check per layer, not a compare per layer
+    # the change check compares each distinct (installed, new) table pair once (both layers share the step's one
+    # table): an unchanged step costs one compare, not one per layer
     equal_calls = []
     real_equal = torch.equal
 
@@ -698,15 +706,30 @@ def test_propose_refreshes_the_verify_page_tables_when_the_block_table_changes(m
         mh._propose(mtp, [[150, 151, 152, 153, 154, 155]], [mh._positions(4, 6)], counts=[6])
         assert len(equal_calls) <= 1, equal_calls  # the harness hands a new tensor object each step
         _full, layers = mtp._mtp_step_page_tables()
-        assert not mtp._mtp_tables_changed(layers) and len(equal_calls) <= 1, "the same objects again: a key check"
-        layers[0][0, 2] = 12  # a block appended in place: the version moves, the content is read and differs
-        assert mtp._mtp_tables_changed(layers) and len(equal_calls) == 2
+        n = len(equal_calls)
+        assert not mtp._mtp_tables_changed(layers) and len(equal_calls) == n + 1, "one compare per distinct table"
+        layers[0][0, 2] = 12  # a block appended in place: the content is read and differs
+        assert mtp._mtp_tables_changed(layers) and len(equal_calls) == n + 2
         layers[0][0, 2] = 0
     finally:
         torch.equal = real_equal
     assert len(_names(mtp, "refresh")) == 1, "an unchanged table is not re-installed"
     assert len({id(t) for t in mtp._mtp_installed_tables}) == 1 and len(mtp._mtp_installed_tables) == 2
-    assert mtp._mtp_installed_keys[0] == mtp._mtp_installed_keys[1] and mtp._mtp_installed_keys[0][2] == (1, 4)
+    # Neither the storage nor the version says a table is unchanged: a table released with its step can be followed
+    # by a new one in the same storage at the same version with other content (the allocator reuses the address),
+    # and vLLM writes its block tables through numpy, which moves no tensor version.
+    _full, layers = mtp._mtp_step_page_tables()
+    assert not mtp._mtp_tables_changed(layers)
+    layers[0].numpy()[0, 2] = 12  # the same object, written through numpy: no version moves
+    assert mtp._mtp_tables_changed(layers), "a table written without a version bump is read"
+    layers[0].numpy()[0, 2] = 0
+    reused = torch.from_numpy(layers[0].numpy())  # the same storage under a version counter of its own
+    while reused._version < layers[0]._version:
+        reused.add_(0)  # an in-place no-op: only the version moves
+    reused.numpy()[0, 2] = 12  # other content, written outside torch: no version moves
+    assert reused.data_ptr() == layers[0].data_ptr() and reused._version == layers[0]._version
+    assert mtp._mtp_tables_changed([reused] * len(layers)), "a new object in a reused storage is read"
+    reused.numpy()[0, 2] = 0
     # The block table grew by one block: the full per-layer tables are re-installed and the
     # record's flat row follows.
     mh._verify(
@@ -2131,7 +2154,7 @@ def test_a_greedy_solo_row_under_a_grammar_bitmask_runs_the_plain_decode(model, 
     assert model._spec_pending is None and not model._spec_active
 
 
-def test_a_sampled_solo_row_is_never_proposed_for(model, mtp):
+def test_a_sampled_solo_row_is_never_proposed_for(model, mtp, adapter, monkeypatch, expect_error):
     sampled = _sampling(1, temperature=1.0)
     _prefill(model, prompt_len=2, key=10)
     _ordinary(model, [3], [2], [10], result="device", sampling_params=sampled)
@@ -2163,6 +2186,105 @@ def test_a_sampled_solo_row_is_never_proposed_for(model, mtp):
     assert decoder.readbacks == 1 and mtp._mtp_sessions[1].retained.logits is not None
     proposal = mh._propose(mtp, [[40] + [-1] * 5, [-1] * 6], [[4] + [-1] * 5, [-1] * 6])
     assert proposal.num_valid.tolist() == [0, 0] and decoder.replays == 2
+    # -- GEMMA4_SPEC_SAMPLED_VERIFY: the sampled row IS drafted. The replay's plan carries its parameters on its
+    # P packed rows and the plain path's device seed per column (hash(seed, position + j + 1)); its retained
+    # proposal keeps the (temperature, top_k, top_p, seed) it was drawn with; a device-sampled verify sending the
+    # same parameters answers from it; a penalised row, a logprobs row and a grammar row are still never drafted.
+    from models.common.sampling.generator import _hash_request_seed_to_device_seed
+
+    mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+    assert mtp._mtp_sampled_verify is True and mtp.model_capabilities["spec_ids_are_sampled"] is True
+    assert adapter.Gemma4MTPContractForCausalLM.model_capabilities["spec_ids_are_sampled"] is False  # the import
+    mh._prefill(mtp, rows=2)
+    sampled = _sampling(2, temperature=[0.7, 0.0], top_k=[40, 1], top_p=[0.9, 1.0], seed=[42, None])
+    mh._ordinary(mtp, [3, 4], [2, 2], [10, 12], result=_tensor([30, 31]), sampling_params=sampled)
+    proposal = mh._propose(mtp, [[30] + [-1] * 5, [31] + [-1] * 5], [[3] + [-1] * 5] * 2)
+    decoder = mtp._mtp_decoder
+    assert proposal.num_valid.tolist() == [5, 5] and decoder.replays == 1 and decoder.readbacks == 0
+    plan = decoder.plans[-1]
+    # the smallest record covering two rows is (5, 5): rows 2-4 are padding, chunk padding past 30 packed rows
+    assert (plan.B, plan.P) == (5, 6) and plan.sampled == [True] * 6 + [False] * 26
+    assert plan.row_params == [(0.7, 40, 0.9, 42), (0.0, 1, 1.0, None)]
+    assert plan.seeds[:6] == [_hash_request_seed_to_device_seed(42, 3 + j + 1, 0) for j in range(6)]
+    assert plan.top_k[:6] == [32] * 6 and plan.temperature[:6] == pytest.approx([1 / 0.7] * 6)
+    assert mtp._mtp_sessions[0].retained.sampling == (0.7, 40, 0.9, 42)
+    assert mtp._mtp_sessions[1].retained.sampling == (0.0, 1, 1.0, None)
+    drafts_a, drafts_b = mtp._mtp_sessions[0].retained.drafts, mtp._mtp_sessions[1].retained.drafts
+    blocks = [mh._block(30, drafts_a), mh._block(31, drafts_b)]
+    decodes = len(_names(mtp, "decode"))
+    out = mh._verify(mtp, blocks, [mh._positions(3, 6)] * 2, [5, 5], [10, 12], sampling_params=sampled)
+    assert out.spec_mode == "argmax_ids" and out.argmax_ids.shape == (2, 6)
+    assert out.argmax_ids[0].tolist() == mtp._mtp_sessions[0].retained.argmax_ids
+    assert len(_names(mtp, "decode")) == decodes and decoder.readbacks == 0, "no plain decode, no logits readback"
+    # the next proposal replays again for both rows (the sampled row keeps drafting)
+    counts = [6, 6]
+    proposal = mh._propose(
+        mtp, [out.argmax_ids[0].tolist(), out.argmax_ids[1].tolist()], [mh._positions(4, 6)] * 2, counts=counts
+    )
+    assert proposal.num_valid.tolist() == [5, 5] and decoder.replays == 2
+    # a verify sending other parameters for the drafted sampled row is refused by name
+    changed = _sampling(2, temperature=[0.9, 0.0], top_k=[40, 1], top_p=[0.9, 1.0], seed=[42, None])
+    drafts_a = mtp._mtp_sessions[0].retained.drafts
+    anchor_a = mtp._mtp_sessions[0].retained.anchor_token
+    drafts_b = mtp._mtp_sessions[1].retained.drafts
+    anchor_b = mtp._mtp_sessions[1].retained.anchor_token
+    blocks = [mh._block(anchor_a, drafts_a), mh._block(anchor_b, drafts_b)]
+    with expect_error(RuntimeError, "constant for its lifetime"):
+        mh._verify(mtp, blocks, [mh._positions(9, 6)] * 2, [5, 5], [10, 12], sampling_params=changed)
+    # ... and so is a host-sampled verify (no device sampling parameters) carrying the drafted sampled row
+    mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+    mh._prefill(mtp, rows=1)
+    sampled1 = _sampling(1, temperature=0.7, seed=42)
+    mh._ordinary(mtp, [3], [2], [10], result=_tensor([30]), sampling_params=sampled1)
+    proposal = mh._propose(mtp, [[30] + [-1] * 5], [[3] + [-1] * 5])
+    assert proposal.num_valid.tolist() == [5]
+    drafts = mtp._mtp_decoder.results[-1].drafts[0].tolist()
+    with expect_error(RuntimeError, "no device sampling parameters"):
+        mh._verify(mtp, [mh._block(30, drafts)], [mh._positions(3, 6)], [5], [10], sampling=False)
+    # ... the draftless host-sampled verify the runner does send (it keeps the request off the drafts on such a
+    # step, contract s.4h) drops the proposal, never verified (s.4d), and answers the row from the plain decode
+    mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+    mh._prefill(mtp, rows=1)
+    mh._ordinary(mtp, [3], [2], [10], result=_tensor([30]), sampling_params=sampled1)
+    proposal = mh._propose(mtp, [[30] + [-1] * 5], [[3] + [-1] * 5])
+    assert proposal.num_valid.tolist() == [5] and mtp._mtp_sessions[0].retained is not None
+    dropped = mtp._mtp_dropped_proposals
+    out = mh._verify(
+        mtp, [[30] + [-1] * 5], [mh._positions(3, 6)], [0], [10], result=mh.logits_result(1, 77), sampling=False
+    )
+    assert out.spec_mode == "argmax_ids" and out.argmax_ids[0][0].item() == 77
+    assert mtp._mtp_dropped_proposals == dropped + 1 and mtp._mtp_sessions[0].retained is None
+    # ... and a logits verify of the drafted sampled row answers from the target's logits (the host walk applies
+    # the request's own parameters; the draws play no part): no refusal
+    mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+    mh._prefill(mtp, rows=1)
+    mh._ordinary(mtp, [3], [2], [10], result=_tensor([30]), sampling_params=sampled1)
+    proposal = mh._propose(mtp, [[30] + [-1] * 5], [[3] + [-1] * 5])
+    drafts = mtp._mtp_decoder.results[-1].drafts[0].tolist()
+    out = mh._verify(mtp, [mh._block(30, drafts)], [mh._positions(3, 6)], [5], [10], mode="logits")
+    assert out.spec_mode == "logits" and tuple(out.logits.shape) == (1, 6, mh.VOCAB)
+    # penalties, logprobs and a grammar bitmask still keep a row plain under the knob
+    for values in ({"presence_penalty": 0.5}, {"repetition_penalty": 1.2}, {"enable_log_probs": True}):
+        mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+        mh._prefill(mtp, rows=1)
+        params = _sampling(1, temperature=0.7, **values)
+        mh._ordinary(mtp, [3], [2], [10], result=_tensor([30]), sampling_params=params)
+        proposal = mh._propose(mtp, [[30] + [-1] * 5], [[3] + [-1] * 5])
+        assert proposal.num_valid.tolist() == [0] and mtp._mtp_decoder.replays == 0, values
+    mtp = mh.build_mtp_model(adapter, monkeypatch, env={"GEMMA4_SPEC_SAMPLED_VERIFY": "1"})
+    mh._prefill(mtp, rows=1)
+    bitmask = torch.full((1, 19), -1, dtype=torch.int32)
+    mh._ordinary(
+        mtp,
+        [3],
+        [2],
+        [10],
+        result=_tensor([30]),
+        sampling_params=_sampling(1, temperature=0.7),
+        grammar_bitmask=bitmask,
+    )
+    proposal = mh._propose(mtp, [[30] + [-1] * 5], [[3] + [-1] * 5])
+    assert proposal.num_valid.tolist() == [0] and mtp._mtp_decoder.replays == 0
 
 
 @pytest.mark.parametrize(
@@ -2414,6 +2536,8 @@ def test_sampled_request_after_greedy_completion_uses_the_real_decode_contract(
     monkeypatch.setattr(model, "_clear_sequential_batch_page_tables", lambda: None, raising=False)
     monkeypatch.setattr(model, "mode", "prefill", raising=False)
     monkeypatch.setattr(model, "data_parallel", 1, raising=False)
+    monkeypatch.setattr(model, "_deferred_decode_sampling_failed", False, raising=False)
+    monkeypatch.setattr(model, "_pending_deferred_decode_sampling", None, raising=False)
     monkeypatch.setattr(model.model[0], "switch_mode", lambda mode: None, raising=False)
     monkeypatch.setattr(model, "_decode_forward_trace_text", trace, raising=False)
     monkeypatch.setattr(model, "sample_decode_on_device", sample, raising=False)

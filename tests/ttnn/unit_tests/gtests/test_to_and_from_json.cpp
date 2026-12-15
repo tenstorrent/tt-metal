@@ -6,9 +6,14 @@
 #include <set>
 #include <variant>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include "gtest/gtest.h"
 #include <tt_stl/reflection.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
@@ -58,6 +63,56 @@ INSTANTIATE_TEST_SUITE_P(
     )  // Values
     // clang-format on
 );
+
+TEST(TEST_JSON_CONVERSION, ShapeRoundTrips) {
+    const tt::tt_metal::Shape shape({2, 3, 32});
+    // Shape converts to an array, which from_json reads back.
+    EXPECT_EQ(ttsl::json::to_json(shape).dump(), "[2,3,32]");
+    EXPECT_EQ(ttsl::json::from_json<tt::tt_metal::Shape>(ttsl::json::to_json(shape)), shape);
+}
+
+TEST(TEST_JSON_CONVERSION, NdShardSpecConfigRoundTrips) {
+    using namespace tt::tt_metal;
+    const CoreRangeSet grid(CoreRange({0, 0}, {3, 0}));
+    const MemoryConfig a(BufferType::L1, NdShardSpec(Shape({32, 32}), grid, ShardOrientation::ROW_MAJOR));
+    const MemoryConfig b(BufferType::L1, NdShardSpec(Shape({64, 32}), grid, ShardOrientation::ROW_MAJOR));
+    // Configs that differ only in their shard shape must not convert to the same JSON.
+    EXPECT_NE(ttsl::json::to_json(a).dump(), ttsl::json::to_json(b).dump());
+    EXPECT_EQ(ttsl::json::from_json<MemoryConfig>(ttsl::json::to_json(a)), a);
+}
+
+TEST(TEST_JSON_CONVERSION, NdShardSpecConfigFromTensorRoundTrips) {
+    using namespace tt::tt_metal;
+    const CoreRangeSet grid(CoreRange({0, 0}, {3, 0}));
+    const MemoryConfig requested(BufferType::L1, NdShardSpec(Shape({32, 32}), grid, ShardOrientation::ROW_MAJOR));
+    const TensorSpec spec(Shape({128, 32}), TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), requested));
+    const MemoryConfig& from_tensor = spec.memory_config();
+    // A tensor created from an nd_shard_spec derives a 2D layout and shard spec, which the JSON doesn't keep.
+    ASSERT_EQ(from_tensor.memory_layout(), TensorMemoryLayout::HEIGHT_SHARDED);
+    // Reading it back gives the config the tensor was created from, which compares equal.
+    EXPECT_EQ(ttsl::json::from_json<MemoryConfig>(ttsl::json::to_json(from_tensor)), from_tensor);
+}
+
+TEST(TEST_JSON_CONVERSION, MemoryConfigJsonIsStable) {
+    using namespace tt::tt_metal;
+    const CoreRangeSet grid(CoreRange({0, 0}, {3, 0}));
+    const MemoryConfig legacy(
+        TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, ShardSpec(grid, {32, 32}, ShardOrientation::ROW_MAJOR));
+    const MemoryConfig nd(BufferType::L1, NdShardSpec(Shape({32, 32}), grid, ShardOrientation::ROW_MAJOR));
+    // The JSON is a persisted cache key, as in model weight caches, so its bytes must not change.
+    EXPECT_EQ(
+        ttsl::json::to_json(MemoryConfig()).dump(),
+        R"({"buffer_type":0,"created_with_nd_shard_spec":false,"memory_layout":0,"per_core_allocation":false})");
+    EXPECT_EQ(
+        ttsl::json::to_json(legacy).dump(),
+        R"({"buffer_type":1,"created_with_nd_shard_spec":false,"memory_layout":2,"per_core_allocation":false,)"
+        R"("shard_spec":{"grid":[{"end":{"x":3,"y":0},"start":{"x":0,"y":0}}],"orientation":0,"shape":[32,32]}})");
+    EXPECT_EQ(
+        ttsl::json::to_json(nd).dump(),
+        R"({"buffer_type":1,"created_with_nd_shard_spec":true,"memory_layout":5,"nd_shard_spec":{"grid":[{"end":)"
+        R"({"x":3,"y":0},"start":{"x":0,"y":0}}],"orientation":0,"shard_distribution_strategy":0,"shard_shape":[32,32]},)"
+        R"("per_core_allocation":false})");
+}
 
 TEST(TEST_JSON_CONVERSION, TEST_MATMUL_CONFIG) {
     auto matmul_multi_core_reuse_program_config =

@@ -15,7 +15,7 @@
 #include "all_gather_minimal_matmul_async.hpp"
 #include "ttnn-nanobind/decorators.hpp"
 #include "ttnn/types.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 namespace ttnn::operations::experimental::ccl {
 
@@ -23,7 +23,7 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
     ttnn::bind_function<"experimental.all_gather_minimal_matmul_async">(
         mod,
         R"doc(
-        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False)
+        all_gather_minimal_matmul_async(input_tensor, weight_tensor, bias_tensor=None, *, fused_activation=None, config=None, memory_config=None, dtype=None, compute_kernel_config=None, fuse_swiglu=False, situ_beta=None, situ_linear_beta=None)
 
         Experimental, high-performance matrix multiply (A @ B [+ bias]) with optional fused activation.
         This op expects TILE layout tensors on device and operates in tile units internally. It is designed
@@ -63,10 +63,10 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             - Shape: [..., M, N] - must match matmul output shape.
 
         addcmul_input_tensor2 : ttnn.Tensor
-            Gate/multiplier tensor for addcmul (broadcast like bias).
+            Gate/multiplier tensor for addcmul: one row broadcast over all M rows, or a full gate.
             - Layout: TILE (required).
             - Device: same device as matmul tensors.
-            - Shape: [..., 1, N] - broadcast row across all M rows.
+            - Shape: [1, ..., 1, N] (every upper dim 1) - broadcast; or [..., M, N] - one gate row per output row.
 
         fused_activation : Optional[ttnn.operations.eltwise.unary.common.UnaryWithParam], default: None
             Optional fused unary activation applied per output tile during packing. See ttnn unary utilities
@@ -80,6 +80,12 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             can be used to produce this layout). The op computes silu(gate) * up and the output width is therefore N/2.
             The bias (if provided) must use the same column layout. N must be divisible by 2*32 (two
             tile-aligned halves). Mutually exclusive with fused_activation.
+
+        situ_beta, situ_linear_beta : Optional[float], default: None
+            With fuse_swiglu=True, both set: the fused GLU is SiTU-GLU instead of SwiGLU (Kimi-K3's activation,
+            ``ttnn.situ_glu``), on the same tile-pair-interleaved [gate|up] weight:
+            situ_beta * tanh(gate / situ_beta) * sigmoid(gate) * situ_linear_beta * tanh(up / situ_linear_beta).
+            Both positive; compile-time constants of the compute kernel (a program per pair). Blackhole only.
 
         config : Optional[MinimalMatmulConfig], default: None
             Execution configuration in tile units. If omitted, reasonable defaults are selected based on tensor
@@ -147,6 +153,30 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             M <= N shapes. Note the non-transposed grid moves the in0 mux cores from the bottom row to
             the right column, so the caller's matmul core grid must leave that column free instead.
 
+        transpose_core_grid : Optional[bool], default: None
+            Pins the core-grid orientation: True transposes (M on grid.x), False does not (M on grid.y).
+            None keeps the `force_transpose or M > N` rule. Pin it when the same program must serve
+            several row counts M: the program cache ignores M, so a pinned orientation keeps one
+            cache entry per layer while the rule would re-orient (and rebuild) once M crosses N.
+
+        use_mcast : bool, default: False
+            Each input block reaches its whole row or column of the matmul grid in one NoC multicast instead of a
+            core-to-core relay. Independent of the fabric config; not supported with FSDP.
+
+        gather_in1 : bool, default: False
+            Gather in1 instead of in0. `weight_tensor` is then in1, [..., K / n, N], sharded along dim -2 over
+            `cluster_axis`, `input_tensor` is the whole [..., M, K], and the op returns input @ gathered(weight),
+            [..., M, N]. `persistent_output_buffer` is then the gather buffer, [..., N, K]. Not supported with a bias,
+            addcmul, SwiGLU, an activation, chunks, FSDP fusion, use_mcast or the transposed core grid: pass
+            `transpose_core_grid=False`.
+            `config` is then read with M and N exchanged: `M_block_size` and `subblock_h` count tiles of in1's N,
+            `N_block_size` and `subblock_w` tiles of the input's rows M, and the core grid is laid out for an N x M
+            product. It needs `subblock_h >= subblock_w` or `subblock_h == 1`.
+
+        transpose_b : bool, default: False
+            Only with `gather_in1`: `weight_tensor` holds in1 as its transpose, [..., N, K / n], sharded along its
+            last dim, and the op returns input @ gathered(weight)^T.
+
         num_workers_per_link : Optional[int], default: 1
             The number of worker cores per link to use for the all gather portion of the operation.  More than 1 typically
             alleviates DRAM-bound shapes, as long as there is enough tiles to justify more than 1 worker.  More than 2 workers
@@ -154,6 +184,16 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
 
         num_buffers_per_channel : Optional[int], default: 1
             The number of buffers per channel for the mux cores used for all gather.
+
+        swiglu_last_chunk : bool, default: False
+            The last chunk gets the fused SwiGLU (see fuse_swiglu): its weight columns are a tile-pair-interleaved
+            [gate|up] block (models.tt_dit.utils.tensor.prepare_for_fused_swiglu) and its output is half as wide; the
+            chunks before it are plain (e.g. QKV and a gated MLP input in one op). Each N core computes an equal share
+            of the plain chunks and of the SwiGLU chunk. Needs chunks >= 2 with explicit chunk_sizes, the transposed
+            core grid, and a Ring on the 1D fabric without use_mcast. In tiles, the plain chunks' total and the SwiGLU
+            chunk must each split evenly over the N cores; N_block_size must be even and divide every plain chunk and
+            both per-core shares; an odd SwiGLU block count per core needs a single M block per core. Does not combine
+            with fuse_swiglu, fused_activation, addcmul, bias or FSDP.
 
         Returns
         -------
@@ -168,7 +208,7 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
         - weight_tensor: [..., K, N]
         - bias_tensor (optional): [..., N] (row-broadcast)
         - addcmul_input_tensor1: [..., M, N] (full output shape)
-        - addcmul_input_tensor2: [..., 1, N] (broadcast like bias)
+        - addcmul_input_tensor2: [1, ..., 1, N] (every upper dim 1, broadcast over the rows) or [..., M, N] (full)
         - output: [..., M, N] normally; [..., M, N/2] when fuse_swiglu=True
         Note: All leading dims (dims < -2) are required to be 1 (no batching). Tensors are read/written in tile units;
         if logical sizes are not tile-aligned, padding is handled internally (reads fill zeros; writes skip outside
@@ -181,7 +221,8 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
         - Supported dtypes for inputs: BF16, BF8_B, BF4_B, FLOAT32. Bias (if present)
           must be one of the supported dtypes. The dtype of the output can be specified via the `dtype` parameter,
           otherwise it defaults to the dtype of `input_tensor`.
-        - No implicit transpose flags are supported; provide `weight_tensor` with logical shape [..., K, N].
+        - The only transpose flag is `transpose_b`, with `gather_in1`; otherwise provide `weight_tensor` with logical
+          shape [..., K, N].
         - Weight and bias must have 1 in all leading dimensions (dims < -2). Activation may have arbitrary
           upper dimensions; these are broadcast across rows (internally folded into M for execution).
         - Performance and memory footprint are sensitive to block sizes and subblock shapes. Providing non-sensible
@@ -246,7 +287,14 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             nb::arg("persistent_weight_buffer") = nb::none(),
             nb::arg("fsdp_topology") = nb::none(),
             nb::arg("fuse_swiglu") = false,
-            nb::arg("chunk_sizes") = std::vector<uint32_t>{}});
+            nb::arg("chunk_sizes") = std::vector<uint32_t>{},
+            nb::arg("transpose_core_grid") = nb::none(),
+            nb::arg("use_mcast") = false,
+            nb::arg("gather_in1") = false,
+            nb::arg("transpose_b") = false,
+            nb::arg("swiglu_last_chunk") = false,
+            nb::arg("situ_beta") = nb::none(),
+            nb::arg("situ_linear_beta") = nb::none()});
 }
 
 }  // namespace ttnn::operations::experimental::ccl

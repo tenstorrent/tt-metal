@@ -18,8 +18,11 @@ from tests.ttnn.nightly.unit_tests.operations.fused import (
 from tests.ttnn.nightly.unit_tests.operations.fused.test_two_pass_layer_norm import enabled_program_cache
 from tests.ttnn.unit_tests.operations.fused import test_group_norm_DRAM as group_norm_dram_unit
 
+# fp32 Welford layer_norm trips the unp_A_dst_format LLK assert and hangs the device under
+# TT_METAL_LLK_ASSERTS=1. These wrappers stay out of merge gate until #60764.
 
-@pytest.mark.merge_gate
+
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 def test_two_pass_layer_norm_unrepresentative_anchor(device):
     layer_norm.test_layer_norm_welford_unrepresentative_anchor(device, 128, 0)
 
@@ -30,7 +33,12 @@ def test_two_pass_layer_norm_bf16_large_offset(device, has_residual):
     layer_norm.test_layer_norm_welford_large_offset(device, 256, has_residual)
 
 
-@pytest.mark.merge_gate
+# 16384 wide without a residual: the large-tensor Welford kernel.
+def test_two_pass_layer_norm_bf16_large_tensor_offset(device):
+    layer_norm.test_layer_norm_welford_large_offset(device, 16384, False)
+
+
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 @pytest.mark.parametrize("has_residual", [False, True])
 def test_two_pass_layer_norm_fp32_finalizer(device, has_residual):
     layer_norm.test_layer_norm_welford_fp32_finalizer_large_offset(
@@ -38,12 +46,12 @@ def test_two_pass_layer_norm_fp32_finalizer(device, has_residual):
     )
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 def test_two_pass_layer_norm_row_major_affine_repeated_rows(device):
     layer_norm.test_layer_norm_fp32_residual_with_row_major_affine(device, True, True, True)
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 @run_for_wormhole_b0_or_blackhole()
 def test_two_pass_layer_norm_nonfinite_anchor(device, enabled_program_cache):
     layer_norm.test_layer_norm_fp32_residual_nonfinite_anchor_is_row_local(
@@ -51,25 +59,25 @@ def test_two_pass_layer_norm_nonfinite_anchor(device, enabled_program_cache):
     )
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 def test_two_pass_layer_norm_bfp8_tile_stride(device):
     layer_norm.test_layer_norm_bfp8_compensated_subtraction_tile_stride(
         device, (1, 1, 37, 288), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT
     )
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 @pytest.mark.parametrize("two_stage", [False, True])
 def test_two_pass_sharded_layer_norm_large_offset(device, two_stage):
     sharded_layer_norm.test_layer_norm_sharded_fp32_large_offset(device, 1_000_000.0, two_stage, True, True, True)
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 def test_two_pass_sharded_layer_norm_low_bits(device):
     sharded_layer_norm.test_layer_norm_sharded_fp32_preserves_centred_low_bits(device, 3, True)
 
 
-@pytest.mark.merge_gate
+# Restore @pytest.mark.merge_gate once #60764 is fixed (fp32 Welford hang under TT_METAL_LLK_ASSERTS=1).
 @pytest.mark.parametrize("two_stage", [False, True])
 def test_two_pass_sharded_layer_norm_beta_only(device, two_stage):
     sharded_layer_norm.test_sharded_norm_beta_only(device, ttnn.float32, "layer", True, True, two_stage)
@@ -78,7 +86,9 @@ def test_two_pass_sharded_layer_norm_beta_only(device, two_stage):
 @pytest.mark.merge_gate
 @pytest.mark.parametrize("constant", [None, 1e38, 1e-37], ids=["offset", "overflow", "underflow"])
 def test_two_pass_group_norm_fp32_large_offset(device, constant):
-    group_norm.test_group_norm_sharded_fp32_large_offset(device, True, 16, constant)
+    group_norm.test_group_norm_sharded_fp32_large_offset(
+        device, HW=256, grid_y=1, grid_x=1, num_groups=16, has_affine=True, constant=constant
+    )
 
 
 @pytest.mark.merge_gate
@@ -99,7 +109,9 @@ def test_two_pass_group_norm_affine_cache(device, enabled_program_cache, dtype, 
 @pytest.mark.merge_gate
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_two_pass_group_norm_dram_large_offset(device):
-    group_norm_dram.test_group_norm_fp32_large_offset_DRAM(device, True, 2, None)
+    group_norm_dram.test_group_norm_fp32_large_offset_DRAM(
+        device, N=1, C=64, HW=32, grid_y=1, grid_x=1, num_groups=2, has_affine=True, constant=None
+    )
 
 
 @pytest.mark.merge_gate
@@ -128,3 +140,20 @@ def test_two_pass_group_norm_dram_multicore_fp32(device):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
 def test_two_pass_group_norm_dram_multicore_streaming(device):
     group_norm_dram_unit.test_group_norm_DRAM(device, 1, 1152, 128, 128, 32, 2, 8, 4, "two_pass")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
+@pytest.mark.parametrize("constant", [None, 1e38], ids=["offset", "overflow"])
+def test_two_pass_group_norm_dram_multicore_large_offset(device, constant):
+    # 8x8 with N=2: each batch spans 4 core rows, so the receivers run.
+    group_norm_dram.test_group_norm_fp32_large_offset_DRAM(
+        device, N=2, C=256, HW=1024, grid_y=8, grid_x=8, num_groups=32, has_affine=False, constant=constant
+    )
+
+
+@pytest.mark.parametrize("constant", [None, 1e38], ids=["offset", "overflow"])
+def test_two_pass_group_norm_sharded_multicore_large_offset(device, constant):
+    # 1x8 height-sharded: H*W is split across 8 cores, so the receivers run.
+    group_norm.test_group_norm_sharded_fp32_large_offset(
+        device, HW=1024, grid_y=1, grid_x=8, num_groups=16, has_affine=False, constant=constant
+    )

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "groupnorm_device_operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -11,6 +12,7 @@
 #include "ttnn/operations/normalization/groupnorm/groupnorm_grid_utils.hpp"
 #include "ttnn/operations/normalization/groupnorm/device/groupnorm_program_utils.hpp"
 #include "ttnn/operations/normalization/shard_spec_validation.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -112,6 +114,13 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
     const std::uint32_t partial_stats_size = 2 * intermediate_tile_size;
     const std::uint32_t global_stats_size = partial_stats_size * geometry.groups_per_core;
     const std::uint32_t normalisation_stats_size = intermediate_tile_size * geometry.groups_per_core;
+    const bool fp32_dest_acc_en =
+        std::get<2>(get_compute_kernel_config_args(input.device()->arch(), args.compute_kernel_config));
+    const bool fp32_sfpu_normalizer = fp32_dest_acc_en && input_format == tt::DataFormat::Float32;
+    const std::uint32_t row_stats_size =
+        groupnorm_uses_row_stats_cb(args.use_welford, fp32_sfpu_normalizer, geometry.channels_per_group, tile_width)
+            ? 2 * geometry.per_core_width_tiles * intermediate_tile_size
+            : 0;
 
     const auto fits_group = [&](std::uint32_t block_height) {
         if (block_height == 0) {
@@ -134,6 +143,7 @@ GroupNormInterleavedPlan GroupNormDeviceOperation::select_interleaved_plan(
             .partial_stats = partial_stats_size,
             .global_stats = global_stats_size,
             .normalisation_stats = normalisation_stats_size,
+            .row_stats = row_stats_size,
         };
         const std::uint64_t replay_size =
             static_cast<std::uint64_t>(block_height) * geometry.per_core_width_tiles * input_tile_size;
@@ -212,6 +222,38 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
             "(use_welford=false).");
     }
 
+    for (const auto* stat : {&tensor_args.mean, &tensor_args.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const auto& t = stat->value();
+        const bool tile_reduction_interleaved = !a.is_sharded() && !args.use_welford;
+        TT_FATAL(tile_reduction_interleaved, "group_norm mean/rstd need interleaved input with use_welford=False");
+        // The kernel writes the packed statistic as-is into 32x32 tiles, so dtype and tile must match, and it
+        // derives a row's tile count from num_groups, so the width must not carry extra padding.
+        const ttnn::Shape expected_shape({1, 1, a.logical_shape()[0], args.num_groups});
+        const bool valid_output = t.device() == a.device() && t.layout() == Layout::TILE && !t.is_sharded() &&
+                                  t.tensor_spec().tile() == tt::tt_metal::Tile() && t.dtype() == a.dtype() &&
+                                  t.logical_shape() == expected_shape &&
+                                  t.padded_shape()[-1] == tt::round_up(args.num_groups, tt::constants::TILE_WIDTH);
+        TT_FATAL(
+            valid_output,
+            "group_norm mean/rstd must be interleaved TILE tensors of shape {} in the input dtype ({}) on its device, "
+            "got shape={} (padded {}) dtype={} layout={} memory_layout={}",
+            expected_shape,
+            a.dtype(),
+            t.logical_shape(),
+            t.padded_shape(),
+            t.dtype(),
+            t.layout(),
+            t.memory_config().memory_layout());
+    }
+    if (tensor_args.mean.has_value() && tensor_args.rstd.has_value()) {
+        TT_FATAL(
+            tensor_args.mean->buffer() != tensor_args.rstd->buffer(),
+            "group_norm mean and rstd must be different tensors");
+    }
+
     if (a.is_sharded()) {
         const auto& shard_spec = a.shard_spec().value();
         const auto bbox = shard_spec.grid.bounding_box();
@@ -231,6 +273,11 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
         ttnn::operations::normalization::detail::validate_sharded_input(
             a, program_grid, /*require_shard_width_tile_aligned=*/false);
     }
+    // Row-major gamma/beta: each channel shard (the whole C if interleaved) reads its width rounded up to tile rows.
+    const uint32_t num_channels = a.padded_shape()[3];
+    const uint32_t channels_per_core = a.is_sharded() ? a.shard_spec().value().shape[1] : num_channels;
+    const uint32_t gamma_beta_num_rows =
+        (num_channels / channels_per_core) * ((channels_per_core + tile_width - 1) / tile_width);
     if (gamma.has_value()) {
         if (gamma.value().layout() == Layout::TILE) {
             TT_FATAL(
@@ -255,6 +302,13 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
                 "Gamma tensor inner dimension must equal tile width ({}), got: {}",
                 tile_width,
                 gamma.value().padded_shape()[3]);
+            TT_FATAL(
+                gamma.value().physical_volume() / tile_width == gamma_beta_num_rows,
+                "Gamma tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
+                gamma.value().physical_volume() / tile_width,
+                num_channels,
+                gamma_beta_num_rows,
+                tile_width);
             TT_FATAL(a.device() == gamma.value().device(), "Input and gamma tensors must be on same device");
             TT_FATAL(gamma.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
             TT_FATAL(
@@ -301,6 +355,13 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
                 "Beta tensor inner dimension must equal tile width ({}), got: {}",
                 tile_width,
                 beta.value().padded_shape()[3]);
+            TT_FATAL(
+                beta.value().physical_volume() / tile_width == gamma_beta_num_rows,
+                "Beta tensor has {} rows but the input's {} channels need {} rows ({} channels per row)",
+                beta.value().physical_volume() / tile_width,
+                num_channels,
+                gamma_beta_num_rows,
+                tile_width);
             TT_FATAL(a.device() == beta.value().device(), "Input and beta tensors must be on same device");
             TT_FATAL(beta.value().is_allocated(), "Operands to groupnorm need to be allocated in buffers on device!");
             TT_FATAL(
@@ -457,7 +518,7 @@ tt::tt_metal::TensorSpec GroupNormDeviceOperation::compute_output_specs(
             auto mem_config = args.output_mem_config;
             return tt::tt_metal::TensorSpec(
                 input_tensor.logical_shape(),
-                TensorLayout::fromPaddedShape(
+                tt::tt_metal::experimental::tensor_layout_from_padded_shape(
                     program_config.out_data_format,
                     PageConfig(program_config.output_layout),
                     mem_config,
@@ -498,7 +559,9 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask) {
+    bool synthesize_negative_mask,
+    std::optional<Tensor> mean,
+    std::optional<Tensor> rstd) {
     if (negative_mask.has_value()) {
         TT_FATAL(
             negative_mask.value().storage_type() == StorageType::DEVICE,
@@ -526,7 +589,9 @@ Tensor group_norm(
         .gamma = std::move(gamma),
         .beta = std::move(beta),
         .input_mask = std::move(input_mask),
-        .negative_mask = std::move(negative_mask)};
+        .negative_mask = std::move(negative_mask),
+        .mean = std::move(mean),
+        .rstd = std::move(rstd)};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

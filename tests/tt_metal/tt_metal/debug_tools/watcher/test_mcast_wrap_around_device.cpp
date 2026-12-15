@@ -8,8 +8,8 @@
 // Tests both noc0 and noc1 for single-dimension wraps (Y-only or X-only).
 
 #include <gtest/gtest.h>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "debug_tools_fixture.hpp"
 #include <tt_metal/impl/dispatch/slow_dispatch.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -125,8 +125,8 @@ bool RunDeviceMcastWrapAroundTest(
     distributed::MeshCoordinate zero_coord{0, 0};
     distributed::MeshCoordinateRange device_range{zero_coord, zero_coord};
     workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, false);
-    distributed::Finish(mesh_device.mesh_command_queue());
+    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, false);
+    distributed::Finish(mesh_device.mesh_command_queue(0));
 
     for (const auto& receiver_core : receiver_cores) {
         std::vector<uint32_t> readback_data;

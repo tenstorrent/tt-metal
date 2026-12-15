@@ -5,21 +5,21 @@
 #include "rms_allgather_program_factory.hpp"
 
 #include <algorithm>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
 #include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
@@ -1101,7 +1101,7 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
                 current_storage_core += 1;        // Move to next storage core
                 current_storage_core_offset = 0;  // Reset offset on new storage core
 
-                TT_ASSERT(
+                TT_FATAL(
                     current_storage_core <= num_storage_cores,
                     "current_storage_core {} is exceeding number of storage cores {}",
                     current_storage_core,
@@ -1280,7 +1280,7 @@ void RMSAllGatherProgramFactory::override_runtime_arguments(
     }
     uint32_t gamma_address = 0;
     if (tensor_args.weight.has_value()) {
-        Buffer* const gamma_buffer = tensor_args.weight.value().buffer();
+        const auto* const gamma_buffer = &tensor_args.weight.value().mesh_buffer();
         TT_FATAL(gamma_buffer != nullptr, "rms_allgather weight (gamma) tensor buffer is null");
         gamma_address = static_cast<uint32_t>(gamma_buffer->address());
     }
@@ -1301,7 +1301,11 @@ void RMSAllGatherProgramFactory::override_runtime_arguments(
                 args[dyn::kWriterStatsAddrArg] = stats_address;
                 // args[0] holds the start of the post arguments.
                 const uint32_t gamma_arg = args[0] + dyn::kWriterPostGammaAddrOffset;
-                TT_ASSERT(gamma_arg < args.size(), "rms_allgather writer gamma arg {} out of range", gamma_arg);
+                TT_FATAL(
+                    gamma_arg < args.size(),
+                    "rms_allgather writer gamma arg {} is out of range for runtime args of size {}",
+                    gamma_arg,
+                    args.size());
                 args[gamma_arg] = gamma_address;
             }
         }

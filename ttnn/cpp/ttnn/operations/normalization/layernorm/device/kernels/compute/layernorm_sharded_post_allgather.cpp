@@ -40,7 +40,7 @@ void kernel_main() {
         args::num_reduce_tiles_per_block_h);  // This value is the same for all cores, except ones that have
                                               // padding tiles in it. In that case, skip reduce for padding tiles.
     // Only the cores that gather reduce the gathered statistics. They alone read that reduction's
-    // runtime arguments and touch its three buffers, so the distinction is a compile-time one and
+    // runtime arguments and touch its buffers, so the distinction is a compile-time one and
     // everything the reduction needs lives inside it.
 #ifdef IS_ALLGATHER_WORKER
     const uint32_t num_tiles_per_allgather_worker = get_arg(args::num_rows_per_all_to_all_worker);
@@ -69,12 +69,17 @@ void kernel_main() {
     constexpr uint32_t dfb_ex_global = dfb::ex_global;  // E[x] global reduce
     constexpr uint32_t dfb_fusion = dfb::xmm;           // stream gamma/beta
     constexpr uint32_t dfb_out = dfb::out;
-    constexpr uint32_t dfb_ex_sqr = dfb::x;  // E[x]^2
-    // The statistics reduction and its three buffers exist only on the cores that gather.
+    // The statistics reduction and its buffers exist only on the cores that gather.
 #ifdef IS_ALLGATHER_WORKER
     constexpr uint32_t dfb_stats = dfb::stats;                  // gathered [E[x], E[x^2]] from every device
     constexpr uint32_t dfb_stats_reduced = dfb::stats_reduced;  // reduced statistics
-    constexpr uint32_t dfb_var = dfb::var;                      // Var[x]
+#ifdef RMSNORM
+    constexpr uint32_t dfb_var = dfb::var;  // E[x^2], which is all the variance RMS norm has
+#else
+    // E[x] again, for this kernel to square. stats_reduced belongs to the reader, which waits for and
+    // pops it, so this kernel must not wait on it.
+    constexpr uint32_t dfb_mean_local = dfb::mean_local;
+#endif
 #endif
 
     const DataflowBuffer dfb_in0_obj(dfb_in0);
@@ -89,11 +94,14 @@ void kernel_main() {
     DataflowBuffer dfb_ex2_obj(dfb_ex2);
     DataflowBuffer dfb_ex_global_obj(dfb_ex_global);
     DataflowBuffer dfb_out_obj(dfb_out);
-    DataflowBuffer dfb_ex_sqr_obj(dfb_ex_sqr);
 #ifdef IS_ALLGATHER_WORKER
     const DataflowBuffer dfb_stats_obj(dfb_stats);
     DataflowBuffer dfb_stats_reduced_obj(dfb_stats_reduced);
+#ifdef RMSNORM
     DataflowBuffer dfb_var_obj(dfb_var);
+#else
+    DataflowBuffer dfb_mean_local_obj(dfb_mean_local);
+#endif
 #endif
 
 #ifdef RMSNORM
@@ -128,7 +136,13 @@ void kernel_main() {
     uint32_t index_h_offset = 0;
     uint32_t index = 0;
 
-    constexpr uint32_t dfb_im = (do_gamma || do_beta) ? dfb_ex_sqr : dfb_out;
+    // The normalised block goes straight to the output unless gamma or beta still has to be applied.
+    // Only then does the intermediate buffer x exist.
+#if defined(FUSE_GAMMA) || defined(FUSE_BETA)
+    constexpr uint32_t dfb_im = dfb::x;
+#else
+    constexpr uint32_t dfb_im = dfb_out;
+#endif
     DataflowBuffer dfb_im_obj(dfb_im);
     constexpr uint32_t dfb_outgamma = do_beta ? dfb_fusion : dfb_out;
     DataflowBuffer dfb_outgamma_obj(dfb_outgamma);
@@ -144,12 +158,13 @@ void kernel_main() {
         dfb_var_obj.reserve_back(1);
 #else
         dfb_stats_reduced_obj.reserve_back(1);
+        dfb_mean_local_obj.reserve_back(1);
         dfb_ex2_obj.reserve_back(1);
 #endif
 
         dfb_scaler_global_obj.wait_front(1);
         reconfig_data_format(dfb_scaler_global, dfb_stats);
-        reduce_init<PoolType::AVG, ReduceDim::REDUCE_ROW>(dfb_stats, dfb_scaler_global, dfb_var);
+        reduce_init<PoolType::AVG, ReduceDim::REDUCE_ROW>(dfb_stats, dfb_scaler_global, init_out_dfb);
         tile_regs_acquire();
         // striding over the statistics, consisting [E(X), E(X^2)] from all the distributed devices in interleaved
         // order. stats borrows the resident gathered-statistics shard: nothing pushes it, so index it directly and
@@ -168,7 +183,12 @@ void kernel_main() {
 #ifdef RMSNORM
         pack_tile(dst0, dfb_var);
 #else
+        // E[x] goes out twice: to the reader through stats_reduced, and to mean_local for the read-back below.
         pack_tile(dst0, dfb_stats_reduced);
+#ifdef ARCH_QUASAR
+        pack_init(dfb_mean_local);
+#endif
+        pack_tile(dst0, dfb_mean_local);
         // Quasar: pack_reconfig_data_format only reprograms the packer format gasket; the packer's L1
         // destination (BFD) is set by pack_init. Retarget it before every pack-target switch, else pack_tile
         // keeps writing into the previously programmed buffer and the new one is never written (all-zero output).
@@ -183,49 +203,49 @@ void kernel_main() {
         dfb_var_obj.push_back(stats_tiles);
 #else
         dfb_stats_reduced_obj.push_back(1);
+        dfb_mean_local_obj.push_back(1);
         dfb_ex2_obj.push_back(1);
 #endif
 
 #ifndef RMSNORM
-        // calculate var = E(x^2) - E(x)^2
-        // E(x)^2
-        reconfig_data_format(dfb_stats_reduced, dfb_stats_reduced);
+        // 1/sqrt(Var[x] + eps), with Var[x] = E[x^2] - E[x]^2, in one register window. Only E[x] and
+        // E[x^2] are read from buffers; E[x]^2 and Var[x] stay in the destination register and feed the
+        // next operation from there.
+        reconfig_data_format(dfb_mean_local, dfb_mean_local);
+        pack_reconfig_data_format(dfb_stats_reduced);
 #ifdef ARCH_QUASAR
-        pack_init(dfb_ex_sqr);
+        pack_init(dfb_stats_reduced);
 #endif
-        dfb_ex_sqr_obj.reserve_back(1);
-        dfb_stats_reduced_obj.wait_front(1);
-        tile_regs_acquire();
-        mul_init(dfb_stats_reduced, dfb_stats_reduced);
-        mul_tiles(dfb_stats_reduced, dfb_stats_reduced, 0, 0, dst0);  // first tile in stats is always E(x)
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(dst0, dfb_ex_sqr);
-        dfb_ex_sqr_obj.push_back(1);
-        tile_regs_release();
-
-        // E(x^2) - E(x)^2
-        reconfig_data_format_srca(dfb_stats_reduced, dfb_ex2);
-        reconfig_data_format_srcb(dfb_stats_reduced, dfb_ex_sqr);
-        pack_reconfig_data_format(dfb_var);
-#ifdef ARCH_QUASAR
-        pack_init(dfb_var);
-#endif
+        dfb_mean_local_obj.wait_front(1);
         dfb_ex2_obj.wait_front(1);
-        dfb_ex_sqr_obj.wait_front(1);
-        dfb_var_obj.reserve_back(1);
+        dfb_eps_obj.wait_front(1);
+        dfb_stats_reduced_obj.reserve_back(1);
+
         tile_regs_acquire();
-        sub_init(dfb_ex2, dfb_ex_sqr);
-        sub_tiles(dfb_ex2, dfb_ex_sqr, 0, 0, dst0);
+        // E[x]^2
+        mul_init(dfb_mean_local, dfb_mean_local);
+        mul_tiles(dfb_mean_local, dfb_mean_local, 0, 0, dst0);
+        // E[x^2] - E[x]^2
+        reconfig_data_format_srca(dfb_mean_local, dfb_ex2);
+        sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_ex2);
+        sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(dfb_ex2, 0, dst0);
+        // eps + Var[x]
+        // Var[x] goes to SrcA and eps to SrcB: Wormhole takes SrcB's format from SrcA, so the wider operand
+        // has to be the one in SrcA.
+        reconfig_data_format_srcb(dfb_mean_local, dfb_eps);
+        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_eps);
+        add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_eps, 0, dst0);
+        rsqrt_tile_init();
+        // The reduced statistic is a column vector, so only the two left faces hold data.
+        rsqrt_tile(dst0, VectorMode::C);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(dst0, dfb_var);
-        dfb_var_obj.push_back(1);
+        pack_tile(dst0, dfb_stats_reduced);
         tile_regs_release();
+        dfb_mean_local_obj.pop_front(1);
         dfb_ex2_obj.pop_front(1);
-        dfb_ex_sqr_obj.pop_front(1);
-#endif
-
+        dfb_eps_obj.pop_front(1);
+#else
         // 1/[sqrt(Var + eps)],
         reconfig_data_format(dfb_var, dfb_eps);  // the Var[x] buffer holds the gathered stats for RMS norm
         pack_reconfig_data_format(dfb_stats_reduced);
@@ -241,13 +261,15 @@ void kernel_main() {
         add_tiles(dfb_var, dfb_eps, 0, 0, dst0);
         tile_regs_wait();
         rsqrt_tile_init();
-        rsqrt_tile(dst0);
+        // The reduced statistic is a column vector, so only the two left faces hold data.
+        rsqrt_tile(dst0, VectorMode::C);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(dst0, dfb_stats_reduced);
         tile_regs_release();
         dfb_var_obj.pop_front(1);
         dfb_eps_obj.pop_front(1);
+#endif
         dfb_stats_reduced_obj.push_back(1);
     }
 #endif
