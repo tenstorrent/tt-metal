@@ -282,6 +282,10 @@ struct BinaryMaxInt32 : BinaryOp<BinaryMaxInt32<In0, In1, Out>, In0, In1, Out> {
     }
 };
 
+// binary_{max,min}_uint32_tile are declared for BH/WH only (binary_max_min.h: Quasar has no UInt32 data
+// format). Their names are looked up when this file is parsed, not when a struct is used, so the two uint32
+// structs are left out on Quasar; otherwise they take the whole header down there.
+#ifndef ARCH_QUASAR
 template <Dst In0, Dst In1, Dst Out>
 struct BinaryMaxUint32 : BinaryOp<BinaryMaxUint32<In0, In1, Out>, In0, In1, Out> {
     static ALWI void init() { binary_max_uint32_tile_init(); }
@@ -289,6 +293,7 @@ struct BinaryMaxUint32 : BinaryOp<BinaryMaxUint32<In0, In1, Out>, In0, In1, Out>
         binary_max_uint32_tile(to_u32(In0) + slot_offset, to_u32(In1) + slot_offset, to_u32(Out) + slot_offset);
     }
 };
+#endif
 
 template <Dst In0, Dst In1, Dst Out>
 struct BinaryMinInt32 : BinaryOp<BinaryMinInt32<In0, In1, Out>, In0, In1, Out> {
@@ -298,6 +303,7 @@ struct BinaryMinInt32 : BinaryOp<BinaryMinInt32<In0, In1, Out>, In0, In1, Out> {
     }
 };
 
+#ifndef ARCH_QUASAR  // see BinaryMaxUint32
 template <Dst In0, Dst In1, Dst Out>
 struct BinaryMinUint32 : BinaryOp<BinaryMinUint32<In0, In1, Out>, In0, In1, Out> {
     static ALWI void init() { binary_min_uint32_tile_init(); }
@@ -305,6 +311,7 @@ struct BinaryMinUint32 : BinaryOp<BinaryMinUint32<In0, In1, Out>, In0, In1, Out>
         binary_min_uint32_tile(to_u32(In0) + slot_offset, to_u32(In1) + slot_offset, to_u32(Out) + slot_offset);
     }
 };
+#endif
 #endif
 
 #if defined(CKL_ELTWISE_BINARY_SFPU_EXTENDED)

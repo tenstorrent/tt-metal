@@ -6,7 +6,7 @@
 // Implementation detail of activations.hpp — full op-struct definitions live here. The public
 // header forward-declares these structs and includes this file at its tail.
 
-#include "api/compute/compute_kernel_api.h"         // sigmoid_tile, tanh_tile (also gelu fallback)
+#include "api/compute/compute_kernel_api.h"         // sigmoid_tile, silu_tile, tanh_tile (also gelu fallback)
 #include "api/compute/eltwise_unary/activations.h"  // hardsigmoid, softsign, softshrink, hardshrink, celu
 #include "api/compute/eltwise_unary/elu.h"
 #include "api/compute/eltwise_unary/gelu.h"
@@ -46,6 +46,12 @@ template <Dst Slot>
 struct Gelu : UnaryOp<Gelu<Slot>, Slot> {
     static ALWI void init() { gelu_tile_init(); }
     static ALWI void exec_impl(uint32_t slot_offset) { gelu_tile(to_u32(Slot) + slot_offset); }
+};
+
+template <Dst Slot>
+struct Silu : UnaryOp<Silu<Slot>, Slot> {
+    static ALWI void init() { silu_tile_init(); }
+    static ALWI void exec_impl(uint32_t slot_offset) { silu_tile(to_u32(Slot) + slot_offset); }
 };
 
 /// d/dx(tanh) = sech²(x). LLK uses `fast_and_approx` bool template param;

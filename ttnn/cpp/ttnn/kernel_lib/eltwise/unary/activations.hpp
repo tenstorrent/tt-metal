@@ -9,7 +9,7 @@
  *
  * Wraps `relu_tile`, `sigmoid_tile`, `tanh_tile`, `gelu_tile`, `elu_tile`, `selu_tile`,
  * `hardsigmoid_tile`, `hardtanh_tile`, `hardmish_tile`, `softsign_tile`, `softplus_tile`,
- * `prelu_tile`, `mish_tile`, `silu_tile`, etc.
+ * `prelu_tile`, `silu_tile`, etc.
  */
 
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
@@ -30,6 +30,9 @@ template <Dst Slot = Dst::D0>
 struct Tanh;
 template <Dst Slot = Dst::D0>
 struct Gelu;
+/// SiLU (swish), x * sigmoid(x), through `silu_tile`. Every arch.
+template <Dst Slot = Dst::D0>
+struct Silu;
 
 // Derivatives — Approx::Exact (default) / Approx::Fast.
 template <Approx fast = Approx::Exact, Dst Slot = Dst::D0>
