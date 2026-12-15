@@ -215,6 +215,7 @@ void kernel_main() {
         for (uint32_t item = 0; item < items; ++item) {
             const uint32_t lane = get_arg_val<uint32_t>(arg++);
             const uint32_t head = get_arg_val<uint32_t>(arg++);
+#if GDN_ROWS_REC
             if constexpr (chunk_fast) {
                 // the state (compute pushes it early) and the records (pushed before o is computed) go out first, o is
                 // merged while they are in flight, ONE barrier closes all of it.  The g words of the R records are
@@ -278,6 +279,7 @@ void kernel_main() {
                 rc.pop_front(rec_tiles);
                 CircularBuffer(cb_outs).pop_front(state_write_tiles);
             }
+#endif
             for (uint32_t j = 0; j < (chunk_fast ? 0 : pr_rows); ++j) {
                 const uint32_t row = lane * pr_rows + j;
                 if (!chunked || j == 0) {
