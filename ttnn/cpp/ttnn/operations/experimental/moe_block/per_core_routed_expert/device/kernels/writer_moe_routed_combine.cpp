@@ -22,6 +22,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "combine_order.hpp"
 
 void kernel_main() {
@@ -138,7 +139,11 @@ void kernel_main() {
     for (uint32_t batch = 0; batch < num_batches; ++batch) {
         for (uint32_t u = batch * UB + start; u < batch * UB + start + count; ++u) {
             for (uint32_t b = 0; b < DT / DB; ++b) {
-                cbo.wait_front(DB);
+                {
+                    DeviceZoneScopedN("CW-WAIT");
+                    cbo.wait_front(DB);
+                }
+                DeviceZoneScopedN("CW-WRITE");
                 for (uint32_t i = 0; i < DB; ++i) {
                     noc.async_write(cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
                 }

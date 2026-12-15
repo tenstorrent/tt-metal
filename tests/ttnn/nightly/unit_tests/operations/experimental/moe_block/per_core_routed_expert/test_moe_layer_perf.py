@@ -510,6 +510,28 @@ def test_moe_split_front(mesh_device, device_params):
             assert torch.equal(out, ref), f"layer, split {split}, {workers} workers a link"
 
 
+@pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param((4, 8), ring_params_8k_req_exact_devices, id="4x8")],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.timeout(900)
+def test_moe_combine_profile(mesh_device, device_params):
+    """The plain combine at 14528 rows, twice (run under the device profiler: kernel zones CR-*, CC-*, CW-*)."""
+    layer = Layer(mesh_device, 14528)
+    x3 = ttnn.reshape(layer.x, [HEADS_PER_DEVICE, layer.rows, D])
+    routing = ops.moe_router_packed(x3, layer.gate, layer.bias, TOP_K, route_scale=ROUTE_SCALE)
+    routing_all = layer.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, layer.rows, 3 * TOP_K]))
+    index, x_all = layer.index_gather_rows(routing_all, ops.moe_pack_rows(layer.x))
+    y = layer.experts(x_all, index)
+    for _ in range(2):
+        layer.combine(y, index, routing_all)
+        ttnn.synchronize_device(mesh_device)
+    ttnn.ReadDeviceProfiler(mesh_device)
+    logger.info("PROFILED combine")
+
+
 @pytest.mark.parametrize("workers", [None, 3], ids=["workers_default", "workers3"])
 @pytest.mark.parametrize("rows", [512, 7264], ids=["rows512", "rows7264"])
 @pytest.mark.parametrize(

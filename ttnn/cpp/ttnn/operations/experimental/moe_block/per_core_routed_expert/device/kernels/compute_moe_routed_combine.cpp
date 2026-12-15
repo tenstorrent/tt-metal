@@ -16,6 +16,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "combine_order.hpp"
 
 namespace {
@@ -56,7 +57,11 @@ void kernel_main() {
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {
-        cbmeta.wait_front(1);
+        DeviceZoneScopedN("CC-TILE");
+        {
+            DeviceZoneScopedN("CC-META");
+            cbmeta.wait_front(1);
+        }
         uint32_t kq = 0;
         UNPACK(({
             asm volatile("fence" ::: "memory");  // Blackhole: the meta page was written by the reader (another RISC)
@@ -71,18 +76,25 @@ void kernel_main() {
 
         cbw.wait_front(W_PAGES);
         for (uint32_t b = 0; b < DT / DB; ++b) {
-            reconfig_data_format_srca(cb_rows);
-            pack_reconfig_data_format(cb_y);
-            tilize_init(cb_rows, DB, cb_y);
-            cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
-            for (uint32_t k = 0; k < kt; ++k) {
-                cbrows.wait_front(DB);
-                tilize_block(cb_rows, DB, cb_y, 0, k * DB);
-                cbrows.pop_front(DB);
+            {
+                DeviceZoneScopedN("CC-TILIZE");
+                reconfig_data_format_srca(cb_rows);
+                pack_reconfig_data_format(cb_y);
+                tilize_init(cb_rows, DB, cb_y);
+                cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
+                for (uint32_t k = 0; k < kt; ++k) {
+                    {
+                        DeviceZoneScopedN("CC-ROWWAIT");
+                        cbrows.wait_front(DB);
+                    }
+                    tilize_block(cb_rows, DB, cb_y, 0, k * DB);
+                    cbrows.pop_front(DB);
+                }
+                tilize_uninit(cb_rows, cb_y);
+                cby.push_back(Y_PAGES);
+                cby.wait_front(Y_PAGES);
             }
-            tilize_uninit(cb_rows, cb_y);
-            cby.push_back(Y_PAGES);
-            cby.wait_front(Y_PAGES);
+            DeviceZoneScopedN("CC-MM");
 
             reconfig_data_format(cb_y, cb_weights);
             pack_reconfig_data_format(cb_out);

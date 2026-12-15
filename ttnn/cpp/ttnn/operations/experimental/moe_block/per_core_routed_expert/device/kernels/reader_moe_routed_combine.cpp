@@ -15,6 +15,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "combine_order.hpp"
 
 namespace {
@@ -221,12 +222,14 @@ void kernel_main() {
     }
 
     for (uint32_t n = 0; n < total; ++n) {
+        DeviceZoneScopedN("CR-TILE");
         const uint32_t set = PIPE ? n % 2 : 0;
         if constexpr (PIPE) {
             if (n + 1 < total) {
                 issue_routing(set ^ 1);  // lands with this tile's row reads (their barriers)
             }
         } else {
+            DeviceZoneScopedN("CR-ROUTE");
             issue_routing(0);
             noc.async_read_barrier();
             asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines; keep the loads below after it
@@ -312,6 +315,7 @@ void kernel_main() {
             invalidate_l1_cache();
         }
 
+        DeviceZoneScopedN("CR-ROWS");  // to the end of the tile: its rows (the zones' sum: CR-TILE)
         for (uint32_t b = 0; b < DT / DB; ++b) {
             for (uint32_t s = 0; s < S; ++s) {
                 const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(2 + s), DT * 32 * 2);
