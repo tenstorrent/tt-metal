@@ -222,6 +222,11 @@ uint64_t fused_footprint(uint32_t d_tiles, uint32_t expert_tiles, uint32_t top_k
 
 }  // namespace
 
+bool router_split_select_requested() {
+    const char* v = std::getenv("MOE_ROUTER_SPLIT_SELECT");
+    return v != nullptr && std::string_view(v) == "1";
+}
+
 bool router_topk_fused_supported(
     const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size) {
     const auto& xs = x.padded_shape();
@@ -321,10 +326,14 @@ ProgramDescriptor router_fused_descriptor(
                                    2 * FUSED_IDS_BYTES +
                                    (ranks ? 2 * groups_w * 4 + (grid.num_cores + 1) * 64 : 0);
     add_cb(desc, grid.cores, CB_STAGING, 1, tt::DataFormat::UInt32, staging_bytes);
-    uint32_t sem_arrive = 0, sem_go = 0;
+    uint32_t sem_arrive = 0, sem_go = 0, sem_reserved = 0, sem_selected = 0;
     if (ranks) {
         sem_arrive = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
         sem_go = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
+    }
+    if (op.split_select) {
+        sem_reserved = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
+        sem_selected = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
     }
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
@@ -367,6 +376,11 @@ ProgramDescriptor router_fused_descriptor(
         {"sem_arrive", sem_arrive},
         {"sem_go", sem_go},
         {"ag_args_at", 2 + grid.num_cores},  // the writer's common args: routing, counts, cores, then the AG's
+        {"split_select", op.split_select ? 1u : 0u},
+        {"sem_reserved", sem_reserved},
+        {"sem_selected", sem_selected},
+        {"ids_offset", (ranks ? max_units : 1) * routing_tiles * (TILE_DIM * TILE_DIM * 2)},
+        {"score_buffers", buffers},
     };
     if (pack_rest.has_value()) {
         TT_FATAL(pack_rest_units > 0, "moe_router: pack_rest_units must be > 0");
@@ -479,6 +493,17 @@ ProgramDescriptor router_scores_descriptor(
         {"apply_sigmoid", op.apply_sigmoid ? 1u : 0u},
         {"pack_rest_units", 0u},
         {"cb_pack", 0u},  // (unused: no packing)
+        // (the fused router's split selection: unused here)
+        {"split_select", 0u},
+        {"sem_reserved", 0u},
+        {"sem_selected", 0u},
+        {"cb_selected", CB_SCORES},
+        {"cb_staging", CB_SCORES},
+        {"ids_offset", 0u},
+        {"score_buffers", 1u},
+        {"top_k", 1u},
+        {"num_experts", 1u},
+        {"rows_per_head", 1u},
     };
     auto& [scores, biased] = out;
 
@@ -1356,7 +1381,11 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
     float route_scale) {
     using Op = pc::MoeRouterScoresDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.apply_sigmoid = apply_sigmoid, .top_k = top_k, .route_scale = route_scale},
+        Op::operation_attributes_t{
+            .apply_sigmoid = apply_sigmoid,
+            .top_k = top_k,
+            .route_scale = route_scale,
+            .split_select = top_k > 0 && pc::router_split_select_requested()},
         Op::tensor_args_t{.x = x, .gate = gate, .bias = bias});
 }
 

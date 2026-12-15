@@ -564,21 +564,25 @@ def test_moe_router_fused_topk(mesh_device, device_params, case):
     x_tt = dev(mesh_device, x, ttnn.bfloat16, ttnn.TILE_LAYOUT)
     bias_tt = dev(mesh_device, bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT)
     got = {}
-    old = os.environ.get("MOE_ROUTER_FUSED_TOPK")
+    names = ("MOE_ROUTER_FUSED_TOPK", "MOE_ROUTER_SPLIT_SELECT")
+    old = {k: os.environ.get(k) for k in names}
     try:
-        for fused in ("0", "1", "0", "1"):  # twice each: a cache hit as well
-            os.environ["MOE_ROUTER_FUSED_TOPK"] = fused
+        # twice each: a cache hit as well; "2": the fused router with both data-movement RISCs selecting
+        for fused in ("0", "1", "2", "0", "1", "2"):
+            os.environ["MOE_ROUTER_FUSED_TOPK"] = "0" if fused == "0" else "1"
+            os.environ["MOE_ROUTER_SPLIT_SELECT"] = "1" if fused == "2" else "0"
             routing = ttnn.experimental.moe_block.moe_router_packed(x_tt, gate_tt, bias_tt, top_k, route_scale=4.9)
             assert list(routing.shape) == [heads, tokens, 3 * top_k] and routing.dtype == ttnn.uint16
             got.setdefault(fused, []).append(ttnn.to_torch(routing).to(torch.int64) & 0xFFFF)
     finally:
-        if old is None:
-            os.environ.pop("MOE_ROUTER_FUSED_TOPK", None)
-        else:
-            os.environ["MOE_ROUTER_FUSED_TOPK"] = old
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     base = got["0"][0]
     assert torch.equal(got["0"][1], base)
-    for i, r in enumerate(got["1"]):
+    for i, r in enumerate(got["1"] + got["2"]):
         diff = (r != base).any(-1)
         logger.info(f"{case} call {i}: {int(diff.sum())} of {heads * tokens} rows differ")
         assert torch.equal(r, base), f"call {i}: {int(diff.sum())} rows differ"

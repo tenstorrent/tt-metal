@@ -18,6 +18,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "moe_router_fused_select.hpp"
 
 namespace {
 
@@ -49,64 +50,18 @@ constexpr uint32_t sem_arrive = get_named_compile_time_arg_val("sem_arrive");
 constexpr uint32_t sem_go = get_named_compile_time_arg_val("sem_go");
 constexpr uint32_t ag_args_at = get_named_compile_time_arg_val("ag_args_at");  // common args: the AG's readers
 constexpr uint32_t CORES_AT = 2;  // common args: [routing, counts, the cores' NoC x | y << 16 ...]
+// split selection: the reader RISC selects rows 0-15 of each unit (reader_moe_router_scores.cpp), this RISC rows 16-31;
+// sem_reserved (set here: unit n's scores are in front and its selected tiles reserved), sem_selected (set by the reader)
+constexpr bool split_select = get_named_compile_time_arg_val("split_select") != 0;
+constexpr uint32_t sem_reserved = get_named_compile_time_arg_val("sem_reserved");
+constexpr uint32_t sem_selected = get_named_compile_time_arg_val("sem_selected");
 
 constexpr uint32_t TILE_WORDS = 1024;  // fp32 tile
 constexpr uint32_t ROUTING_TILE_BYTES = 2048;  // UINT16 tile
 constexpr uint32_t IDS_ROW_WORDS = 16;
 constexpr uint32_t IDS_BYTES = 32 * IDS_ROW_WORDS * 4;
 
-// fp32 bits -> a key whose unsigned order is the float order
-FORCE_INLINE uint32_t order_key(uint32_t bits) {
-    return bits ^ (static_cast<uint32_t>(static_cast<int32_t>(bits) >> 31) | 0x80000000u);
-}
-
-// word offset of (row, column) within a 32 x 32 tile of 32-bit words (faces of 16 x 16)
-FORCE_INLINE uint32_t at32(uint32_t row, uint32_t col) {
-    return ((row >> 4) * 2 + (col >> 4)) * 256 + (row & 15) * 16 + (col & 15);
-}
-
-// Row `row`'s top_k experts (ids in descending order of biased score, ties: the lower expert first). Experts are
-// scanned in increasing order and a later expert only displaces an earlier one with a strictly larger key.
-// The scan's common case is one load and one compare: while the k-th key is a non-negative float, a value passes
-// only if its bits, as a signed integer, exceed the k-th value's (negative floats are negative integers; the same
-// order as the keys, -0 below +0 included); otherwise (a negative k-th value, rare) the keys are compared.
-FORCE_INLINE void select_row(const uint32_t* biased, uint32_t row, uint32_t* id) {
-    uint32_t key[top_k];
-    uint32_t n = 0, threshold = 0;
-    int32_t bound = 0;     // the k-th value's bits, while it is non-negative
-    bool fast = false;     // the k-th value is non-negative
-    const uint32_t face_row = (row >> 4) * 512 + (row & 15) * 16;
-    const auto insert = [&](uint32_t bits, uint32_t e) {
-        const uint32_t k = order_key(bits);
-        uint32_t p = n < top_k ? n++ : top_k - 1;
-        while (p > 0 && key[p - 1] < k) {
-            key[p] = key[p - 1];
-            id[p] = id[p - 1];
-            --p;
-        }
-        key[p] = k;
-        id[p] = e;
-        threshold = key[top_k - 1];
-        fast = n == top_k && threshold >= 0x80000000u;
-        bound = static_cast<int32_t>(threshold & 0x7FFFFFFFu);
-    };
-    for (uint32_t s = 0; s < 2 * ET; ++s) {  // 16 experts at a time, in expert order
-        const uint32_t* v = biased + (s >> 1) * TILE_WORDS + face_row + (s & 1) * 256;
-        const uint32_t e0 = s * 16;
-#pragma GCC unroll 16
-        for (uint32_t c = 0; c < 16; ++c) {
-            const uint32_t b = v[c];
-            if (fast) {
-                if (static_cast<int32_t>(b) <= bound) {
-                    continue;
-                }
-            } else if (n == top_k && order_key(b) <= threshold) {
-                continue;
-            }
-            insert(b, e0 + c);
-        }
-    }
-}
+using moe_fused_select::at32;
 
 }  // namespace
 
@@ -216,20 +171,14 @@ void kernel_main() {
         const uint32_t* biased = reinterpret_cast<const uint32_t*>(cbo2.get_read_ptr());
         volatile tt_l1_ptr uint32_t* selected = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbsel.get_write_ptr());
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (n % 2) * IDS_BYTES);
-        for (uint32_t i = 0; i < 32; ++i) {
-            if (i >= valid) {
-                for (uint32_t j = 0; j < top_k; ++j) {
-                    selected[j * TILE_WORDS + at32(i, 0)] = 0;
-                }
-                continue;
-            }
-            uint32_t id[top_k];
-            select_row(biased, i, id);
-            for (uint32_t j = 0; j < top_k; ++j) {
-                const uint32_t e = id[j];
-                ids[i * IDS_ROW_WORDS + j] = head * num_experts + e;
-                selected[j * TILE_WORDS + at32(i, 0)] = scores[(e >> 5) * TILE_WORDS + at32(i, e & 31)];
-            }
+        if constexpr (split_select) {
+            // the reader selects rows 0-15 (into the same selected tiles and ids): it may start now
+            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_reserved)), n + 1);
+            asm volatile("fence" ::: "memory");
+            moe_fused_select::select_rows<ET, top_k>(scores, biased, 16, 32, valid, head * num_experts, selected, ids);
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selected)), n + 1);
+        } else {
+            moe_fused_select::select_rows<ET, top_k>(scores, biased, 0, 32, valid, head * num_experts, selected, ids);
         }
         asm volatile("fence" ::: "memory");  // the stores reach L1 before the pages are handed on
         cbsel.push_back(top_k);
