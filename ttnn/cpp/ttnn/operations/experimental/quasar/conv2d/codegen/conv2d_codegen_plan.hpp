@@ -118,7 +118,9 @@ struct Geometry {
 };
 
 // NeoChannels: a cluster's NEOs (its compute engines) split its output channels (N) between them, each NEO over all
-// of the cluster's rows; in the base design each NEO takes its own rows over all of the cluster's channels.
+// of the cluster's rows; in the base design each NEO takes its own rows over all of the cluster's channels. A cluster
+// takes rounds_per_group units of m_b tile-rows: row-pairs (m_b = 2), or single tile-rows (m_b = 1) where an odd count
+// of them leaves the busiest cluster less work than whole row-pairs do.
 enum class PlanKind { Base, NeoChannels, Ksplit, Planes, Pad };
 
 const char* plan_kind_name(PlanKind kind);
@@ -201,21 +203,25 @@ struct Plan {
     i64 wave_rows() const;
     bool wmc_self_tail() const;
 
-    // NEO_CHANNELS
+    // NEO_CHANNELS: a NEO's channel tiles; a pass's tile-rows (its accumulators are pass_rows x n_sub); the pass
+    // groups of a NEO's channel tiles; the passes a pass group makes over a whole cluster's tile-rows, pass_rows each
+    // and in the last one what they leave (last_pass_rows)
     i64 n_neo() const;
     i64 pass_rows() const;
     i64 passes() const;
     i64 pass_units() const;
+    i64 last_pass_rows() const;
     double land() const;
     double chain() const;
     std::pair<double, double> rank() const;
-    // The weight ring's slots pass-major (CONV2D_WSLOT) where a row-pair is several passes: a K tile of one pass group
-    // is every NEO's N_sub channel tiles (a run of N_sub, runs N_neo columns apart)
+    // The weight ring's slots pass-major (CONV2D_WSLOT) where a NEO's channel tiles take several passes: a K tile of
+    // one pass group is every NEO's N_sub channel tiles (a run of N_sub, runs N_neo columns apart)
     i64 wslot_group_tiles() const;
     bool wslot() const { return passes() > 1; }
     // The slots of one row of the head-first wave's shares: a K tile of a pass group (NEO_CHANNELS), else a K tile-row
     i64 head_unit() const;
-    // cb_band entries of one row-pair
+    // What the band reader hands over at a time, whatever m_b is: a row-pair's sticks, and their cb_band entries
+    i64 band_unit_sticks() const;
     i64 band_unit_entries() const;
     // The plan stages its clusters' bands from the input's shards (the shard-local placement, shard_local_cores)
     bool band_from_shards() const { return kind == PlanKind::NeoChannels; }

@@ -3,9 +3,10 @@
 
 // conv2d, regime NEO_CHANNELS (split WS2D+NEO_CHANNELS+WMC+FUSED2): a cluster's NEOs dealt over N.
 //
-// A cluster takes whole ROW-PAIRS (units of two output tile-rows) and all of the output's N_b channel tiles; its C
-// NEOs all work on the same row-pairs, NEO t on its own N_neo = N_b / C channel tiles (columns t * N_neo ...), so one
-// row-pair engages a whole cluster (the M-dealt fused unit needs a round of 2 C tile-rows for that). The window is a
+// A cluster takes whole UNITS of output tile-rows (row-pairs, or single tile-rows where an odd count of them leaves
+// the busiest cluster less work: the host's Plan::m_b) and all of the output's N_b channel tiles; its C NEOs all work
+// on the same tile-rows, NEO t on its own N_neo = N_b / C channel tiles (columns t * N_neo ...), so one row-pair
+// engages a whole cluster (the M-dealt fused unit needs a round of 2 C tile-rows for that). The window is a
 // 1x1 at stride 1 on whole channel tiles: output position p reads input stick p, so the cluster's band (cb_band, an ALL
 // ring filled once by conv2d_neo_channels_band_reader.cpp, row-pair by row-pair in order) is the sticks of its
 // tile-rows back to back, and window tile (tile-row r, K tile k) is UNPACR_TILIZE straight from it at stick 32 r, tile
@@ -15,28 +16,29 @@
 // A NEO's work is PASSES of R tile-rows x N_sub channel tiles: R x N_sub accumulators in DEST over the whole K, the
 // snake product with walks A and B in turn (the op's one-entry fused two-tile-row unit, conv2d_compute.cpp,
 // CONV2D_MB2_ONE), the bias row broadcast into DEST first, the ReLU by the packer. R is one row-pair (N_sub up to
-// DEST / 2 channel tiles: P = N_neo / N_sub passes a row-pair), or, where the host finds that ALL of the cluster's
-// tile-rows fit DEST two channel tiles wide, all of them (the WIDE pass, below). The passes run
-// PASS-MAJOR: pass p of every R tile-rows, then pass p + 1, because the weight slice is laid out pass-major in
-// cb_weight (the host's order of the ring's slots; conv2d_weight_reader.cpp, CONV2D_WSLOT): slot (p K_t + k) G +
-// t N_sub + d holds weight tile (k, column t N_neo + p N_sub + d), G = C N_sub. So the first 1 / P of the slice is
-// everything every NEO's pass 0 needs: pass 0 of the cluster's first R tile-rows follows the WMC wave's shares k-outer
-// as they land, pass 0 of the others runs under the later shares, and the tail after the last share is what is left of
-// the last pass group, not every pass but the first (the K-major slice of the M-dealt unit needs the LAST share for
-// its first pass).
+// DEST / 2 channel tiles: P = N_neo / N_sub passes a row-pair), or as many of the cluster's tile-rows as fit DEST two
+// channel tiles wide (the WIDE pass, below). The passes run PASS-MAJOR: pass p of every R tile-rows, then pass p + 1,
+// because the weight slice is laid out pass-major in cb_weight (the host's order of the ring's slots;
+// conv2d_weight_reader.cpp, CONV2D_WSLOT): slot (p K_t + k) G + t N_sub + d holds weight tile (k, column
+// t N_neo + p N_sub + d), G = C N_sub. So the first 1 / P of the slice is everything every NEO's pass 0 needs: pass 0
+// of the cluster's first R tile-rows follows the WMC wave's shares k-outer as they land, pass 0 of the others runs
+// under the later shares, and the tail after the last share is what is left of the last pass group, not every pass but
+// the first (the K-major slice of the M-dealt unit needs the LAST share for its first pass).
 //
-// The WIDE pass: R = the cluster's two row-pairs, N_sub = 2. The snake is the same path turned: a K tile's 2 R
-// products walk the R x 2 accumulators so that consecutive products share one operand and the fresh side alternates
-// (walk A: (0,0) (1,0) (1,1) (2,1) (2,0) (3,0) (3,1) (0,1), the window fresh at the odd products; walk B: (0,0) (0,1)
-// (1,1) (1,0) (2,0) (2,1) (3,1) (3,0), the weight), 2 R + 1 tile loads for 2 R products, both operands fresh only at
-// a K tile's first. What it buys: (1) with N_neo = 2 a row-pair's pass is 2 x 2, HALF of DEST and four products a K
-// tile (5 loads for 4 products: the unpackers' stream is then slower than the math); eight products a K tile pay the
-// double fetch half as often; (2) one pass holds every tile-row of the cluster, so every product of K tile k runs as
-// soon as k has landed and the tail after the wave's last share is that share's own products, where a second row-pair
-// can only start once the first has left DEST, i.e. after the whole slice; (3) with N_neo > 2 pass g needs exactly
-// 1 / P of the slice (P = N_neo / 2 groups) and covers all tile-rows, so nothing but the last group's last share is
-// left after the wave. A cluster's last pass may hold one row-pair alone (a cluster of an odd count of row-pairs, the
-// call's last cluster): the 2 x 2 snake, the same code at two rows.
+// The WIDE pass: R = DEST / 2 tile-rows (all of a cluster that has no more), N_sub = 2. The snake is the same path
+// turned: a K tile's 2 R products walk the R x 2 accumulators so that consecutive products share one operand and the
+// fresh side alternates (walk A: (0,0) (1,0) (1,1) (2,1) (2,0) (3,0) (3,1) (0,1), the window fresh at the odd products;
+// walk B: (0,0) (0,1) (1,1) (1,0) (2,0) (2,1) (3,1) (3,0), the weight), 2 R + 1 tile loads for 2 R products, both
+// operands fresh only at a K tile's first. What it buys: (1) with N_neo = 2 a row-pair's pass is 2 x 2, HALF of DEST
+// and four products a K tile (5 loads for 4 products: the unpackers' stream is then slower than the math); eight
+// products a K tile pay the double fetch half as often; (2) a pass that holds every tile-row of its cluster runs every
+// product of K tile k as soon as k has landed, and the tail after the wave's last share is that share's own products,
+// where a second row-pair can only start once the first has left DEST, i.e. after the whole slice; (3) with N_neo > 2
+// pass g needs exactly 1 / P of the slice (P = N_neo / 2 groups), so nothing but the last group's last share is left
+// after the wave. A cluster's last pass holds what its passes of R leave: one row-pair of a cluster of row-pairs (the
+// 2 x 2 snake, the same code at two rows), any count below R of a cluster dealt single tile-rows. Three tile-rows are a
+// snake of six products with a walk A of their own (THREE_ROWS_WALK_A below); one tile-row, which only a call's last
+// cluster is left with, is two products on one window tile.
 //
 // The output: cb_out_tiles is the cluster's own output shard (borrowed), BLOCKED with a block of N_neo tiles: block
 // b from NEO b mod C, so NEO t's blocks are its column block of tile-row 0, 1, ... of the cluster, N_b tiles apart.
@@ -75,19 +77,68 @@ constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
 // (tile-row i, channel tile d) at DEST tile i * n_b + d. Product j of a K tile's walk is at i = (A: (j + 1) / 2,
 // B: j / 2) mod rows, d = (A: j / 2, B: (j + 1) / 2) mod n_b: the op's snake where rows = 2 (the tile-row alternates,
 // the channel tile advances), the same path turned where n_b = 2 (the channel tile alternates, the tile-row advances).
-// In walk A the window (SrcB) is the fresh operand of the odd products and the weight (SrcA) of the even ones; in walk
-// B the other way round. ---
+// Consecutive products share one operand: the other one is the product's fresh operand, the window (SrcB) where the
+// tile-row changes and the weight (SrcA) where the channel tile does. In walk A that is the window at the odd products
+// and the weight at the even ones; in walk B the other way round.
+// A walk wraps the index along the side that is not the two it alternates along (B: the channel tile of two rows; A:
+// the tile-row of two channel tiles), so it takes every product once only for an even length there. Three tile-rows
+// of two channel tiles have a walk A of their own (THREE_ROWS_WALK_A); any other odd length has one walk. ---
+
+// Walk A of three tile-rows x two channel tiles, (tile-row, channel tile) of each product: across to the second
+// channel tile, down its three tile-rows, across again and back up. It loads the window four times and the weight
+// three times, walk B the weight four times and the window three: in turn they keep both unpackers equally busy, as
+// the walks of an even length do.
+constexpr uint32_t THREE_ROWS_WALK_A[6][2] = {{0, 0}, {0, 1}, {1, 1}, {2, 1}, {2, 0}, {1, 0}};
+
+template <uint32_t rows, uint32_t n_b, bool walk_a>
+constexpr uint32_t walk_row(uint32_t j) {
+    if (rows == 3 && n_b == 2 && walk_a) {
+        return THREE_ROWS_WALK_A[j][0];
+    }
+    return (walk_a ? (j + 1) >> 1 : j >> 1) % rows;
+}
+
+template <uint32_t rows, uint32_t n_b, bool walk_a>
+constexpr uint32_t walk_col(uint32_t j) {
+    if (rows == 3 && n_b == 2 && walk_a) {
+        return THREE_ROWS_WALK_A[j][1];
+    }
+    return (walk_a ? j >> 1 : (j + 1) >> 1) % n_b;
+}
+
+// Whether the walk takes each of the rows x n_b accumulators once, every product sharing exactly one operand with the
+// product before it.
+template <uint32_t rows, uint32_t n_b, bool walk_a>
+constexpr bool walk_is_snake() {
+    uint32_t taken = 0;  // a bit an accumulator
+    for (uint32_t j = 0; j < rows * n_b; ++j) {
+        const uint32_t i = walk_row<rows, n_b, walk_a>(j);
+        const uint32_t d = walk_col<rows, n_b, walk_a>(j);
+        const uint32_t bit = 1u << (i * n_b + d);
+        if (taken & bit) {
+            return false;
+        }
+        taken |= bit;
+        if (j != 0 && (walk_row<rows, n_b, walk_a>(j - 1) != i) == (walk_col<rows, n_b, walk_a>(j - 1) != d)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <uint32_t rows, uint32_t n_b, bool walk_a>
 ALWI void math_walk() {
     static_assert(rows == 2 || n_b == 2, "the snake alternates along a side of two");
+    static_assert((walk_is_snake<rows, n_b, walk_a>()), "the walk does not take every accumulator once as a snake");
     constexpr uint32_t P = rows * n_b;
 #pragma GCC unroll 8
     for (uint32_t j = 0; j < P; ++j) {
-        const uint32_t i = (walk_a ? (j + 1) >> 1 : j >> 1) % rows;
-        const uint32_t d = (walk_a ? j >> 1 : (j + 1) >> 1) % n_b;
-        const MatmulRelease release = j + 1 == P                   ? MatmulRelease::Both
-                                      : (((j & 1) == 0) == walk_a) ? MatmulRelease::In0
-                                                                   : MatmulRelease::In1;
+        const uint32_t i = walk_row<rows, n_b, walk_a>(j);
+        const uint32_t d = walk_col<rows, n_b, walk_a>(j);
+        // The register the next product reloads: the window's where its tile-row is another, else the weight's.
+        const MatmulRelease release = j + 1 == P                                ? MatmulRelease::Both
+                                      : walk_row<rows, n_b, walk_a>(j + 1) != i ? MatmulRelease::In0
+                                                                                : MatmulRelease::In1;
         mm_tilize_in0_math(i * n_b + d, release);
     }
 }
@@ -102,6 +153,7 @@ ALWI void math_walk() {
 template <uint32_t rows, uint32_t n_b, bool walk_a>
 ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
     static_assert(rows == 2 || n_b == 2, "the snake alternates along a side of two");
+    static_assert((walk_is_snake<rows, n_b, walk_a>()), "the walk does not take every accumulator once as a snake");
     constexpr uint32_t P = rows * n_b;
     constexpr uint32_t tile_row = 32 * get_arg(args::in_c_tiles);  // a tile-row of the band, in L1 rows one tile wide
     if constexpr (walk_a) {
@@ -113,9 +165,9 @@ ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
     }
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
-        const uint32_t i = (walk_a ? (j + 1) >> 1 : j >> 1) % rows;
-        const uint32_t d = (walk_a ? j >> 1 : (j + 1) >> 1) % n_b;
-        if (((j & 1) == 1) == walk_a) {
+        const uint32_t i = walk_row<rows, n_b, walk_a>(j);
+        const uint32_t d = walk_col<rows, n_b, walk_a>(j);
+        if (walk_row<rows, n_b, walk_a>(j - 1) != i) {
             mm_tilize_in0_unpack_in0(dfb::cb_band, win0 + i * tile_row);
         } else {
             mm_tilize_in0_unpack_in1(dfb::cb_weight, w0 + d * s_wt);
@@ -123,33 +175,66 @@ ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
     }
 }
 
-// One K tile of a pass of `rows` tile-rows (R, or one row-pair: a cluster's last pass) x n_b channel tiles.
-// A walk wraps the index along its longer side (B: the channel tile of two rows; A: the tile-row of two channel tiles),
-// so it takes every product once only for an even length there: an odd one takes the other walk at every K tile.
-// Each thread runs its own half (the other compiles to nothing) and counts the walks itself, in step.
+// One K tile of a pass of rows x n_b accumulators: walks A and B in turn where both take every accumulator once,
+// else the one that does at every K tile. Each thread runs its own half (the other compiles to nothing) and counts
+// the walks itself, in step.
+template <uint32_t rows, uint32_t n_b>
+ALWI void walk_k(uint32_t walk, uint32_t win0, uint32_t w0, uint32_t s_wt) {
+    constexpr bool has_a = walk_is_snake<rows, n_b, true>();
+    constexpr bool has_b = walk_is_snake<rows, n_b, false>();
+    static_assert(has_a || has_b, "no walk takes every accumulator of the pass once");
+    if constexpr (has_a && has_b) {
+        if (walk == 0) {
+            unpack_walk<rows, n_b, true>(win0, w0, s_wt);
+            math_walk<rows, n_b, true>();
+        } else {
+            unpack_walk<rows, n_b, false>(win0, w0, s_wt);
+            math_walk<rows, n_b, false>();
+        }
+    } else if constexpr (has_a) {
+        unpack_walk<rows, n_b, true>(win0, w0, s_wt);
+        math_walk<rows, n_b, true>();
+    } else {
+        unpack_walk<rows, n_b, false>(win0, w0, s_wt);
+        math_walk<rows, n_b, false>();
+    }
+}
+
+// One K tile of a pass of `rows` tile-rows of two channel tiles, 1 .. `most` of them: each count is its own unrolled
+// walk, the one of `rows` chosen here.
+template <uint32_t most>
+ALWI void short_k(uint32_t walk, uint32_t rows, uint32_t win0, uint32_t w0, uint32_t s_wt) {
+    if constexpr (most == 1) {
+        walk_k<1, 2>(walk, win0, w0, s_wt);
+    } else {
+        if (rows == most) {
+            walk_k<most, 2>(walk, win0, w0, s_wt);
+        } else {
+            short_k<most - 1>(walk, rows, win0, w0, s_wt);
+        }
+    }
+}
+
+// One K tile of a pass of `rows` tile-rows x n_b channel tiles: a row-pair (R = 2), or R tile-rows of two channel
+// tiles, fewer in a cluster's last pass.
 template <uint32_t R, uint32_t n_b>
 ALWI void product_k(uint32_t walk, uint32_t rows, uint32_t win0, uint32_t w0, uint32_t s_wt) {
-    if (R == 2 || rows == 2) {
-        if (n_b % 2 == 1 || walk == 0) {
-            unpack_walk<2, n_b, true>(win0, w0, s_wt);
-            math_walk<2, n_b, true>();
-        } else {
-            unpack_walk<2, n_b, false>(win0, w0, s_wt);
-            math_walk<2, n_b, false>();
-        }
-    } else if (R % 2 == 0 && walk == 0) {
-        unpack_walk<R, 2, true>(win0, w0, s_wt);
-        math_walk<R, 2, true>();
+    if constexpr (R == 2) {
+        walk_k<2, n_b>(walk, win0, w0, s_wt);
     } else {
-        unpack_walk<R, 2, false>(win0, w0, s_wt);
-        math_walk<R, 2, false>();
+        static_assert(n_b == 2, "a pass of more than a row-pair is two channel tiles wide");
+        if (rows != R) {
+            short_k<R - 1>(walk, rows, win0, w0, s_wt);
+        } else {
+            walk_k<R, 2>(walk, win0, w0, s_wt);
+        }
     }
 }
 
 void kernel_main() {
     constexpr uint32_t C = get_arg(args::compute_threads);
     constexpr uint32_t M_b = get_arg(args::unit_tile_rows);
-    static_assert(M_b == 2, "the cluster's tile-rows are dealt in row-pairs");
+    static_assert(M_b == 2 || M_b == 1, "the cluster's tile-rows are dealt in row-pairs or one by one");
     constexpr uint32_t R = get_arg(args::pass_tile_rows);  // a pass's tile-rows
     constexpr uint32_t K_t = get_arg(args::k_tiles);
     constexpr uint32_t C_in_t = get_arg(args::in_c_tiles);
@@ -160,8 +245,9 @@ void kernel_main() {
     constexpr uint32_t N_sub = get_arg(args::n_subblock_tiles);
     static_assert(N_neo % N_sub == 0, "a NEO's channel tiles are whole passes");
     static_assert(
-        R == M_b || (R == 2 * M_b && N_sub == 2),
-        "a pass is one row-pair x N_sub channel tiles, or two row-pairs x two channel tiles");
+        R == 2 || (R > 2 && N_sub == 2),
+        "a pass is one row-pair x N_sub channel tiles, or more tile-rows x two channel tiles");
+    static_assert(M_b == 2 || R > 2, "tile-rows dealt one by one go to passes two channel tiles wide");
     constexpr uint32_t num_pass = N_neo / N_sub;
     constexpr uint32_t blk = R * N_sub;  // a pass's accumulators: (i, d) at DEST tile i * N_sub + d
     static_assert(blk <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's R x N_sub accumulators must fit DEST");
@@ -169,15 +255,14 @@ void kernel_main() {
     constexpr uint32_t T = K_t * N_b;  // the slice
     static_assert(T == num_pass * K_t * G, "the slice is its pass groups");
     constexpr uint32_t band_entries = get_arg(args::band_entries);
-    // A row-pair's sticks in cb_band entries (32 sticks of C_in channels are C_in_t tiles' bytes): what the band reader
-    // hands over at a time, in order.
+    // A unit's sticks in cb_band entries (32 sticks of C_in channels are C_in_t tiles' bytes).
     constexpr uint32_t unit_entries = M_b * C_in_t;
-    static_assert(band_entries % unit_entries == 0, "a band is whole row-pairs");
+    static_assert(band_entries % unit_entries == 0, "a band is whole units");
     constexpr uint32_t activation = get_arg(args::activation);
     static_assert(activation <= ACT_RELU, "unknown activation code");
     constexpr uint32_t tag_threads = get_arg(args::tag_threads);  // a test hook: NEO t adds every product t + 1 times
 
-    const uint32_t num_units = get_arg(args::num_units);  // the cluster's row-pairs (0: a pad of the wave)
+    const uint32_t num_units = get_arg(args::num_units);  // the cluster's units (0: a pad of the wave)
     const uint32_t rows_all = num_units * M_b;            // its tile-rows
 #ifndef CONV2D_NEO_CHANNELS_ROWWAIT
     const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares
@@ -223,8 +308,9 @@ void kernel_main() {
     for (uint32_t p = 0; p < num_pass; ++p) {
         const uint32_t col0 = neo * N_neo + p * N_sub;  // the pass's first channel tile
         for (uint32_t row = 0; row < rows_all; row += R) {
-            // The pass's tile-rows: R, or the cluster's last row-pair alone (never where R is the row-pair).
-            const uint32_t rows = (R == M_b || rows_all - row >= R) ? R : M_b;
+            // The pass's tile-rows: R, or in the cluster's last pass what is left: a row-pair of a cluster of
+            // row-pairs (never where R is the row-pair), any count below R of one dealt single tile-rows.
+            const uint32_t rows = (R == 2 || rows_all - row >= R) ? R : M_b == 2 ? M_b : rows_all - row;
             tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
             // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
@@ -242,7 +328,7 @@ void kernel_main() {
             const uint32_t w0 = mm_tilize_in0_in1_front(dfb::cb_weight) + (p * K_t * G + neo * N_sub) * s_wt;
             // The band comes row-pair by row-pair, in order (conv2d_neo_channels_band_reader.cpp): the first pass group
             // waits for the sticks of the tile-rows it is about to start, under its bias broadcast; the ring is
-            // ALL and nothing is popped before the end, so the count is the ring's row-pairs through the pass's last
+            // ALL and nothing is popped before the end, so the count is the ring's units through the pass's last
             // tile-row. The wait holds the unpacker's instruction stream alone (unpack_wait_front_stream): the
             // window's unpacks queue behind it, and this thread reads nothing of the band itself, so a wait_front a
             // row-pair would only stall the NEO's products each time.
@@ -299,7 +385,7 @@ void kernel_main() {
             tile_regs_release();
         }
     }
-    if (num_units == 0) {  // a pad of the wave (no row-pairs) holds the same rings: it frees them below
+    if (num_units == 0) {  // a pad of the wave (no tile-rows) holds the same rings: it frees them below
         weight.wait_front(T);
         // Nothing unpacks these entries here: dummy_unpack orders each pop after its wait (TEN-4746: a pop that
         // follows its wait with no unpack of the buffer in between may retire tiles the wait has not seen land).
@@ -312,7 +398,7 @@ void kernel_main() {
 #ifdef CONV2D_HAS_BIAS
     bias.pop_front(N_b);
 #endif
-    // The rest of the ring: a pad's, and the row-pairs a last cluster does not have (pushed unread behind its own).
+    // The rest of the ring: a pad's, and the tile-rows a last cluster does not have (pushed unread behind its own).
     if (num_units * unit_entries != band_entries) {
         band.wait_front(band_entries);
         dummy_unpack(dfb::cb_band);  // nothing unpacks the rest of the ring: order its pop after the wait

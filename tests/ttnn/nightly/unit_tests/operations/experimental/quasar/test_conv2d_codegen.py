@@ -368,8 +368,8 @@ def _resnet(h, w, c_in, c_out, kernel, stride=(1, 1), padding=(0, 0), activation
     )
 
 
-def _yolo(side, c_in, c_out, kernel, stride=1):
-    return lambda device, seed=0: yolo_call(device, side, side, c_in, c_out, kernel, stride, seed=seed)
+def _yolo(side, c_in, c_out, kernel, stride=1, width=None):
+    return lambda device, seed=0: yolo_call(device, side, width or side, c_in, c_out, kernel, stride, seed=seed)
 
 
 # The models' calls: (builder, the design the route's planner gives them).
@@ -429,14 +429,22 @@ GRID_CASES = {
     "yolov8s_1x1_128_80_40": (_yolo(40, 128, 80, 1), "Base"),
     "yolov8l_1x1_256_80_20": (_yolo(20, 256, 80, 1), "Base"),
 }
-ALL_CASES = {**CASES, **GRID_CASES}
+# Calls no model makes, for what the models' calls leave out of a design: (builder, design).
+SHAPE_CASES = {
+    # NEO_CHANNELS dealing single tile-rows, three a cluster: a last cluster of one tile-row, idle cores in the
+    # group's box, two pass groups a NEO.
+    "neo_channels_3_rows_512": (_yolo(40, 64, 512, 1, width=68), "NeoChannels"),
+    # The same with a last cluster of two tile-rows and three K tiles a pass, so that a pass starts on either walk.
+    "neo_channels_3_rows_256": (_yolo(32, 96, 256, 1, width=86), "NeoChannels"),
+}
+ALL_CASES = {**CASES, **GRID_CASES, **SHAPE_CASES}
 
 # The designs the route takes to the codegen path; a call of any other design stays on the native op.
 ROUTED = {"Base", "Pad", "Planes", "NeoChannels", "Ksplit"}
 
 BASE_CASES = [name for name, (_, design) in CASES.items() if design == "Base"]
 # The calls the route takes, on the full device and on the merge gate's device.
-ROUTED_CASES = [name for name, (_, design) in CASES.items() if design in ROUTED]
+ROUTED_CASES = [name for name, (_, design) in {**CASES, **SHAPE_CASES}.items() if design in ROUTED]
 ROUTED_GRID_CASES = [name for name, (_, design) in GRID_CASES.items() if design in ROUTED]
 
 
@@ -695,11 +703,12 @@ def test_routed_call_gives_the_convolution(device, name):
         ttnn.deallocate(t)
 
 
-# One of the smaller calls of each design.
+# One of the smaller calls of each design, and of NEO_CHANNELS dealing single tile-rows.
 CACHE_CASES = [
     "resnet50_layer3_conv2_full",
     "resnet50_layer2_conv2_full",
     "resnet50_layer3_conv1_b16",
+    "neo_channels_3_rows_512",
     "yolov8l_3x3_512_64_20",
     "yolov8l_1x1_1280_512_40",
 ]
@@ -809,9 +818,9 @@ def test_native_prepared_weights(device, c_in, c_out, kernel, padding, routes):
     assert pcc(ttnn.to_torch(out).double().reshape(expected.shape), expected) >= 0.999
 
 
-# --- The plan the codegen route decides for each model call: its design and the fields of the plan that decide the
-# program (the route query's fields beside its gates). A change to the planner that changes one of these changes the
-# program a model call runs; update the table only with a reason ---
+# --- The plan the codegen route decides for each case (the models' calls, the merge gate's and SHAPE_CASES): its
+# design and the fields of the plan that decide the program (the route query's fields beside its gates). A change to
+# the planner that changes one of these changes the program a call runs; update the table only with a reason ---
 
 EXPECTED_PLANS = {
     "resnet50_layer2_conv2_full": {
@@ -1313,15 +1322,15 @@ EXPECTED_PLANS = {
     },
     "yolov8l_1x1_1024_256_80": {
         "design": "NeoChannelsPlan",
-        "g_m": 25,
+        "g_m": 29,
         "g_n": 1,
-        "rounds_per_group": 4,
-        "m_b": 2,
+        "rounds_per_group": 7,
+        "m_b": 1,
         "out_dram": False,
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 256,
+        "in_shard_rows": 224,
         "head_wave": True,
         "head_share_rows": [3, 5, 9, 15],
         "wmc_shares": 4,
@@ -1357,6 +1366,10 @@ EXPECTED_PLANS = {
             (6, 2),
             (7, 2),
             (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (4, 3),
         ],
     },
     "yolov8l_3x3s2_256_512_80": {
@@ -1438,15 +1451,15 @@ EXPECTED_PLANS = {
     },
     "yolov8l_1x1_640_256_80": {
         "design": "NeoChannelsPlan",
-        "g_m": 25,
+        "g_m": 29,
         "g_n": 1,
-        "rounds_per_group": 4,
-        "m_b": 2,
+        "rounds_per_group": 7,
+        "m_b": 1,
         "out_dram": False,
         "weight_mcast": True,
         "taps_regime": False,
         "host_upload": "l1_shards",
-        "in_shard_rows": 256,
+        "in_shard_rows": 224,
         "head_wave": True,
         "head_share_rows": [2, 4, 7, 7],
         "wmc_shares": 4,
@@ -1482,6 +1495,10 @@ EXPECTED_PLANS = {
             (6, 2),
             (7, 2),
             (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (4, 3),
         ],
     },
     "yolov8l_3x3s2_256_256_80": {
@@ -1697,5 +1714,109 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 256,
+    },
+    "neo_channels_3_rows_512": {
+        "design": "NeoChannelsPlan",
+        "g_m": 29,
+        "g_n": 1,
+        "rounds_per_group": 3,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 96,
+        "head_wave": True,
+        "head_share_rows": [4],
+        "wmc_shares": 1,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 4,
+        "pass_rows": 3,
+        "n_sub": 2,
+        "wslot": True,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (4, 3),
+        ],
+    },
+    "neo_channels_3_rows_256": {
+        "design": "NeoChannelsPlan",
+        "g_m": 29,
+        "g_n": 1,
+        "rounds_per_group": 3,
+        "m_b": 1,
+        "out_dram": False,
+        "weight_mcast": True,
+        "taps_regime": False,
+        "host_upload": "l1_shards",
+        "in_shard_rows": 96,
+        "head_wave": True,
+        "head_share_rows": [2, 1],
+        "wmc_shares": 2,
+        "wmc_bias_inject": True,
+        "head_bias_rows": True,
+        "n_neo": 2,
+        "pass_rows": 3,
+        "n_sub": 2,
+        "wslot": False,
+        "cores": [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, 0),
+            (7, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (4, 2),
+            (5, 2),
+            (6, 2),
+            (7, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+            (4, 3),
+        ],
     },
 }
