@@ -319,7 +319,7 @@ HYBRID_PAGE_POOL_V2 = os.environ.get("PREFILL_HYBRID_PAGE_POOL_V2", "0") == "1"
 # GLM KVPE cache: scaled FP8 unless PREFILL_SCALED_FP8_KV_CACHE=0 (bf16). Dense-MLA models get None.
 SCALED_FP8_KV_CACHE = os.environ.get("PREFILL_SCALED_FP8_KV_CACHE", "1") == "1"
 
-# The producer can inspect the local BFP4 cache, but the migration consumer expects BFP8 keys.
+# Migration copies native index keys. Configure the same cache format on every rank and on decode.
 INDEXER_CACHE_DTYPE = None
 if "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
     _indexer_dtype_name = os.environ["PREFILL_INDEXER_CACHE_DTYPE"]
@@ -329,8 +329,6 @@ if "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
             f"{ADAPTER.name} does not support PREFILL_INDEXER_CACHE_DTYPE={_indexer_dtype_name!r}. "
             f"Supported overrides: {list(ADAPTER.indexer_cache_dtypes)}"
         )
-    if INDEXER_CACHE_DTYPE == ttnn.bfloat4_b and (migration_publish_enabled() or migration_file_export_enabled()):
-        raise ValueError("BFP4 indexer cache requires prefill without migration or migration file export")
 
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
