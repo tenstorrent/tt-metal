@@ -200,25 +200,26 @@ tt::tt_fabric::Topology get_axis_topology(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_fabric::FabricConfig fabric_config,
     uint32_t axis) {
-    TT_FATAL(
-        axis < mesh_device.shape().dims(),
-        "Cluster axis {} is out of range for mesh shape {}",
-        axis,
-        mesh_device.shape());
-    // Whether the fabric wraps this axis into a ring/torus.
-    bool axis_can_wrap;
-    if (::tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
+    // Whether the fabric wraps this axis into a ring/torus. Only a wrapping config looks at the axis (FABRIC_1D_RING in
+    // is_axis_wrap_wired), so the others answer Linear for any mesh and axis.
+    using tt::tt_fabric::FabricConfig;
+    bool axis_can_wrap = fabric_config == FabricConfig::FABRIC_1D_RING;
+    if (fabric_config == FabricConfig::FABRIC_2D_TORUS_X || fabric_config == FabricConfig::FABRIC_2D_TORUS_Y ||
+        fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
         const auto& mesh_view = mesh_device.get_view();
+        TT_FATAL(
+            axis < mesh_view.shape().dims(),
+            "Cluster axis {} is out of range for mesh shape {}",
+            axis,
+            mesh_view.shape());
         TT_FATAL(
             mesh_view.shape().dims() == 2,
             "A wrap check along cluster axis {} needs a 2-D mesh, got {}",
             axis,
             mesh_view.shape());
-        using tt::tt_fabric::FabricConfig;
         if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
             axis_can_wrap = is_axis_straight(mesh_device, axis);
-        } else if (
-            fabric_config == FabricConfig::FABRIC_2D_TORUS_X || fabric_config == FabricConfig::FABRIC_2D_TORUS_Y) {
+        } else {
             // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis
             // runs one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
             const auto nodes =
@@ -231,11 +232,7 @@ tt::tt_fabric::Topology get_axis_topology(
                                         directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
             const auto axis_torus = east_west ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
             axis_can_wrap = !directions.empty() && fabric_config == axis_torus && is_axis_straight(mesh_device, axis);
-        } else {
-            axis_can_wrap = false;  // FABRIC_2D has no wrap links; MGD_DEFAULT is not treated as wrapping here
         }
-    } else {
-        axis_can_wrap = fabric_config == tt::tt_fabric::FabricConfig::FABRIC_1D_RING;
     }
 
     const bool axis_is_ring = axis_can_wrap && is_axis_wrap_wired(mesh_device, axis);

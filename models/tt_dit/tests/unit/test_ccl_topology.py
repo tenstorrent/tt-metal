@@ -36,6 +36,12 @@ def test_set_topology_overrides_one_op_on_one_axis() -> None:
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Ring, Linear]
 
 
+@pytest.mark.parametrize(("op", "axis"), [("reduce_scatter", 0), (CCLOp.REDUCE_SCATTER, -1), (CCLOp.REDUCE_SCATTER, 2)])
+def test_set_topology_refuses_an_op_or_axis_it_does_not_know(expect_error, op, axis) -> None:
+    with expect_error(ValueError, "takes a CCLOp and a mesh axis"):
+        _manager([Ring, Linear]).set_topology(op, Linear, axis)
+
+
 def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> None:
     manager = _manager([Ring, Linear])
     with expect_error(ValueError, "can't run"):
@@ -217,15 +223,19 @@ def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevi
 
 @pytest.mark.parametrize(
     "fabric_config",
-    [ttnn.FabricConfig.FABRIC_1D_RING, ttnn.FabricConfig.FABRIC_2D],
-    ids=["fabric_1d_ring", "fabric_2d"],
+    [ttnn.FabricConfig.FABRIC_1D_RING, ttnn.FabricConfig.FABRIC_2D_TORUS_X, ttnn.FabricConfig.FABRIC_2D],
+    ids=["fabric_1d_ring", "torus_x", "fabric_2d"],
 )
 def test_wrap_check_refuses_a_1d_mesh(expect_error, fabric_config) -> None:
+    """A wrapping config refuses a 1-D mesh; one that never wraps answers Linear without looking at it."""
     if ttnn.get_num_devices() < 8:
         pytest.skip("needs 8 chips")
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))  # fabric off: the rank check runs before any link query
     try:
-        with expect_error(RuntimeError, "needs a 2-D mesh"):
-            ttnn.get_axis_topology(mesh_device, fabric_config, 0)
+        if fabric_config == ttnn.FabricConfig.FABRIC_2D:
+            assert ttnn.get_axis_topology(mesh_device, fabric_config, 0) == Linear
+        else:
+            with expect_error(RuntimeError, "needs a 2-D mesh"):
+                ttnn.get_axis_topology(mesh_device, fabric_config, 0)
     finally:
         ttnn.close_mesh_device(mesh_device)

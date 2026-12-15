@@ -928,13 +928,13 @@ class CCLManager:
         fabric = ttnn.get_fabric_config(self.mesh_device)
         shape = self.mesh_device.shape
         axes = range(shape.dims())
-        wraps = [ttnn.get_axis_topology(self.mesh_device, fabric, axis) for axis in axes]
-        if topology is None:
-            return wraps
         if topology in (ttnn.Topology.Mesh, ttnn.Topology.Torus) and fabric not in _2D_FABRICS:
             raise ValueError(f"CCLManager can't run {topology}: it needs a 2-D fabric, got {fabric}")
         if topology in (ttnn.Topology.Linear, ttnn.Topology.Mesh):
             return [ttnn.Topology.Linear for _ in axes]
+        wraps = [ttnn.get_axis_topology(self.mesh_device, fabric, axis) for axis in axes]
+        if topology is None:
+            return wraps
         open_axes = [axis for axis in axes if shape[axis] > 1 and wraps[axis] != ttnn.Topology.Ring]
         if open_axes and ttnn.Topology.Ring not in wraps:
             raise ValueError(f"CCLManager can't run {topology}: no axis of mesh {shape} wraps under {fabric}")
@@ -945,6 +945,10 @@ class CCLManager:
         return wraps
 
     def set_topology(self, op, topology, mesh_axis):
+        if not isinstance(op, CCLOp) or not 0 <= mesh_axis < len(tuple(self.mesh_device.shape)):
+            raise ValueError(
+                f"set_topology takes a CCLOp and a mesh axis of {self.mesh_device.shape}, got {op}, {mesh_axis}"
+            )
         if self._usable(None if topology == ttnn.Topology.Ring else topology)[mesh_axis] != topology:
             raise ValueError(f"{op} can't run {topology} on mesh axis {mesh_axis}")
         self._op_topologies[op, mesh_axis] = topology

@@ -653,7 +653,7 @@ class Attention(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(0, self.get_ring_sdpa_core_grid(config_length)[1]),
                 persistent_output_buffer_joint_k=persistent_joint_k,
