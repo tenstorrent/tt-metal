@@ -9,9 +9,10 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
-#include <set>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -149,6 +150,18 @@ struct PrefetcherPipeBindingSnapshot {
     PrefetcherPipeBindingKey key;
 };
 
+// One side of a pipe in a recorded program: a bound PrefetcherPipeParameter, command-list parameter or not.
+struct PrefetcherPipeEnd {
+    experimental::PrefetcherPipeParamName param_name;
+    // Its entry of the recorded PrefetcherPipeBindingSnapshots, which holds its current pipe, if it is a command-list
+    // parameter.
+    std::optional<size_t> binding;
+    // Its pipe if it is not a command-list parameter. It never moves.
+    experimental::PrefetcherPipeIdentity identity{0};
+    bool sends = false;
+    bool receives = false;
+};
+
 enum class PrefetcherPipeAddress : uint8_t { Config, Buffer };
 
 // A word that holds (address + offset) >> shift, for address one of its pipes' config page or ring addresses.
@@ -222,6 +235,8 @@ struct CommandListParameterRegistry {
     std::vector<PrefetcherPipeBindingSnapshot> prefetcher_pipe_bindings;
     // Indices into prefetcher_pipe_bindings that each command-list PrefetcherPipe parameter patches.
     std::unordered_map<CmdListPrefetcherPipeArgName, std::vector<size_t>> prefetcher_pipe_binding_slots;
+    // Every bound PrefetcherPipeParameter of every recorded program.
+    std::vector<PrefetcherPipeEnd> prefetcher_pipe_ends;
     std::vector<PrefetcherPipePatchTarget> prefetcher_pipe_targets;
 };
 
@@ -573,11 +588,13 @@ private:
     // Appends the location of each parameter to the runtime_patches, common_runtime_patches, tensor_patches, or
     // prefetcher_pipe_patches of the CapturedProgram in staged_node that it belongs to. Appends a snapshot of each
     // PrefetcherPipe parameter to new_pipe_bindings; patches index the snapshots as if appended to
-    // prefetcher_pipe_bindings.
+    // prefetcher_pipe_bindings. Maps each of those parameters to its index in new_pipe_bindings.
+    using ListedPipeParameters = std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t>;
     void resolve_parameters(
         StagedCommandListNode& staged_node,
         const CmdListParameters& parameters,
-        std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings) const;
+        std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings,
+        ListedPipeParameters& listed_pipe_parameters) const;
     static std::vector<MeshCoordinateRange> compute_device_ranges(
         const std::vector<StagedCommandListNode>& staged_nodes, const MeshCoordinateRange& local_mesh_range);
     // One entry per staged node: the program it runs on range, or nullptr if it has none there.
@@ -612,6 +629,8 @@ private:
     // Become CommandListParameterRegistry::prefetcher_pipe_bindings and prefetcher_pipe_binding_slots at build().
     std::vector<PrefetcherPipeBindingSnapshot> prefetcher_pipe_bindings;
     std::unordered_map<CmdListPrefetcherPipeArgName, std::vector<size_t>> prefetcher_pipe_binding_slots;
+    // Becomes CommandListParameterRegistry::prefetcher_pipe_ends at build().
+    std::vector<PrefetcherPipeEnd> prefetcher_pipe_ends;
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests;
 };
 
@@ -903,6 +922,60 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
         }
         const uint32_t value = (*address + word.offset) >> word.shift;
         stage(target, ttsl::Span<const uint32_t>(&value, 1));
+    }
+    // Moving one side of a pipe without the other hangs the replay, so a sender or receiver that has its other side in
+    // this list before the call must have it after. A recorded Tensor prefetcher request is a sender.
+    if (!staged_pipes.empty()) {
+        struct Side {
+            std::string name;
+            experimental::PrefetcherPipeIdentity before{0};
+            experimental::PrefetcherPipeIdentity after{0};
+            bool sends = false;
+            bool receives = false;
+        };
+        std::vector<Side> sides;
+        for (const auto& end : registry.prefetcher_pipe_ends) {
+            Side side{
+                .name = fmt::format("PrefetcherPipeParameter '{}'", *end.param_name),
+                .before = end.binding ? registry.prefetcher_pipe_bindings[*end.binding].identity : end.identity,
+                .sends = end.sends,
+                .receives = end.receives};
+            side.after = side.before;
+            if (end.binding) {
+                if (const auto staged = staged_pipes.find(*end.binding); staged != staged_pipes.end()) {
+                    side.after = staged->second->identity();
+                }
+            }
+            sides.push_back(std::move(side));
+        }
+        for (const auto& group : tensor_prefetcher_requests.groups) {
+            for (const auto identity : group.pipes) {
+                Side side{.name = "a recorded Tensor prefetcher request", .before = identity, .after = identity};
+                side.sends = true;
+                if (const auto it = replacements.find(identity); it != replacements.end() && it->second != nullptr) {
+                    side.after = it->second->impl().identity();
+                }
+                sides.push_back(std::move(side));
+            }
+        }
+        for (const auto& side : sides) {
+            for (const bool wants_sender : {true, false}) {
+                if (!(wants_sender ? side.receives : side.sends)) {
+                    continue;
+                }
+                const auto has_other_side = [&](experimental::PrefetcherPipeIdentity Side::* pipe) {
+                    return std::ranges::any_of(sides, [&](const Side& other) {
+                        return (wants_sender ? other.sends : other.receives) && other.*pipe == side.*pipe;
+                    });
+                };
+                TT_FATAL(
+                    !has_other_side(&Side::before) || has_other_side(&Side::after),
+                    "update_args() would leave {} on a PrefetcherPipe with no {} in this command list. Move the "
+                    "senders and receivers of a pipe in one update_args() call",
+                    side.name,
+                    wants_sender ? "sender" : "receiver");
+            }
+        }
     }
     std::optional<distributed::TensorPrefetcherManager::CapturedRequests> retargeted_requests;
     if (!replacements.empty() && !tensor_prefetcher_requests.requests.empty()) {
@@ -1285,7 +1358,8 @@ std::shared_ptr<MeshBuffer> CommandListBuilderImpl::allocate_and_commit(
 void CommandListBuilderImpl::resolve_parameters(
     StagedCommandListNode& staged_node,
     const CmdListParameters& parameters,
-    std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings) const {
+    std::vector<PrefetcherPipeBindingSnapshot>& new_pipe_bindings,
+    ListedPipeParameters& listed_pipe_parameters) const {
     auto find_captured_program = [&](const Program& program) -> CapturedProgram& {
         for (auto& captured : staged_node.programs) {
             if (captured.trace_node.program.get() == &program.impl()) {
@@ -1397,7 +1471,6 @@ void CommandListBuilderImpl::resolve_parameters(
     }
 
     std::map<CapturedProgram*, std::vector<size_t>> pipe_bindings_of;
-    std::set<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>> listed_pipe_parameters;
     for (const auto& [name, infos] : parameters.advanced_options.prefetcher_pipe_parameters) {
         for (const auto& info : infos) {
             auto& captured = find_captured_program(info.program.get());
@@ -1410,7 +1483,7 @@ void CommandListBuilderImpl::resolve_parameters(
                 "PrefetcherPipeParameter '{}' has no bound pipe. Call SetProgramRunArgs before recording the workload",
                 info.param_name);
             TT_FATAL(
-                listed_pipe_parameters.emplace(&program, *info.param_name).second,
+                listed_pipe_parameters.emplace(std::pair{&program, *info.param_name}, new_pipe_bindings.size()).second,
                 "PrefetcherPipeParameter '{}' is listed more than once in the command-list parameters",
                 info.param_name);
             pipe_bindings_of[&captured].push_back(new_pipe_bindings.size());
@@ -1465,7 +1538,29 @@ void CommandListBuilderImpl::add(
                  per_device != nullptr ? snapshot_per_device_runtime_args(*per_device) : nullptr});
     }
     std::vector<PrefetcherPipeBindingSnapshot> new_pipe_bindings;
-    resolve_parameters(staged_node, parameters, new_pipe_bindings);
+    ListedPipeParameters listed_pipe_parameters;
+    resolve_parameters(staged_node, parameters, new_pipe_bindings, listed_pipe_parameters);
+    std::vector<PrefetcherPipeEnd> new_pipe_ends;
+    for (auto& [device_range, program] : workload.get_programs()) {
+        const auto& program_impl = program.impl();
+        for (const auto& param_name : program_impl.get_registered_prefetcher_pipe_parameter_names()) {
+            const auto* param = program_impl.get_prefetcher_pipe_parameter(param_name);
+            if (param == nullptr || !param->is_bound()) {
+                continue;
+            }
+            PrefetcherPipeEnd end{
+                .param_name = experimental::PrefetcherPipeParamName{param_name},
+                .identity = param->bound_pipe_identity};
+            if (const auto listed = listed_pipe_parameters.find({&program_impl, param_name});
+                listed != listed_pipe_parameters.end()) {
+                end.binding = prefetcher_pipe_bindings.size() + listed->second;
+            }
+            for (const auto& slot : param->slots) {
+                (slot.sender_role ? end.sends : end.receives) = true;
+            }
+            new_pipe_ends.push_back(std::move(end));
+        }
+    }
 
     std::vector<BoundTensorFootprint> new_regions;
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
@@ -1510,6 +1605,10 @@ void CommandListBuilderImpl::add(
         prefetcher_pipe_binding_slots[binding.name].push_back(prefetcher_pipe_bindings.size());
         prefetcher_pipe_bindings.push_back(std::move(binding));
     }
+    prefetcher_pipe_ends.insert(
+        prefetcher_pipe_ends.end(),
+        std::make_move_iterator(new_pipe_ends.begin()),
+        std::make_move_iterator(new_pipe_ends.end()));
 }
 
 void CommandListBuilderImpl::add_tensor_prefetcher_request(
@@ -1534,6 +1633,7 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
     assembly.registry.tensor_region_slots = tensor_region_slots;
     assembly.registry.prefetcher_pipe_bindings = prefetcher_pipe_bindings;
     assembly.registry.prefetcher_pipe_binding_slots = prefetcher_pipe_binding_slots;
+    assembly.registry.prefetcher_pipe_ends = prefetcher_pipe_ends;
     auto command_buffer = allocate_and_commit(cq, assembly.descriptor, assembly.serialized_ranges);
     return CommandList(std::make_unique<CommandList::Impl>(
         mesh_device,
@@ -1556,6 +1656,7 @@ void CommandListBuilderImpl::clear() {
     tensor_region_slots.clear();
     prefetcher_pipe_bindings.clear();
     prefetcher_pipe_binding_slots.clear();
+    prefetcher_pipe_ends.clear();
     tensor_prefetcher_requests = {};
 }
 

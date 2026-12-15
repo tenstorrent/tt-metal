@@ -199,7 +199,8 @@ void py_module_types(nb::module_& mod) {
                 PrefetcherPipe list), or a value cannot be encoded for its kernel argument. A replacement tensor must
                 match the recorded tensor's spec. A replacement PrefetcherPipe list must be as long as the recorded
                 one, and each pipe must have its recorded pipe's geometry. The recorded Tensor prefetcher requests on
-                the old pipes move with them. Pipes are not retained.
+                the old pipes move with them. If the list records both the senders and the receivers of a pipe, they
+                must move in one call: a call that moves only one side is rejected. Pipes are not retained.
 
                 Args:
                     values (dict): New values keyed by ``ttnn.CmdListParam`` or its name. Each value is

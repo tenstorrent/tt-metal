@@ -4027,4 +4027,135 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
     expect_replay_uses(unpatched, pipes, moved);
 }
 
+// A sender Program and a receiver Program on one pipe. update_args() must move both or neither when both are in the
+// list, and may move either when the list holds only that one.
+TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_RejectsMovingOneSideOfAPipe) {
+    if (!is_fast_dispatch() || is_quasar()) {
+        GTEST_SKIP() << "Command lists require fast dispatch on Wormhole B0 or Blackhole";
+    }
+    if (const auto reason = insufficient_worker_grid_reason(1, 2); !reason.empty()) {
+        GTEST_SKIP() << reason;
+    }
+    auto mesh_device = devices_[0];
+    distributed::MeshDevice& device = *mesh_device;
+    auto& cq = mesh_device->mesh_command_queue();
+    constexpr uint32_t entry_size = 256;
+    constexpr uint32_t ring_depth = 4;
+    constexpr uint32_t total_entries = 8;
+    const CoreCoord sender(0, 0);
+    const CoreRangeSet senders(CoreRange{sender});
+    const CoreRangeSet receivers(CoreRange{CoreCoord(0, 1)});
+    const std::vector<std::pair<CoreCoord, CoreRangeSet>> mappings = {{sender, receivers}};
+    const auto make_space = [&] {
+        return experimental::CreatePrefetcherPipeSpace(
+            mesh_device->mesh_command_queue(0),
+            experimental::PrefetcherPipeSpaceConfig{
+                .sender_cores = senders,
+                .receiver_domain = receivers,
+                .ring_size = entry_size * ring_depth,
+                .max_receivers_per_pipe = 1,
+            });
+    };
+    auto space = make_space();
+    auto moved_space = make_space();
+    std::vector<experimental::PrefetcherPipe> pipes = space.create_pipes(mappings);
+    std::vector<experimental::PrefetcherPipe> moved = moved_space.create_pipes(mappings);
+
+    const experimental::PrefetcherPipeParamName name{"a"};
+    auto result_buffer = cross_node_dfb_test::make_cross_node_data_buffer(device, receivers, 32, 1);
+    const uint32_t result_addr = static_cast<uint32_t>(result_buffer->address());
+    const auto pipe_args = [&](std::vector<m2::ProgramRunArgs::KernelRunArgs> kernels) {
+        m2::ProgramRunArgs args;
+        args.kernel_run_args = std::move(kernels);
+        args.advanced_options.prefetcher_pipe_args = {{name, experimental::PrefetcherPipeArgument{pipes[0]}}};
+        return args;
+    };
+
+    const SenderKernelParams sender_params{.entry_size = entry_size, .num_entries = total_entries};
+    m2::ProgramSpec sender_spec{
+        .name = "pipe_command_list_sender",
+        .kernels = {sender_kernel_spec("sender", {name}, sender_params)},
+        .work_units = {work_unit("sender_wu", {"sender"}, senders)},
+        .advanced_options = {.prefetcher_pipe_parameters = {pipe_parameter(name, pipes[0], entry_size)}},
+    };
+    Program sender_program(device, sender_spec);
+    {
+        m2::ProgramRunArgs::KernelRunArgs sender_args{.kernel = m2::KernelSpecName{"sender"}};
+        m2::AddRuntimeArgsForNode(
+            sender_args.runtime_arg_values,
+            sender,
+            {{"staging_addr", prefetcher_pipe_test::sender_l1_staging_address(pipes[0])}});
+        sender_program.set_program_run_args(pipe_args({std::move(sender_args)}));
+    }
+    RelayConsumerSpecs consumer = make_relay_consumer(
+        {name},
+        RelayConsumerParams{
+            .entry_size = entry_size,
+            .ring_depth = ring_depth,
+            .pipe_total_entries = total_entries,
+            .entries_per_consumer = total_entries,
+        });
+    m2::ProgramSpec receiver_spec{
+        .name = "pipe_command_list_receiver",
+        .kernels = {consumer.receiver, consumer.compute},
+        .dataflow_buffers = {consumer.relay},
+        .work_units = {work_unit("receiver_wu", {"receiver", "compute"}, receivers)},
+        .advanced_options = {.prefetcher_pipe_parameters = {pipe_parameter(name, pipes[0], entry_size)}},
+    };
+    Program receiver_program(device, receiver_spec);
+    receiver_program.set_program_run_args(pipe_args({compute_result_args(receivers, result_addr)}));
+
+    distributed::MeshWorkload sender_workload;
+    sender_workload.add_program(persistent_unit_mesh_device_range(), std::move(sender_program));
+    distributed::MeshWorkload receiver_workload;
+    receiver_workload.add_program(persistent_unit_mesh_device_range(), std::move(receiver_program));
+
+    const experimental::CmdListPrefetcherPipeArgName tx{"tx"};
+    const experimental::CmdListPrefetcherPipeArgName rx{"rx"};
+    const auto parameters = [&](const experimental::CmdListPrefetcherPipeArgName& arg,
+                                const distributed::MeshWorkload& workload) {
+        return CmdListParameters{
+            .advanced_options = {
+                .prefetcher_pipe_parameters = {
+                    {arg,
+                     std::vector<experimental::CmdListPrefetcherPipeArgInfo>{
+                         {.program = workload.get_programs().begin()->second, .param_name = name}}}}}};
+    };
+    const auto patch_of = [&](std::initializer_list<experimental::CmdListPrefetcherPipeArgName> args) {
+        CmdListArgPatch patch;
+        for (const auto& arg : args) {
+            patch.advanced_options.prefetcher_pipe_args.emplace(arg, experimental::PrefetcherPipeArgument{moved[0]});
+        }
+        return patch;
+    };
+    const auto rejects_one_side = ::testing::ThrowsMessage<std::runtime_error>(
+        ::testing::HasSubstr("Move the senders and receivers of a pipe in one update_args() call"));
+
+    // Both sides are command-list parameters.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        builder.add(cq, receiver_workload, parameters(rx, receiver_workload));
+        auto list = builder.build(cq);
+        EXPECT_THAT([&] { list.update_args(patch_of({tx})); }, rejects_one_side);
+        EXPECT_THAT([&] { list.update_args(patch_of({rx})); }, rejects_one_side);
+        EXPECT_NO_THROW(list.update_args(patch_of({tx, rx})));
+    }
+    // The receiver is recorded but is not a command-list parameter, so the sender cannot leave it.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        builder.add(cq, receiver_workload, CmdListParameters{});
+        auto list = builder.build(cq);
+        EXPECT_THAT([&] { list.update_args(patch_of({tx})); }, rejects_one_side);
+    }
+    // The list holds only the sender. Its receiver runs outside the list, so the sender moves freely.
+    {
+        CommandListBuilder builder(device);
+        builder.add(cq, sender_workload, parameters(tx, sender_workload));
+        auto list = builder.build(cq);
+        EXPECT_NO_THROW(list.update_args(patch_of({tx})));
+    }
+}
+
 }  // namespace tt::tt_metal
