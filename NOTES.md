@@ -1132,3 +1132,4 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
   (3) `ttp obligation receipt o932`; (4) the second commit tmp/land2 (7a44eab446a7: 4x8 preset split on again,
   Flash kept off) rebased on the new tip, CPU test, review lane, checks, its tell-first note
   (`--reply e507442db34a726d`) and the commit to the serving project, or a `continue:` follow-up.
+- 16:24 PST: the Flash packet went to ltx-rt-mac as note 1aaaea91f48ac6d4 (reply aeee52ee9f426306, 2049 characters; text in tmp/flashpacket/note.txt). post1891.sh's two notes now say the Flash row is read.
