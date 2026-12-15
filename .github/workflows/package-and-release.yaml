@@ -737,7 +737,7 @@ jobs:
           done
 
       - name: Scan and publish to Cloudsmith
-        uses: tenstorrent/.github/actions/package-publish@9a8a5ae8146de1994a25301ea4946aae13948a7a # package-publish-v1.0.0
+        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release, commit 9a8a5ae8146de1994a25301ea4946aae13948a7a
         with:
           # The ~ubuntu<version> part of the package version keeps the two builds apart.
           files: |
