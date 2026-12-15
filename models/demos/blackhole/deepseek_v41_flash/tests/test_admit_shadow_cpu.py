@@ -283,3 +283,63 @@ def test_prepare_without_a_queue_is_declined(monkeypatch):
     monkeypatch.delenv("DSV41_ADMIT_PREHASH", raising=False)
     h = AP.ApcPagedHook(_mk())
     assert h.prepare("r", np.arange(1, 2000), 1999, queue=None) is False
+
+
+def test_p_slot_watchdog_logs_a_holder_that_never_gets_a_chunk(monkeypatch):
+    """DSV41_PONE_SLOT_WATCH (log only): N prefill steps in a row with no P chunk, every piece handed back because P's slot
+    is busy, log one line naming the holder (the PBusy reason); again at 4N, 16N; and once when chunks run again"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
+
+    class Busy:
+        """P's slot held by a request that never gets a chunk (the ad8_a2 tail-zone holder)"""
+
+        def __init__(self):
+            self.free = False
+            self.ev = 0
+
+        def begin(self, user, rid, start, total, nocommit):
+            if not self.free:
+                raise PD.PBusy(
+                    f"pone wire: no free P slot for request {rid} (user {user}): busy {{2: ('H', 'inside the tail zone')}}"
+                )
+
+        def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+            self.ev += 1
+            return self.ev
+
+        def wait(self, ev):
+            pass
+
+        def first(self, users, want_logits):
+            return {u: (7, None) for u in users}
+
+        def drop(self, user):
+            pass
+
+    monkeypatch.setenv("DSV41_PONE_SLOT_WATCH", "4")
+    for k in ("DSV41_PONE_LANE", "DSV41_PONE_SPLIT"):
+        monkeypatch.delenv(k, raising=False)
+    be, logs, asked = Busy(), [], []
+    cap = PD.PCapacity(step_tokens=C, sizes=(C,), step_users=1, inflight=2)
+    pp = PD.PPrefill(be, cap, log=logs.append, retry=asked.append)
+    toks = list(range(2 * C))
+
+    def watch():
+        return [x for x in logs if "P slot watchdog" in x]
+
+    for i in range(1, 70):
+        out = pp.run([(6, toks, C, 2 * C)], {6: 2 * C}, {6: True}, {6: "W"}, None, False)
+        assert out[6] == (0, None) and pp.retried == {6}
+        assert len(watch()) == (i >= 4) + (i >= 16) + (i >= 64), (i, watch())
+    assert "64 prefill steps without a P chunk" in watch()[-1] and "('H', 'inside the tail zone')" in watch()[-1]
+    assert len(asked) == 69 and pp.stats["slot_watch"] == 3
+    be.free = True
+    out = pp.run([(6, toks, C, 2 * C)], {6: 2 * C}, {6: True}, {6: "W"}, None, False)
+    assert out[6][0] == 7 and "chunks run again after 69 prefill steps" in watch()[-1]
+    # (off: no line)
+    monkeypatch.setenv("DSV41_PONE_SLOT_WATCH", "0")
+    be.free, logs[:] = False, []
+    pp = PD.PPrefill(be, cap, log=logs.append, retry=asked.append)
+    for _ in range(10):
+        pp.run([(6, toks, C, 2 * C)], {6: 2 * C}, {6: True}, {6: "X"}, None, False)
+    assert not watch()

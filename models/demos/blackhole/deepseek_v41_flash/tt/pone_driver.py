@@ -586,6 +586,12 @@ class PPrefill:
             "max_step_tokens": 0,
             "max_step_chunks": 0,
         }
+        # (P-slot watchdog, log only: consecutive prefill steps that enqueued no chunk because P's slot was busy; the
+        # line names the holder from the last PBusy. DSV41_PONE_SLOT_WATCH steps, 0 = off)
+        self._watch_n = int(os.environ.get("DSV41_PONE_SLOT_WATCH", "256") or 0)
+        self._watch_idle = 0
+        self._watch_next = 0
+        self._watch_busy = None
 
     # ---- interface ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def capacity(self):
@@ -742,6 +748,8 @@ class PPrefill:
                 self.log(
                     f"pone: a prefill step carried {step_chunks} P chunks ({step_tok} rows): one per step is the rule (#{self.stats['multi_chunk_steps']})"
                 )
+        if self._watch_n > 0:
+            self._slot_watch(step_chunks)
         t1 = time.perf_counter()
         # (the step's timeline for the adapter's log line and the bottleneck report: host enqueue time incl. in-flight waits, the final sync)
         self.last = dict(
@@ -773,9 +781,29 @@ class PPrefill:
         self.retry(rid)
         self.retried.add(u)
         self.stats["retries"] = self.stats.get("retries", 0) + 1
+        self._watch_busy = str(why)
         self.log(
             f"pone: request {rid} (user {u}) at {st}: no P slot now ({why}): handed back to the scheduler to retry later"
         )
+
+    def _slot_watch(self, step_chunks):
+        """P-slot watchdog (log only): a holder that keeps P's slot while no chunk runs for DSV41_PONE_SLOT_WATCH prefill steps is a
+        livelock (every other request is handed back on every step); logged at N, 4N, 16N, ... steps and when chunks run again
+        """
+        if step_chunks or not self.retried:
+            if self._watch_idle >= self._watch_n:
+                self.log(f"pone: P slot watchdog: chunks run again after {self._watch_idle} prefill steps without one")
+            self._watch_idle = 0
+            return
+        self._watch_idle += 1
+        k = self._watch_idle
+        if k == self._watch_n or (k > self._watch_n and k == self._watch_next):
+            self._watch_next = 4 * k
+            self.stats["slot_watch"] = self.stats.get("slot_watch", 0) + 1
+            self.log(
+                f"pone: P slot watchdog: {k} prefill steps without a P chunk, every piece handed back; the slot's holder never "
+                f"gets a chunk ({self._watch_busy})"
+            )
 
     def _restart_from_zero(self, u, rid, st):
         """A-10, an image request whose hit was lost at bind time: vLLM stripped the pixels of the images below ``st``, so P cannot compute [0, st) here; the
