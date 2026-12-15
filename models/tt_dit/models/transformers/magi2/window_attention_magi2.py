@@ -16,7 +16,6 @@ device computing them over all keys.
 from __future__ import annotations
 
 import math
-import weakref
 from dataclasses import dataclass
 
 import torch
@@ -24,17 +23,13 @@ import torch
 import ttnn
 
 from .layers_magi2 import all_gather
+from .ops_magi2 import ccl_pool, gather_buffers, replicated
 from .reference_magi2 import RefinerWindowGeometry
 from .rf_kernels import side_merge
 
 TILE = 32
 BLOCK = 128  # tokens per sparse block (the op's block_size and Q chunk): one 8x4x4 window
 BAND = 2  # window rows per band of the window order
-
-
-def _replicated(x: torch.Tensor, device, dtype) -> ttnn.Tensor:
-    return ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
-                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(device))  # fmt: skip
 
 
 @dataclass
@@ -209,43 +204,13 @@ class RefinerWindowLayout:
                                layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape),
                                                                   dims=dims))  # fmt: skip
-        return WindowRouting(mask, _replicated(self.counts, mesh_device, ttnn.uint32), self.padded_len,
-                             list(self.side_local), self.side_shard)  # fmt: skip
-
-
-# Per CCL manager (one per mesh device): the all-gather's K / V output buffers, two pairs used alternately (the
-# manager's ping-pong pair is keyed by shape, so K and V would take the same pair on every call and a call's gather
-# could overwrite the K a lagging device still reads), and the side output buffers. Weakly keyed: a closed device's
-# buffers are never handed to a new one.
-_POOLS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-def _pool(ccl_manager) -> dict:
-    if ccl_manager not in _POOLS:
-        _POOLS[ccl_manager] = {}
-    return _POOLS[ccl_manager]
-
-
-def _gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    shape = list(k.shape)
-    shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
-    pool = _pool(ccl_manager)
-    key = ("gather", tuple(shape), k.dtype)
-    if key not in pool:
-        # allocated with the devices idle: no remote device still writes a previous call's gather into this memory
-        ttnn.synchronize_device(ccl_manager.mesh_device)
-        bufs = [ttnn.allocate_tensor_on_device(ttnn.Shape(shape), k.dtype, ttnn.TILE_LAYOUT, ccl_manager.mesh_device,
-                                               ttnn.DRAM_MEMORY_CONFIG) for _ in range(4)]  # fmt: skip
-        pool[key] = [bufs, 0]
-        ttnn.synchronize_device(ccl_manager.mesh_device)
-    bufs, i = pool[key]
-    pool[key][1] = 1 - i
-    return bufs[2 * i], bufs[2 * i + 1]
+        counts = replicated(self.counts, mesh_device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        return WindowRouting(mask, counts, self.padded_len, list(self.side_local), self.side_shard)
 
 
 def _side_out(ccl_manager, heads: int, rows: int, dim: int) -> ttnn.Tensor:
     """[1, H, rows, D + 64] bf16: the side partial outputs with their (max, sum) tiles inline."""
-    pool = _pool(ccl_manager)
+    pool = ccl_pool(ccl_manager)
     key = ("side", heads, rows, dim)
     if key not in pool:
         pool[key] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, heads, rows, dim + 2 * TILE]), ttnn.bfloat16,
@@ -283,7 +248,7 @@ def _write_side_rows(out: ttnn.Tensor, merged: ttnn.Tensor, routing: WindowRouti
         shape = tuple(dev.shape)
         coords = {ttnn.MeshCoordinate(i, c) for i in range(shape[0]) for c in range(shape[1])
                   if (i, c)[sp_axis] == routing.side_shard}  # fmt: skip
-        routing.side_fill = (_replicated(pt, dev, ttnn.int32), coords)
+        routing.side_fill = (replicated(pt, dev, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT), coords)
     pt, coords = routing.side_fill
     cache = ttnn.view(out, ttnn.Shape([H * (r // BLOCK), 1, BLOCK, d]))
     src = ttnn.view(merged, ttnn.Shape([1, 1, H * n * BLOCK, d]))
@@ -304,7 +269,7 @@ def refiner_window_attention(
 ) -> ttnn.Tensor:
     """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] (GQA, Hq a multiple of Hkv) in `RefinerWindowLayout` rows ->
     [1, Hq, rows, D] bf16, the text rows included."""
-    buf_k, buf_v = _gather_buffers(ccl_manager, k, sp_axis)
+    buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis)
     side_q = _side_q(q, routing, ccl_manager, sp_axis)
     side_out = _side_out(ccl_manager, q.shape[1], side_q.shape[2], q.shape[3])
     out = ttnn.transformer.sparse_ring_sdpa(

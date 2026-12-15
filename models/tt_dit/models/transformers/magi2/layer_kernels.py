@@ -20,37 +20,14 @@ import zlib
 
 import ttnn
 
+from .eltwise_kernel import BF16_TILE, F32_TILE, _cb, _launch, _rows
 from .mhc_mix import KERNEL_DIR, TILE, _plan, _work_defines, f32_bits
 
-F32_TILE, BF16_TILE = TILE * TILE * 4, TILE * TILE * 2
 _PROGRAMS: dict[tuple, tuple] = {}
-
-
-def _cb(cores, index, tiles, dtype, page):
-    return ttnn.CBDescriptor(
-        total_size=tiles * page,
-        core_ranges=cores,
-        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page)],
-    )
 
 
 def _ok(t: ttnn.Tensor, dtype) -> bool:
     return t.dtype == dtype and t.layout == ttnn.TILE_LAYOUT and not t.memory_config().is_sharded()
-
-
-def _rows(t: ttnn.Tensor) -> int:
-    rows = 1
-    for s in list(t.padded_shape)[:-1]:
-        rows *= s
-    return rows
-
-
-def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs):
-    kernels[0].common_runtime_args = [t.buffer_address() for t in reader_addrs]
-    kernels[1].common_runtime_args = [t.buffer_address() for t in writer_addrs]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
 
 
 EW_A, EW_B, EW_OUT = 0, 1, 16

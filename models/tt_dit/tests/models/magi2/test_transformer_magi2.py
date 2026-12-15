@@ -530,7 +530,7 @@ def test_mhc_mix_sk(mesh_device):
         hr_h = torch.zeros(t, 32)
         hr_h[:, :16] = torch.randn(t, 16, generator=gen) * 3
         hr = replicated(mesh_device, hr_h, ttnn.float32)
-        mx = ttnn.max(hr, dim=-1, keepdim=True)
+        mx = sk_id.row_max(hr)
         mix, h_res = mhc_mix_sk(xs, hpre, n, hr, mx, sk_id.col_sum, sk_id.row_sum, sk_id.num_iters, sk_id.eps, n * n,
                                 tm.SINKHORN_CORES)  # fmt: skip
         _bitwise(mix, mhc_mix(xs, hpre, n, n_out=1))
@@ -559,7 +559,7 @@ def test_mhc_determinism(mesh_device, rows):
     sk = MHCSinkhorn(mesh_device, 0.5, torch.randn(n * n, generator=gen), 1.0)
 
     def mix_sk():
-        mx = ttnn.max(hr, dim=-1, keepdim=True)
+        mx = sk.row_max(hr)
         return mhc_mix_sk(x, pre, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, tm.SINKHORN_CORES)
 
     cases = {

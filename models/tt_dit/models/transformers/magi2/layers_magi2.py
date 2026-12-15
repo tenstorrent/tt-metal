@@ -23,7 +23,7 @@ import torch
 
 import ttnn
 
-from ....layers.module import Module, Parameter
+from ....layers.module import Module, Parameter, release_device_cache
 from ....utils import tensor
 from .eltwise_kernel import mask_kcat, norm_apply, patch_rows, rope_apply, row_sumsq
 
@@ -258,6 +258,11 @@ class MeshLayout:
             hit = self._gathered[(id(w), dim)] = (w, ttnn.reshape(g, [*list(w.shape)[:-2], *shape]))
         return hit[1]
 
+    def release_gathered(self) -> None:
+        """Frees the gathered copies of weights that have been deallocated."""
+        for key in [k for k, (w, _) in self._gathered.items() if not w.is_allocated()]:
+            ttnn.deallocate(self._gathered.pop(key)[1])
+
     def rows_full_mm(self, xn: ttnn.Tensor, lin: MagiLinear, small: tuple = ()) -> ttnn.Tensor | None:
         """In place of rows_full(xn) for a sublayer whose only consumers of the gathered rows are `lin` and the narrow
         column-parallel linears `small`: lin(x_full) by an all-to-all rows -> columns and the fused all-gather matmul
@@ -398,6 +403,7 @@ class MultiModalityRMSNorm(Module):
         self.mesh_device = mesh_device
         self.weight = Parameter(total_shape=[num_modality, 1, 1, dim], device=mesh_device, dtype=ttnn.float32)
         self._derived: dict = {}  # tensors made from `weight` (`_weight_bcast`, `_fused_weight`)
+        self.register_eviction_hook(lambda: release_device_cache(self._derived))
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
@@ -508,6 +514,15 @@ class MagiLinear(Module):
         )
         # bf16 weights at the linear fidelity (HiFi2); fp32 (the adapters) HiFi4
         self.compute = linear_compute(layout.mesh_device) if dtype == ttnn.bfloat16 else hifi4(layout.mesh_device)
+        self.register_eviction_hook(self._release_derived)
+
+    def _release_derived(self) -> None:
+        """Frees the tensors made from the weight (`_derived_weight`, `MeshLayout.gathered_weight`)."""
+        for name in ("_kcat", "_w0"):
+            hit = self.__dict__.pop(name, None)
+            if hit is not None:
+                ttnn.deallocate(hit[1])
+        self.layout.release_gathered()
 
     def _arrange_out(self, w: torch.Tensor) -> torch.Tensor:
         """[M * out, ...] -> per-device blocks [tp, M, local_out, ...] flattened to [tp * M * local_out, ...]."""
@@ -655,7 +670,7 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
                ccl_cores: int = 4):  # fmt: skip
     """SDPA program config with one row ("row") or column ("column") of cores left for the ring's all-gather (HiFi2,
     fp32_dest_acc off: streaming compute). `extra` (row reserve, full width): the reserved row's cores past the
-    all-gather's `ccl_cores` also run SDPA (sub_core_grids = the compute rectangle plus those cores).
+    all-gather's `ccl_cores` also run SDPA (ccl_row_sdpa_start_x).
     Returns (program config, compute config, ccl core grid offset)."""
     grid = mesh_device.compute_with_storage_grid_size()
     if reserve == "row":
@@ -668,10 +683,7 @@ def sdpa_setup(mesh_device, *, q_chunk: int, k_chunk: int, reserve: str, worker=
     )  # fmt: skip
     if extra:
         assert reserve == "row" and worker == (grid.x, grid.y - 1), "extra SDPA cores need the full-width row reserve"
-        program_config.sub_core_grids = ttnn.CoreRangeSet({
-            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 2)),
-            ttnn.CoreRange(ttnn.CoreCoord(ccl_cores, grid.y - 1), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
-        })  # fmt: skip
+        program_config.ccl_row_sdpa_start_x = ccl_cores
     compute = ttnn.init_device_compute_kernel_config(
         mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
     )

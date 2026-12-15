@@ -52,6 +52,16 @@ def _rows(t: ttnn.Tensor) -> int:
     return rows
 
 
+def _launch(io, kernels, cbs, phash, reader_addrs, writer_addrs=None):
+    """Runs a cached program: the tensors' addresses as the reader's (and the writer's) common runtime args."""
+    kernels[0].common_runtime_args = [t.buffer_address() for t in reader_addrs]
+    if writer_addrs is not None:
+        kernels[1].common_runtime_args = [t.buffer_address() for t in writer_addrs]
+    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+    program.custom_program_hash = phash
+    return ttnn.generic_op(io, program)
+
+
 def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttnn.Tensor] | None,
                dtype=ttnn.bfloat16, *, inv_dim: float, eps: float) -> ttnn.Tensor:  # fmt: skip
     """x [..., R, C] bf16 or fp32, ss [..., R, 1] fp32 (row sums of squares, column 0), wb [1, 1, 32 * M, C] fp32
@@ -138,13 +148,7 @@ def norm_apply(x: ttnn.Tensor, ss: ttnn.Tensor, wb: ttnn.Tensor, masks: list[ttn
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686304 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [x.buffer_address(), rs.buffer_address(), wb.buffer_address()] + [
-        m.buffer_address() for m in mlist
-    ]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return _launch(io, kernels, cbs, phash, [x, rs, wb, *mlist], [out])
 
 
 RP_IN, RP_OUT = 0, 16
@@ -200,11 +204,7 @@ def rope_apply(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, half: int) ->
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686306 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [t.buffer_address() for t in (x, rot, cos, sin)]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return _launch(io, kernels, cbs, phash, [x, rot, cos, sin], [out])
 
 
 def _remap(rows, rt_src: int) -> tuple[int, list[tuple[str, str]], tuple]:
@@ -266,13 +266,7 @@ def moe_kcat(a: ttnn.Tensor, b: ttnn.Tensor, c: ttnn.Tensor, masks: list[ttnn.Te
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686307 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [a.buffer_address(), b.buffer_address(), c.buffer_address()] + [
-        m.buffer_address() for m in mlist
-    ]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return _launch(io, kernels, cbs, phash, [a, b, c, *mlist], [out])
 
 
 def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tensor:
@@ -328,11 +322,7 @@ def mask_kcat(x: ttnn.Tensor, masks: list[ttnn.Tensor], rows=None) -> ttnn.Tenso
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686305 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [x.buffer_address()] + [m.buffer_address() for m in mlist]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return _launch(io, kernels, cbs, phash, [x, *mlist], [out])
 
 
 def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) -> ttnn.Tensor:
@@ -367,10 +357,7 @@ def patch_rows(dst: ttnn.Tensor, src: ttnn.Tensor, n0: int, d0: int, d1: int) ->
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686346 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [src.buffer_address(), dst.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op([src, dst], program)
+    return _launch([src, dst], kernels, cbs, phash, [src, dst])
 
 
 SQ_X, SQ_OUT = 0, 16
@@ -423,8 +410,4 @@ def row_sumsq(x: ttnn.Tensor) -> ttnn.Tensor:
         phash = zlib.crc32(repr(key[:1] + key[2:]).encode()) | (0x6D686303 << 32)
         hit = _PROGRAMS[key] = (kernels, cbs, phash)
     kernels, cbs, phash = hit
-    kernels[0].common_runtime_args = [x.buffer_address()]
-    kernels[1].common_runtime_args = [out.buffer_address()]
-    program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
-    program.custom_program_hash = phash
-    return ttnn.generic_op(io, program)
+    return _launch(io, kernels, cbs, phash, [x], [out])

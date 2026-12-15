@@ -8,9 +8,9 @@
 12 heads x 256 experts (256 -> 1280 -> 256, swiglu7), sigmoid router with expert bias, top-6, L1-normalised, x4.9,
 beside a shared expert and a per-modality shared expert (1280 each). Mesh: heads over TP (3 per device), each head's
 experts over SP (32 per device, plus a copy of the previous SP device's 32 for ring balancing). Per call every device
-(ops of ttnn.experimental.deepseek_prefill):
+(ops of ttnn.experimental.moe_block):
   1. packs its x rows into tile pages (moe_pack_rows_split) and routes its own rows at fp32 accuracy (top-6 ids and
-     weights as one tile tensor) while a third of the x heads is all-gathered over SP (moe_router_packed_all_gather);
+     weights as one tile tensor) while a third of the x heads is all-gathered over SP (moe_router_all_gather);
   2. all-gathers the routing over SP, then builds the routing index of the experts that run on it this call while the
      rest of x is all-gathered (moe_routing_index_all_gather);
   3. runs those experts on their rows (per_core_routed_expert_moe);
@@ -36,7 +36,7 @@ HIDDEN = 3072
 SHARED = 1280  # the shared and the per-modality shared expert's intermediate
 EXPERT_BLOCK = 128  # hidden columns per gate / up weight block of the expert op (contiguous per expert)
 
-moe_ops = ttnn.experimental.deepseek_prefill
+moe_ops = ttnn.experimental.moe_block
 
 
 def _compute_config(device, fidelity) -> ttnn.DeviceComputeKernelConfig:
@@ -84,6 +84,7 @@ class CoreMultiHeadMoE(Module):
         self._experts: tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor] | None = None
         self._gate_pieces: ttnn.Tensor | None = None
         self._expert_table: ttnn.Tensor | None = None
+        self._fused_sems: tuple | None = None
         self.last_routing: ttnn.Tensor | None = None  # the last call's routing [hl, R, 3k] uint16 (tests)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -178,10 +179,11 @@ class CoreMultiHeadMoE(Module):
                 ttnn.deallocate(t)
 
     def deallocate_weights(self) -> None:
-        for t in (*(self._experts or ()), self._gate_pieces):
+        for t in (*(self._experts or ()), self._gate_pieces, self._expert_table):
             if t is not None:
                 ttnn.deallocate(t)
-        self._experts = self._gate_pieces = None
+        self._experts = self._gate_pieces = self._expert_table = None
+        self._fused_sems = None
         super().deallocate_weights()
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
@@ -196,7 +198,7 @@ class CoreMultiHeadMoE(Module):
         x3 = ttnn.reshape(x_heads, [hl, r, d])
         x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, hl // 3)
         hyper = {**ccl.get_ag_hyperparams(x_a.shape), "num_workers_per_link": 2}
-        routing, x_a_all = moe_ops.moe_router_packed_all_gather(
+        routing, x_a_all = moe_ops.moe_router_all_gather(
             x3, self._gate_pieces, self.expert_bias.data, k, x_a, 2, sa, ccl.get_ag_ping_pong_semaphore(sa),
             barrier_semaphore=ccl.get_barrier_semaphore(sa), num_links=ccl.num_links, topology=ccl.topology,
             route_scale=self.route_scale, **hyper,
@@ -223,7 +225,7 @@ class CoreMultiHeadMoE(Module):
             ttnn.deallocate(t)
         # the fused combine + reduce-scatter needs semaphores no other op uses
         out = moe_ops.moe_routed_combine_reduce_scatter(
-            [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
+            y, combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
             topology=ccl.reduce_scatter_topology, num_batches=hl, dtype=ttnn.bfloat16,
         )  # fmt: skip
         out = ttnn.reshape(out, [1, hl, r, d])
@@ -234,7 +236,7 @@ class CoreMultiHeadMoE(Module):
     def _fused_semaphores(self):
         """moe_routed_combine_reduce_scatter's own semaphores (3 for the reduce-scatter, 1 barrier), made once and
         used by this layer's calls of that op only."""
-        if getattr(self, "_fused_sems", None) is None:
+        if self._fused_sems is None:
             dev = self.layout.mesh_device
             g = dev.compute_with_storage_grid_size()
             cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})

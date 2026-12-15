@@ -60,7 +60,7 @@ MESH_REFINER = pytest.mark.parametrize(
 )
 
 
-def _output_dir(tmp_path, name: str) -> str:
+def output_dir(tmp_path, name: str) -> str:
     out = os.path.join(os.environ.get("MAGI2_OUTPUT") or str(tmp_path), name)
     os.makedirs(out, exist_ok=True)
     return out
@@ -88,7 +88,7 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-def _check_frames(frames: np.ndarray, out_dir: str) -> float:
+def check_frames(frames: np.ndarray, out_dir: str) -> float:
     """Writes 8 evenly spaced frames and returns their mean CLIP score against CLIP_TEXT."""
     from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 
@@ -103,7 +103,7 @@ def _check_frames(frames: np.ndarray, out_dir: str) -> float:
     return mean
 
 
-def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray | None = None, sample_rate=None):
+def write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray | None = None, sample_rate=None):
     import imageio_ffmpeg
     from scipy.io import wavfile
 
@@ -124,7 +124,7 @@ def _write_video(frames: np.ndarray, fps: float, out_dir: str, audio: np.ndarray
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
 def test_pipeline_magi2(mesh_device, low_precision, tmp_path):
-    out_dir = _output_dir(tmp_path, "low_precision" if low_precision else "lossless")
+    out_dir = output_dir(tmp_path, "low_precision" if low_precision else "lossless")
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"), low_precision=low_precision)  # fmt: skip
     text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
@@ -140,9 +140,9 @@ def test_pipeline_magi2(mesh_device, low_precision, tmp_path):
     logger.info(f"video {frames.shape}, audio {audio.shape}, timings {pipe.timings}")
     assert frames.shape == (4 * latent.shape[2] - 3, pipe.config.height, pipe.config.width, 3), frames.shape
     assert np.isfinite(audio).all() and audio.shape[1] == 2 and audio.std() > 0
-    _write_video(frames, pipe.config.fps, out_dir, audio, pipe.audio_sample_rate)
+    write_video(frames, pipe.config.fps, out_dir, audio, pipe.audio_sample_rate)
 
-    mean = _check_frames(frames, out_dir)
+    mean = check_frames(frames, out_dir)
     assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
 
 
@@ -152,27 +152,24 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
     refiner_cache = os.environ.get("MAGI2_REFINER_CACHE")
     if not refiner_cache:
         pytest.skip("set MAGI2_REFINER_CACHE (test_build_refiner_cache writes it)")
-    out_dir = _output_dir(tmp_path, "refined")
+    out_dir = output_dir(tmp_path, "refined")
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
-                         text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"))  # fmt: skip
-    text, null_text = pipe.encode_prompts([PROMPT, NEGATIVE_PROMPT])
-    pipe.load_transformer(os.environ.get("MAGI2_DIT_CACHE"))
-    latent, _ = pipe.sample(text, null_text, seed=SEED)
-    pipe.transformer.deallocate_weights()
-
-    pipe.load_refiner(refiner_cache)
-    refined = pipe.refine(latent, text, null_text, seed=SEED)
-    pipe.refiner.deallocate_weights()
+                         text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"), refiner_cache_dir=refiner_cache)  # fmt: skip
+    result = pipe(PROMPT, seed=SEED, decode_audio=False)
+    # a second call loads the preview DiT again (the first released it for the refiner) and gives the same result
+    again = pipe(PROMPT, seed=SEED, decode_audio=False)
+    assert torch.equal(result["video_latent"], again["video_latent"])
+    refined, latent = result["video_latent"], result["preview_latent"]
     logger.info(f"refined latent {tuple(refined.shape)}: std {refined.std():.3f} (preview {latent.std():.3f})")
     assert tuple(refined.shape[2:]) == pipe.refiner_latent_shape(latent.shape[2]) and torch.isfinite(refined).all()
 
-    pipe.load_vae()
-    frames = pipe.decode_video(refined)
+    frames = result["video"]
     rc = pipe.refiner_config
     assert frames.shape == (4 * refined.shape[2] - 3, rc.height, rc.width, 3), frames.shape
-    _write_video(frames, 2 * pipe.config.fps, out_dir)
+    write_video(frames, result["fps"], out_dir)
 
-    mean = _check_frames(frames, out_dir)
+    mean = check_frames(frames, out_dir)
     assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
 
 

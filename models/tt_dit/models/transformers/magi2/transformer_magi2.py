@@ -29,7 +29,7 @@ from loguru import logger
 
 import ttnn
 
-from ....layers.module import Module, ModuleList, Parameter
+from ....layers.module import Module, ModuleList, Parameter, release_device_cache
 from .layer_kernels import embed_rows, gate_mul_g, gate_mul_gseg, qkv_heads_norm_rope, swiglu7
 from .layers_magi2 import (
     BIG_ROWS,
@@ -65,11 +65,17 @@ TIME_CHANNELS = 64  # data proxy `time_channel_dim`: per-token sinusoidal time w
 
 
 def sdpa_score_bound(q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, head_dim: int) -> float:
-    """Upper bound of |q.k| / sqrt(d) for q, k after MAGI's per-head RMSNorm (weights zero-centred, [M * d]) and RoPE:
-    sum_c gq_c gk_c qh_c kh_c <= max_c |gq_c gk_c| * |qh| |kh| = max_c |gq_c gk_c| * d (|qh| = sqrt(d) at most)."""
-    gq = q_norm_w.float().view(-1, head_dim) + 1.0
-    gk = k_norm_w.float().view(-1, head_dim) + 1.0
-    prod = (gq.abs().unsqueeze(1) * gk.abs().unsqueeze(0)).amax()  # over modality pairs and channels
+    """Upper bound of |q.k| / sqrt(d) for q, k after MAGI's per-head RMSNorm (weights zero-centred, [M * d]) and RoPE.
+    q = gq * qh with |qh| = sqrt(d) at most (k likewise). RoPE rotates each channel pair (c, c + h), c < h = 3 d / 8,
+    which keeps the pair's norm but mixes its gains: |q_p| <= Gq_p |qh_p| with Gq_p = max(|gq_c|, |gq_c+h|) (a channel
+    past the rotated ones is its own pair), so |q.k| <= sum_p Gq_p Gk_p |qh_p| |kh_p| <= max_p Gq_p Gk_p * d."""
+    half = 3 * head_dim // 8
+
+    def pair_gains(w: torch.Tensor) -> torch.Tensor:
+        g = (w.float().view(-1, head_dim) + 1.0).abs()
+        return torch.cat([torch.maximum(g[:, :half], g[:, half : 2 * half]), g[:, 2 * half :]], dim=1)
+
+    prod = (pair_gains(q_norm_w).unsqueeze(1) * pair_gains(k_norm_w).unsqueeze(0)).amax()  # over modality pairs
     return float(prod) * head_dim**0.5
 
 
@@ -273,6 +279,13 @@ class PreviewLayer(Module):
         self._folded: dict[int, tuple] = {}
         self.next_layer: tuple = ()  # (the next PreviewLayer,) in a PreviewBlock (a tuple: not a child module)
         self._stats = None  # (s, phi, statistics of s) left by the post mix that made s
+        self.register_eviction_hook(self._release_constants)
+
+    def _release_constants(self) -> None:
+        """Frees the folded projections and the mHC constants (loading the weights makes them again)."""
+        release_device_cache(self._folded)
+        release_device_cache(self.coef_consts)
+        self.sinkhorn.clear()
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         n = MHC_STREAMS
@@ -334,7 +347,7 @@ class PreviewLayer(Module):
         """(sublayer input sum_n h_pre_n * s_n bf16, h_res bf16 [R, 16])."""
         _, hp, hr = coefs
         sk = self.sinkhorn[where]
-        mx = ttnn.max(hr, dim=-1, keepdim=True)
+        mx = sk.row_max(hr)
         n = MHC_STREAMS
         return mhc_mix_sk(s, hp, n, hr, mx, sk.col_sum, sk.row_sum, sk.num_iters, sk.eps, n * n, SINKHORN_CORES)
 
@@ -765,10 +778,10 @@ class Magi2PreviewTransformer(Module):
         next call captures. Nothing persistent is allocated while a trace is live, except by its own capture."""
         from ....utils.tracing import Tracer
 
-        sig = (id(seq), h.shape[2])
-        if self._tracer_sig != sig:
+        sig = self._tracer_sig  # holds the sequence itself: an id could be recycled by a new sequence
+        if sig is None or sig[0] is not seq or sig[1:] != (h.shape[2], logical_n):
             self.release_trace()
-            self._tracer_sig = sig
+            self._tracer_sig = (seq, h.shape[2], logical_n)
             return None
         if self._tracer is None:
             self._tracer = Tracer(lambda x: self.block(x, seq.rope, seq.masks, logical_n),

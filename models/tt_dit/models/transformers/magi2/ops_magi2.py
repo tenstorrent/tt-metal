@@ -14,20 +14,18 @@
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 
 import ttnn
 
+from .layers_magi2 import hifi4
+
 TILE = 32
 
 
-def _hifi4(device) -> ttnn.DeviceComputeKernelConfig:
-    return ttnn.init_device_compute_kernel_config(
-        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-    )
-
-
-def _replicated(x: torch.Tensor, device, dtype, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
+def replicated(x: torch.Tensor, device, dtype, layout=ttnn.TILE_LAYOUT) -> ttnn.Tensor:
     return ttnn.from_torch(
         x,
         dtype=dtype,
@@ -36,6 +34,38 @@ def _replicated(x: torch.Tensor, device, dtype, layout=ttnn.TILE_LAYOUT) -> ttnn
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ReplicateTensorToMesh(device),
     )
+
+
+# Per CCL manager (one per mesh device): the ring all-gathers' K / V output buffers, two pairs used alternately (the
+# manager's ping-pong pair is keyed by shape, so K and V would take the same buffer on every call and the next call's
+# gather could overwrite the K a lagging device still reads), and the refiner's side output buffers. Weakly keyed: a
+# closed device's buffers are never handed to a new one.
+_POOLS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def ccl_pool(ccl_manager) -> dict:
+    if ccl_manager not in _POOLS:
+        _POOLS[ccl_manager] = {}
+    return _POOLS[ccl_manager]
+
+
+def gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """The gathered K and V buffers of a ring call with K (and V) `k` [B, H, rows, D] over `sp_axis`: the other pair
+    than the previous call's of that shape."""
+    shape = list(k.shape)
+    shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
+    pool = ccl_pool(ccl_manager)
+    key = ("gather", tuple(shape), k.dtype)
+    if key not in pool:
+        # allocated with the devices idle: no remote device still writes a previous call's gather into this memory
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+        bufs = [ttnn.allocate_tensor_on_device(ttnn.Shape(shape), k.dtype, ttnn.TILE_LAYOUT, ccl_manager.mesh_device,
+                                               ttnn.DRAM_MEMORY_CONFIG) for _ in range(4)]  # fmt: skip
+        pool[key] = [bufs, 0]
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+    bufs, i = pool[key]
+    pool[key][1] = 1 - i
+    return bufs[2 * i], bufs[2 * i + 1]
 
 
 class MHCSinkhorn:
@@ -51,15 +81,22 @@ class MHCSinkhorn:
         self.bias_host = bias.float().reshape(-1)[:nn_].clone()
         bias_row = torch.zeros(1, 1, 1, TILE)
         bias_row[..., :nn_] = self.bias_host
-        self.bias = _replicated(bias_row, device, ttnn.float32)
+        self.bias = replicated(bias_row, device, ttnn.float32)
         idx = torch.arange(nn_)
         # Pad entries map to themselves, so their (meaningless) values stay finite through the divisions.
         col, row = torch.eye(TILE), torch.eye(TILE)
         col[:nn_, :nn_] = (idx[:, None] % n == idx[None, :] % n).float()  # sum over rows i of column j
         row[:nn_, :nn_] = (idx[:, None] // n == idx[None, :] // n).float()  # sum over columns j of row i
-        self.col_sum = _replicated(col.view(1, 1, TILE, TILE), device, ttnn.float32)
-        self.row_sum = _replicated(row.view(1, 1, TILE, TILE), device, ttnn.float32)
-        self.compute = _hifi4(device)
+        self.col_sum = replicated(col.view(1, 1, TILE, TILE), device, ttnn.float32)
+        self.row_sum = replicated(row.view(1, 1, TILE, TILE), device, ttnn.float32)
+        pad_mask = torch.zeros(1, 1, 1, TILE)
+        pad_mask[..., nn_:] = -1e30  # keeps the pad columns out of the row max
+        self.pad_mask = replicated(pad_mask, device, ttnn.float32)
+        self.compute = hifi4(device)
+
+    def row_max(self, h: ttnn.Tensor) -> ttnn.Tensor:
+        """The row max of the logits h [..., 32] over the n * n real columns (the reference's max), keepdim."""
+        return ttnn.max(ttnn.add(h, self.pad_mask), dim=-1, keepdim=True)
 
     def _normalize(self, m: ttnn.Tensor, sums: ttnn.Tensor) -> ttnn.Tensor:
         s = ttnn.matmul(m, sums, dtype=ttnn.float32, compute_kernel_config=self.compute)
@@ -71,7 +108,7 @@ class MHCSinkhorn:
         if shape[-1] != TILE:
             x = ttnn.pad(x, [(0, 0)] * (len(shape) - 1) + [(0, TILE - shape[-1])], 0.0)
         h = ttnn.add(ttnn.multiply(x, self.scale), self.bias)
-        m = ttnn.exp(ttnn.subtract(h, ttnn.max(h, dim=-1, keepdim=True)))
+        m = ttnn.exp(ttnn.subtract(h, self.row_max(h)))
         for _ in range(self.num_iters):
             m = self._normalize(m, self.col_sum)
             m = self._normalize(m, self.row_sum)
@@ -111,6 +148,7 @@ def ring_attention_with_sink(
     `sink_tensor` (None: no sink). q [B, H, N/sp, D] bf16, k / v bf16 or bf8. Needs fp32_dest_acc_en=False
     (streaming compute)."""
     mesh_device = q.device()
+    buf_k, buf_v = gather_buffers(ccl_manager, k, sp_axis)
     out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         q,
         k,
@@ -118,8 +156,8 @@ def ring_attention_with_sink(
         None,
         None,
         None,
-        persistent_output_buffer_k=ccl_manager.get_ag_ping_pong_buffer(k.shape, 2, sp_axis, dtype=k.dtype),
-        persistent_output_buffer_v=ccl_manager.get_ag_ping_pong_buffer(v.shape, 2, sp_axis, dtype=v.dtype),
+        persistent_output_buffer_k=buf_k,
+        persistent_output_buffer_v=buf_v,
         joint_strategy="rear",
         logical_n=logical_n,
         program_config=program_config,

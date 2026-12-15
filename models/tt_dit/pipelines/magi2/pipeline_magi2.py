@@ -161,12 +161,14 @@ def flow_unipc_scheduler(shift: float):
 class Magi2Pipeline:
     def __init__(self, mesh_device: ttnn.MeshDevice, checkpoint_dir: str, *, config: Magi2Config | None = None,
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
+                 preview_cache_dir: str | None = None, refiner_cache_dir: str | None = None,
                  low_precision: bool = False, trace: bool = False):  # fmt: skip
         """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on a 1x8 row of it; it is built,
         used for the prompts and released before the DiTs are loaded. `text_encoder_dir` overrides
-        `<checkpoint_dir>/text_encoder` (qwen36 derives the model name from the directory name). `low_precision`:
-        the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`: the preview DiT's
-        layers run as a captured trace."""
+        `<checkpoint_dir>/text_encoder` (qwen36 derives the model name from the directory name).
+        `preview_cache_dir` / `refiner_cache_dir`: the DiTs' tensor caches (see load_transformer / load_refiner).
+        `low_precision`: the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`:
+        the preview DiT's layers run as a captured trace."""
         self.mesh_device = mesh_device
         self.checkpoint_dir = checkpoint_dir
         self.config = config or Magi2Config()
@@ -176,6 +178,7 @@ class Magi2Pipeline:
         self.trace = trace
         ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
         self.layout = MeshLayout(mesh_device, ccl, sp_axis=1, tp_axis=0)
+        self.preview_cache_dir, self.refiner_cache_dir = preview_cache_dir, refiner_cache_dir
         self.transformer = None
         self.refiner = None
         self.vae = None
@@ -207,33 +210,46 @@ class Magi2Pipeline:
                 truncation=True)["input_ids"]
             for p in prompts
         ]  # fmt: skip
-        os.environ["HF_MODEL"] = self.text_encoder_dir  # qwen36's model args read the checkpoint from it
         row = self.mesh_device.create_submesh(ttnn.MeshShape(1, tuple(self.mesh_device.shape)[1]))
         # Only one of a mesh and its submesh may hold the command queues: hand them over both ways (as the
         # flux3_klein upsampler does), else closing the mesh throws.
         self.mesh_device.quiesce_devices()
-        max_len = max(128 * ((i.shape[1] + 127) // 128) for i in ids)
-        encoder = Qwen35TextEncoderMagi2(row, skip_layer=self.config.text_skip_layer, max_seq_len=max(max_len, 1024))
-        self.timings["text_encoder_load_s"] = time.time() - t0
-        t0 = time.time()
-        out = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
-        self.timings["text_encode_s"] = time.time() - t0
-        logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
-        for _ in range(warm_runs):
+        encoder = None
+        try:
+            max_len = max(128 * ((i.shape[1] + 127) // 128) for i in ids)
+            hf_model = os.environ.get("HF_MODEL")
+            os.environ["HF_MODEL"] = self.text_encoder_dir  # qwen36's model args read the checkpoint from it
+            try:
+                encoder = Qwen35TextEncoderMagi2(row, skip_layer=self.config.text_skip_layer,
+                                                 max_seq_len=max(max_len, 1024))  # fmt: skip
+            finally:
+                if hf_model is None:
+                    del os.environ["HF_MODEL"]
+                else:
+                    os.environ["HF_MODEL"] = hf_model
+            self.timings["text_encoder_load_s"] = time.time() - t0
             t0 = time.time()
-            for i in ids:
-                encoder.encode(i)
-            dt = time.time() - t0
-            self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
-        del encoder
-        gc.collect()
-        row.quiesce_devices()
+            out = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
+            self.timings["text_encode_s"] = time.time() - t0
+            logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
+            for _ in range(warm_runs):
+                t0 = time.time()
+                for i in ids:
+                    encoder.encode(i)
+                dt = time.time() - t0
+                self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
+        finally:
+            del encoder
+            gc.collect()
+            row.quiesce_devices()
         return out
 
     def load_transformer(self, cache_dir: str | None = None) -> None:
-        """From `cache_dir` (tensorbin files, Magi2PreviewTransformer.save_cache) when it holds a complete cache, else
-        from the safetensors checkpoint (about 14 min), writing the cache when `cache_dir` is given."""
+        """From `cache_dir` (default `preview_cache_dir`; tensorbin files, Magi2PreviewTransformer.save_cache) when it
+        holds a complete cache, else from the safetensors checkpoint (about 14 min), writing the cache when a cache
+        directory is given."""
         t0 = time.time()
+        cache_dir = cache_dir or self.preview_cache_dir
         self.transformer = Magi2PreviewTransformer(self.layout)
         self.transformer.trace = self.trace
         cached = cache_dir is not None and Magi2PreviewTransformer.cache_exists(cache_dir)
@@ -287,6 +303,8 @@ class Magi2Pipeline:
             v = v.reshape(t_len, h, w, c.z_dim).permute(3, 0, 1, 2).unsqueeze(0)
             latent = v_sched.step(v, t, latent, return_dict=False)[0]
             audio = a_sched.step(a.unsqueeze(0), t, audio, return_dict=False)[0]
+            if i == 0:
+                self.timings["preview_first_step_s"] = time.time() - t0
             logger.info(f"step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
         model.release_trace()
         self.timings["preview_denoise_s"] = time.time() - t0
@@ -294,11 +312,12 @@ class Magi2Pipeline:
         return latent, audio
 
     def load_refiner(self, cache_dir: str | None = None) -> None:
-        """The refiner DiT from `cache_dir` (Magi2RefinerTransformer.save_cache) when complete, else from
-        `<checkpoint>/refiner` (writing the cache when `cache_dir` is given)."""
+        """The refiner DiT from `cache_dir` (default `refiner_cache_dir`; Magi2RefinerTransformer.save_cache) when
+        complete, else from `<checkpoint>/refiner` (writing the cache when a cache directory is given)."""
         from ...models.transformers.magi2.transformer_magi2_refiner import Magi2RefinerTransformer
 
         t0 = time.time()
+        cache_dir = cache_dir or self.refiner_cache_dir
         self.refiner = Magi2RefinerTransformer(self.layout)
         cached = cache_dir is not None and Magi2RefinerTransformer.cache_exists(cache_dir)
         if cached:
@@ -345,6 +364,8 @@ class Magi2Pipeline:
             v = vu + rc.video_guidance * (vc - vu)
             v = v.reshape(*thw, z).permute(3, 0, 1, 2).unsqueeze(0)
             x = sched.step(v, t, x, return_dict=False)[0]
+            if i == 0:
+                self.timings["refiner_first_step_s"] = time.time() - t0
             logger.info(f"refiner step {i + 1}/{steps} t={int(t)}: {(time.time() - t0) / (i + 1):.2f} s/step")
         self.timings["refiner_denoise_s"] = time.time() - t0
         self.timings["refiner_s_per_step"] = self.timings["refiner_denoise_s"] / steps
@@ -453,7 +474,8 @@ class Magi2Pipeline:
         """prompt -> {"video": uint8 (T, H, W, 3) at "fps", "video_latent", "audio_latent"[, "preview_latent"]
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
-        the preview's 896x512."""
+        the preview's 896x512. Models not loaded yet are loaded; with `refine` the preview DiT is released before the
+        refiner runs and loaded again by the next call."""
         text, null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         if self.transformer is None:
             self.load_transformer()
@@ -461,6 +483,7 @@ class Magi2Pipeline:
         result = {"fps": self.config.fps, "audio_latent": audio}
         if refine:
             self.transformer.deallocate_weights()
+            self.transformer = None
             if self.refiner is None:
                 self.load_refiner()
             result["preview_latent"], latent = latent, self.refine(latent, text, null_text, seed=seed)

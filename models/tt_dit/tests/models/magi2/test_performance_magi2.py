@@ -21,14 +21,36 @@ from loguru import logger
 import ttnn
 from models.tt_dit.models.transformers.magi2.transformer_magi2 import PreviewSequencePair
 from models.tt_dit.pipelines.magi2.pipeline_magi2 import NEGATIVE_PROMPT, Magi2Pipeline
+from models.demos.blackhole.qwen36.tt.model_config import GDN_CONV1D_L1_SMALL_SIZE
 from models.tt_dit.tests.models.magi2.common import FULL_SIZE, checkpoint_dir
-from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import MESH, MESH_REFINER, PROMPT, SEED
+from models.tt_dit.tests.models.magi2.test_pipeline_magi2 import (
+    CLIP_FLOOR,
+    MESH,
+    MESH_REFINER,
+    PROMPT,
+    SEED,
+    check_frames,
+    output_dir,
+    write_video,
+)
+from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 pytestmark = FULL_SIZE
 
 TEXT_TOKENS = (18, 429)  # the test prompt's and the negative prompt's token counts
 VAE_LATENT = (1, 48, 63, 68, 120)  # refined latent of a 10 s clip: 249 frames at 1920x1088
 AUDIO_FRAMES = 250  # 10 s at 25 latent frames per second
+
+
+# The whole run in one process: l1_small as small as the text encoder's conv1d allows (the full-size refiner's K pieces
+# need the rest of L1).
+MESH_PRODUCTION = pytest.mark.parametrize(
+    ("mesh_device", "device_params"),
+    [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 640_000_000,
+                           "l1_small_size": GDN_CONV1D_L1_SMALL_SIZE}, id="4x8")],  # fmt: skip
+    indirect=True,
+)
+RUN_PARTS = ("text_encode_s", "preview_denoise_s", "refiner_denoise_s", "vae_decode_s", "audio_decode_s")
 
 
 def _text_features(gen: torch.Generator) -> list[torch.Tensor]:
@@ -166,3 +188,27 @@ def test_audio_decode_time(mesh_device, low_precision):
            "warm_s": runs[1:]}  # fmt: skip
     logger.info(f"DECODERS TIME audio {'lp' if low_precision else 'lossless'} {json.dumps(res)}")
     assert torch.isfinite(torch.from_numpy(audio)).all()
+
+
+@MESH_PRODUCTION
+@pytest.mark.timeout(5400)
+@pytest.mark.parametrize("low_precision", [False, True], ids=["lossless", "low_precision"])
+def test_pipeline_full_size(mesh_device, low_precision, tmp_path):
+    """The production run: 10 s clip, preview 896x512 x 100 steps, refiner 1920x1088 x 5, video and audio decoders.
+    Called twice; the second call (programs compiled) gives the run's time without loads, and its frames' CLIP score
+    must clear the floor."""
+    tag = "low_precision" if low_precision else "lossless"
+    pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
+                         preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"),
+                         refiner_cache_dir=os.environ.get("MAGI2_REFINER_CACHE"), low_precision=low_precision)  # fmt: skip
+    pipe(PROMPT, seed=SEED)
+    first = dict(pipe.timings)
+    result = pipe(PROMPT, seed=SEED)
+    run_s = sum(pipe.timings[k] for k in RUN_PARTS)
+    logger.info(f"FULL RUN {tag} {json.dumps({'run_s': run_s, 'first_call': first, 'second_call': pipe.timings})}")
+    frames = result["video"]
+    assert frames.shape == (249, 1088, 1920, 3), frames.shape
+    out_dir = output_dir(tmp_path, f"full_size_{tag}")
+    write_video(frames, result["fps"], out_dir, result["audio"], result["audio_sample_rate"])
+    mean = check_frames(frames, out_dir)
+    assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
