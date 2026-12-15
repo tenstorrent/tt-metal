@@ -262,7 +262,7 @@ class Flux3KleinPipeline:
             is_fsdp=False,
         )
         self._text_encoder = encoder
-        self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
+        self._prompt_encoder = Flux3KleinPromptEncoder(encoder=encoder, snapshot=shared, device=mesh_device)
 
         self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         parallel = DiTGParallelConfigNoCFG(

@@ -18,11 +18,20 @@ from ...utils import tensor
 from ...utils.tensor import bf16_tensor
 from .packing import MAX_TEXT_LENGTH, attended_text_length, text_ids
 
-ROPE_CACHE_SIZE = 8
+# Prompt shapes (rows, real tokens) whose RoPE cos / sin stay on the device
+_ROPE_CACHE_SIZE = 8
 
 
 class Flux3KleinPromptEncoder:
-    def __init__(self, encoder: Qwen3VlTextEncoder, snapshot: str | os.PathLike, device: ttnn.MeshDevice) -> None:
+    """The FLUX 3 Klein prompt encoder: the Qwen3-VL text encoder's tapped hidden states, concatenated."""
+
+    def __init__(
+        self,
+        *,
+        encoder: Qwen3VlTextEncoder,
+        snapshot: str | os.PathLike,
+        device: ttnn.MeshDevice,
+    ) -> None:
         from transformers import AutoProcessor
 
         self._encoder = encoder
@@ -47,7 +56,7 @@ class Flux3KleinPromptEncoder:
 
     def encode(
         self, prompt: str, length: int | None = None, tokens: tuple[torch.Tensor, torch.Tensor, int] | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+    ) -> tuple[ttnn.Tensor, torch.Tensor, int]:
         """`[1, L, 20480]` bf16 text tokens on device (replicated), their RoPE ids and the attended length (see
         `tokenize`; `tokens`: its result when already tokenized, None tokenizes `prompt` here)."""
         input_ids, attention_mask, valid = tokens or self.tokenize(prompt, length)
@@ -55,13 +64,13 @@ class Flux3KleinPromptEncoder:
         tt_ids = ttnn.from_torch(input_ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self._device)
         tt_mask = tensor.from_torch(attention_mask.bool(), device=self._device)
         taps = self._encoder.forward(tt_ids, attention_mask=tt_mask, pos_embeds=self._rope(attention_mask))
-        tokens = ttnn.concat(taps, dim=-1)
+        prompt_embeds = ttnn.concat(taps, dim=-1)
         for t in (*taps, tt_ids, tt_mask):
             ttnn.deallocate(t)
 
-        return tokens, text_ids(tokens.shape[-2]), valid
+        return prompt_embeds, text_ids(prompt_embeds.shape[-2]), valid
 
-    def rope_rows(self, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _rope_rows(self, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """One prompt's bf16 cos / sin on the host (what `_rope` uploads)."""
         cos, sin = self._encoder.create_rope_tensors(1, int(attention_mask.shape[-1]), attention_mask)
         return cos.to(torch.bfloat16), sin.to(torch.bfloat16)
@@ -72,9 +81,9 @@ class Flux3KleinPromptEncoder:
             self._rope_cache.move_to_end(key)
             return self._rope_cache[key]
         pair = self._rope_cache[key] = tuple(
-            bf16_tensor(x, device=self._device) for x in self.rope_rows(attention_mask)
+            bf16_tensor(x, device=self._device) for x in self._rope_rows(attention_mask)
         )
-        if len(self._rope_cache) > ROPE_CACHE_SIZE:
+        if len(self._rope_cache) > _ROPE_CACHE_SIZE:
             for t in self._rope_cache.popitem(last=False)[1]:
                 ttnn.deallocate(t)
         return pair
