@@ -88,6 +88,48 @@ def init_kv_cache(
     return [k_cache, v_cache]
 
 
+def paged_kv_cache_geometry(
+    *,
+    max_seq_len: int,
+    batch_size: int,
+    num_kv_heads: int,
+    head_dim: int,
+    block_size: int,
+    num_layers: int,
+    tp: int = 1,
+    bytes_per_elem: int = 1,
+) -> dict[str, int]:
+    """Compute per-device paged KV cache block geometry and memory footprint.
+
+    Args:
+        max_seq_len: Maximum context length per user (e.g. 131072 for 128K).
+        batch_size: Local batch size per device (e.g. 1 for 1-Mod, 4 for 8-Mod TP=8).
+        num_kv_heads: Global number of KV heads (8 for GPT-OSS 20B/120B).
+        head_dim: Head dimension (64 for GPT-OSS).
+        block_size: Tokens per paged KV block (multiple of 32, e.g. 64).
+        num_layers: Number of decoder layers (24 for 20B, 36 for 120B).
+        tp: Tensor-parallel shard factor on KV heads (must divide num_kv_heads).
+        bytes_per_elem: Element byte width (1 for 8-bit / MXFP8, 2 for BF16).
+    """
+    if block_size <= 0 or block_size % 32 != 0:
+        raise ValueError(f"block_size must be a positive multiple of 32, got {block_size}")
+    if num_kv_heads % tp != 0:
+        raise ValueError(f"num_kv_heads ({num_kv_heads}) must be divisible by tp ({tp})")
+    local_kv_heads = num_kv_heads // tp
+    blocks_per_user = -(-max_seq_len // block_size)
+    total_blocks = batch_size * blocks_per_user
+    # K and V caches each have shape [total_blocks, local_kv_heads, block_size, head_dim].
+    bytes_per_block_kv = 2 * local_kv_heads * block_size * head_dim * bytes_per_elem
+    bytes_per_layer = total_blocks * bytes_per_block_kv
+    return {
+        "local_kv_heads": local_kv_heads,
+        "blocks_per_user": blocks_per_user,
+        "total_blocks": total_blocks,
+        "bytes_per_layer": bytes_per_layer,
+        "total_bytes": bytes_per_layer * num_layers,
+    }
+
+
 def get_kv_memory_config(mesh_device, max_local_batch_size: int, num_local_kv_heads: int, head_dim: int):
     """
     Get sharded memory config for KV tensors in decode mode.
@@ -102,12 +144,13 @@ def get_kv_memory_config(mesh_device, max_local_batch_size: int, num_local_kv_he
         Sharded memory config for KV tensors
     """
     grid_size = get_compute_grid_size(mesh_device)
+    grid_cores = grid_size.x * grid_size.y
 
-    # KV tensors should be [local_batch_size, num_local_kv_heads, 1, head_dim] for decode
-    kv_shape = (1, max_local_batch_size, num_local_kv_heads, head_dim)
-    kv_shard_height = nearest_y(kv_shape[1], ttnn.TILE_SIZE)  # height = num_local_kv_heads
-    kv_shard_width = kv_shape[3]  # width = head_dim
-    kv_num_cores = kv_shape[1]  # cores = 1 (sequence length for decode)
+    # KV tensors are [1, batch, num_local_kv_heads, head_dim] for decode (1 core per user up to
+    # grid_cores; when batch > grid_cores, attention/decode.py micro-batches in chunks <= grid_cores).
+    kv_num_cores = min(max_local_batch_size, grid_cores)
+    kv_shard_height = nearest_y(num_local_kv_heads, ttnn.TILE_SIZE)
+    kv_shard_width = head_dim
 
     kv_core_grid = ttnn.num_cores_to_corerangeset(kv_num_cores, grid_size, row_wise=True)
 
