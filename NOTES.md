@@ -53,3 +53,20 @@ Draft, note to serving after the landing (`ttp note --reply 2b6c5549fcdfea25`): 
   secf (medians, load1, AICLK, clean flag); no clip changes (five cells, both start orders, hashes equal); it needs no
   rollout of its own and rides their next ordinary fleet move (the owner's agent's word, message id 6143); capture-
   first workers hold about 100 MB a device more from the build; a swapped-in transformer still takes the lazy path.
+
+## State at 20:25 PST 12-14 (run 7586)
+All device cells done on head 1f1a3ed0714e, yyz2-d30u08, serving's device set (rows in tt-project/t1925/rows/, proof.log, time.log):
+- hashes-5-cells: EQUAL on both start orders, 0 kernels compiled: lxvs cb3e5994dbb07653 / 6de36759eb4e705f (job 432),
+  lxfl 7af952b15179b38c / f57fadb103cc8f24, lxtext 4f22a1784540ba04 / 4fc783f6b12a6f5a, eros 5481000b72838e54 / b00199da8fb065cb,
+  fltext 004e7d66061566a2 / 3a4914c03fc0b7ce.
+- memory-10s: lxvs capture-first ran to its end (job 432). memory-15s: 362 frames ran to its end 6 times (jobs 444-455),
+  clip f68f5b522a46d7ad / sound cf9d87dce82799b0. The chain's rc=10 was my judge's zero-compile rule (15 s kept compiling
+  42-442 kernels a pass); a memory cell does not need it. Job 444's seconds are not timing.
+- seconds-quiet (job 437): tip 12.311/12.379/12.399, tables-first 12.179/12.209/12.194: -0.185 s a clip (medians). prep_s 0.153 -> 0.
+- seconds-fsdp (jobs 439, 440; LightX2V first + last with MINIMAX_H3_DIT_FSDP=1): -2.25 and -2.19 s a clip (prep_s 1.69 -> 0).
+  Not measured: h3-hyperflow-r2v itself, and the FSDP pair before the set-up fix.
+- The three ROWS notes (mem15, sec, secf) posted 20:16 PST (texts in tmp/n-*.txt).
+Left: ponytail review (opus subagent), tell-first note to ltx-rt-mac (--reply e507442db34a726d), land branch
+`ttp/t1925-resident-adaln-tables-allocated-before-t-land` at 1f1a3ed0714e, `ttp push --detach`; then landed: note, serving note
+(--reply 2b6c5549fcdfea25), serve line in /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt + `ROWS serve line:` note,
+bin/fasth3-gap-row, result.json. If ltx-rt moves off 5b8e5dee0004: rebase, restage, rerun only the lxvs cell on the new head.
