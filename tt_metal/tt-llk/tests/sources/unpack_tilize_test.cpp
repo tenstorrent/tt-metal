@@ -38,8 +38,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // TEST_FACE_DIMS is a template parameter, so the inits fold face_r_dim at compile time.
     constexpr std::uint32_t face_r_dim = TEST_FACE_R_DIM;
     LLK_ASSERT(BLOCK_RT_DIM * BLOCK_CT_DIM == TILE_CNT, "BLOCK_RT_DIM * BLOCK_CT_DIM must be equal to TILE_CNT");
-    // num_faces 2 is 16x32, 4 is 32x32; face_r_dim 8 with 2 faces is 8x32.
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    // num_faces 2 is 16x32, 4 is 32x32; face_r_dim 8 with 2 faces is 8x32. Both are compile-time in every build.
+    constexpr ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
 
     {
         START_PERF_MEASURE("INIT")
@@ -104,9 +104,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-    constexpr std::uint32_t face_r_dim      = TEST_FACE_R_DIM;
-    const bool is_int_fpu_en                = false;
-    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
+    constexpr std::uint32_t face_r_dim          = TEST_FACE_R_DIM;
+    const bool is_int_fpu_en                    = false;
+    constexpr ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces);
     LLK_ASSERT(
         NUM_BLOCKS > 0 && NUM_BLOCKS * NUM_TILES_IN_BLOCK >= TILE_CNT && (NUM_BLOCKS - 1) * NUM_TILES_IN_BLOCK < TILE_CNT,
         "Block configuration must cover TILE_CNT with one partial-or-full final block");
