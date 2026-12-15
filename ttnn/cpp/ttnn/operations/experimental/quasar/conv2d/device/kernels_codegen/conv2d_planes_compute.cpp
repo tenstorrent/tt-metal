@@ -35,7 +35,6 @@
 
 #include <cstdint>
 
-#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -166,6 +165,12 @@ void kernel_main() {
     if constexpr (activation == ACT_RELU) {
         pack_relu_config(ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
     }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
+    // passes changes it (the bias broadcast runs under it). The row pitch is one stick of a plane (C_in_t tiles wide).
+    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#endif
 
     band.wait_front(band_entries);  // the plane shard, once (every NEO: ALL)
 #ifndef CONV2D_PLANES_ROWWAIT
@@ -191,15 +196,15 @@ void kernel_main() {
                 out.reserve_back(blk);  // the pass's block of cb_out_tiles
                 tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
-                unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-                for (uint32_t i = 0; i < M_b; ++i) {
-                    for (uint32_t d = 0; d < N_sub; ++d) {
-                        unary_bcast<BroadcastType::ROW>(dfb::cb_bias, col0 + d, i * N_sub + d);
-                    }
+                // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product
+                // adds. A channel tile's bias is loaded once for the accumulators of both tile-rows, and the product's
+                // set-up stays as it is: the window's unpacker reads the bias in between.
+                mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+                for (uint32_t d = 0; d < N_sub; ++d) {
+                    mm_tilize_in0_bcast_row(dfb::cb_bias, col0 + d, d, N_sub, M_b);
                 }
+                mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
-                reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-                mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);  // pitch: a stick
                 // Where the pass's operands lie, taken once a pass: the unit's two tile-rows, 32 sticks each from the
                 // row-pair's first position (in L1 rows one tile wide: C_in_t a stick), and the weight at the pass's
                 // first channel tile.
