@@ -11,9 +11,8 @@
 // Interface:
 //   is_busy()                        - transport can't accept a new command yet
 //   send_packet(src, dest, bytes)    - send bytes to the remote address. Requires !is_busy()
-//   send_with_context_switch(...)    - context switches while the TX queue is busy. Returns false without
-//                                      sending if `abort` fires during that wait. Otherwise queues the send
-//                                      and returns true. Addresses and byte count must be 16-byte aligned.
+//   send_with_context_switch(...)    - same, but blocks (context switching) until the transport accepts it.
+//                                      For the handshake and other cold paths.
 //   remote_update_ptr_val<id>(val)   - increment remote stream reg. Requires !is_busy()
 //   remote_update_ptr_val(id, val)   - same, runtime stream id
 
@@ -25,10 +24,6 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_context_switch.hpp"
 
 #include <cstdint>
-
-struct NeverAbort {
-    constexpr bool operator()() const { return false; }
-};
 
 // Ethernet txq transport
 template <uint32_t TXQ_ID>
@@ -42,18 +37,12 @@ struct EthTxqLinkTransport {
         internal_::eth_send_packet_bytes_unsafe(TXQ_ID, src_addr, dest_addr, aligned_bytes);
     }
 
-    template <typename Abort = NeverAbort>
-    static FORCE_INLINE bool send_with_context_switch(
-        uint32_t src_addr, uint32_t dest_addr, uint32_t num_bytes, Abort abort = {}) {
+    static FORCE_INLINE void send_with_context_switch(uint32_t src_addr, uint32_t dest_addr, uint32_t num_bytes) {
         // eth_send_packet<true>'s wait, on the one copy of the context switch
         while (internal_::eth_txq_is_busy(TXQ_ID)) {
-            if (abort()) {
-                return false;
-            }
             fabric_run_routing();
         }
         internal_::eth_send_packet<false>(TXQ_ID, src_addr >> 4, dest_addr >> 4, num_bytes >> 4);
-        return true;
     }
 
     // Assumes !is_busy()

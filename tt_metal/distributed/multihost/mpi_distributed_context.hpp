@@ -43,7 +43,6 @@ public:
     Status wait() override;
     std::optional<Status> test() override;
     void cancel() override;
-    [[nodiscard]] bool cancel_or_complete() override;
     bool active() const override;
 
 private:

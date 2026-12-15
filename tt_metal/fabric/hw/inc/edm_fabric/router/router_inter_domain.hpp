@@ -37,11 +37,8 @@ constexpr bool is_receive_relay_channel() {
     return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
 }
 
-// DRAINED marks the handoff between discarding arrivals and preparing the receiver for the next session.
 FORCE_INLINE void drain() {
-    bool requested;
-    do {
-        requested = sync_requested(Phase::DRAINED);
+    while (!sync_requested(Phase::DRAINED)) {
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
             if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
                 constexpr uint32_t stream = to_receiver_packets_sent_streams[decltype(rx)::value];
@@ -52,7 +49,7 @@ FORCE_INLINE void drain() {
                 }
             }
         });
-    } while (!requested);
+    }
 }
 
 __attribute__((noinline, cold)) void reset_link() {
@@ -89,74 +86,17 @@ FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
     }
 }
 
-static_assert(
-    !is_inter_domain_router || !is_teardown_master || is_sender_role,
-    "the inter-domain life cycle's ERISC drains the forwarding channels");
-
-// Forwarding channels share a circular buffer with the upstream router across sessions. Both ends must
-// account for discarded slots to keep their positions and credits in sync.
-__attribute__((noinline, cold)) void drop_held_packets(
-    uint32_t free_slots_stream,
-    uint32_t num_slots,
-    uint32_t first_slot_addr,
-    uint32_t last_slot_addr,
-    SenderChannelProgress& progress,
-    uint64_t upstream_free_slots_addr) {
-    const uint32_t free_slots =
-        NOC_STREAM_READ_REG(free_slots_stream, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX) & stream_count_mask;
-    const uint32_t n = (num_slots - free_slots) & stream_count_mask;
-    if (n == 0) {
-        return;
-    }
-    increment_local_update_ptr_val(free_slots_stream, n);
-    if (upstream_free_slots_addr != 0) {  // 0: no upstream router connected (a channel forced on by trimming)
-        noc_inline_dw_write<InlineWriteDst::REG, true>(
-            upstream_free_slots_addr,
-            pack_value_for_inc_on_write_stream_reg_write(n),
-            INLINE_WRITE_ALL_BYTES,
-            tt::tt_fabric::worker_handshake_noc);
-    }
-    uint32_t slot = progress.next_slot_addr;
-    for (uint32_t i = 0; i < n; i++) {
-        slot = slot_after(slot, first_slot_addr, last_slot_addr - first_slot_addr);
-    }
-    progress.next_slot_addr = slot;
-    inter_domain_control()->sender_drained_packets += n;
-}
-
-FORCE_INLINE void drop_forwarded_packets() {
-    for_each_index<NUM_SENDER_CHANNELS>([](auto i) {
-        constexpr size_t CH = decltype(i)::value;
-        if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
-            drop_held_packets(
-                SenderChannel<CH>::free_slots_stream,
-                SenderChannel<CH>::num_slots,
-                SenderChannel<CH>::first_slot_addr,
-                SenderChannel<CH>::last_slot_addr,
-                carried_forwarding.template get<CH>().progress,
-                ForwardingChannel<CH>::upstream_free_slots_addr());
-        }
-    });
-}
-
-// Forwarding traffic needs credits even in DRAIN so upstream routers can finish outstanding sends.
-FORCE_INLINE uint32_t drain() {
-    auto* c = inter_domain_control();
+FORCE_INLINE bool drain() {
     set_inter_domain_state(InterDomainState::DRAIN);
     uint32_t polls = 0;
     while (!terminating()) {
-        drop_forwarded_packets();
-        const uint32_t request = inter_domain_request();
-        if (inter_domain_request_pending(request, c->command_ack)) {
-            if (inter_domain_command_of(request) == InterDomainCommand::CONNECT) {
-                set_inter_domain_state(InterDomainState::CONNECT);
-                return request;
-            }
-            c->command_ack = request;
+        if (inter_domain_command() == InterDomainCommand::CONNECT) {
+            set_inter_domain_state(InterDomainState::CONNECT);
+            return true;
         }
         run_routing_now_and_then(polls);
     }
-    return 0;
+    return false;
 }
 
 // The most remote slots a sender channel waits to have free before it sends (SenderChannel::remote_free_slots_to_send):
@@ -173,121 +113,50 @@ constexpr uint32_t most_slots_to_send = [] {
     return most;
 }();
 
-// The peer's TX queue and the corresponding local RX queue share an index.
-FORCE_INLINE bool rx_queue_committed(uint32_t txq) {
-#ifdef ARCH_BLACKHOLE
-    return eth_rxq_reg_read(txq, ETH_RXQ_OUTSTANDING_WR_CNT) == 0;
-#else
-    static_assert(!is_inter_domain_router, "the connect reads ETH_RXQ_OUTSTANDING_WR_CNT, defined for Blackhole only");
-    return true;
-#endif
-}
-
-// Completion takes precedence over concurrent cancellation.
-template <typename Done, typename Aborted>
-FORCE_INLINE bool wait_until(Done done, Aborted aborted) {
-    uint32_t polls = 0;
-    while (!done()) {
-        if (aborted()) {
-            return false;
-        }
-        run_routing_now_and_then(polls);
-    }
-    return true;
-}
-
-// Zero denotes an absent flag, so each attempt uses a nonzero 16-bit encoding.
-FORCE_INLINE uint32_t flag_word(uint32_t echo, uint32_t own) { return (echo % 65535 + 1) | ((own % 65535 + 1) << 16); }
-
-// The flags share the credit queue to establish a boundary between credit updates from successive sessions.
-// Each peer echoes the other's attempt because the two hosts can retry independently.
-template <typename Aborted>
-FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborted aborted) {
-    auto* c = inter_domain_control();
-    // The disconnect marker and connect flag share a transmit line but occupy separate words.
-    store_in_l1(c->marker[1], flag_word(peer_attempt, attempt));
-    const uint32_t expected = flag_word(attempt, peer_attempt);
-    const auto flag_landed = [c, expected] { return c->peer_flag == expected; };
-    return ReceiverLinkTransport::send_with_context_switch(
-               reinterpret_cast<uint32_t>(&c->marker[0]),
-               reinterpret_cast<uint32_t>(&c->peer_flag_reserved),
-               PACKET_WORD_SIZE_BYTES,
-               aborted) &&
-           wait_until(
-               [flag_landed] { return flag_landed() && rx_queue_committed(receiver_txq_id) && flag_landed(); },
-               aborted);
-}
-
-FORCE_INLINE bool abandoned(uint32_t request) { return terminating() || inter_domain_request() != request; }
-
-// Both successful and failed handshakes consume attempt numbers.
-FORCE_INLINE uint32_t attempt_number() {
-    auto* c = inter_domain_control();
-    return c->connects + c->connect_failures + 1;
-}
-
-// The receiver keeps draining until the sender queue handshake completes. Zero denotes a failed attempt.
-__attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
+__attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
-    const auto aborted = [request] { return abandoned(request); };
-    c->peer_flag = 0;
+    c->peer_marker = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it
     const uint32_t first = c->peer_vc2_receiver_addr;
     const uint32_t slots = c->peer_vc2_receiver_slots;
-    if (c->peer_domain_id == c->local_domain_id || !PeerReceiverChannelProgress::encodable(first, slots) ||
-        slots < most_slots_to_send || c->peer_max_packet_size_bytes != channel_buffer_size) {
-        return 0;
-    }
-    PeerReceiverChannelProgress::set_peer(first, slots);
-    const auto& rt = l1_routing_table();
-    auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
-    // Handshake word 2 maps local scratch[2] to the peer's padding[0].
-    store_in_l1(info->scratch[2], attempt_number());
-    if (c->local_domain_id < c->peer_domain_id) {
-        fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-            handshake_addr,
-            rt.my_mesh_id,
-            rt.my_device_id,
-            termination_signal(),
-            DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-            aborted);
-    } else {
-        fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
-            handshake_addr,
-            rt.my_mesh_id,
-            rt.my_device_id,
-            termination_signal(),
-            DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
-            aborted);
-    }
-    if (info->local_value != MAGIC_HANDSHAKE_VALUE || aborted()) {
-        return 0;
-    }
-    telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
-    telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
-    // The disconnect marker shares the sender queue, so its writes must settle before reusing peer_marker.
-    if (!wait_until([] { return rx_queue_committed(sender_txq_id); }, aborted)) {
-        return 0;
-    }
-    return info->padding[0];
-}
-
-// The acknowledgment publishes this router's decision. The hosts coordinate the two local outcomes.
-__attribute__((noinline, cold)) bool connect(uint32_t request, uint32_t peer_attempt) {
-    auto* c = inter_domain_control();
-    const auto aborted = [request] { return abandoned(request); };
-    c->peer_marker = 0;
-    const bool connected = peer_attempt != 0 && !aborted() && exchange_flags(peer_attempt, attempt_number(), aborted);
+    bool connected = c->peer_domain_id != c->local_domain_id && PeerReceiverChannelProgress::encodable(first, slots) &&
+                     slots >= most_slots_to_send && c->peer_max_packet_size_bytes == channel_buffer_size;
     if (connected) {
-        zero_credit_counters(to_sender_remote_ack_counters_base_address);
-        zero_credit_counters(to_sender_remote_completion_counters_base_address);
+        PeerReceiverChannelProgress::set_peer(first, slots);
+        const auto& rt = l1_routing_table();
+        const auto aborted = [] { return terminating() || inter_domain_command() == InterDomainCommand::ABORT; };
+        if (c->local_domain_id < c->peer_domain_id) {
+            fabric_sender_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                handshake_addr,
+                rt.my_mesh_id,
+                rt.my_device_id,
+                termination_signal(),
+                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
+                aborted);
+        } else {
+            fabric_receiver_side_handshake<ENABLE_RISC_CPU_DATA_CACHE>(
+                handshake_addr,
+                rt.my_mesh_id,
+                rt.my_device_id,
+                termination_signal(),
+                DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
+                aborted);
+        }
+        auto* info = reinterpret_cast<volatile tt_l1_ptr handshake_info_t*>(handshake_addr);
+        connected = info->local_value == MAGIC_HANDSHAKE_VALUE;
+        if (connected) {
+            telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
+            telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
+        }
+    }
+    if (connected) {
         c->connects++;
     } else {
         c->connect_failures++;
     }
     set_inter_domain_state(connected ? InterDomainState::SERVICE_TRAFFIC : InterDomainState::DRAIN);
-    store_in_l1(c->command_ack, request);
+    c->command = InterDomainCommand::NONE;
     return connected;
 }
 
@@ -299,32 +168,23 @@ FORCE_INLINE bool start_disconnect() {
     return true;
 }
 
-FORCE_INLINE bool forced(uint32_t request) {
-    return inter_domain_command_of(request) == InterDomainCommand::FORCE_DISCONNECT &&
-           inter_domain_request_pending(request, inter_domain_control()->command_ack);
-}
-
-// Only a graceful disconnect requires a peer marker. Forced cleanup must work without a responding peer.
 __attribute__((noinline, cold)) void exchange_markers() {
     auto* c = inter_domain_control();
-    uint32_t request = inter_domain_request();
-    if (inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
-        store_in_l1(c->marker[0], c->connects);
+    if (inter_domain_command() == InterDomainCommand::DISCONNECT) {
+        c->marker[0] = c->connects;
         SenderLinkTransport::send_with_context_switch(
             reinterpret_cast<uint32_t>(&c->marker[0]),
             reinterpret_cast<uint32_t>(&c->peer_marker),
-            PACKET_WORD_SIZE_BYTES,
-            [] { return terminating() || forced(inter_domain_request()); });
+            PACKET_WORD_SIZE_BYTES);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
-        wait_until(
-            [c] { return c->peer_marker != 0; },
-            [&request] {
-                request = inter_domain_request();
-                return terminating() || forced(request);
-            });
+        uint32_t polls = 0;
+        while (c->peer_marker == 0 && inter_domain_command() != InterDomainCommand::FORCE_DISCONNECT &&
+               !terminating()) {
+            run_routing_now_and_then(polls);
+        }
     }
     c->peer_marker = 0;
-    c->command_ack = request;
+    c->command = InterDomainCommand::NONE;
 }
 
 // A forwarding channel's slots not yet credited back to its upstream router, credited; its counts restarted. One copy
@@ -363,14 +223,8 @@ template <typename Loop>
 FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
     for (;;) {
         bool on = false;
-        uint32_t request = 0;
-        uint32_t peer_attempt = 0;
         if constexpr (is_teardown_master) {
-            request = sender::drain();
-            on = request != 0;
-            if (on) {
-                peer_attempt = sender::meet_peer(request);
-            }
+            on = sender::drain();
         } else {
             receiver::drain();
         }
@@ -378,13 +232,11 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
             break;
         }
         if constexpr (is_teardown_master) {
-            on = sender::connect(request, peer_attempt);
+            on = sender::connect();
         }
         if (!finish_step<Phase::PEER_CONNECTED>(on, InterDomainState::SERVICE_TRAFFIC)) {
             continue;
         }
-        // PEER_CONNECTED makes the master's acknowledgment the common starting point for both ERISCs.
-        served_request = inter_domain_control()->command_ack;
         loop();
         if constexpr (is_teardown_master) {
             on = sender::start_disconnect();

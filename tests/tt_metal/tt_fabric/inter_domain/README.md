@@ -20,15 +20,17 @@ gtest counts a skip as a pass, so a direct run proves nothing.
 ### Host protocol tests
 
 `domain_protocol.hpp` is shared by the fabric fixture and `InterDomainProtocol.*` in `single_host_mp_tests`.
-Every connection attempt consumes a sequence starting at 1, including a retry with unchanged mesh epochs.
+Every connection attempt consumes a sequence starting at 1, even when both mesh epochs stay unchanged.
 Lifecycle events carry the sequence and sender epoch. Record headers carry the sequence, both epochs in domain
-order, record kind and count. Before traffic, mesh retirement or cleanup retry, both leaders confirm validation
-of `Connected`, `Disconnected` or `Cleaned` on all local ranks. The job timeout bounds this acknowledgement.
+order, record kind and count. Before traffic or mesh retirement, both leaders confirm validation
+of `Connected` or `Disconnected` on all local ranks. The job timeout bounds this acknowledgement.
 The reopening side sends `Up` once before exchanging records, without waiting for a reply.
 
-Run the MPI checks without opening devices. The four-rank suite includes the transport cancellation tests.
-Together these runs cover every split of two, four and five ranks into two nonempty domains, including 1+1,
-1+3, 2+2 and 3+2.
+A missed lifecycle deadline stops the job. MPI may still own the receive buffer, so the rank cannot retry
+or unwind safely.
+
+Run the MPI checks without opening devices. Together these runs cover every split of two, four and five
+ranks into two nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
 
 ```bash
 export TT_METAL_HOME="$PWD"
@@ -55,7 +57,7 @@ one mesh. The MGD for each domain must describe that shape. `MGD A` defaults to 
 | 2 chips, 1-chip domains | `run_inter_domain_sanity.sh 0 1` |
 | 4 chips, two 1x2 domains | `run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto` |
 | 4 chips, two meshes per domain | `run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto` |
-| 4 chips, one mesh over 2 host ranks | `run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto` |
+| 4 chips, one mesh over 2 host ranks | `run_inter_domain_sanity.sh 0/1 2/3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto` |
 | 2 machines | `run_inter_domain_sanity.sh --hosts hostA,hostB 0 0` |
 
 `--hosts` names one host per world rank: domain A's ranks, then domain B's, each in mesh then host-rank order. Device
@@ -67,7 +69,7 @@ holds them.
 
 ### Test cases
 
-Set `TEST` to a pattern under `InterDomain.` (default `Sanity`) or one fully qualified recovery or cleanup case. `RelayingPlanes` skips unless one of its
+Set `TEST` to a pattern under `InterDomain.` (default `Sanity`). `RelayingPlanes` skips unless one of its
 knobs below is set.
 
 | Case | What it checks |
@@ -92,83 +94,20 @@ On a multi-chip survivor, look for `received Down`, distinct endpoint IDs and `c
 Use devices `0,1 2,3` with the P300 descriptor for same-mesh traffic or `0:1 2:3` with the dual-mesh descriptor
 for a transfer between meshes. Every rank must close each epoch once.
 
-### Partial connection recovery
-
-`TEST=InterDomainRecovery.PartialConnect` requires one rank per domain, one complete mesh on each rank and at
-least two distinct pairs of chips connected by cables. For example, run
-
-```bash
-TEST=InterDomainRecovery.PartialConnect ./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh \
-    0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
-```
-
-The first cable connects. On the second cable, domain 0 supplies a mismatched layout fingerprint and domain 1
-times out waiting for it. Both ranks must log zero submissions for sequence 1. On a multi-chip mesh, cleanup
-must time out without the other chips' markers and a direct connect must refuse the pending wave. The retry
-uses host-written marker counts to stand in for those chips. This checks the cleanup protocol, without proving
-marker delivery over the fabric. Both domains must confirm idle ports, complete requests and unchanged drop
-counts before sequence 2 exchanges fresh metadata and verifies bidirectional traffic at epochs (1,1).
-
-For all ordinary traffic cases each rank stops connecting its local ports at the first error. After all port calls
-return, `Connected` combines every rank's result across both domains before admitting traffic. The event deadline
-allows an additional 35 seconds per selected cable for a peer's connect and abort calls. The job timeout still applies.
-
-### Recovery after an idle failure
-
-Run one of these cases with one rank and one full mesh per domain. Both sides first verify traffic and finish
-all queued work. The MPI hosts remain alive. Domain 1 simulates the failure by default. Append `Reverse` to
-make domain 0 fail instead.
-
-| `TEST` | Failed domain before survivor cleanup |
-| --- | --- |
-| `InterDomainRecovery.IdleCrash` | Leaves the routers serving without sending a disconnect marker. |
-| `InterDomainRecovery.IdleForce` | Invokes peer cleanup on its own mesh. |
-| `InterDomainRecovery.IdleClose` | Closes its mesh without a graceful disconnect. |
-
-The survivor checks cleanup on every selected port. On multi-chip meshes the host supplies the missing marker
-counts. The failed side stays closed during the survivor transfer, then reopens for fresh bidirectional traffic
-and graceful disconnect. A single-chip survivor checks recovery and reconnect only.
-
-### Cleanup tests
-
-Run one `InterDomainCleanup` case per job. These cases pause routers, inject requests or alter counters, so
-`TEST='*'` under `InterDomain` excludes them. Check that the board is ready for use before each case.
-Each domain requires one rank. Both ranks must select the same failed domain with `TT_INTER_DOMAIN_FAILED_ID`
-(`0` or `1`, default `1`). The launcher defaults to a 300-second peer deadline for cleanup tests.
-
-```bash
-launcher=./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh
-TEST=InterDomainCleanup.CleanupIdle "$launcher" 0 1
-TT_INTER_DOMAIN_FAILED_ID=0 TEST=InterDomainCleanup.CleanupAfterReceiverHang \
-    "$launcher" 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
-```
-
-| Layout | Cases |
-| --- | --- |
-| One or two chips per domain | `CleanupIdle`, `CleanupUnknownPeer`, `CleanupAfterHealthyDisconnect`, `CleanupAfterHealthyDisconnectTimesOut`, `CleanupRecoversARouterLeftConnecting`, `ConnectTimeoutRestoresThePeer`, `RequestsAreNumberedAndFinished`, `DisconnectInDrainLeavesThePortConnectable`, `DisconnectIgnoresAnOldSessionMarker`, `WorkerSenderIgnoresLowerCreditCount`, `WorkerSenderIgnoresHigherCreditCount` |
-| At least two healthy chips | `CleanupAfterReceiverHang`, `ReconnectAfterStaleCredit`, `SenderIgnoresLowerCreditCount`, `SenderIgnoresHigherCreditCount`, `CleanupWaveTimeout` |
-| At least two healthy chips and two cables | `CleanupStopsAtAStuckRouter`, `CleanupConfirmsSomeWaves` |
-| At least two chips on the failed side | `CleanupCountsPacketsFromTheFailedDomain` |
-| At least two chips on each side | `ReconnectWhileThePeerStillSends` |
-
-The MPI hosts stay alive. A host can park routers with `PAUSE` while the peer exercises cleanup. Multi-chip
-wave tests supply marker counts from the host unless the case explicitly delays or withholds them.
-Backpressure uses 64 packets per sender. `CleanupAfterReceiverHang` checks that the healthy senders stall,
-finish after cleanup, and that a transfer inside the healthy domain completes before the peer resumes.
-Packet counts cover matching sender slots and per-batch router counter deltas. The sums assume fewer than
-2³² increments without a reset, unrelated traffic or double counting. Sampling cannot detect a packet overwritten
-between reads. A confirmed wave alone cannot establish worker delivery.
+Before traffic starts, each rank reports whether its local connections succeeded. The two domains combine those
+results and fail the case if any rank reports a failure. The connection result deadline allows an additional
+35 seconds per selected cable for a peer’s connect and abort calls. The overall job timeout still applies.
 
 ### Environment
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `TEST` | `Sanity` | gtest filter suffix or one `InterDomainRecovery.` or `InterDomainCleanup.` test name. |
+| `TEST` | `Sanity` | gtest filter suffix. |
 | `OUT` | `mktemp -d` | Log directory. |
 | `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
 | `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
-| `TT_INTER_DOMAIN_DEADLINE_S` | `30` (recovery and cleanup `300`) | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
+| `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
@@ -227,9 +166,9 @@ Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the fi
 
 Each connection in `Sanity`, `AllPairs`, `AllAtOnce` and the lifecycle cases exchanges planned
 transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
-the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for each local ASIC and channel apply
-until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
-A graceful disconnect throws on a missing marker. Only explicit peer cleanup may force a disconnect.
+the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for
+each local ASIC and channel apply until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
+The launcher fails if any rank logs `no disconnect from the peer, forcing`, even if gtest passes.
 
 A run passes only if all of these hold:
 

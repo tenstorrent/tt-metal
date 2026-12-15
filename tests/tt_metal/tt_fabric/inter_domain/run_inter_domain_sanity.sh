@@ -8,7 +8,7 @@
 #   2 chips:            run_inter_domain_sanity.sh 0 1
 #   4 chips, one mesh:  run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
 #   4 chips, 2 meshes:  run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
-#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2/3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto
 #   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
 #   relaying routers (routing plane mismatch): TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=2,3 TEST=RelayingPlanes
 #     (planes counted per end: both ends agree only on order-preserving wiring, not a cross-wired P300 QuietBox)
@@ -51,18 +51,6 @@ BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
 filter="InterDomain.$TEST"
-deadline=30
-if [[ $TEST == InterDomainRecovery.* || $TEST == InterDomainCleanup.* ]]; then
-    if [[ ! $TEST =~ ^InterDomain(Recovery|Cleanup)\.[[:alnum:]_]+$ ]]; then
-        echo "select one recovery or cleanup case per job" >&2
-        exit 2
-    fi
-    filter=$TEST
-    deadline=300
-elif [[ $TEST == *:*InterDomainCleanup.* || $TEST == *:*InterDomainRecovery.* ]]; then
-    echo "run fault cases separately" >&2
-    exit 2
-fi
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
@@ -72,7 +60,7 @@ export TT_METAL_FABRIC_GRAPH_BUILDER=1
 export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D}
 export TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2}
-export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-$deadline}
+export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-30}
 # a JIT cache per rank: two processes building into one race on its generated files
 CACHE_ROOT=${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}
 
@@ -252,6 +240,10 @@ done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
 for r in "${!world_dom[@]}"; do
     if ! cases=$(awk -v filter="$filter" '
         { gsub(/\033\[[0-9;]*m/, "") }
+        /no disconnect from the peer, forcing/ {
+            print "Forced disconnect in " FILENAME > "/dev/stderr"
+            failed = 1
+        }
         /\[ *FAILED *\]/ { failed = 1 }
         /\[ *(RUN|OK|SKIPPED) *\] InterDomain/ {
             sub(/^.*\[/, "")
@@ -274,7 +266,7 @@ for r in "${!world_dom[@]}"; do
         }
         END { exit (failed || !passed || pending != "") }
     ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
-        echo "rank $r missing a passing result for $filter" >&2
+        echo "rank $r failed verification for $filter" >&2
         seen_failed[$r]=1
         if (( rc == 0 )); then
             rc=1

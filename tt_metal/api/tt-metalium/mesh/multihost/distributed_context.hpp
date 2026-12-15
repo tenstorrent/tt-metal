@@ -142,11 +142,6 @@ public:
     /// Cancel the pending operation (if supported).
     virtual void cancel() = 0;
 
-    /// Request cancellation and block until the buffer is reusable. Returns true if the operation
-    /// completed normally, false if cancelled. Requires exclusive access to an active request.
-    /// A send may block until matched. Transport failures throw DistributedException.
-    [[nodiscard]] virtual bool cancel_or_complete() = 0;
-
     /// Is the request still active (i.e. not yet completed or cancelled)?
     [[nodiscard]] virtual bool active() const = 0;
 };

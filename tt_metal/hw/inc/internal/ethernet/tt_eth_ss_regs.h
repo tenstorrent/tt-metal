@@ -48,10 +48,6 @@
 #define ETH_RXQ0_REGS_START ETH_RXQ0_REGS_START_WORMHOLE
 #endif
 #define ETH_RXQ_REGS_SIZE 0x1000
-#ifdef ARCH_BLACKHOLE
-// Read-only upper bound on outstanding RX writes to L1, in 96-byte units.
-#define ETH_RXQ_OUTSTANDING_WR_CNT 0x50
-#endif
 
 // TXQ_CTRL[0]: set to enable packet resend mode (must be set on both sides)
 // TXQ_CTRL[1]: reserved, should be 0

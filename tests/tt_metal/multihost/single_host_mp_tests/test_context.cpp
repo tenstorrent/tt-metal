@@ -293,56 +293,6 @@ TEST(DistributedContextExtraTest, IsendIrecvTestPolling) {
     }
 }
 
-TEST(DistributedContextExtraTest, CancelOrCompleteReceive) {
-    const auto& ctx = DistributedContext::get_current_world();
-    ASSERT_GT(*ctx->size(), 1);
-    const Tag tag{10};
-    int value = 0;
-    RequestPtr recv;
-    if (*ctx->rank() == 1) {
-        recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
-        EXPECT_FALSE(recv->cancel_or_complete());
-        EXPECT_FALSE(recv->active());
-        recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
-    }
-    ctx->barrier();
-
-    // A synchronous send must match the posted receive before rank 0 enters the barrier.
-    if (*ctx->rank() == 0) {
-        value = 42;
-        ctx->ssend(int_to_byte_span(&value), Rank{1}, tag);
-    }
-    ctx->barrier();
-    if (*ctx->rank() == 1) {
-        EXPECT_TRUE(recv->cancel_or_complete());
-        EXPECT_FALSE(recv->active());
-        EXPECT_EQ(value, 42);
-    }
-}
-
-TEST(DistributedContextExtraTest, ReceiveRacingCancellationPreservesSequence) {
-    const auto& ctx = DistributedContext::get_current_world();
-    ASSERT_GT(*ctx->size(), 1);
-    const Tag tag{11};
-    for (int sequence = 1; sequence <= 128; ++sequence) {
-        int value = 0;
-        RequestPtr recv;
-        if (*ctx->rank() == 1) {
-            recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
-        }
-        ctx->barrier();
-        if (*ctx->rank() == 0) {
-            ctx->send(int_to_byte_span(&sequence), Rank{1}, tag);
-        } else if (*ctx->rank() == 1) {
-            if (!recv->cancel_or_complete()) {
-                ctx->recv(int_to_byte_span(&value), Rank{0}, tag);
-            }
-            EXPECT_FALSE(recv->active());
-            EXPECT_EQ(value, sequence);
-        }
-    }
-}
-
 namespace tt::tt_fabric::inter_domain_test {
 namespace {
 
@@ -382,6 +332,13 @@ TEST(InterDomainProtocol, ExchangeByDomain) {
         EXPECT_EQ(local, expected[protocol.domain]);
         EXPECT_EQ(peer, expected[1 - protocol.domain]);
         protocol.announce(Lifecycle::Disconnected);
+        if (protocol.domain == 0) {
+            protocol.announce(Lifecycle::Down, Reply::None);
+            protocol.await(Lifecycle::Resume);
+        } else {
+            protocol.await(Lifecycle::Down);
+            protocol.announce(Lifecycle::Resume, Reply::None);
+        }
 
         protocol.begin_attempt();
         if (protocol.domain == 0) {
@@ -389,7 +346,7 @@ TEST(InterDomainProtocol, ExchangeByDomain) {
             protocol.announce(Lifecycle::Up, Reply::None);
         } else {
             ++protocol.peer_epoch;
-            EXPECT_TRUE(protocol.await(Lifecycle::Up));
+            protocol.await(Lifecycle::Up);
         }
         const auto rejoined = protocol.all_gather_by_domain<int>(
             RecordKind::Ports, protocol.domain == 0 ? ttsl::Span<const int>{} : ttsl::Span<const int>{mine});
@@ -481,47 +438,12 @@ TEST(InterDomainProtocol, AdmissionRequiresEveryRank) {
         bool connected = *world->rank() != failed;
         protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
         EXPECT_FALSE(connected) << "rank " << failed << " failed the connection";
-        protocol.announce(Lifecycle::Cleaned);
     }
 
     protocol.begin_attempt();
     bool connected = true;
     protocol.announce(Lifecycle::Connected, Reply::Required, &connected);
     EXPECT_TRUE(connected);
-}
-
-TEST(InterDomainProtocol, DrainLateEventBeforeTagReuse) {
-    const auto& world = DistributedContext::get_current_world();
-    ASSERT_GE(*world->size(), 2);
-    auto protocol = split_domains(world, 1);
-    protocol.begin_attempt();
-    if (protocol.domain == 1) {
-        auto expired = protocol;
-        expired.timeout = std::chrono::seconds::zero();
-        EXPECT_FALSE(expired.await(Lifecycle::Leaving));
-    }
-    world->barrier();
-    if (protocol.domain == 0) {
-        protocol.announce(Lifecycle::Leaving, Reply::None);
-    } else {
-        EXPECT_TRUE(protocol.await(Lifecycle::Leaving));
-    }
-    world->barrier();
-
-    for (uint32_t sequence = 2; sequence <= 32; ++sequence) {
-        protocol.begin_attempt();
-        EXPECT_EQ(protocol.sequence, sequence);
-        if (protocol.domain == 0) {
-            protocol.announce(Lifecycle::Leaving, Reply::None);
-        } else {
-            auto racing = protocol;
-            racing.timeout = std::chrono::seconds::zero();
-            if (!racing.await(Lifecycle::Leaving)) {
-                EXPECT_TRUE(protocol.await(Lifecycle::Leaving));
-            }
-        }
-        protocol.announce(Lifecycle::Disconnected);
-    }
 }
 
 TEST(InterDomainProtocol, RejectShortEvents) {
@@ -535,7 +457,7 @@ TEST(InterDomainProtocol, RejectShortEvents) {
         if (protocol.domain == 0) {
             world->send(bytes.first(n), protocol.peer_leader, Tag{static_cast<int>(Lifecycle::Up)});
         } else {
-            EXPECT_THROW((void)protocol.await(Lifecycle::Up), std::runtime_error) << "accepted " << n << " bytes";
+            EXPECT_THROW(protocol.await(Lifecycle::Up), std::runtime_error) << "accepted " << n << " bytes";
         }
     }
     protocol.announce(Lifecycle::Up);
@@ -554,7 +476,7 @@ TEST(InterDomainProtocol, RejectMismatchedIdentities) {
             mismatch.epoch = epoch;
             mismatch.announce(Lifecycle::Up, Reply::None);
         } else {
-            EXPECT_THROW((void)mismatch.await(Lifecycle::Up), std::runtime_error);
+            EXPECT_THROW(mismatch.await(Lifecycle::Up), std::runtime_error);
         }
         EXPECT_THROW(mismatch.all_gather_by_domain<int>(RecordKind::Ports, {}), std::runtime_error);
     }

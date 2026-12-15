@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <thread>
@@ -17,6 +19,7 @@
 #include <vector>
 
 #include <enchantum/enchantum.hpp>
+#include <fmt/format.h>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
@@ -29,35 +32,9 @@ using tt_metal::distributed::multihost::Rank;
 using tt_metal::distributed::multihost::RequestPtr;
 using tt_metal::distributed::multihost::Tag;
 
-enum class Lifecycle : int {
-    Up = 100,
-    Connected,
-    Finished,
-    Drained,
-    Leaving,
-    Disconnected,
-    Down,
-    Resume,
-    Cleaned,
-    BothClean,
-    Checked,
-    Cleared,
-    Connecting,
-    Disconnecting,
-    Done,
-    Forced,
-    Hung,
-    Parked,
-    Received,
-    Reconfirmed,
-    Resumed,
-    Sent,
-    Stale,
-    TimedOut,
-    Written
-};
+enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected, Down, Resume };
 enum class Reply { Required, None };
-enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned, FailedDomain, PacketCount };
+enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned };
 
 // All-gathers variable-length record spans across `world`, returning one vector per world rank.
 // Collective: every rank of `world` calls it in the same order with the same T (no padding bytes).
@@ -144,16 +121,9 @@ struct DomainProtocol {
             send = world->isend(message.bytes(event), peer_leader, Tag{static_cast<int>(event)});
         }
         if (reply == Reply::Required) {
-            TT_FATAL(
-                await(event, send, connected),
-                "Domain {} timed out waiting for {} at sequence {}, local epoch {}, peer epoch {}",
-                domain,
-                enchantum::to_string(event),
-                sequence,
-                epoch,
-                peer_epoch);
-            if (event == Lifecycle::Connected || event == Lifecycle::Disconnected || event == Lifecycle::Cleaned) {
-                // An eager send can complete even if the peer cancelled its receive. Only validated ranks acknowledge.
+            await(event, send, connected);
+            if (event == Lifecycle::Connected || event == Lifecycle::Disconnected) {
+                // Eager send completion does not prove the peer validated the event.
                 local->barrier();
                 std::array<uint32_t, 2> ack{sequence, static_cast<uint32_t>(event)};
                 std::array<uint32_t, 2> peer_ack{};
@@ -175,38 +145,51 @@ struct DomainProtocol {
         }
     }
 
-    // Collective locally. False means cancellation won. A matched event with the wrong identity throws.
-    // Complete the leader's concurrent announcement before reporting any identity error.
-    [[nodiscard]] bool await(Lifecycle event, const RequestPtr& send = {}, bool* connected = nullptr) const {
+    // Collective locally. Complete the matching send before reporting malformed events.
+    // A receive timeout terminates the job while MPI still owns the receive buffer.
+    void await(Lifecycle event, const RequestPtr& send = {}, bool* connected = nullptr) const {
         struct {
             Event message;
-            uint32_t delivered;
+            int count;
         } result{};
+        auto bytes = result.message.bytes(event);
         if (*local->rank() == 0) {
             const auto deadline = std::chrono::steady_clock::now() + timeout;
-            // cancel_or_complete reports a match without a byte count. A short prefix must leave an invalid suffix.
-            result.message.epoch = ~peer_epoch;
-            result.message.success = std::numeric_limits<uint32_t>::max();
-            auto recv = world->irecv(result.message.bytes(event), peer_leader, Tag{static_cast<int>(event)});
-            result.delivered = 1;
-            while (!recv->test()) {
+            auto recv = world->irecv(bytes, peer_leader, Tag{static_cast<int>(event)});
+            auto status = recv->test();
+            while (!status) {
                 if (std::chrono::steady_clock::now() >= deadline) {
-                    result.delivered = recv->cancel_or_complete();
-                    break;
+                    fmt::print(
+                        stderr,
+                        "Domain {} timed out waiting for {} at sequence {}, local epoch {}, peer epoch {}\n",
+                        domain,
+                        enchantum::to_string(event),
+                        sequence,
+                        epoch,
+                        peer_epoch);
+                    std::fflush(stderr);
+                    std::abort();
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                status = recv->test();
             }
+            result.count = status->count;
             if (send) {
-                [[maybe_unused]] auto status = send->wait();
+                [[maybe_unused]] auto sent = send->wait();
             }
-            if (connected && result.delivered && result.message.success <= 1) {
+            if (connected && result.message.success <= 1) {
                 result.message.success &= static_cast<uint32_t>(*connected);
             }
         }
         local->broadcast(ttsl::as_writable_bytes(ttsl::Span(&result, 1)), Rank{0});
-        if (!result.delivered) {
-            return false;
-        }
+        TT_FATAL(
+            result.count == static_cast<int>(bytes.size()),
+            "Domain {} sequence {} expected {} bytes for {}, received {}",
+            domain,
+            sequence,
+            bytes.size(),
+            enchantum::to_string(event),
+            result.count);
         TT_FATAL(
             result.message.sequence == sequence && result.message.epoch == peer_epoch,
             "Domain {} {}: expected sequence {}, peer epoch {} (local epoch {}), received sequence {}, epoch {}",
@@ -226,7 +209,6 @@ struct DomainProtocol {
                 result.message.success);
             *connected = result.message.success != 0;
         }
-        return true;
     }
 
     // Collective on both domains. Validate the session and count before receiving records in domain rank order.

@@ -216,17 +216,6 @@ void MPIRequest::cancel() {
     done_ = true;
 }
 
-bool MPIRequest::cancel_or_complete() {
-    TT_FATAL(active(), "Cannot cancel an inactive MPI request");
-    MPI_CHECK(MPI_Cancel(&req_));
-    MPI_Status status{};
-    MPI_CHECK(MPI_Wait(&req_, &status));
-    done_ = true;
-    int cancelled = 0;
-    MPI_CHECK(MPI_Test_cancelled(&status, &cancelled));
-    return cancelled == 0;
-}
-
 bool MPIRequest::active() const { return !done_; }
 
 /* -------------------------- MPIContext ---------------------------------- */

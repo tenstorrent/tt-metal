@@ -47,8 +47,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 
-#include "cleanup_helpers.hpp"
-#include "inter_domain_fixture.hpp"
+#include "domain_traffic.hpp"
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
@@ -60,10 +59,21 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 
 namespace tt::tt_fabric::inter_domain_test {
+namespace {
 
 using namespace tt::tt_metal;
 using namespace tt::tt_fabric::internal;
 using distributed::multihost::SubcontextId;
+
+constexpr uint32_t kNumPackets = 4;  // per pair
+constexpr uint32_t kPacketSize = 1024;
+constexpr uint32_t kBytes = kNumPackets * kPacketSize;
+constexpr uint32_t kWords = kBytes / sizeof(uint32_t);
+constexpr uint32_t kWordsPerPacket = kPacketSize / sizeof(uint32_t);
+constexpr uint32_t kHeaderOffset = 0;
+constexpr uint32_t kSrcOffset = 4096;  // a sender's data, a pair after another
+constexpr uint32_t kDstOffset = 4096;  // on kCore, a slot per sending chip
+const CoreCoord kCore{0, 0};           // receives; the senders are on the cores after it
 
 enum class Mode { Sanity, AllPairs, Routes };
 
@@ -71,6 +81,41 @@ std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
     return v ? std::optional<uint32_t>(std::stoul(v)) : std::nullopt;
 }
+
+struct PortInfo {
+    uint64_t asic = 0;
+    uint64_t peer_asic = 0;
+    uint32_t chan = 0;
+    uint32_t peer_chan = 0;
+    InterDomainMetadata md{};
+    uint32_t mesh = 0, chip = 0, plane = 0;
+    uint32_t action = 0;  // its link's direction bit
+};
+struct RxInfo {
+    uint64_t asic = 0;
+    uint32_t x = 0, y = 0, addr = 0;
+    uint32_t mesh = 0, chip = 0, reserved = 0;
+};
+static_assert(sizeof(PortInfo) == 72 && std::has_unique_object_representations_v<PortInfo>);
+static_assert(sizeof(RxInfo) == 32 && std::has_unique_object_representations_v<RxInfo>);
+
+using RxMap = std::map<uint64_t, RxInfo>;
+using CableKey = std::pair<uint64_t, uint64_t>;
+
+struct Cable {
+    PortInfo exit;
+    PortInfo peer;
+    std::optional<InterDomainPort> port;
+    uint32_t min_asic_chan = 0;
+};
+using CableMap = std::map<CableKey, Cable>;
+
+struct LocalChip {
+    distributed::MeshCoordinate coord{0, 0};
+    ChipId id = 0;
+    FabricNodeId node{MeshId{0}, 0};
+};
+using LocalChipMap = std::map<uint64_t, LocalChip>;
 
 void write_worker_l1(ChipId chip, CoreCoord logical_core, uint32_t addr, const std::vector<uint32_t>& data) {
     const auto& cluster = MetalContext::instance().get_cluster();
@@ -84,6 +129,13 @@ std::vector<uint32_t> read_worker_l1(ChipId chip, CoreCoord logical_core, uint32
     const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip, logical_core, CoreType::WORKER);
     return cluster.read_core(chip, core, addr, bytes);
 }
+
+// One worker per sending chip and cable, sending to each destination in `to` in turn.
+struct SendSpec {
+    uint64_t from = 0;
+    const Cable* cable = nullptr;
+    std::vector<uint64_t> to;
+};
 
 using ChannelTelemetryMap = std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t>;
 using LinkPacketMap = std::map<std::pair<FabricNodeId, FabricNodeId>, uint64_t>;
@@ -287,7 +339,7 @@ void log_router(const InterDomainPort& port) {
         int(port.eth_chan),
         port.plane,
         port.link_trained ? "live" : "relaying",
-        enchantum::to_string(get_inter_domain_control(port).state),
+        enchantum::to_string(get_inter_domain_state(port)),
         status,
         semaphores);
 }
@@ -296,7 +348,7 @@ void log_router(const InterDomainPort& port) {
 bool wait_settled(const std::vector<InterDomainPort>& ports) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     auto settled = [](const InterDomainPort& p) {
-        return get_inter_domain_control(p).state == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
+        return get_inter_domain_state(p) == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
     };
     while (!std::all_of(ports.begin(), ports.end(), settled)) {
         if (std::chrono::steady_clock::now() > deadline) {
@@ -339,550 +391,6 @@ public:
     }
 };
 
-void InterDomainFixture::SetUpTestSuite() {
-    if (DistributedContext::get_world_context()->subcontext_count() >= 2) {
-        abort_listener_ = new AbortOnFatalFailure();
-        ::testing::UnitTest::GetInstance()->listeners().Append(abort_listener_);
-    }
-}
-
-void InterDomainFixture::TearDownTestSuite() {
-    if (abort_listener_ != nullptr) {
-        delete ::testing::UnitTest::GetInstance()->listeners().Release(abort_listener_);
-        abort_listener_ = nullptr;
-    }
-}
-
-void InterDomainFixture::SetUp() {
-    protocol_.world = DistributedContext::get_world_context();
-    if (protocol_.world->subcontext_count() < 2) {
-        GTEST_SKIP() << "needs two MPI sub-contexts: see run_inter_domain_sanity.sh";
-    }
-    ASSERT_EQ(protocol_.world->subcontext_count(), 2);
-    const auto sub_id = protocol_.world->subcontext_id();
-    ASSERT_TRUE(sub_id.has_value());
-    domain_ = static_cast<uint32_t>(**sub_id);
-    ASSERT_LT(domain_, 2u);
-    peer_domain_ = 1u - domain_;
-    protocol_.domain = domain_;
-    protocol_.local = DistributedContext::get_current_world();
-    ASSERT_EQ(protocol_.world->local_to_world_rank(*sub_id, protocol_.local->rank()), protocol_.world->rank());
-    protocol_.peer_leader = protocol_.world->local_to_world_rank(SubcontextId{static_cast<int>(peer_domain_)}, Rank{0});
-    if (auto seconds = env_u32("TT_INTER_DOMAIN_DEADLINE_S")) {
-        protocol_.timeout = std::chrono::seconds(*seconds);
-    }
-
-    auto& rto = MetalContext::instance().rtoptions();
-    saved_graph_builder_ = rto.get_fabric_graph_builder();
-    saved_inter_domain_ = rto.get_fabric_inter_domain();
-    active_ = true;
-    rto.set_fabric_graph_builder(true);
-    rto.set_fabric_inter_domain(true);
-
-    // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
-    const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
-    const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
-    ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << (fabric_env ? fabric_env : "");
-    // TT_INTER_DOMAIN_ROUTING_PLANES_<domain>: this domain routes on fewer planes than it has links
-    const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(domain_)).c_str());
-    ASSERT_TRUE(!routing_planes || (*routing_planes >= 1 && *routing_planes <= 255))
-        << "TT_INTER_DOMAIN_ROUTING_PLANES_" << domain_ << "=" << *routing_planes << ": a plane count is 1 to 255";
-    fabric_ = *fabric;
-    routing_planes_ = routing_planes;
-    const std::string_view test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
-    if (test == "LateJoin") {
-        late_domain_ = 1;
-    } else if (test == "LateJoinReverse") {
-        late_domain_ = 0;
-    }
-    protocol_.world->barrier();
-    if (domain_ != late_domain_) {
-        open_domain();
-    }
-}
-
-void InterDomainFixture::open_domain() {
-    ASSERT_FALSE(mesh_) << "domain " << domain_ << " already open at epoch " << protocol_.epoch;
-    protocol_.local->barrier();
-    SetFabricConfig(fabric_, FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, routing_planes_);
-    mesh_ = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
-    my_mesh_ = *mesh_->get_fabric_node_id(distributed::MeshCoordinate(0, 0)).mesh_id;
-    ASSERT_LT(protocol_.epoch, std::numeric_limits<uint32_t>::max()) << "domain " << domain_;
-    ++protocol_.epoch;
-    log_info(
-        tt::LogTest,
-        "world rank {}: domain {}, mesh {}, epoch {}",
-        *protocol_.world->rank(),
-        domain_,
-        my_mesh_,
-        protocol_.epoch);
-    discover_local_chips();
-}
-
-void InterDomainFixture::close_domain() {
-    ASSERT_TRUE(mesh_) << "domain " << domain_ << " is closed at epoch " << protocol_.epoch;
-    protocol_.local->barrier();
-    cables_.clear();
-    idle_.reset();
-    chips_.clear();
-    local_rx_.clear();
-    peer_rx_.clear();
-    ASSERT_TRUE(mesh_->close()) << "failed to close domain " << domain_ << " at epoch " << protocol_.epoch;
-    mesh_.reset();
-    SetFabricConfig(FabricConfig::DISABLED);
-    ++closes_;
-    log_info(tt::LogTest, "domain {} closed epoch {}", domain_, protocol_.epoch);
-}
-
-void InterDomainFixture::TearDown() {
-    if (!active_) {
-        return;
-    }
-    if (mesh_) {
-        close_domain();
-    }
-    EXPECT_EQ(closes_, protocol_.epoch) << "domain " << domain_ << " must close every opened mesh once";
-    protocol_.world->barrier();
-    auto& rto = MetalContext::instance().rtoptions();
-    rto.set_fabric_graph_builder(saved_graph_builder_);
-    rto.set_fabric_inter_domain(saved_inter_domain_);
-    active_ = false;
-}
-
-void InterDomainFixture::exchange_with_peer(bool expect_idle) {
-    ASSERT_NO_FATAL_FAILURE(exchange_domain_ports(expect_idle));
-    ASSERT_NO_FATAL_FAILURE(exchange_metadata_host_rx());
-    if (expect_idle) {
-        check_idle_cables(idle_, snapshot_idle_cables());
-    }
-}
-
-void InterDomainFixture::cleanup_all() const {
-    std::vector<InterDomainPort> ports;
-    for (const auto& [_, cable] : cables_) {
-        ASSERT_TRUE(cable.port.has_value()) << "missing local port for ASIC " << cable.exit.asic;
-        ports.push_back(*cable.port);
-    }
-    const auto affected = cleanup(*mesh_, ports, peer_domain_);
-    ASSERT_EQ(affected.size(), ports.size()) << "domain " << domain_ << " expected cleanup on every cable";
-    for (const auto& port : ports) {
-        ASSERT_TRUE(std::ranges::any_of(
-            affected, [&](const auto& other) { return other.node == port.node && other.eth_chan == port.eth_chan; }))
-            << "cleanup missed " << port.node << " channel " << port.eth_chan;
-    }
-    expect_confirmed();
-    log_info(
-        tt::LogTest,
-        "domain {} sequence {} confirmed cleanup of {} ports",
-        domain_,
-        protocol_.sequence,
-        affected.size());
-}
-
-void InterDomainFixture::expect_confirmed() const {
-    for (const auto& [_, cable] : cables_) {
-        ASSERT_TRUE(cable.port.has_value()) << "missing local port for ASIC " << cable.exit.asic;
-        const auto& port = *cable.port;
-        const auto c = get_inter_domain_control(port);
-        ASSERT_EQ(c.state, InterDomainState::DRAIN) << port.node;
-        ASSERT_FALSE(inter_domain_request_pending(c.command, c.command_ack)) << port.node;
-        ASSERT_EQ(c.peer_domain_id, peer_domain_) << port.node;
-        ASSERT_EQ(c.marker_target, mesh_->num_devices()) << port.node << ": one count per chip";
-        ASSERT_EQ(c.marker_count, c.marker_target) << port.node << ": drain not confirmed";
-        ASSERT_EQ(c.confirmed_sender_drained_packets, c.sender_drained_packets) << port.node;
-        ASSERT_EQ(c.confirmed_drained_packets, c.drained_packets) << port.node;
-    }
-}
-
-void InterDomainFixture::verify_survivor_traffic(uint32_t round) const {
-    ASSERT_TRUE(mesh_) << "domain " << domain_ << " has no survivor mesh";
-    ASSERT_FALSE(local_rx_.empty()) << "domain " << domain_ << " has no receive chips";
-    if (local_rx_.size() == 1) {
-        log_info(tt::LogTest, "domain {} sequence {}: single chip, no survivor transfer", domain_, protocol_.sequence);
-        return;
-    }
-
-    const auto& src = local_rx_.begin()->second;
-    const auto second = std::next(local_rx_.begin());
-    const auto same_mesh =
-        std::find_if(second, local_rx_.end(), [&](const auto& entry) { return entry.second.mesh == src.mesh; });
-    const auto& dst = (same_mesh == local_rx_.end() ? second : same_mesh)->second;
-    const FabricNodeId from{MeshId{src.mesh}, src.chip};
-    const FabricNodeId to{MeshId{dst.mesh}, dst.chip};
-    ASSERT_NE(from, to) << "survivor endpoints must be distinct";
-
-    std::vector<uint32_t> payload(kWords);
-    for (uint32_t i = 0; i < kWords; ++i) {
-        payload[i] = pattern(protocol_, domain_, src.asic, dst.asic, round, i);
-    }
-    const auto receiver = chips_.find(dst.asic);
-    if (receiver != chips_.end()) {
-        write_worker_l1(receiver->second.id, kCore, dst.addr, std::vector<uint32_t>(kWords, 0));
-    }
-    protocol_.local->barrier();
-    if (const auto sender = chips_.find(src.asic); sender != chips_.end()) {
-        const auto links = get_forwarding_link_indices(*mesh_, from, to);
-        ASSERT_FALSE(links.empty()) << "no survivor route from " << from << " to " << to;
-        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
-        const CoreCoord core{1, 0};
-        write_worker_l1(sender->second.id, core, base + kSrcOffset, payload);
-        Program program = CreateProgram();
-        const auto kernel = CreateKernel(
-            program,
-            "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
-            core,
-            DataMovementConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-                .defines = {{"FABRIC_2D", "1"}}});
-        constexpr uint32_t local_unicast = 3;
-        std::vector<uint32_t> args = {
-            base + kSrcOffset,
-            base + kHeaderOffset,
-            kNumPackets,
-            kPacketSize,
-            local_unicast,
-            dst.chip,
-            dst.mesh,
-            0,
-            1,
-            dst.x,
-            dst.y,
-            dst.addr,
-            dst.mesh,
-            dst.chip};
-        append_fabric_connection_rt_args(*mesh_, from, to, links.front(), program, core, args);
-        SetRuntimeArgs(program, kernel, core, args);
-        distributed::MeshWorkload workload;
-        workload.add_program(distributed::MeshCoordinateRange(sender->second.coord), std::move(program));
-        distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
-    }
-    protocol_.local->barrier();
-    uint32_t checked = 0;
-    if (receiver != chips_.end()) {
-        const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
-        while (read_worker_l1(receiver->second.id, kCore, dst.addr, kBytes) != payload) {
-            ASSERT_LT(std::chrono::steady_clock::now(), deadline)
-                << "domain " << domain_ << " sequence " << protocol_.sequence << " survivor transfer " << from << " to "
-                << to << " failed";
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        checked = kWords;
-    }
-    uint32_t total = 0;
-    protocol_.local->all_reduce<uint32_t>({&checked, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
-    ASSERT_EQ(total, kWords) << "domain " << domain_ << " must verify exactly one survivor transfer";
-    log_info(
-        tt::LogTest,
-        "domain {} sequence {} epoch {}: survivor {} to {} checked {} words",
-        domain_,
-        protocol_.sequence,
-        protocol_.epoch,
-        from,
-        to,
-        total);
-}
-
-bool InterDomainFixture::connect_peer_domain(uint32_t round, bool inject_connect_failure) const {
-    constexpr auto connect_timeout = std::chrono::seconds(30);
-    constexpr auto abort_timeout = std::chrono::seconds(5);
-    bool connected = true;
-    bool injected_failure_seen = false;
-    size_t index = 0;
-    for (const auto& [_, cable] : cables_) {
-        const bool second = inject_connect_failure && index == 1;
-        ++index;
-        if (!cable.port) {
-            continue;
-        }
-        const auto& port = *cable.port;
-        if (!connected) {
-            log_info(
-                tt::LogTest,
-                "domain {} sequence {} skipped {} chan {}",
-                domain_,
-                protocol_.sequence,
-                port.node,
-                port.eth_chan);
-            continue;
-        }
-        log_info(
-            tt::LogTest,
-            "domain {} mesh {} round {}: NOTIFY_PEER_HS_START / WAIT_ROUTER_HS_COMPLETE {} chan {} {} plane {} to "
-            "asic {} chan {}",
-            domain_,
-            my_mesh_,
-            round,
-            port.node,
-            port.eth_chan,
-            enchantum::to_string(port.direction),
-            port.plane,
-            cable.peer.asic,
-            cable.peer.chan);
-        auto metadata = cable.peer.md;
-        if (second && domain_ == 0) {
-            metadata.layout_fingerprint ^= 1u;
-        }
-        try {
-            connect_inter_domain(port, domain_, metadata, second ? std::chrono::seconds(2) : connect_timeout);
-        } catch (const std::runtime_error& error) {
-            connected = false;
-            const std::string_view expected = domain_ == 0 ? "router L1 layout differs" : "no peer within";
-            injected_failure_seen = second && std::string_view(error.what()).find(expected) != std::string_view::npos;
-            log_warning(
-                tt::LogTest,
-                "domain {} sequence {} connect failed on {} chan {}: {}",
-                domain_,
-                protocol_.sequence,
-                port.node,
-                port.eth_chan,
-                error.what());
-        }
-        const auto control = get_inter_domain_control(port);
-        const bool pending = inter_domain_request_pending(control.command, control.command_ack);
-        connected = connected && !pending && control.state == InterDomainState::SERVICE_TRAFFIC;
-        log_info(
-            tt::LogTest,
-            "domain {} sequence {} {} chan {}: {}, state {}, request {:#x}, ack {:#x}",
-            domain_,
-            protocol_.sequence,
-            port.node,
-            port.eth_chan,
-            connected ? "connected"
-            : pending ? "unresolved"
-                      : "failed",
-            enchantum::to_string(control.state),
-            control.command,
-            control.command_ack);
-    }
-    auto result = protocol_;
-    result.timeout += (connect_timeout + abort_timeout) * cables_.size();
-    result.announce(Lifecycle::Connected, Reply::Required, &connected);
-    if (inject_connect_failure) {
-        TT_FATAL(
-            injected_failure_seen && !connected,
-            "Domain {} sequence {} missed the second cable failure",
-            domain_,
-            protocol_.sequence);
-    }
-    if (connected) {
-        log_info(
-            tt::LogTest, "domain {} mesh {} round {}: WAIT_DISCONNECT_REQ (SERVICE_TRAFFIC)", domain_, my_mesh_, round);
-    }
-    return connected;
-}
-
-void InterDomainFixture::disconnect_peer_domain(uint32_t round) const {
-    log_info(tt::LogTest, "domain {} mesh {} round {}: DISCONNECT_ROUTERS", domain_, my_mesh_, round);
-    for (const auto& [_, cable] : cables_) {
-        if (cable.port) {
-            disconnect_inter_domain(*cable.port);
-            ASSERT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::DRAIN);
-        }
-    }
-    protocol_.announce(Lifecycle::Disconnected);
-    log_info(tt::LogTest, "domain {} sequence {} disconnected", domain_, protocol_.sequence);
-}
-
-uint32_t InterDomainFixture::add_sender_worker(
-    Program& program,
-    uint32_t slot,
-    uint32_t round,
-    const SendSpec& send,
-    std::vector<SentRecord>& my_sent,
-    uint32_t num_packets) const {
-    TT_FATAL(
-        num_packets > 0 && num_packets <= std::numeric_limits<uint32_t>::max() / kPacketSize,
-        "Invalid sender packet count {}",
-        num_packets);
-    const uint32_t bytes = num_packets * kPacketSize;
-    const uint32_t words = bytes / sizeof(uint32_t);
-    const auto& from_chip = chips_.at(send.from);
-    const uint32_t k = 1 + slot;
-    const auto grid = mesh_->compute_with_storage_grid_size();
-    const CoreCoord core{k % grid.x, k / grid.x};
-    const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
-
-    std::vector<uint32_t> data;
-    data.reserve(send.to.size() * words);
-    for (uint64_t to : send.to) {
-        for (uint32_t i = 0; i < words; ++i) {
-            data.push_back(pattern(protocol_, domain_, send.from, to, round, i));
-        }
-    }
-    write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
-
-    const auto kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .defines = {{"FABRIC_2D", "1"}}});
-
-    const auto& exit = send.cable->exit;
-    // 0: onto the cable here; 1: to the exit chip on this mesh; 2: toward the exit's mesh.
-    uint32_t route = 0;
-    if (send.from != exit.asic) {
-        route = exit.mesh == my_mesh_ ? 1 : 2;
-    }
-    std::vector<uint32_t> args = {
-        base + kSrcOffset,
-        base + kHeaderOffset,
-        num_packets,
-        kPacketSize,
-        route,
-        exit.chip,
-        exit.mesh,
-        exit.action,
-        static_cast<uint32_t>(send.to.size())};
-    const uint32_t slot_offset = slot_of(local_rx_, send.from) * bytes;
-    for (uint64_t to : send.to) {
-        const auto& rx = peer_rx_.at(to);
-        args.insert(args.end(), {rx.x, rx.y, rx.addr + slot_offset, rx.mesh, rx.chip});
-        my_sent.push_back(SentRecord{send.from, send.cable->peer.asic, to});
-    }
-    if (route == 0) {
-        append_inter_domain_connection_rt_args(*send.cable->port, program, core, args);
-    } else {
-        append_fabric_connection_rt_args(
-            *mesh_, from_chip.node, FabricNodeId(MeshId{exit.mesh}, exit.chip), exit.plane, program, core, args);
-    }
-    SetRuntimeArgs(program, kernel, core, args);
-    return route;
-}
-
-std::vector<uint32_t> InterDomainFixture::read_router_flow_counts(const InterDomainPort& port) const {
-    const auto& control_plane = MetalContext::instance().get_control_plane();
-    const auto& builder_context = control_plane.get_fabric_context().get_builder_context();
-    const auto& cluster = MetalContext::instance().get_cluster();
-    const auto& hal = MetalContext::instance().hal();
-
-    const auto it =
-        std::find_if(chips_.begin(), chips_.end(), [&](const auto& kv) { return kv.second.node == port.node; });
-    TT_FATAL(it != chips_.end(), "cable port {} is not on a local device", port.node);
-    const ChipId chip = it->second.id;
-    const auto router_xy = tt_cxy_pair(chip, cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan));
-
-    const uint32_t overlay_base = hal.get_noc_overlay_start_addr();
-    const uint32_t stream_stride = hal.get_noc_stream_reg_space_size();
-    const uint32_t space_avail_offset =
-        static_cast<uint32_t>(sizeof(uint32_t)) * hal.get_noc_stream_remote_dest_buf_space_available_reg_index();
-    const uint32_t count_mask = (1u << hal.get_noc_stream_remote_dest_words_free_width()) - 1;
-
-    const auto streams = router_flow_streams(builder_context.get_stream_assignment(port.node.mesh_id));
-    std::vector<uint32_t> counts;
-    counts.reserve(streams.size());
-    for (uint32_t stream : streams) {
-        uint32_t value = 0;
-        cluster.read_reg(&value, router_xy, overlay_base + stream_stride * stream + space_avail_offset);
-        counts.push_back(value & count_mask);
-    }
-    return counts;
-}
-
-void InterDomainFixture::discover_local_chips() {
-    const auto& control_plane = MetalContext::instance().get_control_plane();
-    const auto my_rank = control_plane.get_local_host_rank_id_binding();
-    chips_.clear();
-    for (const auto& coord : control_plane.get_mesh_graph().get_coord_range(MeshId{my_mesh_}, my_rank)) {
-        const auto node = mesh_->get_fabric_node_id(coord);
-        const uint64_t asic = *tt::tt_metal::internal::get_chip_unique_id_from_fabric_node_id(*mesh_, node);
-        const ChipId chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(node);
-        ASSERT_TRUE(chips_.emplace(asic, LocalChip{.coord = coord, .id = chip_id, .node = node}).second)
-            << "duplicate local ASIC " << asic;
-        log_info(tt::LogTest, "domain {}: {} is device {}, asic {}", domain_, node, chip_id, asic);
-    }
-}
-
-void InterDomainFixture::exchange_domain_ports(bool expect_idle) {
-    const auto& control_plane = MetalContext::instance().get_control_plane();
-    std::vector<InterDomainPort> local_ports;
-    std::vector<PortInfo> my_ports;
-    for (const auto& port : get_inter_domain_ports(*mesh_)) {
-        if (!port.has_router || !port.link_trained) {  // a router whose link is down relays and never connects
-            continue;
-        }
-        local_ports.push_back(port);
-        my_ports.push_back(PortInfo{
-            .asic = get_inter_domain_port_asic(port),
-            .peer_asic = port.peer_asic,
-            .chan = port.eth_chan,
-            .peer_chan = port.peer_chan,
-            .md = get_inter_domain_metadata(port, domain_),
-            .mesh = *port.node.mesh_id,
-            .chip = port.node.chip_id,
-            .plane = port.plane,
-            .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
-        if (expect_idle) {
-            ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
-        }
-    }
-
-    log_info(tt::LogTest, "domain {} mesh {}: EXCHANGE_METADATA_HOST ({} ports)", domain_, my_mesh_, my_ports.size());
-    const auto [mine_all, peer_all] = protocol_.all_gather_by_domain<PortInfo>(RecordKind::Ports, my_ports);
-    std::set<std::pair<uint64_t, uint32_t>> owned;
-    for (const auto& port : mine_all) {
-        ASSERT_TRUE(owned.emplace(port.asic, port.chan).second)
-            << "multiple owners for ASIC " << port.asic << " channel " << port.chan;
-    }
-    cables_ = pair_domain_cables(mine_all, peer_all);
-    for (auto& [_, cable] : cables_) {
-        for (size_t i = 0; i < local_ports.size(); ++i) {
-            if (my_ports[i].asic == cable.exit.asic && my_ports[i].chan == cable.exit.chan) {
-                cable.port = local_ports[i];
-            }
-        }
-    }
-    ASSERT_FALSE(cables_.empty()) << "no cable to domain " << peer_domain_;
-}
-
-void InterDomainFixture::exchange_metadata_host_rx() {
-    const auto& cluster = MetalContext::instance().get_cluster();
-    const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
-    std::vector<RxInfo> my_rx;
-    my_rx.reserve(chips_.size());
-    for (const auto& [asic, chip] : chips_) {
-        const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip.id, kCore, CoreType::WORKER);
-        my_rx.push_back(RxInfo{
-            .asic = asic,
-            .x = static_cast<uint32_t>(core.x),
-            .y = static_cast<uint32_t>(core.y),
-            .addr = base + kDstOffset,
-            .mesh = *chip.node.mesh_id,
-            .chip = chip.node.chip_id,
-            .reserved = 0});
-    }
-    log_info(tt::LogTest, "domain {} mesh {}: EXCHANGE_METADATA_HOST ({} rx)", domain_, my_mesh_, my_rx.size());
-    const auto [local_all, peer_all] = protocol_.all_gather_by_domain<RxInfo>(RecordKind::Receivers, my_rx);
-    local_rx_.clear();
-    peer_rx_.clear();
-    for (const auto& rx : local_all) {
-        ASSERT_TRUE(local_rx_.emplace(rx.asic, rx).second) << "duplicate asic " << rx.asic << " in domain " << domain_;
-    }
-    for (const auto& rx : peer_all) {
-        ASSERT_FALSE(local_rx_.contains(rx.asic)) << "ASIC " << rx.asic << " belongs to both domains";
-        ASSERT_TRUE(peer_rx_.emplace(rx.asic, rx).second)
-            << "duplicate asic " << rx.asic << " in domain " << peer_domain_;
-    }
-    ASSERT_FALSE(peer_rx_.empty()) << "no receive chips in domain " << peer_domain_;
-    for (const auto& [_, cable] : cables_) {
-        ASSERT_TRUE(local_rx_.contains(cable.exit.asic)) << "missing local endpoint " << cable.exit.asic;
-        ASSERT_TRUE(peer_rx_.contains(cable.peer.asic)) << "missing peer endpoint " << cable.peer.asic;
-    }
-}
-
-CableFlowSnapshot InterDomainFixture::snapshot_idle_cables() const {
-    CableFlowSnapshot idle;
-    for (const auto& [key, cable] : cables_) {
-        if (cable.port) {
-            idle[{cable.exit.asic, cable.exit.chan}] = read_router_flow_counts(*cable.port);
-        }
-    }
-    return idle;
-}
-
-namespace {
-
 // Each domain is one MPI sub-context (one process per mesh, or per host of a mesh, of its MGD); ranks exchange host
 // metadata over the world communicator.
 //   - Sanity, AllPairs: every chip of each domain sends to every chip of the other, over a cable this mesh can reach.
@@ -896,9 +404,149 @@ namespace {
 //   - Routes: from each exit chip to every chip of the other domain, all together, then the packets each router sent
 //     checked against VC2's routes over the domain's mesh.
 //   - RelayingPlanes: the routing plane mismatch scenarios (run_relaying_planes).
-class InterDomain : public InterDomainFixture {
+class InterDomain : public ::testing::Test {
 protected:
-    size_t submissions_ = 0;
+    inline static ::testing::TestEventListener* abort_listener_ = nullptr;
+
+    DomainProtocol protocol_;
+    FabricConfig fabric_ = FabricConfig::DISABLED;
+    std::optional<uint8_t> routing_planes_;
+    std::shared_ptr<distributed::MeshDevice> mesh_;
+    uint32_t domain_ = 0;
+    uint32_t peer_domain_ = 0;
+    uint32_t my_mesh_ = 0;
+    uint32_t closes_ = 0;
+    std::optional<uint32_t> late_domain_;
+    bool active_ = false;
+    bool saved_graph_builder_ = false;
+    bool saved_inter_domain_ = false;
+
+    LocalChipMap chips_;
+    CableMap cables_;
+    std::optional<CableFlowSnapshot> idle_;
+    RxMap local_rx_;
+    RxMap peer_rx_;
+
+    static void SetUpTestSuite() {
+        if (DistributedContext::get_world_context()->subcontext_count() >= 2) {
+            abort_listener_ = new AbortOnFatalFailure();
+            ::testing::UnitTest::GetInstance()->listeners().Append(abort_listener_);
+        }
+    }
+
+    static void TearDownTestSuite() {
+        if (abort_listener_ != nullptr) {
+            delete ::testing::UnitTest::GetInstance()->listeners().Release(abort_listener_);
+            abort_listener_ = nullptr;
+        }
+    }
+
+    void SetUp() override {
+        protocol_.world = DistributedContext::get_world_context();
+        if (protocol_.world->subcontext_count() < 2) {
+            GTEST_SKIP() << "needs two MPI sub-contexts: see run_inter_domain_sanity.sh";
+        }
+        ASSERT_EQ(protocol_.world->subcontext_count(), 2);
+        const auto sub_id = protocol_.world->subcontext_id();
+        ASSERT_TRUE(sub_id.has_value());
+        domain_ = static_cast<uint32_t>(**sub_id);
+        ASSERT_LT(domain_, 2u);
+        peer_domain_ = 1u - domain_;
+        protocol_.domain = domain_;
+        protocol_.local = DistributedContext::get_current_world();
+        ASSERT_EQ(protocol_.world->local_to_world_rank(*sub_id, protocol_.local->rank()), protocol_.world->rank());
+        protocol_.peer_leader =
+            protocol_.world->local_to_world_rank(SubcontextId{static_cast<int>(peer_domain_)}, Rank{0});
+        if (auto seconds = env_u32("TT_INTER_DOMAIN_DEADLINE_S")) {
+            protocol_.timeout = std::chrono::seconds(*seconds);
+        }
+
+        auto& rto = MetalContext::instance().rtoptions();
+        saved_graph_builder_ = rto.get_fabric_graph_builder();
+        saved_inter_domain_ = rto.get_fabric_inter_domain();
+        active_ = true;
+        rto.set_fabric_graph_builder(true);
+        rto.set_fabric_inter_domain(true);
+
+        // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
+        const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
+        const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
+        ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << (fabric_env ? fabric_env : "");
+        // TT_INTER_DOMAIN_ROUTING_PLANES_<domain>: this domain routes on fewer planes than it has links
+        const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(domain_)).c_str());
+        ASSERT_TRUE(!routing_planes || (*routing_planes >= 1 && *routing_planes <= 255))
+            << "TT_INTER_DOMAIN_ROUTING_PLANES_" << domain_ << "=" << *routing_planes << ": a plane count is 1 to 255";
+        fabric_ = *fabric;
+        routing_planes_ = routing_planes;
+        const std::string_view test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        if (test == "LateJoin") {
+            late_domain_ = 1;
+        } else if (test == "LateJoinReverse") {
+            late_domain_ = 0;
+        }
+        protocol_.world->barrier();
+        if (domain_ != late_domain_) {
+            open_domain();
+        }
+    }
+
+    // All ranks in this domain open one epoch together. No peer participation is required.
+    void open_domain() {
+        ASSERT_FALSE(mesh_) << "domain " << domain_ << " already open at epoch " << protocol_.epoch;
+        protocol_.local->barrier();
+        SetFabricConfig(fabric_, FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, routing_planes_);
+        mesh_ = distributed::MeshDevice::create(
+            distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
+        my_mesh_ = *mesh_->get_fabric_node_id(distributed::MeshCoordinate(0, 0)).mesh_id;
+        ASSERT_LT(protocol_.epoch, std::numeric_limits<uint32_t>::max()) << "domain " << domain_;
+        ++protocol_.epoch;
+        log_info(
+            tt::LogTest,
+            "world rank {}: domain {}, mesh {}, epoch {}",
+            *protocol_.world->rank(),
+            domain_,
+            my_mesh_,
+            protocol_.epoch);
+        discover_local_chips();
+    }
+
+    // All local ranks retire the epoch after workloads and cable users have finished.
+    void close_domain() {
+        ASSERT_TRUE(mesh_) << "domain " << domain_ << " is closed at epoch " << protocol_.epoch;
+        protocol_.local->barrier();
+        cables_.clear();
+        idle_.reset();
+        chips_.clear();
+        local_rx_.clear();
+        peer_rx_.clear();
+        ASSERT_TRUE(mesh_->close()) << "failed to close domain " << domain_ << " at epoch " << protocol_.epoch;
+        mesh_.reset();
+        SetFabricConfig(FabricConfig::DISABLED);
+        ++closes_;
+        log_info(tt::LogTest, "domain {} closed epoch {}", domain_, protocol_.epoch);
+    }
+
+    void TearDown() override {
+        if (!active_) {
+            return;
+        }
+        if (mesh_) {
+            close_domain();
+        }
+        EXPECT_EQ(closes_, protocol_.epoch) << "domain " << domain_ << " must close every opened mesh once";
+        protocol_.world->barrier();
+        auto& rto = MetalContext::instance().rtoptions();
+        rto.set_fabric_graph_builder(saved_graph_builder_);
+        rto.set_fabric_inter_domain(saved_inter_domain_);
+        active_ = false;
+    }
+
+    // Both domains rebuild the cable and receive maps before connecting the current pair of epochs.
+    void exchange_with_peer() {
+        ASSERT_NO_FATAL_FAILURE(exchange_domain_ports());
+        ASSERT_NO_FATAL_FAILURE(exchange_metadata_host_rx());
+        check_idle_cables(idle_, snapshot_idle_cables());
+    }
 
     // Both domains reconnect once per round without reopening either mesh.
     void run(Mode mode, uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2)) {
@@ -924,11 +572,8 @@ protected:
     }
 
     // Both domains refresh metadata, connect, check one round and drain. The caller owns the disconnect.
-    void serve_traffic(Mode mode, uint32_t round, bool inject_connect_failure = false) {
+    void serve_traffic(Mode mode, uint32_t round) {
         exchange_with_peer();
-        if (inject_connect_failure && cables_.size() < 2) {
-            GTEST_SKIP() << "partial connection needs two distinct chip pairs";
-        }
         const auto sends = plan_sends(mode);
         std::vector<SentRecord> planned;
         for (const auto& send : sends) {
@@ -951,11 +596,7 @@ protected:
         clear_local_rx_buffers();
         const ChannelTelemetryMap before =
             (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
-        if (!connect_peer_domain(round, inject_connect_failure)) {
-            ASSERT_TRUE(inject_connect_failure)
-                << "domain " << domain_ << " sequence " << protocol_.sequence << " failed to connect";
-            return;
-        }
+        ASSERT_NO_FATAL_FAILURE(connect_peer_domain(round));
         const auto my_sent = enqueue_sends(mode, round, sends);
         stop_new_requests(round, my_sent, expected);
         verify_received_sends(mode, round, expected, protocol_.timeout);
@@ -968,147 +609,99 @@ protected:
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle_.value(), protocol_.timeout));
     }
 
-    // Both single-rank domains fail their second cable, resolve all ports and retry on the same meshes.
-    void run_partial_connect() {
-        if (*protocol_.world->size() != 2) {
-            GTEST_SKIP() << "peer cleanup requires one full mesh per rank and one rank per domain";
-        }
-        protocol_.begin_attempt();
-        protocol_.announce(Lifecycle::Up);
-        serve_traffic(Mode::Sanity, 0, true);
-        if (IsSkipped()) {
+    // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
+    void verify_survivor_traffic(uint32_t round) const {
+        ASSERT_TRUE(mesh_) << "domain " << domain_ << " has no survivor mesh";
+        ASSERT_FALSE(local_rx_.empty()) << "domain " << domain_ << " has no receive chips";
+        if (local_rx_.size() == 1) {
+            log_info(
+                tt::LogTest, "domain {} sequence {}: single chip, no survivor transfer", domain_, protocol_.sequence);
             return;
         }
-        ASSERT_EQ(submissions_, 0u) << "domain " << domain_ << " submitted traffic after a partial connection";
+
+        const auto& src = local_rx_.begin()->second;
+        const auto second = std::next(local_rx_.begin());
+        const auto same_mesh =
+            std::find_if(second, local_rx_.end(), [&](const auto& entry) { return entry.second.mesh == src.mesh; });
+        const auto& dst = (same_mesh == local_rx_.end() ? second : same_mesh)->second;
+        const FabricNodeId from{MeshId{src.mesh}, src.chip};
+        const FabricNodeId to{MeshId{dst.mesh}, dst.chip};
+        ASSERT_NE(from, to) << "survivor endpoints must be distinct";
+
+        std::vector<uint32_t> payload(kWords);
+        for (uint32_t i = 0; i < kWords; ++i) {
+            payload[i] = pattern(protocol_, domain_, src.asic, dst.asic, round, i);
+        }
+        const auto receiver = chips_.find(dst.asic);
+        if (receiver != chips_.end()) {
+            write_worker_l1(receiver->second.id, kCore, dst.addr, std::vector<uint32_t>(kWords, 0));
+        }
+        protocol_.local->barrier();
+        if (const auto sender = chips_.find(src.asic); sender != chips_.end()) {
+            const auto links = get_forwarding_link_indices(*mesh_, from, to);
+            ASSERT_FALSE(links.empty()) << "no survivor route from " << from << " to " << to;
+            const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
+            const CoreCoord core{1, 0};
+            write_worker_l1(sender->second.id, core, base + kSrcOffset, payload);
+            Program program = CreateProgram();
+            const auto kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
+                core,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,
+                    .defines = {{"FABRIC_2D", "1"}}});
+            constexpr uint32_t local_unicast = 3;
+            std::vector<uint32_t> args = {
+                base + kSrcOffset,
+                base + kHeaderOffset,
+                kNumPackets,
+                kPacketSize,
+                local_unicast,
+                dst.chip,
+                dst.mesh,
+                0,
+                1,
+                dst.x,
+                dst.y,
+                dst.addr,
+                dst.mesh,
+                dst.chip};
+            append_fabric_connection_rt_args(*mesh_, from, to, links.front(), program, core, args);
+            SetRuntimeArgs(program, kernel, core, args);
+            distributed::MeshWorkload workload;
+            workload.add_program(distributed::MeshCoordinateRange(sender->second.coord), std::move(program));
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
+        }
+        protocol_.local->barrier();
+        uint32_t checked = 0;
+        if (receiver != chips_.end()) {
+            const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
+            while (read_worker_l1(receiver->second.id, kCore, dst.addr, kBytes) != payload) {
+                ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+                    << "domain " << domain_ << " sequence " << protocol_.sequence << " survivor transfer " << from
+                    << " to " << to << " failed";
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            checked = kWords;
+        }
+        uint32_t total = 0;
+        protocol_.local->all_reduce<uint32_t>({&checked, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
+        ASSERT_EQ(total, kWords) << "domain " << domain_ << " must verify exactly one survivor transfer";
         log_info(
             tt::LogTest,
-            "domain {} sequence {}: partial connect, {} submissions",
+            "domain {} sequence {} epoch {}: survivor {} to {} checked {} words",
             domain_,
             protocol_.sequence,
-            submissions_);
-        ASSERT_NO_FATAL_FAILURE(cleanup_partial_connect());
-        protocol_.announce(Lifecycle::Cleaned);
-        protocol_.begin_attempt();
-        ASSERT_EQ(protocol_.sequence, 2u);
-        ASSERT_EQ(protocol_.epoch, 1u);
-        ASSERT_EQ(protocol_.peer_epoch, 1u);
-        serve_traffic(Mode::Sanity, 1);
-        ASSERT_GT(submissions_, 0u) << "domain " << domain_ << " sent nothing on retry";
-        disconnect_peer_domain(1);
-    }
-
-    // Force the successful cable and reject an early connect while its mocked drain markers are missing.
-    // Every selected port must have settled before either side can advance its sequence.
-    void cleanup_partial_connect() {
-        const auto& first = cables_.begin()->second;
-        ASSERT_TRUE(first.port.has_value());
-        const auto& port = *first.port;
-        ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
-        std::vector<InterDomainPort> ports;
-        for (const auto& [_, cable] : cables_) {
-            ASSERT_TRUE(cable.port.has_value());
-            ports.push_back(*cable.port);
-        }
-
-        if (mesh_->num_devices() > 1) {
-            try {
-                cleanup(*mesh_, ports, peer_domain_, false, std::chrono::seconds(2));
-                FAIL() << "cleanup confirmed without the other chips' markers";
-            } catch (const std::runtime_error& error) {
-                ASSERT_NE(std::string_view(error.what()).find("not confirmed within"), std::string_view::npos)
-                    << error.what();
-            }
-            const auto pending = get_inter_domain_control(port);
-            ASSERT_EQ(pending.state, InterDomainState::DRAIN);
-            ASSERT_EQ(pending.marker_target, mesh_->num_devices());
-            ASSERT_LT(pending.marker_count, pending.marker_target);
-            try {
-                connect_inter_domain(port, domain_, first.peer.md, std::chrono::seconds(2));
-                FAIL() << "connect accepted a pending cleanup wave";
-            } catch (const std::runtime_error& error) {
-                ASSERT_NE(std::string_view(error.what()).find("is not confirmed"), std::string_view::npos)
-                    << error.what();
-            }
-            ASSERT_EQ(get_inter_domain_control(port).command, pending.command);
-        }
-
-        const auto cleaned =
-            cleanup(*mesh_, ports, peer_domain_, true, std::chrono::seconds(30), std::chrono::milliseconds(100));
-        // The mock can finish a pending wave before the retry scans the port.
-        if (cleaned.empty()) {
-            ASSERT_GT(mesh_->num_devices(), 1u) << "single-chip cleanup did not force the connected port";
-        } else {
-            ASSERT_EQ(cleaned.size(), 1u);
-            ASSERT_EQ(cleaned.front().node, port.node);
-            ASSERT_EQ(cleaned.front().eth_chan, port.eth_chan);
-        }
-        const auto confirmed = get_inter_domain_control(port);
-        if (confirmed.sender_drained_packets != confirmed.confirmed_sender_drained_packets ||
-            confirmed.drained_packets != confirmed.confirmed_drained_packets) {
-            const auto repeated = cleanup(*mesh_, ports, peer_domain_);
-            ASSERT_EQ(repeated.size(), 1u) << "a late drop requires a fresh wave";
-        }
-        for (const auto& affected : ports) {
-            const auto c = get_inter_domain_control(affected);
-            ASSERT_EQ(c.state, InterDomainState::DRAIN) << affected.node;
-            ASSERT_FALSE(inter_domain_request_pending(c.command, c.command_ack)) << affected.node;
-            if (affected.node == port.node && affected.eth_chan == port.eth_chan) {
-                ASSERT_EQ(c.marker_target, mesh_->num_devices());
-            }
-            if (c.marker_target != 0) {
-                ASSERT_EQ(c.marker_count, c.marker_target) << affected.node;
-                ASSERT_EQ(c.sender_drained_packets, c.confirmed_sender_drained_packets) << affected.node;
-                ASSERT_EQ(c.drained_packets, c.confirmed_drained_packets) << affected.node;
-            }
-        }
-    }
-
-    // Collective on the receiving domain. A missing lifecycle event ends the case.
-    void await_peer(Lifecycle event) const {
-        ASSERT_TRUE(protocol_.await(event))
-            << "domain " << domain_ << " timed out waiting for " << enchantum::to_string(event) << " at sequence "
-            << protocol_.sequence << ", local epoch " << protocol_.epoch << ", peer epoch " << protocol_.peer_epoch;
-    }
-
-    enum class Departure { Restart, Permanent, IdleCrash, IdleForce, IdleClose };
-
-    // Both hosts enter after traffic drains. A failed side stays unavailable until its survivor confirms cleanup.
-    void retire_peer(uint32_t leaving, Departure departure, uint32_t round) {
-        switch (departure) {
-            case Departure::Restart:
-            case Departure::Permanent:
-                if (domain_ == leaving) {
-                    protocol_.announce(Lifecycle::Leaving, Reply::None);
-                } else {
-                    await_peer(Lifecycle::Leaving);
-                }
-                disconnect_peer_domain(round);
-                return;
-            case Departure::IdleCrash: break;
-            case Departure::IdleForce:
-                if (domain_ == leaving) {
-                    cleanup_all();
-                }
-                break;
-            case Departure::IdleClose:
-                if (domain_ == leaving) {
-                    close_domain();
-                }
-                break;
-        }
-        protocol_.announce(Lifecycle::Hung);
-        if (domain_ != leaving) {
-            cleanup_all();
-        }
-        protocol_.announce(Lifecycle::Cleaned);
+            protocol_.epoch,
+            from,
+            to,
+            total);
     }
 
     // Each entry names the domain to close after a verified connection. A permanent departure ends the case.
-    void run_peer_restart(std::initializer_list<uint32_t> departures, Departure departure = Departure::Restart) {
-        const bool permanent = departure == Departure::Permanent;
-        if (!permanent && departure != Departure::Restart && *protocol_.world->size() != 2) {
-            GTEST_SKIP() << "peer cleanup requires one complete mesh per rank and one rank per domain";
-        }
+    void run_peer_restart(std::initializer_list<uint32_t> departures, bool permanent = false) {
         ASSERT_FALSE(std::empty(departures)) << "a restart requires a departing domain";
         ASSERT_TRUE(!permanent || departures.size() == 1) << "a permanent leave must end the case";
         protocol_.begin_attempt();
@@ -1117,17 +710,20 @@ protected:
         for (uint32_t leaving : departures) {
             ASSERT_LT(leaving, 2u) << "departing domain must be 0 or 1";
             serve_traffic(Mode::Sanity, round);
-            retire_peer(leaving, departure, round);
             if (domain_ == leaving) {
-                if (mesh_) {
-                    close_domain();
-                }
+                protocol_.announce(Lifecycle::Leaving, Reply::None);
+            } else {
+                protocol_.await(Lifecycle::Leaving);
+            }
+            disconnect_peer_domain(round);
+            if (domain_ == leaving) {
+                close_domain();
                 protocol_.announce(Lifecycle::Down, Reply::None);
                 if (!permanent) {
-                    await_peer(Lifecycle::Resume);
+                    protocol_.await(Lifecycle::Resume);
                 }
             } else {
-                await_peer(Lifecycle::Down);
+                protocol_.await(Lifecycle::Down);
                 log_info(
                     tt::LogTest,
                     "domain {} sequence {}: received Down from domain {}",
@@ -1159,7 +755,7 @@ protected:
             } else {
                 ASSERT_LT(protocol_.peer_epoch, std::numeric_limits<uint32_t>::max()) << "domain " << peer_domain_;
                 ++protocol_.peer_epoch;
-                await_peer(Lifecycle::Up);
+                protocol_.await(Lifecycle::Up);
             }
         }
         serve_traffic(Mode::Sanity, round);
@@ -1190,7 +786,7 @@ protected:
         protocol_.begin_attempt();
         if (domain_ == late_domain_) {
             ASSERT_FALSE(mesh_);
-            await_peer(Lifecycle::Up);
+            protocol_.await(Lifecycle::Up);
             open_domain();
         } else {
             protocol_.announce(Lifecycle::Up, Reply::None);
@@ -1246,7 +842,7 @@ protected:
                 .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1,
                 .md = get_inter_domain_metadata(port, domain_)});
             EXPECT_EQ(
-                get_inter_domain_control(port).state, port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
+                get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
                 << port.node << " chan " << int(port.eth_chan);
             relaying += !port.link_trained;
         }
@@ -1605,7 +1201,7 @@ protected:
             step("ready");
             for (const auto& [port, q] : cables) {
                 connect_inter_domain(port, domain_, q.md);
-                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
+                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::SERVICE_TRAFFIC);
             }
             step("connected");
 
@@ -1837,11 +1433,11 @@ protected:
 
             for (const auto& [port, q] : cables) {
                 disconnect_inter_domain(port);
-                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
+                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
             }
             for (const auto& port : ports) {
                 if (!port.link_trained) {
-                    EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::RELAY);
+                    EXPECT_EQ(get_inter_domain_state(port), InterDomainState::RELAY);
                 }
             }
             step("done");
@@ -1849,6 +1445,172 @@ protected:
     }
 
 private:
+    void discover_local_chips() {
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const auto my_rank = control_plane.get_local_host_rank_id_binding();
+        chips_.clear();
+        for (const auto& coord : control_plane.get_mesh_graph().get_coord_range(MeshId{my_mesh_}, my_rank)) {
+            const auto node = mesh_->get_fabric_node_id(coord);
+            const uint64_t asic = *tt::tt_metal::internal::get_chip_unique_id_from_fabric_node_id(*mesh_, node);
+            const ChipId chip_id = control_plane.get_physical_chip_id_from_fabric_node_id(node);
+            ASSERT_TRUE(chips_.emplace(asic, LocalChip{.coord = coord, .id = chip_id, .node = node}).second)
+                << "duplicate local ASIC " << asic;
+            log_info(tt::LogTest, "domain {}: {} is device {}, asic {}", domain_, node, chip_id, asic);
+        }
+    }
+
+    // Exchanges PortInfo across domains (EXCHANGE_METADATA_HOST) and pairs cables between `domain_` and
+    // `peer_domain_` in minmax(asic, peer_asic) order, keeping the lowest channel on the lower ASIC.
+    void exchange_domain_ports() {
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        std::vector<InterDomainPort> local_ports;
+        std::vector<PortInfo> my_ports;
+        for (const auto& port : get_inter_domain_ports(*mesh_)) {
+            if (!port.has_router || !port.link_trained) {  // a router whose link is down relays and never connects
+                continue;
+            }
+            local_ports.push_back(port);
+            my_ports.push_back(PortInfo{
+                .asic = get_inter_domain_port_asic(port),
+                .peer_asic = port.peer_asic,
+                .chan = port.eth_chan,
+                .peer_chan = port.peer_chan,
+                .md = get_inter_domain_metadata(port, domain_),
+                .mesh = *port.node.mesh_id,
+                .chip = port.node.chip_id,
+                .plane = port.plane,
+                .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+            ASSERT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+        }
+
+        log_info(
+            tt::LogTest, "domain {} mesh {}: EXCHANGE_METADATA_HOST ({} ports)", domain_, my_mesh_, my_ports.size());
+        const auto [mine_all, peer_all] = protocol_.all_gather_by_domain<PortInfo>(RecordKind::Ports, my_ports);
+        std::set<std::pair<uint64_t, uint32_t>> owned;
+        for (const auto& port : mine_all) {
+            ASSERT_TRUE(owned.emplace(port.asic, port.chan).second)
+                << "multiple owners for ASIC " << port.asic << " channel " << port.chan;
+        }
+        cables_ = pair_domain_cables(mine_all, peer_all);
+        for (auto& [_, cable] : cables_) {
+            for (size_t i = 0; i < local_ports.size(); ++i) {
+                if (my_ports[i].asic == cable.exit.asic && my_ports[i].chan == cable.exit.chan) {
+                    cable.port = local_ports[i];
+                }
+            }
+        }
+        ASSERT_FALSE(cables_.empty()) << "no cable to domain " << peer_domain_;
+    }
+
+    // Exchanges RxInfo across domains (EXCHANGE_METADATA_HOST) and indexes `local_rx_` and `peer_rx_` by ASIC ID.
+    void exchange_metadata_host_rx() {
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
+        std::vector<RxInfo> my_rx;
+        my_rx.reserve(chips_.size());
+        for (const auto& [asic, chip] : chips_) {
+            const auto core = cluster.get_virtual_coordinate_from_logical_coordinates(chip.id, kCore, CoreType::WORKER);
+            my_rx.push_back(RxInfo{
+                .asic = asic,
+                .x = static_cast<uint32_t>(core.x),
+                .y = static_cast<uint32_t>(core.y),
+                .addr = base + kDstOffset,
+                .mesh = *chip.node.mesh_id,
+                .chip = chip.node.chip_id,
+                .reserved = 0});
+        }
+        log_info(tt::LogTest, "domain {} mesh {}: EXCHANGE_METADATA_HOST ({} rx)", domain_, my_mesh_, my_rx.size());
+        const auto [local_all, peer_all] = protocol_.all_gather_by_domain<RxInfo>(RecordKind::Receivers, my_rx);
+        local_rx_.clear();
+        peer_rx_.clear();
+        for (const auto& rx : local_all) {
+            ASSERT_TRUE(local_rx_.emplace(rx.asic, rx).second)
+                << "duplicate asic " << rx.asic << " in domain " << domain_;
+        }
+        for (const auto& rx : peer_all) {
+            ASSERT_FALSE(local_rx_.contains(rx.asic)) << "ASIC " << rx.asic << " belongs to both domains";
+            ASSERT_TRUE(peer_rx_.emplace(rx.asic, rx).second)
+                << "duplicate asic " << rx.asic << " in domain " << peer_domain_;
+        }
+        ASSERT_FALSE(peer_rx_.empty()) << "no receive chips in domain " << peer_domain_;
+        for (const auto& [_, cable] : cables_) {
+            ASSERT_TRUE(local_rx_.contains(cable.exit.asic)) << "missing local endpoint " << cable.exit.asic;
+            ASSERT_TRUE(peer_rx_.contains(cable.peer.asic)) << "missing peer endpoint " << cable.peer.asic;
+        }
+    }
+
+    // Connects local cables in `cables_` key order (NOTIFY_PEER_HS_START, WAIT_ROUTER_HS_COMPLETE) with no collective
+    // between calls, then synchronizes the domains once all routers reach SERVICE_TRAFFIC (WAIT_DISCONNECT_REQ).
+    void connect_peer_domain(uint32_t round) const {
+        bool connected = true;
+        for (const auto& [_, cable] : cables_) {
+            if (!cable.port) {
+                continue;
+            }
+            log_info(
+                tt::LogTest,
+                "domain {} mesh {} round {}: NOTIFY_PEER_HS_START / WAIT_ROUTER_HS_COMPLETE {} chan {} {} plane {} to "
+                "asic {} chan {}",
+                domain_,
+                my_mesh_,
+                round,
+                cable.port->node,
+                cable.port->eth_chan,
+                enchantum::to_string(cable.port->direction),
+                cable.port->plane,
+                cable.peer.asic,
+                cable.peer.chan);
+            try {
+                connect_inter_domain(*cable.port, domain_, cable.peer.md);
+            } catch (const std::runtime_error& error) {
+                log_error(
+                    tt::LogTest,
+                    "domain {} sequence {} connect failed on {} channel {}: {}",
+                    domain_,
+                    protocol_.sequence,
+                    cable.port->node,
+                    cable.port->eth_chan,
+                    error.what());
+                connected = false;
+                break;
+            }
+            const auto state = get_inter_domain_state(*cable.port);
+            if (state != InterDomainState::SERVICE_TRAFFIC) {
+                log_error(
+                    tt::LogTest,
+                    "domain {} sequence {} {} channel {} in {} after connect",
+                    domain_,
+                    protocol_.sequence,
+                    cable.port->node,
+                    cable.port->eth_chan,
+                    enchantum::to_string(state));
+                connected = false;
+                break;
+            }
+        }
+        auto result = protocol_;
+        // A peer can still be waiting for a 30-second connect and 5-second abort per cable.
+        result.timeout += std::chrono::seconds(35) * cables_.size();
+        result.announce(Lifecycle::Connected, Reply::Required, &connected);
+        ASSERT_TRUE(connected) << "domain " << domain_ << " sequence " << protocol_.sequence << " failed to connect";
+        log_info(
+            tt::LogTest, "domain {} mesh {} round {}: WAIT_DISCONNECT_REQ (SERVICE_TRAFFIC)", domain_, my_mesh_, round);
+    }
+
+    // Disconnects local cables in `cables_` key order (DISCONNECT_ROUTERS) with no collective between calls, then
+    // synchronizes the domains.
+    void disconnect_peer_domain(uint32_t round) const {
+        log_info(tt::LogTest, "domain {} mesh {} round {}: DISCONNECT_ROUTERS", domain_, my_mesh_, round);
+        for (const auto& [_, cable] : cables_) {
+            if (cable.port) {
+                disconnect_inter_domain(*cable.port);
+                ASSERT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
+            }
+        }
+        protocol_.announce(Lifecycle::Disconnected);
+        log_info(tt::LogTest, "domain {} sequence {} disconnected", domain_, protocol_.sequence);
+    }
+
     // Exchanges the round's SentRecords across domains once local sends are enqueued (STOP_NEW_REQUESTS).
     void stop_new_requests(
         uint32_t round, ttsl::Span<const SentRecord> my_sent, const std::set<SentRecord>& expected) const {
@@ -1861,6 +1623,48 @@ private:
             my_sent.size());
         const auto [_, peer_sent] = protocol_.all_gather_by_domain<SentRecord>(RecordKind::Sent, my_sent);
         check_submissions(expected, peer_sent);
+    }
+
+    // A cable router's worker, forwarding, receiver and downstream stream registers: idle before traffic, and again
+    // once its traffic has drained.
+    std::vector<uint32_t> read_router_flow_counts(const InterDomainPort& port) const {
+        const auto& control_plane = MetalContext::instance().get_control_plane();
+        const auto& builder_context = control_plane.get_fabric_context().get_builder_context();
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const auto& hal = MetalContext::instance().hal();
+
+        const auto it =
+            std::find_if(chips_.begin(), chips_.end(), [&](const auto& kv) { return kv.second.node == port.node; });
+        TT_FATAL(it != chips_.end(), "cable port {} is not on a local device", port.node);
+        const ChipId chip = it->second.id;
+        const auto router_xy = tt_cxy_pair(chip, cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan));
+
+        const uint32_t overlay_base = hal.get_noc_overlay_start_addr();
+        const uint32_t stream_stride = hal.get_noc_stream_reg_space_size();
+        const uint32_t space_avail_offset =
+            static_cast<uint32_t>(sizeof(uint32_t)) * hal.get_noc_stream_remote_dest_buf_space_available_reg_index();
+        const uint32_t count_mask = (1u << hal.get_noc_stream_remote_dest_words_free_width()) - 1;
+
+        const auto streams = router_flow_streams(builder_context.get_stream_assignment(port.node.mesh_id));
+        std::vector<uint32_t> counts;
+        counts.reserve(streams.size());
+        for (uint32_t stream : streams) {
+            uint32_t value = 0;
+            cluster.read_reg(&value, router_xy, overlay_base + stream_stride * stream + space_avail_offset);
+            counts.push_back(value & count_mask);
+        }
+        return counts;
+    }
+
+    // Read all paired local ports using their physical identity, independent of the peer.
+    CableFlowSnapshot snapshot_idle_cables() const {
+        CableFlowSnapshot idle;
+        for (const auto& [key, cable] : cables_) {
+            if (cable.port) {
+                idle[{cable.exit.asic, cable.exit.chan}] = read_router_flow_counts(*cable.port);
+            }
+        }
+        return idle;
     }
 
     // Polls each local cable router until its flow-control stream registers match `idle` within `timeout`
@@ -1948,6 +1752,64 @@ private:
         return sends;
     }
 
+    uint32_t add_sender_worker(
+        Program& program, uint32_t slot, uint32_t round, const SendSpec& send, std::vector<SentRecord>& my_sent) const {
+        const auto& from_chip = chips_.at(send.from);
+        const uint32_t k = 1 + slot;
+        const auto grid = mesh_->compute_with_storage_grid_size();
+        const CoreCoord core{k % grid.x, k / grid.x};
+        const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
+
+        std::vector<uint32_t> data;
+        data.reserve(send.to.size() * kWords);
+        for (uint64_t to : send.to) {
+            for (uint32_t i = 0; i < kWords; ++i) {
+                data.push_back(pattern(protocol_, domain_, send.from, to, round, i));
+            }
+        }
+        write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
+
+        const auto kernel = CreateKernel(
+            program,
+            "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
+            core,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .defines = {{"FABRIC_2D", "1"}}});
+
+        const auto& exit = send.cable->exit;
+        // 0: onto the cable here; 1: to the exit chip on this mesh; 2: toward the exit's mesh.
+        uint32_t route = 0;
+        if (send.from != exit.asic) {
+            route = exit.mesh == my_mesh_ ? 1 : 2;
+        }
+        std::vector<uint32_t> args = {
+            base + kSrcOffset,
+            base + kHeaderOffset,
+            kNumPackets,
+            kPacketSize,
+            route,
+            exit.chip,
+            exit.mesh,
+            exit.action,
+            static_cast<uint32_t>(send.to.size())};
+        const uint32_t slot_offset = slot_of(local_rx_, send.from) * kBytes;
+        for (uint64_t to : send.to) {
+            const auto& rx = peer_rx_.at(to);
+            args.insert(args.end(), {rx.x, rx.y, rx.addr + slot_offset, rx.mesh, rx.chip});
+            my_sent.push_back(SentRecord{send.from, send.cable->peer.asic, to});
+        }
+        if (route == 0) {
+            append_inter_domain_connection_rt_args(*send.cable->port, program, core, args);
+        } else {
+            append_fabric_connection_rt_args(
+                *mesh_, from_chip.node, FabricNodeId(MeshId{exit.mesh}, exit.chip), exit.plane, program, core, args);
+        }
+        SetRuntimeArgs(program, kernel, core, args);
+        return route;
+    }
+
     // Sanity dispatches one send at a time; AllPairs/Routes group per-chip sends into non-colliding waves so two
     // workers on one chip never contend for the same router worker channel.
     std::vector<SentRecord> enqueue_sends(Mode mode, uint32_t round, ttsl::Span<const SendSpec> sends) {
@@ -1976,7 +1838,6 @@ private:
                 distributed::MeshWorkload workload;
                 workload.add_program(distributed::MeshCoordinateRange(chips_.at(send.from).coord), std::move(single));
                 distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
-                submissions_ += records.size();
                 my_sent.insert(my_sent.end(), records.begin(), records.end());
             } else {
                 const uint32_t slot = cores_used[send.from]++;
@@ -1992,7 +1853,6 @@ private:
             }
             // not waited on until the checks: where a send stalls, the routers' counts show the link
             distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, false);
-            submissions_ += batch.records.size();
             my_sent.insert(my_sent.end(), batch.records.begin(), batch.records.end());
         }
         return my_sent;
@@ -2147,22 +2007,6 @@ private:
     }
 };
 
-using InterDomainRecovery = InterDomain;
-
-TEST_F(InterDomainRecovery, PartialConnect) { run_partial_connect(); }
-
-TEST_F(InterDomainRecovery, IdleCrash) { run_peer_restart({1}, Departure::IdleCrash); }
-
-TEST_F(InterDomainRecovery, IdleCrashReverse) { run_peer_restart({0}, Departure::IdleCrash); }
-
-TEST_F(InterDomainRecovery, IdleForce) { run_peer_restart({1}, Departure::IdleForce); }
-
-TEST_F(InterDomainRecovery, IdleForceReverse) { run_peer_restart({0}, Departure::IdleForce); }
-
-TEST_F(InterDomainRecovery, IdleClose) { run_peer_restart({1}, Departure::IdleClose); }
-
-TEST_F(InterDomainRecovery, IdleCloseReverse) { run_peer_restart({0}, Departure::IdleClose); }
-
 TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
 
 TEST_F(InterDomain, RepeatedReconnect) {
@@ -2190,9 +2034,9 @@ TEST_F(InterDomain, LateJoin) { run_late_join(); }
 
 TEST_F(InterDomain, LateJoinReverse) { run_late_join(); }
 
-TEST_F(InterDomain, PermanentLeave) { run_peer_restart({0}, Departure::Permanent); }
+TEST_F(InterDomain, PermanentLeave) { run_peer_restart({0}, true); }
 
-TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, Departure::Permanent); }
+TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, true); }
 
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
