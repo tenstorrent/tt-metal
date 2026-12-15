@@ -86,9 +86,9 @@ def test_rank7_lhs_with_rank6_rhs(device):
     )
 
 
-# On Quasar, floor_div with an fp32 operand raises instead of returning wrong results: they depend on the kernels that
-# ran before it. nextafter raises in every format: it steps away from b by a fixed epsilon. bf16 floor_div, and fp32
-# floor_div with a scalar, still run.
+# On Quasar, floor_div with an fp32 operand raises instead of returning wrong results: most elements come out wrong,
+# often 0, also when it runs alone. nextafter raises in every format: it steps away from b by a fixed epsilon. bf16
+# floor_div, and fp32 floor_div with a scalar, still run.
 def _quotient_operands(device, dtype):
     gen = torch.Generator().manual_seed(1234)
     a = torch.rand((64, 64), generator=gen) * 8 - 4

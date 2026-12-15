@@ -10,6 +10,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
 
 MEMS = {"dram": ttnn.DRAM_MEMORY_CONFIG, "l1": ttnn.L1_MEMORY_CONFIG}
 EPS = 1e-6
@@ -91,3 +92,37 @@ def test_sharded_program_interleaved_io(device, rows, width, norm, in_mem, out_m
     assert device.num_program_cache_entries() == entries, "the second call must hit the program cache"
     assert tt_x2.buffer_address() != tt_x.buffer_address()
     assert_with_pcc(reference(x2), ttnn.to_torch(again).float(), 0.999)
+
+
+@skip_for_wormhole_b0("Wormhole's split exchange combines the partials in read order")
+@pytest.mark.parametrize("width", [512, 500], ids=["whole_tiles", "padded"])
+@pytest.mark.parametrize("norm", ["rms", "layer"])
+def test_block_height_does_not_change_results(device, width, norm):
+    """The same rows on grids of different heights (so a row's statistic is combined by a different core of its row)
+    give bit-identical results: every core combines the width blocks in the same order."""
+    rows, wt = 640, -(-width // 32)
+    mt, grid = rows // 32, device.compute_with_storage_grid_size()
+    gx = largest_divisor(wt, min(grid.x, 8))
+    heights = sorted({d for d in range(1, min(mt, grid.y) + 1) if mt % d == 0 and (mt // d) * (wt // gx) <= 160})
+    assert len(heights) > 1
+    torch.manual_seed(0)
+    tt_x = ttnn.from_torch(
+        torch.randn(1, 1, rows, width) * 3 + 1, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    op = ttnn.rms_norm if norm == "rms" else ttnn.layer_norm
+    compute = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=False, packer_l1_acc=True
+    )
+    outs = {}
+    for gy in heights:
+        config = ttnn.LayerNormShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(gx, gy),
+            subblock_w=largest_divisor(wt // gx, 4),
+            block_h=mt // gy,
+            block_w=wt // gx,
+            inplace=False,
+        )
+        outs[gy] = ttnn.to_torch(op(tt_x, epsilon=EPS, program_config=config, compute_kernel_config=compute))
+    first = outs[heights[0]]
+    for gy, out in outs.items():
+        assert torch.equal(out.view(torch.int16), first.view(torch.int16)), f"grid height {gy} vs {heights[0]}"

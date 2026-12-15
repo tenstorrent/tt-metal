@@ -206,7 +206,7 @@ Tensor fast_reduce_nc(
     const std::optional<const Tensor>& output,
     const MemoryConfig& output_mem_config,
     const DeviceComputeKernelConfig& compute_kernel_config,
-    const std::optional<CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<DataType>& output_dtype,
     bool use_sfpu_reduce,
     float post_mul_scaler) {
@@ -230,13 +230,14 @@ std::vector<Tensor> fast_reduce_nc_split(
     int32_t dim,
     uint32_t split_output_width,
     const MemoryConfig& output_mem_config,
-    const DeviceComputeKernelConfig& compute_kernel_config) {
+    const DeviceComputeKernelConfig& compute_kernel_config,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::experimental::prim::FastReduceNCDeviceOperation;
     const auto attributes = OperationType::operation_attributes_t{
         .dim = dim,
         .output_mem_config = output_mem_config,
         .compute_kernel_config = compute_kernel_config,
-        .sub_core_grids = std::nullopt,
+        .sub_core_grids = sub_core_grids,
         .output_dtype = std::nullopt,
         .split_output_width = split_output_width};
     const auto inputs = OperationType::tensor_args_t{.input = input, .preallocated_output = std::nullopt};
