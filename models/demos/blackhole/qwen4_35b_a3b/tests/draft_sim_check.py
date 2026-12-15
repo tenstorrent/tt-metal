@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS, DraftConfig
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT, build_tables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mirror import DraftMirror
@@ -79,6 +80,11 @@ def main(argv=None):
     ap.add_argument("--no-selector", action="store_true")
     ap.add_argument("--k", type=int, default=7)
     ap.add_argument(
+        "--fused",
+        default="",
+        help="phase 2: run ttnn/draft/dflash2f.DraftFused with these fused ops (comma list of FusedOpts fields, 'all', or 'v3' = the default knobs; unnamed knobs = stock v0); default = the stock phase 1 program",
+    )
+    ap.add_argument(
         "--bench-path",
         action="store_true",
         help="the G-E1 bench's setup: ONE shared device embed table, rings bulk-loaded from the host mirror after the warm-up (DraftTT.load_ring)",
@@ -117,20 +123,49 @@ def main(argv=None):
         raw, CFG, a.tp, embed, head, dt=torch.float32
     )  # the exact algebra: what both bf16 programs approximate
     mir32.new_rings(B)
-    dev = ttnn.open_device(device_id=0)
+    dev = open_dev()
     per = CFG.vocab // a.tp
     if a.bench_path:
         embed = ttnn.from_torch(
             embed, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
+    mk = DraftTT
+    kw = {}
+    if a.fused:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import DraftFused, FusedOpts
+
+        fields = FusedOpts.__dataclass_fields__
+        base = (
+            "conv",
+            "ring",
+            "d5",
+            "attn",
+            "mlp",
+        )  # 'all' = these five; knobs: name (bool True) or name=int, e.g. ``all,mm_tiles=32,head_bf8``
+        want = {}
+        for tok in (t for t in a.fused.split(",") if t):
+            k, _, v = tok.partition("=")
+            if k == "all":
+                want.update({f: True for f in base})
+                continue
+            if k == "v3":  # the default config's knobs (G-E2b)
+                want.update(mm_tiles=32, norm_cores=16, head_bf8=True)
+                continue
+            assert k in fields, f"unknown fused op {k}"
+            want[k] = int(v) if v else True
+        opts = {f: want.get(f, False) for f in base}
+        opts.update({k: v for k, v in want.items() if k not in base})
+        mk, kw = DraftFused, dict(opts=FusedOpts.v0(**opts))  # knobs not named stay at the stock v0 values
+        print("fused ops:", want, flush=True)
     ranks = [
-        DraftTT(
+        mk(
             dev,
             shard_weights(raw, CFG, a.tp, r),
             CFG,
             lanes=B,
             embed=embed,
             lm_head_shard=head[r * per : (r + 1) * per],
+            **kw,
         )
         for r in range(a.tp)
     ]
@@ -236,7 +271,11 @@ def main(argv=None):
         adv = [int(x) for x in rng.integers(1, 9, B)]
         d5(p, adv)
         p = [p[u] + adv[u] for u in range(B)]
-    ttnn.close_device(dev)
+    print(
+        f"explicit matmul configs on rank 0: {tt.mm_explicit}; sharded norms: {getattr(tt, 'norm_sharded', 0)}",
+        flush=True,
+    )
+    close_dev(dev)
     ok = min(r["pcc"] for r in rec) >= 0.995
     print(
         f"SUMMARY sim=1 ke_sim rounds={len(rec)} hidden_pcc_min={min(r['pcc'] for r in rec):.5f} proposals_equal={sum(bool(r['eq']) for r in rec)}/{len(rec)} device_walk_equal={sum(bool(r.get('eq_dev')) for r in rec)}/{len(rec)} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"

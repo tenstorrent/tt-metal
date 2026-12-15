@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""K-E phase 2: the ``head_shuffle`` op (split / merge) on the ttsim simulator (or a chip) against its host models, bit-exact. NOT a pytest (opens a device):
+
+    cd /home/ttuser/ssinghal/wt/qwen4_dfl_ke && source /home/ttuser/ssinghal/qwen4_program/bin/ke_env.sh && ke_tree_env
+    /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run ke_shuf -t 1200 -- $PY models/demos/blackhole/qwen4_35b_a3b/tests/head_shuffle_sim.py
+
+Cases: (B, nh) = (4, 4) [tp 4], (4, 16) [tp 1], (2, 4); split from a wider tensor at a tile-column offset (q | k | v of one matmul); merge; merge(split(x)) == x on the used rows. One SUMMARY line."""
+
+import sys
+import time
+
+import numpy as np
+import torch
+
+import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle, reference_merge, reference_split
+
+t0 = time.time()
+dev = open_dev()
+rng = np.random.default_rng(11)
+up = lambda x: ttnn.from_torch(
+    torch.from_numpy(x).to(torch.bfloat16),
+    dtype=ttnn.bfloat16,
+    layout=ttnn.TILE_LAYOUT,
+    device=dev,
+    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+)
+bad, n = [], 0
+for B, nh, hd, off_tiles, W, cores in (
+    (4, 4, 128, 0, 768, None),
+    (4, 4, 128, 4, 1024, None),
+    (4, 16, 128, 0, 2304, None),
+    (2, 4, 128, 0, 768, None),
+    (4, 4, 128, 4, 1024, 3),
+    (4, 16, 128, 0, 2304, 5),
+):
+    op = HeadShuffle(dev, B, nh, hd, cores=cores)
+    x = torch.from_numpy(rng.standard_normal((32, W)).astype(np.float32)).to(torch.bfloat16).float().numpy()
+    if B < 4:
+        x[B * 8 :] = 0
+    got = ttnn.to_torch(op.split(up(x.reshape(1, 1, 32, W)), off_tiles)).float().numpy().reshape(B, nh * 8, hd)
+    ref = reference_split(x, B, nh, hd, off_tiles * 32)
+    n += 1
+    if not np.array_equal(got, ref):
+        bad.append(("split", B, nh, off_tiles))
+    a = torch.from_numpy(rng.standard_normal((B, nh * 8, hd)).astype(np.float32)).to(torch.bfloat16).float().numpy()
+    got = ttnn.to_torch(op.merge(up(a.reshape(B, 1, nh * 8, hd)))).float().numpy().reshape(32, nh * hd)
+    n += 1
+    if not np.array_equal(got, reference_merge(a, B, nh, hd)):
+        bad.append(("merge", B, nh))
+    rt = ttnn.to_torch(op.merge(op.split(up(x.reshape(1, 1, 32, W)), off_tiles))).float().numpy().reshape(32, nh * hd)
+    n += 1
+    if not np.array_equal(rt, x[:, off_tiles * 32 : off_tiles * 32 + nh * hd]):
+        bad.append(("roundtrip", B, nh))
+close_dev(dev)
+print(
+    f"SUMMARY sim=1 head_shuffle cases={n} mismatches={len(bad)} {bad[:4]} {'PASS' if not bad else 'FAIL'} {time.time() - t0:.0f}s"
+)
+sys.exit(1 if bad else 0)

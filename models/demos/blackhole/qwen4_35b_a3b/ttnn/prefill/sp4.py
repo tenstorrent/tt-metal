@@ -192,6 +192,10 @@ def chunk_body(
     )
     staged = ops.stage(plan, ci)
     R = ops.embed(staged)
+    # G0 tap capture (g0_tap.py, QWEN4_G0_TAP_DIR): None = off, the schedule below is untouched
+    tap = getattr(ops, "g0_tap", None)
+    if tap is not None:
+        tap.begin(ci, binding)
     for li, L, carry in zip(ops.layer_ids, ops.layers, st.carries):
         if ops.ple is not None and li == ops.ple_layer:
             gv, xn = ops.ple.pre(ops.ple_rows(staged), R)
@@ -203,6 +207,8 @@ def chunk_body(
             else:
                 st.ple_carry = last_tail
         block, coef = L.hc_read("attn", R)
+        if tap is not None:
+            tap.a(li, block)
         xf = yield Seam("ag", li, "attn", block)
         part = L.mixer(xf, ctx, carry)
         red = yield Seam("rs", li, "attn", part)
@@ -213,6 +219,10 @@ def chunk_body(
         part = L.routed(xf, ctx)
         red = yield Seam("rs", li, "mlp", part)
         R = L.hc_write("mlp", L.combine(red, sh), R, coef)
+        if tap is not None:
+            tap.b(li, R)
+    if tap is not None:
+        tap.end_chunk()
     if ci.chunk.last:
         st.row = ops.take_row(R, plan.last_row)
         row = yield Seam("bcast", -1, "", st.row, meta=plan.last_owner)

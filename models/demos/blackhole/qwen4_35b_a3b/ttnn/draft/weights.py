@@ -32,7 +32,8 @@ def load_raw(draft_dir, dtype=DT) -> dict:
     out = {}
     with safe_open(str(Path(draft_dir) / "model.safetensors"), "pt") as f:
         for k in f.keys():
-            out[k] = f.get_tensor(k).to(dtype).contiguous()
+            # clone: safetensors hands out views of the mmap'd FILE; ttnn.from_torch on file-backed pages spends minutes in the kernel pinning them (G-E1 window 1: 30 min, 1 GB table)
+            out[k] = f.get_tensor(k).to(dtype).contiguous().clone()
     return out
 
 

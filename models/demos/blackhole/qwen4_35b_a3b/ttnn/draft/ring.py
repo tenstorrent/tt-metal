@@ -39,18 +39,21 @@ def slot_positions(p: int, rows: int, rs: int) -> np.ndarray:
     return top - ((top - s) % rs)
 
 
-def vis_mask(p: int, rows: int, rs: int, window: int) -> np.ndarray:
-    """[rows, rs] bool: block row i (position p + i) sees slot s."""
+def vis_mask(p: int, rows: int, rs: int, window: int, lo: int = 0) -> np.ndarray:
+    """[rows, rs] bool: block row i (position p + i) sees slot s. ``lo``: the first position the lane's ring holds keys for (0 = a ring filled from the start or restored from a record; P = a COLD lane that
+    starts generating at position P with no context window: positions below ``lo`` are invisible, not zero keys)."""
     pos = slot_positions(p, rows, rs)
     d = (p + np.arange(rows, dtype=np.int64))[:, None] - pos[None, :]
-    return (d >= 0) & (d < window) & (pos[None, :] >= 0)
+    return (d >= 0) & (d < window) & (pos[None, :] >= max(0, int(lo)))
 
 
-def additive_mask(p_lanes, rows: int, rs: int, window: int, heads: int = 1, dtype=torch.bfloat16) -> torch.Tensor:
-    """[lanes, heads * rows, rs] additive mask (0 / NEG), rows ordered (head, row): the layout of the per-lane score matrix Q_u [heads * rows, hd] K_u^T."""
+def additive_mask(
+    p_lanes, rows: int, rs: int, window: int, heads: int = 1, dtype=torch.bfloat16, lo=None
+) -> torch.Tensor:
+    """[lanes, heads * rows, rs] additive mask (0 / NEG), rows ordered (head, row): the layout of the per-lane score matrix Q_u [heads * rows, hd] K_u^T. ``lo`` [lanes]: first valid position per lane."""
     out = np.zeros((len(p_lanes), heads * rows, rs), dtype=np.float32)
     for u, p in enumerate(p_lanes):
-        m = np.where(vis_mask(int(p), rows, rs, window), 0.0, NEG).astype(np.float32)
+        m = np.where(vis_mask(int(p), rows, rs, window, 0 if lo is None else int(lo[u])), 0.0, NEG).astype(np.float32)
         out[u] = np.tile(m, (heads, 1))
     return torch.from_numpy(out).to(dtype)
 

@@ -49,14 +49,17 @@ def _flat(c) -> list:
 
 
 class DeviceRecordStore:
-    def __init__(self, backend, slots: int, copy=None, clone=None, free=None):
-        """``copy(src, dst)`` / ``clone(t)`` (a NEW tensor of the same shape / dtype / layout / memory config, contents irrelevant) / ``free(t)``: default ``ttnn.copy`` / ``zeros_like`` / ``deallocate``; the host tests pass torch twins."""
+    def __init__(self, backend, slots: int, copy=None, clone=None, free=None, draft=None):
+        """``copy(src, dst)`` / ``clone(t)`` (a NEW tensor of the same shape / dtype / layout / memory config, contents irrelevant) / ``free(t)``: default ``ttnn.copy`` / ``zeros_like`` / ``deallocate``; the host tests pass torch twins.
+        ``draft`` (default None = off, nothing changes): a ``draft.carry.DraftCarry``; its ``prepare`` / ``snapshot`` / ``restore`` run beside the carries' (the draft ring of the lane rides in the same record slot).
+        """
         if copy is None:
             import ttnn
 
             copy, free = ttnn.copy, ttnn.deallocate
             clone = lambda t: ttnn.zeros_like(t, memory_config=t.memory_config())  # noqa: E731
         self.backend, self.n, self.copy, self.clone, self.free = backend, int(slots), copy, clone, free
+        self.draft = draft
         self.slots: list | None = None  # slot -> per view ([[tensors of layer l]], PLE window | None)
 
     def prepare(self) -> None:
@@ -77,6 +80,8 @@ class DeviceRecordStore:
             ]
             for _ in range(self.n)
         ]
+        if self.draft is not None:
+            self.draft.prepare(self.n)
         # one round trip now: the copy / fill programs compile here, not under the first request after a capture
         self.snapshot(None, 0)
         self.restore(None, 0)
@@ -93,6 +98,10 @@ class DeviceRecordStore:
                     self.copy(t, d)
             if ple is not None:
                 self.copy(st.ple_carry, ple)
+        if (
+            self.draft is not None and binding is not None
+        ):  # prepare's warm-up round trip has no binding (no lane): DraftCarry.prepare warms the draft programs itself
+            self.draft.snapshot(binding, slot)
 
     def restore(self, binding, slot: int) -> None:
         rec = self._slot(slot)
@@ -112,3 +121,5 @@ class DeviceRecordStore:
                 self.copy(ple, st.ple_carry)
                 if old is not None:
                     self.free(old)
+        if self.draft is not None and binding is not None:
+            self.draft.restore(binding, slot)
