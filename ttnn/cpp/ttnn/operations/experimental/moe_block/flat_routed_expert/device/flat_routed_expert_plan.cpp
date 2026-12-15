@@ -39,7 +39,7 @@ using Core = tt::tt_metal::CoreCoord;
 // (make_flat_routed_expert_plan: GLM-5.3 128 rows + 2 h buffers 531.5 / 540.2 us uniform / hot, 64 rows + 3 532.0 /
 // 563.2).
 constexpr uint32_t MT_MAX = 4;
-// the down cores' h chains: 4 on every shape (flat us at Galaxy loads: GLM-5.3 4 / 7 / 10 chains 533.2 / 532.0 / 531.2,
+// default number of h chains for down cores (flat us at Galaxy loads: GLM-5.3 4 / 7 / 10 chains 533.2 / 532.0 / 531.2,
 // K3 3 / 4 / 7 1294.1 / 1294.1 / 1294.3, V4.1-Flash 4 / 7 634.6 / 639.0)
 constexpr uint32_t D_CHAINS = 4;
 // The gate/up cores' x ring in K-blocks of a sub-block's rows, the largest that fits the arena beside the weight ring
@@ -527,7 +527,13 @@ FlatRoutedExpertPlan make_plan(
     }
     std::tie(p.gate_up_dst_tiles, p.gate_up_row_passes) =
         gu_dst((p.gate_up_weight_tiles_per_row + 1) / 2, p.hidden_tiles, p.x_ring_blocks, p.units_per_core != 0);
-    const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, MT_MAX);
+    // Cap MT to 2 (64 rows) when half-sync row passes would split MT=4 anyway: eliminates multi-pass stall, keeps
+    // 3 down h-buffers + larger x_ring, and reduces combine tail latency.
+    constexpr uint32_t kHalfSyncRowPassMtCap = 2;
+    const uint32_t effective_mt_max = (p.gate_up_row_passes && p.gate_up_weight_tiles_per_row <= kDstFp32HalfSyncTiles)
+                                          ? std::min(MT_MAX, kHalfSyncRowPassMtCap)
+                                          : MT_MAX;
+    const uint32_t mt_cap = std::min(p.gate_up_dst_tiles / p.gate_up_weight_tiles_per_row, effective_mt_max);
     p.row_tiles_per_sub_block = std::min({mt_cap, mt_max, std::max(1u, p.max_tokens_per_expert / TILE_HEIGHT)});
     // the pieces a gate/up weight block is read as: the most (1 / 2 / 4) of at least 6 KB each. bfp4 16-column-unit
     // blocks of 3 tiles a row (13.5 KB: K3, V4.1-Flash, M3) as 2 pieces, pair blocks (9 KB: GLM-5.3 / -Flash, K2.7)
@@ -739,6 +745,11 @@ FlatRoutedExpertPlan make_plan(
         // order); the rest stay idle
         p.down_cores.resize(p.down_output_columns);
         ND = p.down_cores.size();
+    }
+    // Limit the chain length when down receives smaller, more frequent h buffers.
+    if (p.gate_up_pairs_per_core == 1 && p.experts_per_chip >= 16 && p.gate_up_row_passes &&
+        p.row_tiles_per_sub_block == 2 && ND == 32) {
+        p.down_chains = 8;
     }
     const uint32_t base_p = p.down_output_columns / ND, extra = p.down_output_columns % ND;
     p.down_columns_per_core.resize(ND);

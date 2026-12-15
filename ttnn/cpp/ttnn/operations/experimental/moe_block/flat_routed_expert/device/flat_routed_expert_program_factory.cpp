@@ -358,12 +358,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["down_columns"] = 0;  // (the down kernels': their column width's)
     options["down_k_block_tiles"] = 0;
     options["down_block_tiles"] = 0;
+    options["stream_h_halves"] = 0;
     options["down_weight_ring_blocks"] = 0;
     options["combine_writer_index_arg"] = 0;  // (the y writers', running with the combine)
     options["combine_report_arg"] = 0;
     options["combine_handoff_arg"] = 0;
     // h pieces per sub-block down the chains
-    constexpr uint32_t H_PIECES = 32;
+    const bool short_h = MT == 2 && NP == 1 && E >= 16 && p.gate_up_row_passes;
+    const uint32_t H_PIECES = short_h ? 16u : 32u;
 
     // ---- kernels + runtime args ----
     // combine overlap (cfg.cmb_rt): a writer's own args end with its writer index (option combine_writer_index_arg),
@@ -682,7 +684,8 @@ FlatProgramHandles add_flat_routed_expert_program(
              {"down_weight_ring_blocks", ring},
              {"down_columns", pw},
              {"down_k_block_tiles", kd},
-             {"down_block_tiles", slot}});
+             {"down_block_tiles", slot},
+             {"stream_h_halves", short_h && nblk % 2 == 0}});
         const auto kr =
             dm("down_core_writer.cpp",
                cores,
