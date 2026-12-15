@@ -57,33 +57,6 @@ uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
     return rows * k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
 }
 
-HeadModel::PortPlan HeadModel::port_plan(const Coord& coord, XDirection direction, uint32_t link) const {
-    auto increments = [](uint32_t packets) {
-        return packets / kArrivalIncrementEvery + (packets % kArrivalIncrementEvery ? 1 : 0);
-    };
-    const auto& gather_ring = chips.at(coord).gather_ring;
-    PortPlan plan;
-    plan.peer = gather_ring.peer(direction);
-    plan.upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
-    std::vector<Coord> mine = plan.peer ? gather_ring.schedule[static_cast<int>(direction)] : std::vector<Coord>{};
-    std::vector<Coord> upstream_schedule =
-        plan.upstream ? chips.at(*plan.upstream).gather_ring.schedule[static_cast<int>(direction)]
-                      : std::vector<Coord>{};
-    std::vector<uint32_t> upstream_base;
-    uint32_t total_increments = 0;
-    for (const auto& [_, part] : upstream_schedule) {
-        upstream_base.push_back(total_increments);
-        total_increments += increments(chunk_packets(link, part));
-    }
-    for (size_t k = 0; k < mine.size(); ++k) {
-        const auto [shard, part] = mine[k];
-        plan.mine.emplace_back(shard, part, k > 0 ? upstream_base[k - 1] : 0, chunk_packets(link, part));
-    }
-    plan.upstream_increments = total_increments;
-    plan.expected_increments = upstream_schedule.empty() ? 0 : sizing->row_chunks * total_increments;
-    return plan;
-}
-
 std::pair<std::vector<uint32_t>, std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
 HeadModel::shard_order(const Coord& coord) const {
     const auto& gather_ring = chips.at(coord).gather_ring;

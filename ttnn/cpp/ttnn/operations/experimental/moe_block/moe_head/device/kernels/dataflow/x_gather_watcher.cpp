@@ -7,7 +7,7 @@
 // Responsibilities:
 //  - polls its L1 counters, which the upstream fabric_port_sender cores increment over the fabric (a shard a stream)
 //  - once every stream carrying peer group k of chunk m counted it: +1 on XREADY on the first owner in each row
-//    (shared_expert_row_dataflow waits on it); re-arms the counters
+//    and on each local port that forwards this group, then re-arm the counters
 //  - with a second Y direction (WATCHER_ROUTING_ARGS_OFFSET: a per-chip define - the args' offset is a chip value, and
 //    it selects the fabric headers included): that direction's routing exchange send, once the planner instances are
 //    ready, over the fabric into the destination chips' DRAM slots (router_fabric_sends.hpp)
@@ -31,17 +31,18 @@ using namespace tt::tt_fabric;
 
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `watcher_args`), read once in kernel_main.
 // Each incoming stream counts groups in wire order. Wait for all streams
-// carrying a group, then notify the first sender in each row.
+// carrying a group, then notify its relay ports and the first sender in each row.
 struct XGatherWatcherArgs {
     uint32_t num_chunks;                        // [0] the call's row chunks
     uint32_t x_ready_semaphore_address;         // [1] XREADY (its semaphore id: get_semaphore)
     uint32_t num_groups;                        // [2] the remote groups of steps per chunk
     uint32_t engine_rows;                       // [3]
     uint32_t num_counters;                      // [4]
+    uint32_t relay_address;                     // [5] local port readiness counter
     volatile tt_l1_ptr uint32_t* counters;      // in place: num_counters x (counter address, its count a call)
     volatile tt_l1_ptr uint32_t* row_y;         // engine_rows NoC y coordinates
     // in place, per peer group: its streams n, then n x (the stream's counter address, its count's index in a
-    // chunk, its counts a chunk), then the first owner column's NoC x coordinate
+    // chunk, its counts a chunk), the number of relays and their (x, y) pairs, then the first owner column's NoC x
     volatile tt_l1_ptr uint32_t* rank_streams;
     // (skip_padding_chunks only; common args: ChipProgram::live_args) padded_rows.hpp's LiveChunkArgs; [10] rounded up
     // to 64 B: the metadata is read into it
@@ -65,6 +66,7 @@ FORCE_INLINE XGatherWatcherArgs read_x_gather_watcher_args() {
     args.num_groups = moe_block_args::arg(arg_index++);
     args.engine_rows = moe_block_args::arg(arg_index++);
     args.num_counters = moe_block_args::arg(arg_index++);
+    args.relay_address = moe_block_args::arg(arg_index++);
     args.counters = moe_block_args::arg_pointer(arg_index);
     arg_index += 2 * args.num_counters;
     args.row_y = moe_block_args::arg_pointer(arg_index);
@@ -114,6 +116,11 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
                     chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
+            }
+            const uint32_t relays = args.rank_streams[word++];
+            for (uint32_t i = 0; i < relays; ++i, word += 2) {
+                noc_semaphore_inc(
+                    get_noc_addr(args.rank_streams[word], args.rank_streams[word + 1], args.relay_address), 1);
             }
             const uint32_t owner = args.rank_streams[word++];
             for (uint32_t row = 0; row < args.engine_rows; ++row) {

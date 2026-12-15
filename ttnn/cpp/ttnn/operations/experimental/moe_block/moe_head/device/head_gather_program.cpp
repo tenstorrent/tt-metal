@@ -350,7 +350,6 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kGatherLinks, model.gather_links},
         {names::kXGatherCb, kXGatherCb},
         {names::kPacketsPerGroup, model.group},
-        {names::kPacketsPerArrivalIncrement, kArrivalIncrementEvery},
         {names::kEngineColumns, sizing.engine_columns},
         {names::kEngineRows, sizing.engine_rows},
         {names::kFamily0Columns, sizing.family0_size},
@@ -388,17 +387,15 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     routing_args(sender);
     routing_accessors(sender);
     for (const auto& [direction, link, core] : chip.ports) {
-        auto port_plan = model.port_plan(coord, direction, link);
-        const bool fence = !port_plan.mine.empty();
-        std::vector<uint32_t> reader_entries, sender_entries;
-        for (const auto& [shard, part, upstream_base, packets] : port_plan.mine) {
-            reader_entries.insert(reader_entries.end(), {shard, part, upstream_base, packets});
-            sender_entries.insert(sender_entries.end(), {shard, part, packets});
+        const auto& schedule = gather_ring.schedule[static_cast<int>(direction)];
+        std::vector<uint32_t> entries;
+        for (const auto& [shard, part] : schedule) {
+            entries.insert(entries.end(), {shard, part, model.chunk_packets(link, part)});
         }
         const Args reduce_scatter_args = reduce_scatter_block(direction, link);
         Args reader_args = {source_arg(SOURCE_X)};
-        add(reader_args, Args{x_own_address, link, arrival, u32(port_plan.mine.size()), port_plan.upstream_increments});
-        add(reader_args, reader_entries);
+        add(reader_args, Args{x_own_address, link, arrival, u32(schedule.size())});
+        add(reader_args, entries);
         add(reader_args, tables);
         add(reader_args, Args{x_loaded, sizing.engine_columns * sizing.engine_rows});
         add(reader_args, reduce_scatter_args);
@@ -410,12 +407,11 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         add(blocks, latent_block(direction, link));
         add(blocks, logits_block(direction, link));
         add(blocks, send_block(SendKey::x(direction, link)));
-        Args args = {x_own_address, link, arrival, port_plan.expected_increments, ready, u32(fence)};
+        Args args = {x_own_address, link, ready, u32(!schedule.empty())};
         const auto& peer = gather_ring.peer(direction);
         if (peer && !gather_ring.links[static_cast<int>(direction)].empty()) {
             const auto& peer_chip = model.chip(*peer);
             const auto peer_opposite_port = model.virtual_core(peer_chip.port(opposite(direction), link)),
-                       peer_same_port = model.virtual_core(peer_chip.port(direction, link)),
                        watcher_core = model.virtual_core(model.watcher);
             const auto peer_node = model.node(*peer);
             add(args,
@@ -423,20 +419,18 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
                     u32(!peer_chip.gather_ring.schedule[static_cast<int>(opposite(direction))].empty()),
                     u32(peer_opposite_port.x),
                     u32(peer_opposite_port.y),
-                    u32(peer_same_port.x),
-                    u32(peer_same_port.y),
                     u32(*peer_node.mesh_id),
                     u32(peer_node.chip_id),
                     u32(watcher_core.x),
                     u32(watcher_core.y),
                     watch.at({direction, link}),
-                    u32(port_plan.mine.size())});
-            add(args, sender_entries);
+                    u32(schedule.size())});
+            add(args, entries);
             add(args, model.tables(*peer));
             add(args, blocks);
             add(args, fabric_connection_args(*peer, gather_ring.links[static_cast<int>(direction)][link], core));
         } else {
-            constexpr size_t kPeerArgs = 11;  // (the peer's words above: none, all 0)
+            constexpr size_t kPeerArgs = 9;  // (the peer's words above: none, all 0)
             add(args, std::vector<uint32_t>(kPeerArgs, 0));
             add(args, tables);
             add(args, blocks);
@@ -460,13 +454,24 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
             (segment % model.x_segments_per_shard) * groups_per_segment + group % groups_per_segment;
         const auto& carries = carry.at(shard);
         rank_stream_args.push_back(u32(carries.size()));
+        // Entry zero is local. Every later entry relays the preceding
+        // upstream entry, in group order, on the same link.
+        Args relays;
         for (const auto& [carry_direction, carry_link, entry_index, num_entries] : carries) {
+            const auto& outgoing = gather_ring.schedule[static_cast<int>(carry_direction)];
+            if (entry_index + 1 < outgoing.size() &&
+                model.chunk_packets(carry_link, outgoing[entry_index + 1].second)) {
+                const auto port = model.virtual_core(chip.port(carry_direction, carry_link));
+                add(relays, Args{u32(port.x), u32(port.y)});
+            }
             add(rank_stream_args,
                 Args{
                     watch.at({carry_direction, carry_link}),
                     entry_index * groups_per_shard + shard_group,
                     num_entries * groups_per_shard});
         }
+        rank_stream_args.push_back(u32(relays.size() / 2));
+        add(rank_stream_args, relays);
         // The first multicast releases the row. All later owners see it
         // before they can read their own steps from this group.
         const uint32_t first_owner = std::get<0>(sizing.owner(group * group_steps));
@@ -484,7 +489,12 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         }
     }
     Args watcher_args = {
-        sizing.row_chunks, kXReadySemaphore, num_groups - groups_per_shard, sizing.engine_rows, u32(finals.size())};
+        sizing.row_chunks,
+        kXReadySemaphore,
+        num_groups - groups_per_shard,
+        sizing.engine_rows,
+        u32(finals.size()),
+        arrival};
     for (const auto& [counter, count] : finals) {
         add(watcher_args, Args{counter, count});
     }

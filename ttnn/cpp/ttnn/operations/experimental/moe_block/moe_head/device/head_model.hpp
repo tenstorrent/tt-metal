@@ -223,13 +223,7 @@ public:
         }
         return ties.at({from, to});
     }
-    struct PortPlan {
-        std::optional<Coord> peer, upstream;
-        std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> mine;  // (shard, part, upstream base, packets)
-        uint32_t upstream_increments = 0, expected_increments = 0;
-    };
     uint32_t chunk_packets(uint32_t link, uint32_t part) const;
-    PortPlan port_plan(const Coord& coord, XDirection direction, uint32_t link) const;
     std::pair<
         std::vector<uint32_t>,
         std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
