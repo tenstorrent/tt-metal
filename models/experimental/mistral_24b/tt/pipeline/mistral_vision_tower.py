@@ -154,9 +154,9 @@ class MistralVisionTower(LightweightModule):
                 max_width=max_width,
                 device=self.mesh_device,
             )
-            torch_position_ids = ttnn.to_torch(
-                position_ids, mesh_composer=ConcatMeshToTensor(self.mesh_device, dim=0)
-            )[: position_ids.shape[-1]]
+            torch_position_ids = ttnn.to_torch(position_ids, mesh_composer=ConcatMeshToTensor(self.mesh_device, dim=0))[
+                : position_ids.shape[-1]
+            ]
             ttnn.deallocate(position_ids)
 
             position_embeddings = self.patch_positional_embedding.get_rot_mats(torch_position_ids)
