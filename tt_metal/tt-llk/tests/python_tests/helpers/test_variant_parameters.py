@@ -779,23 +779,6 @@ class SFPU_DROPOUT_PARAMS(TemplateParameter):
 
 
 @dataclass
-class SFPU_SOFTPLUS_PARAMS(TemplateParameter):
-    """Softplus beta and threshold as fp32-bit macros, 1/beta derived (the Quasar header selects on ``#ifdef``)."""
-
-    softplus_beta: float = 1.0
-    softplus_threshold: float = 20.0
-
-    def convert_to_cpp(self) -> str:
-        return "\n".join(
-            (
-                f"#define SFPU_SOFTPLUS_BETA_BITS {fp32_bits(self.softplus_beta):#010x}u",
-                f"#define SFPU_SOFTPLUS_BETA_RECIPROCAL_BITS {fp32_bits(1.0 / self.softplus_beta):#010x}u",
-                f"#define SFPU_SOFTPLUS_THRESHOLD_BITS {fp32_bits(self.softplus_threshold):#010x}u",
-            )
-        )
-
-
-@dataclass
 class DISABLE_SRC_ZERO_FLAG(TemplateParameter):
     disable_src_zero_flag: bool
 

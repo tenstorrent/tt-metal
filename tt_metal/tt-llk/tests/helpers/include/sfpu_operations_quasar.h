@@ -227,10 +227,10 @@ constexpr std::uint32_t kDropoutScaleBits   = 0x40000000u; // scale = 2.0f
 #endif
 
 // Softplus defaults (beta = 1, threshold = 20) match UnarySFPUGolden._softplus; SFPU_SOFTPLUS_PARAMS overrides them.
-#ifdef SFPU_SOFTPLUS_BETA_BITS
-constexpr std::uint32_t kSoftplusBetaBits           = SFPU_SOFTPLUS_BETA_BITS;
-constexpr std::uint32_t kSoftplusBetaReciprocalBits = SFPU_SOFTPLUS_BETA_RECIPROCAL_BITS;
-constexpr std::uint32_t kSoftplusThresholdBits      = SFPU_SOFTPLUS_THRESHOLD_BITS;
+#ifdef SOFTPLUS_TEST_BETA
+constexpr std::uint32_t kSoftplusBetaBits           = SOFTPLUS_TEST_BETA;
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = SOFTPLUS_TEST_BETA_RECIP;
+constexpr std::uint32_t kSoftplusThresholdBits      = SOFTPLUS_TEST_THRESHOLD;
 #else
 constexpr std::uint32_t kSoftplusBetaBits           = 0x3F800000u; // 1.0f
 constexpr std::uint32_t kSoftplusBetaReciprocalBits = 0x3F800000u; // 1.0f
