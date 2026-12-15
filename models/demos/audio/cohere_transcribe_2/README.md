@@ -121,6 +121,12 @@ malloc tuning, two audio preprocessing workers). The audio features of each
 request pass to the engine through files in `/dev/shm`; in a container, give
 `/dev/shm` room (for example `docker run --shm-size 8g`).
 
+The published number was measured on one processor of a board that carries two,
+with the server limited to that processor's device node and to four CPU threads
+(two cores), `MESH_DEVICE=P150` (the default of `serve.sh`), and
+`TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto`
+set so that tt-metal opens a single processor.
+
 ### 6. Transcribe
 
 `POST /v1/audio/transcriptions` takes one whole recording per request:
