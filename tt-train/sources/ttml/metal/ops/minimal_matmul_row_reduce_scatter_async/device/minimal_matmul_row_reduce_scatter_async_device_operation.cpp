@@ -14,6 +14,7 @@
 #include "ttnn/mesh_device_operation_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
+#include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -135,6 +136,22 @@ void validate_config(
         cfg.subblock_h * cfg.subblock_w,
         get_dest_reg_count(ckc));
 }
+
+// A transposed operand's label, with its last two dims swapped.
+TensorTopology swap_last_two_dims(const ttnn::Tensor& tensor) {
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    const TensorTopology& label = tensor.tensor_topology();
+    const auto rank = static_cast<uint32_t>(tensor.logical_shape().rank());
+    auto placements = label.placements();
+    for (auto& placement : placements) {
+        if (ttnn::operations::ccl::common::placement_shards_tensor_dim(placement, rank - 1, rank)) {
+            placement = Shard{static_cast<int>(rank) - 2};
+        } else if (ttnn::operations::ccl::common::placement_shards_tensor_dim(placement, rank - 2, rank)) {
+            placement = Shard{static_cast<int>(rank) - 1};
+        }
+    }
+    return TensorTopology(label.distribution_shape(), std::move(placements), label.mesh_coords());
+}
 }  // namespace
 
 MinimalMatmulRowReduceScatterAsyncDeviceOperation::program_factory_t
@@ -143,12 +160,14 @@ MinimalMatmulRowReduceScatterAsyncDeviceOperation::select_program_factory(
     return MinimalMatmulRowReduceScatterAsyncProgramFactory{};
 }
 
-void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cache_miss(
+// What the program hash does not cover: where the tensors and the semaphores are.
+void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     const auto& x = tensor_args.input_tensor;
     const auto& w = tensor_args.weight_tensor;
     const auto& buffer = tensor_args.persistent_buffer;
-    const DeviceTensorRequirements req{.dtypes = {DataType::BFLOAT16}, .memory_layout = std::nullopt};
+    const DeviceTensorRequirements req{
+        .dtypes = {DataType::BFLOAT16}, .memory_layout = std::nullopt, .buffer_type = BufferType::DRAM};
     check_device_tensor(x, kOp, "input", req);
     check_device_tensor(w, kOp, "weight", req);
     check_device_tensor(
@@ -165,6 +184,38 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
             buffer.mesh_buffer().address() != w.mesh_buffer().address(),
         "{}: persistent_buffer must not share a buffer with input or weight",
         kOp);
+
+    TT_FATAL(
+        attrs.semaphores.size() == 2,
+        "multi_device_global_semaphore must hold 2 semaphores (one per ring direction), got {}",
+        attrs.semaphores.size());
+    const ttnn::CoreCoord device_grid = x.device()->compute_with_storage_grid_size();
+    const ttnn::CoreRange all_cores({0, 0}, {device_grid.x - 1, device_grid.y - 1});
+    for (const auto& sem : attrs.semaphores) {
+        TT_FATAL(
+            sem.device() == x.device(),
+            "{}: multi_device_global_semaphore must belong to the input's mesh device",
+            kOp);
+        TT_FATAL(
+            std::get<0>(sem.attribute_values()).contains(all_cores),
+            "multi_device_global_semaphore must be created on the whole compute grid {}",
+            all_cores.str());
+    }
+    // One counter per direction: the same semaphore twice would let one direction's sums satisfy the other's wait.
+    TT_FATAL(
+        attrs.semaphores[0].address() != attrs.semaphores[1].address(),
+        "{}: multi_device_global_semaphore lists the same semaphore twice",
+        kOp);
+    TT_FATAL(attrs.cluster_axis.has_value(), "cluster_axis must be set: it names the ring the rows are scattered over");
+    check_programs_cover_their_rings(tensor_args, attrs.cluster_axis.value(), attrs.ring_size);
+}
+
+void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cache_miss(
+    const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    validate_on_program_cache_hit(attrs, tensor_args);
+    const auto& x = tensor_args.input_tensor;
+    const auto& w = tensor_args.weight_tensor;
+    const auto& buffer = tensor_args.persistent_buffer;
     check_default_tile(x, "input");
     check_default_tile(w, "weight");
     check_default_tile(buffer, "persistent_buffer");
@@ -227,28 +278,15 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         "and persistent_buffer {}",
         out_dtype,
         buffer.dtype());
-
-    TT_FATAL(
-        attrs.semaphores.size() == 2,
-        "multi_device_global_semaphore must hold 2 semaphores (one per ring direction), got {}",
-        attrs.semaphores.size());
-    const ttnn::CoreCoord device_grid = x.device()->compute_with_storage_grid_size();
-    const ttnn::CoreRange all_cores({0, 0}, {device_grid.x - 1, device_grid.y - 1});
-    for (const auto& sem : attrs.semaphores) {
+    if (attrs.output_mem_config.has_value()) {
         TT_FATAL(
-            sem.device() == x.device(),
-            "{}: multi_device_global_semaphore must belong to the input's mesh device",
-            kOp);
-        TT_FATAL(
-            std::get<0>(sem.attribute_values()).contains(all_cores),
-            "multi_device_global_semaphore must be created on the whole compute grid {}",
-            all_cores.str());
+            attrs.output_mem_config->buffer_type() == BufferType::DRAM,
+            "{}: the output must be in DRAM. Got: {}",
+            kOp,
+            enchantum::to_string(attrs.output_mem_config->buffer_type()));
     }
-    // One counter per direction: the same semaphore twice would let one direction's sums satisfy the other's wait.
-    TT_FATAL(
-        attrs.semaphores[0].address() != attrs.semaphores[1].address(),
-        "{}: multi_device_global_semaphore lists the same semaphore twice",
-        kOp);
+
+    const ttnn::CoreCoord device_grid = x.device()->compute_with_storage_grid_size();
     TT_FATAL(attrs.num_links >= 1, "num_links must be >= 1, got {}.", attrs.num_links);
     // The senders run on the sink row's free data movers, one core each.
     const ttnn::CoreCoord matmul_grid =
@@ -260,13 +298,11 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         attrs.num_links,
         attrs.num_directions * attrs.num_links,
         matmul_grid.x);
-    TT_FATAL(attrs.cluster_axis.has_value(), "cluster_axis must be set: it names the ring the rows are scattered over");
     // Two devices are each other's neighbour both ways and need no wrap-around link.
     TT_FATAL(
         attrs.ring_size == 2 || ttnn::ccl::is_axis_wrap_wired(*x.device(), attrs.cluster_axis.value()),
         "The reduce-scatter runs on a ring, but mesh axis {} has no wrap-around link on this mesh",
         attrs.cluster_axis.value());
-    check_programs_cover_their_rings(tensor_args, attrs.cluster_axis.value(), attrs.ring_size);
     const size_t available_links = ttnn::operations::ccl::common::get_num_links(*x.device(), attrs.cluster_axis);
     TT_FATAL(
         attrs.num_links <= available_links,
@@ -301,15 +337,18 @@ MinimalMatmulRowReduceScatterAsyncDeviceOperation::create_output_tensors(
     return ttnn::create_device_tensor(compute_output_specs(attrs, tensor_args), tensor_args.input_tensor.device());
 }
 
-// The product takes the operands' labels combined, as a plain matmul's output would. The reduce-scatter sums it over
-// cluster_axis and leaves each device of the ring its stripe of the rows.
+// The product takes the operands' labels combined, as a plain matmul's output would, a transposed operand's with its
+// last two dims swapped. The reduce-scatter sums it over cluster_axis and leaves each device of the ring its stripe of
+// the rows.
 std::vector<TensorTopology> MinimalMatmulRowReduceScatterAsyncDeviceOperation::compute_output_topologies(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     namespace common = ttnn::operations::ccl::common;
     const auto& x = tensor_args.input_tensor;
-    const TensorTopology& input_label = x.tensor_topology();
-    TensorTopology product_label = common::union_topology(
-        {std::cref(input_label), std::cref(tensor_args.weight_tensor.tensor_topology())}, input_label.mesh_coords());
+    const auto& w = tensor_args.weight_tensor;
+    const TensorTopology input_label = attrs.transpose_a ? swap_last_two_dims(x) : x.tensor_topology();
+    const TensorTopology weight_label = attrs.transpose_b ? swap_last_two_dims(w) : w.tensor_topology();
+    TensorTopology product_label =
+        common::union_topology({std::cref(input_label), std::cref(weight_label)}, input_label.mesh_coords());
     const auto rank = static_cast<uint32_t>(x.logical_shape().rank());
     std::optional<TensorTopology> output_label = common::reduce_scatter_output_topology(
         product_label, attrs.cluster_axis, x.device()->shape(), rank, static_cast<int32_t>(rank) - 2);
@@ -334,11 +373,12 @@ ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
     bool bidirectional) {
     using OperationType =
         ttml::metal::ops::minimal_matmul_row_reduce_scatter_async::MinimalMatmulRowReduceScatterAsyncDeviceOperation;
-    // The ring size below comes from the input's mesh, before validation runs.
+    // The ring size and the link count below come from the input's mesh and cluster_axis, before validation runs.
     TT_FATAL(
         input_tensor.storage_type() == StorageType::DEVICE && input_tensor.is_allocated(),
         "{}: input must be an allocated device tensor",
         kOp);
+    TT_FATAL(cluster_axis.has_value(), "{}: cluster_axis must be set", kOp);
     auto* device = input_tensor.device();
     const uint32_t ring_size = ttnn::ccl::get_topological_dimension(input_tensor, cluster_axis);
     // Two devices have one neighbour each, so there both directions are the same one.

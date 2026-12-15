@@ -741,6 +741,37 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, OutputIsLabelledAsSplitAlo
     }
 }
 
+// A transposed operand's label is read in the product's dims. The other mesh axis has one device here: it keeps a
+// split of the columns, and a split of the rows reads as the whole on it.
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, OutputLabelFollowsTheTransposes) {
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    auto* device = &ttml::autograd::ctx().get_device();
+    const Shape s{512, 64, 128};
+    const auto semaphores = make_semaphores(device);
+    const std::array<ttnn::Tensor, 2> buffers = {make_buffer(s), make_buffer(s)};
+    const uint32_t other_axis = 1 - cluster_axis();
+    const auto split_on_other_axis = [&](const ttnn::Shape& shape, int dim) {
+        const auto mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, dim, other_axis);
+        return ttml::core::from_vector(
+            std::vector<float>(shape.volume(), 0.0F), shape, device, ttnn::Layout::TILE, mapper.get());
+    };
+
+    const DeviceInputs split_n{
+        .x = {ttml::core::zeros(ttnn::Shape({s.M, s.K}), device)},
+        .w = split_on_other_axis(ttnn::Shape({s.N, s.K}), 0)};
+    const auto by_columns = call_op(split_n, 0, buffers[0], semaphores, {.transpose_b = true});
+    ASSERT_EQ(by_columns.tensor_topology().placements().size(), 2U);
+    const auto* columns = std::get_if<Shard>(&by_columns.tensor_topology().placements()[other_axis]);
+    ASSERT_NE(columns, nullptr);
+    EXPECT_EQ(columns->dim, 1);
+
+    const DeviceInputs split_m{
+        .x = {split_on_other_axis(ttnn::Shape({s.K, s.M}), 1)},
+        .w = ttml::core::zeros(ttnn::Shape({s.K, s.N}), device),
+        .transpose_a = true};
+    expect_sharded_along(call_op(split_m, 0, buffers[1], semaphores, {}), 0);
+}
+
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     auto* device = &ttml::autograd::ctx().get_device();
     const ttnn::CoreCoord grid = device->compute_with_storage_grid_size();
@@ -755,6 +786,7 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
         std::optional<uint32_t> num_links = 1U;
         std::optional<Block> block;
         bool transpose_a = false;
+        std::optional<ttnn::MemoryConfig> memory_config;
     };
     const Call good{
         zeros(ttnn::Shape({s.M, s.K})),
@@ -770,7 +802,7 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
             c.axis,
             c.num_links,
             make_config(c.block, std::nullopt),
-            std::nullopt,
+            c.memory_config,
             std::nullopt,
             std::nullopt,
             c.transpose_a);
@@ -783,6 +815,14 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     Call c = good;
     c.x = good.x.cpu();
     expect_rejected(c, "input must be an allocated device tensor");
+
+    c = good;
+    c.x = ttnn::to_memory_config(good.x, ttnn::L1_MEMORY_CONFIG);
+    expect_rejected(c, "input must be in DRAM");
+
+    c = good;
+    c.memory_config = ttnn::L1_MEMORY_CONFIG;
+    expect_rejected(c, "the output must be in DRAM");
 
     c = good;
     c.w = zeros(ttnn::Shape({2 * s.K, s.N}));
@@ -835,6 +875,7 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
 
     c = good;
     c.axis = std::nullopt;
+    c.num_links = std::nullopt;
     expect_rejected(c, "cluster_axis must be set");
 
     c = good;

@@ -301,6 +301,8 @@ void kernel_main() {
     }
 
     auto& router = connection.get(0).sender;
+    // The plain NOC writes below (the taken counts) leave the router's stateful write alone only on dedicated NOCs.
+    static_assert(noc_mode == DM_DEDICATED_NOC);
     router.setup_stateful_send_cmd_bufs();
     uint32_t free_router_slots = 0;
     auto send_packet = [&](uint32_t header_addr, uint32_t bytes) __attribute__((always_inline)) {
