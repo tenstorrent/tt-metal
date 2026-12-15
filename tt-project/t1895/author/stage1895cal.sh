@@ -6,7 +6,7 @@
 #   2. ex4-s45, the one case calibrated on the lost box: R copied in the box from its render folder to $K/author/ex4-s45/R
 #      (R.sha256 checked, 243 frames), and the frozen calibration records from the project host beside it (SHA256 checked);
 #   3. proof: one calibration run of ex4-s45 against the dense clip made again on this lane (only when remake/ex4.check
-#      says all four clips equal the frozen ones), its rows and bound fields compared with the frozen calib1.json:
+#      says all four clips equal the frozen ones), its rows (all but the `path` leaves, which name the lane folder) and bound fields compared with the frozen calib1.json:
 #      rows/proof-c21u08/PROOF.txt ends with `PROOF1895C equal` or `PROOF1895C DIFFERS`.
 # Host CPUs only, nice 19, 4 threads, under the box's cpu lock (waited for at most 280 s); no chip access, no token.
 set -uo pipefail
@@ -50,10 +50,13 @@ python3 -I - $P/calib.json $D/rows/$C/calib1.json > $P/PROOF.txt <<'EOF'
 import json, sys
 n, f = (json.load(open(p)) for p in sys.argv[1:3])
 keys = ("case", "mode", "tool_sha256", "acc1895v2_sha256", "decoder", "dependencies", "frames", "size", "rows")
-bad = [k for k in keys if n.get(k) != f.get(k)]
+def strip(x):  # the four `path` leaves name the lane folder: not a measured value
+    if isinstance(x, dict): return {k: strip(v) for k, v in x.items() if k != "path"}
+    return [strip(v) for v in x] if isinstance(x, list) else x
+bad = [k for k in keys if strip(n.get(k)) != strip(f.get(k))]
 print("proof of the rows rig on yyz2-c21u08: one calibration run of ex4-s45 (dense clip made again there, R copied there) against the frozen calib1.json")
 for k in keys:
-    print(f"  {k}: {'equal' if k not in bad else 'DIFFERS'}")
+    print(f"  {k}: {'equal' if k not in bad else 'DIFFERS'}" + (" (every value; the path leaves, which name the lane folder, left out)" if k == "rows" else ""))
 print("PROOF1895C equal" if not bad else "PROOF1895C DIFFERS: " + " ".join(bad))
 EOF
 tail -n 1 $P/PROOF.txt
