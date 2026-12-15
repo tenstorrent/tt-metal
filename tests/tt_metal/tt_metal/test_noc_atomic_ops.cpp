@@ -159,6 +159,42 @@ TEST_F(NocAtomicOpsFixture, TestAtomicCas) {
     EXPECT_EQ(observed, 9u) << "Raw NOC_AT_INS_CAS did not compare-and-swap as expected.";
 }
 
+// AIHWE-6582: the NIU returns a corrupted pre-op word for an atomic at byte offset 0x8 of a 16B line.
+// Checks that a CAS at word 0 of its line, as EXTERNAL down()'s lock words are (dev_mem_map.h), returns the pre-op word
+// and swaps.
+TEST_F(NocAtomicOpsFixture, TestAtomicCasReturnAtLineWord0Aihwe6582) {
+    if (!is_quasar || !has_noc_cas4) {
+        GTEST_SKIP() << "noc_fast_atomic_cas4 on Quasar NOC API v2/v3 only";
+    }
+    constexpr uint32_t REPORT_OFF = 128u;
+    std::vector<uint32_t> report_init(2, 0u);
+    slow_dispatch::WriteToL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, report_init);
+    run("PROBE_CAS_RET_WORD0", 0u);
+    slow_dispatch::ReadFromL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, 2 * sizeof(uint32_t), result);
+    const std::vector<uint32_t>& report = result;
+    ASSERT_EQ(report.size(), 2u);
+    EXPECT_EQ(report[0], 5u) << "CAS at line offset 0 did not return the pre-op word";
+    EXPECT_EQ(report[1], 9u) << "CAS at line offset 0 did not swap";
+}
+
+// AIHWE-6582: the NIU returns a corrupted pre-op word for an atomic at byte offset 0x8 of a 16B line.
+// Checks the returned word of a CAS at that offset. Disabled: ttsim returns the right value, and the bug only shows on
+// the emulator or silicon.
+TEST_F(NocAtomicOpsFixture, DISABLED_TestAtomicCasReturnAtLineOffset8Aihwe6582) {
+    if (!is_quasar || !has_noc_cas4) {
+        GTEST_SKIP() << "noc_fast_atomic_cas4 on Quasar NOC API v2/v3 only";
+    }
+    constexpr uint32_t REPORT_OFF = 128u;
+    std::vector<uint32_t> report_init(2, 0u);
+    slow_dispatch::WriteToL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, report_init);
+    run("PROBE_CAS_RET_WORD2", 0u);
+    slow_dispatch::ReadFromL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, 2 * sizeof(uint32_t), result);
+    const std::vector<uint32_t>& report = result;
+    ASSERT_EQ(report.size(), 2u);
+    EXPECT_EQ(report[0], 5u) << "CAS at line offset 0x8 returned a wrong pre-op word (AIHWE-6582)";
+    EXPECT_EQ(report[1], 9u) << "CAS at line offset 0x8 did not swap";
+}
+
 // noc_fast_atomic_cas4 must return the pre-op word on success and on failure
 TEST_F(NocAtomicOpsFixture, TestAtomicCasReturnsPreOpValue) {
     if (!is_quasar) {

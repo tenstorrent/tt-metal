@@ -65,7 +65,7 @@ inline __attribute__((always_inline)) void noc_raw_atomic(uint64_t noc_addr, uin
 #endif  // NOC_API_V1
 #endif
 
-#if defined(PROBE_CAS_RET) && defined(ARCH_QUASAR)
+#if (defined(PROBE_CAS_RET) || defined(PROBE_CAS_RET_WORD0) || defined(PROBE_CAS_RET_WORD2)) && defined(ARCH_QUASAR)
 // Uncached (TL1) view of an L1 address. NoC atomics and their responses land at TL1, so
 // these words must be read and written around the DM write-back cache.
 inline volatile tt_l1_ptr uint32_t* uncached(uint32_t addr) {
@@ -166,6 +166,33 @@ void kernel_main() {
         }
         report[5] = *uncached(slot_c);      // expect 0x15 (pre-op returned on failure)
         report[6] = *uncached(word2_addr);  // expect 0x15 (unchanged)
+    }
+#endif
+
+#elif defined(PROBE_CAS_RET_WORD0) || defined(PROBE_CAS_RET_WORD2)
+#if defined(ARCH_QUASAR)
+    // CAS return value by the target's offset in its 16 B line: word 0 is what EXTERNAL down() uses, word 2
+    // (byte offset 0x8) returns a corrupted value on silicon (AIHWE-6582).
+    uint64_t hart;
+    asm volatile("csrr %0, mhartid" : "=r"(hart));
+    if (hart == 2) {
+#if defined(PROBE_CAS_RET_WORD2)
+        constexpr uint32_t TARGET_OFF = 256 + 8;
+#else
+        constexpr uint32_t TARGET_OFF = 256;
+#endif
+        constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
+        const uint32_t target = sem_addr + TARGET_OFF;
+        const uint32_t slot = sem_addr + 32;
+        volatile tt_l1_ptr uint32_t* report = uncached(sem_addr + 128);
+        *uncached(target) = 5;
+        *uncached(slot) = SENTINEL;
+        noc_fast_atomic_cas4<DM_DEDICATED_NOC>(noc_index, get_noc_addr(target), NOC_UNICAST_WRITE_VC, 5, 9, slot);
+        noc_async_atomic_barrier();
+        while (*uncached(slot) == SENTINEL) {
+        }
+        report[0] = *uncached(slot);    // expect 5 (pre-op)
+        report[1] = *uncached(target);  // expect 9 (swapped)
     }
 #endif
 #endif

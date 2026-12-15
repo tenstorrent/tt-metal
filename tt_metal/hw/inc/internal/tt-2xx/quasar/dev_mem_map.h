@@ -191,7 +191,8 @@
 #define MEM_NOC_CAS_RET_SIZE (2 * NUM_DM_CORES * 4)
 
 // Per-semaphore EXTERNAL down() lock words, one per 16B row so the NoC-CAS always addresses
-// the first 4-byte word. Grow with NUM_SEMAPHORES.
+// the first 4-byte word: the NIU returns a corrupted value for an atomic at byte offset 0x8 of a
+// 16B line (AIHWE-6582). Grow with NUM_SEMAPHORES.
 #define MEM_NOC_SEM_LOCK_BASE (MEM_NOC_CAS_RET_BASE + MEM_NOC_CAS_RET_SIZE)
 #define MEM_NOC_SEM_LOCK_SIZE 256  // NUM_SEMAPHORES * 16 (one 16B row per lock)
 
