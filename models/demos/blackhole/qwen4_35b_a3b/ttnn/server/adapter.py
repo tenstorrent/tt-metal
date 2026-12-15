@@ -9,6 +9,7 @@ One plain class (no Generator base, the qwen38_27b_qb2 / qwen36 pattern) that ow
   returns the next drafts.  VA (verdict advance) is NOT driven here (D-330 item 4): host-fed rounds, ``QWEN4_VERDICT_ADVANCE=0`` in the catalog;
 * plugin slot -> physical lane table (``lanes.LaneTable``): the per-user state is lane-resident, ``slot_remap`` only permutes the table.
 Idle lanes run dummy rounds (x = 0, d = 0, parked position).  A row fresh from prefill has ``num_valid_drafts == 0``: its first round is the D-152 forced-reject round (d = 0, drafts are verified, tokens stay exact).
+K-F (DFLASH2_PLAN 3.7): ``QWEN4_DFL_K=<K>`` (default off, everything above unchanged) makes every step a ``[B, 1 + K]`` verify and ``propose_draft_tokens`` commit ``accepted_counts`` rows and return ``[B, K]`` drafts; see ``wide.py``.
 Nothing here allocates device memory after warmup (D-177): SP4 constants are warmed at ``entry.attach`` (``QWEN4_SP4_EAGER_CONSTS``) and the warmup runs both lane pairs before any trace capture.
 """
 
@@ -25,6 +26,7 @@ import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import admission as adm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import dram_budget as dram
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import wide
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.lanes import LaneTable
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.page_pool import PAGE, PoolFull
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.routing import pick_pair
@@ -229,6 +231,10 @@ class _Chunked:
 
 class Qwen4MTPForCausalLM:
     _dz = None  # A12: ``draft_zero.DraftZero`` iff QWEN4_DRAFT_ZERO=1 (class default: flag off never sets or reads anything else)
+    _wide = None  # K-F: ``wide.WideState`` iff QWEN4_DFL_K=<K> (class default: flag off = the width-2 path, nothing of wide.py is read)
+    _carry = (
+        _sel
+    ) = None  # K-F: a folded commit (pos, adv) waiting for the next round; the previous round's prefetched candidate tables
 
     # ---- vLLM inspects this protocol before selecting the TT loader; execution is through prefill_forward / decode_forward
     def embed_input_ids(self, input_ids):
@@ -273,6 +279,9 @@ class Qwen4MTPForCausalLM:
             return sd.SpecReject(
                 reason=f"max_num_seqs={max_num_seqs}: validated MTP V2 ring batches are {ADMITTED_B} (2 rows per user in the 32-row tile, B > 16 refused)"
             )
+        plan = cls._spec_plan_wide(sd, int(max_num_seqs), requested_k)  # K-F: None unless QWEN4_DFL_K is set
+        if plan is not None:
+            return plan
         return sd.SpecPlan(
             effective_k=1,  # k = 1: the plugin admits requested_k >= 1 and reduces to 1
             lanes_per_request=2,
@@ -282,6 +291,40 @@ class Qwen4MTPForCausalLM:
             drafter_state="internal",
             supports_narrow_decode=False,
         )
+
+    @classmethod
+    def _spec_plan_wide(cls, sd, B, requested_k):
+        """K-F: the plan of ``QWEN4_DFL_K=<K>`` (None when the flag is off).  effective_k = K (the plugin needs ``requested_k >= K``: it publishes effective_k as num_speculative_tokens and reserves K + 1 lookahead rows),
+        lanes_per_request = 1 + K rows of the tile, ``k_by_rows`` from QWEN4_DFL_KBR (the per-concurrency draft cap, FlashSpec's K by c).  Never raises: a bad value is a SpecReject.
+        """
+        try:
+            k = wide.dfl_k()
+            if k is None:
+                return None
+            kbr = wide.parse_kbr(os.environ.get(wide.ENV_KBR), k, B)
+        except ValueError as e:
+            return sd.SpecReject(reason=str(e), supported_k=tuple(range(1, wide.k_max(B) + 1)))
+        supported = tuple(range(1, wide.k_max(B) + 1))
+        if k > wide.k_max(B):
+            return sd.SpecReject(
+                reason=f"{wide.ENV}={k}: {B} users x {1 + k} rows = {B * (1 + k)} > the {wide.TILE_ROWS}-row tile",
+                supported_k=supported,
+            )
+        if int(requested_k) < k:
+            return sd.SpecReject(
+                reason=f"{wide.ENV}={k} needs num_speculative_tokens >= {k} (effective_k above the request is refused), got {requested_k}",
+                supported_k=supported,
+            )
+        return sd.SpecPlan(
+            effective_k=k,
+            lanes_per_request=1 + k,
+            extra_bytes_per_seq=0,
+            extra_bytes_per_token=0,  # the drafter's KV / ring is model-owned and allocated at build (K-E)
+            accept_modes=("argmax_ids",),
+            drafter_state="internal",
+            supports_narrow_decode=False,
+            **({"k_by_rows": kbr} if kbr else {}),
+        )  # fmt: skip
 
     @classmethod
     def get_max_tokens_all_users(cls, max_model_len=None, max_num_seqs=1, **kwargs):
@@ -482,7 +525,19 @@ class Qwen4MTPForCausalLM:
 
     # ------------------------------------------------------------------------------------------------------------------ instance
     def __init__(
-        self, model, driver, io, B, context, *, mrope=True, ms_cls=None, vision=None, prefix=None, **vllm_kwargs
+        self,
+        model,
+        driver,
+        io,
+        B,
+        context,
+        *,
+        mrope=True,
+        ms_cls=None,
+        vision=None,
+        prefix=None,
+        drafter=None,
+        **vllm_kwargs,
     ):
         # **vllm_kwargs: vLLM's ``is_vllm_model`` (interfaces_base) needs ``__init__`` to accept ``vllm_config``; without it ModelConfig refuses
         # ``--runner generate`` whenever this class is what an architecture resolves to (the bare arch registered by hand, VLLM_PLUGINS="").  Never
@@ -539,6 +594,24 @@ class Qwen4MTPForCausalLM:
         self._live_log = None  # live-lane set of the last decode round (logged when it changes)
         self._warmed_prefill = False
         self.stats = SimpleNamespace(rounds=0, prefills=0, flushes=0)
+        k = (
+            wide.dfl_k()
+        )  # K-F: QWEN4_DFL_K=<K>, default off (``_wide`` stays the class default None and no line below runs)
+        if k is not None:
+            self._wide = wide.WideState(self.B, k, model, drafter)
+            if wide.step_timing():
+                self._wide.timer = wide.RoundTimer(time.perf_counter, logger.info)
+            if self.paged is not None:
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn.paged_kv import EXTRA
+
+                if EXTRA < wide.required_extra(
+                    k
+                ):  # the pool maps tokens + EXTRA rows per lane: a K-draft round writes W = 1 + K rows
+                    raise ValueError(
+                        f"{wide.ENV}={k}: paged_kv.EXTRA = {EXTRA} < {wide.required_extra(k)} rows past a request's last token (a round writes {1 + k} rows): K-D raises EXTRA from the flag"
+                    )
+        elif drafter is not None:
+            raise ValueError(f"drafter= given but {wide.ENV} is not set")
 
     def confirm_prefix_cache_hit(self, token_ids, mm_items, num_computed_tokens):
         """The scheduler's question (``confirms_prefix_cache_hits``): of vLLM's ``num_computed_tokens`` hash hit, how many will this model really skip?  Pure and idempotent (no request id, no abort notice): the answer is
@@ -648,6 +721,8 @@ class Qwen4MTPForCausalLM:
         """Idle rounds: round 0 compiles eagerly, the first rounds capture the stage traces and the commit trace."""
         if not self._warmed_prefill:
             self.warmup_model_prefill()
+        if self._wide is not None:  # K-F
+            return self._warmup_decode_wide(enable_trace)
         z = np.zeros(self.B, dtype=np.int64)
         for _ in range(TRACE_WARMUP_ROUNDS if enable_trace else 1):
             self._round(z, z, np.full(self.B, PARK_POS, dtype=np.int64), np.zeros(self.B, dtype=bool))
@@ -1210,7 +1285,9 @@ class Qwen4MTPForCausalLM:
                        sampling_params=None, slot_remap=None, **kwargs):  # fmt: skip
         sd = _spec()
         if "spec_mode" not in kwargs:
-            raise ValueError("Qwen4MTPForCausalLM serves only the [B, 2] verify call (supports_narrow_decode is False)")
+            raise ValueError(
+                f"Qwen4MTPForCausalLM serves only the [B, {2 if self._wide is None else 1 + self._wide.K}] verify call (supports_narrow_decode is False)"
+            )
         if kwargs["spec_mode"] != "argmax_ids":
             raise ValueError(f"spec_mode {kwargs['spec_mode']!r}: only argmax_ids is served")
         if kwargs.get("reload_inputs", True) is not True or "reset_batch" in kwargs:
@@ -1219,6 +1296,8 @@ class Qwen4MTPForCausalLM:
             )
         tokens, start_pos = torch.as_tensor(tokens), torch.as_tensor(start_pos)
         nv, acc_prev = kwargs["num_valid_drafts"], kwargs["accepted_counts"]
+        if self._wide is not None:  # K-F: the [B, 1 + K] verify
+            return self._decode_wide(tokens, start_pos, nv, acc_prev, slot_remap, kwargs)
         if tuple(tokens.shape) != (self.B, 2) or tuple(start_pos.shape) != (self.B, 2):
             raise ValueError(
                 f"verify block must be [{self.B}, 2], got tokens {tuple(tokens.shape)}, start_pos {tuple(start_pos.shape)}"
@@ -1289,6 +1368,10 @@ class Qwen4MTPForCausalLM:
 
     def _flush(self):
         """A round whose propose never ran (every row finished): commit it with no acceptance, so the next round / prefill finds the model idle."""
+        if (
+            self._wide is not None
+        ):  # K-F: nothing accepted = every lane advances one row; a carried (folded) commit is issued now
+            return self._flush_wide(carry=True)
         if self._pending is not None:
             self.stats.flushes += 1
             self._commit(np.zeros(self.B, dtype=bool))
@@ -1301,6 +1384,8 @@ class Qwen4MTPForCausalLM:
 
     def propose_draft_tokens(self, num_drafts, committed_tokens, committed_positions, accepted_counts, hidden=None):
         sd = _spec()
+        if self._wide is not None:  # K-F: commit accepted_counts rows, return [B, K] drafts
+            return self._propose_wide(num_drafts, committed_tokens, accepted_counts)
         sd.check_spec_side_tensors(torch.zeros(self.B, dtype=torch.int32), accepted_counts, self.B, 1, call="propose")
         p = self._pending
         if p is None:  # no verify ran since the last commit (a plain step): nothing to continue
@@ -1334,6 +1419,261 @@ class Qwen4MTPForCausalLM:
         return sd.DraftOutput(
             draft_token_ids=torch.from_numpy(draft), num_valid=torch.from_numpy(live.astype(np.int32))
         )
+
+    # ------------------------------------------------------------------------------------------------------------------ K-F: [B, 1 + K] verify (QWEN4_DFL_K), see wide.py
+    def set_draft_ceiling(self, k):
+        """The runtime 'use fewer drafts' bound: every proposal offers at most ``k`` drafts per row (0 = none: every step is a nv = 0 verify).  Takes effect at the next propose; a compiled width the rows no longer need is skipped."""
+        if self._wide is None:
+            raise ValueError(f"{wide.ENV} is not set")
+        if not 0 <= int(k) <= self._wide.K:
+            raise ValueError(f"draft ceiling {k} outside [0, K={self._wide.K}]")
+        self._wide.ceiling = int(k)
+
+    def _note_live(self, live):
+        lv = tuple(int(x) for x in np.flatnonzero(live))
+        if lv != self._live_log:  # logged on change only (as the width-2 path)
+            logger.info(
+                "[qwen4] live rows %s -> %s (lanes %s) at round %d", self._live_log, lv, [self.lanes.lane[r] for r in lv], self.stats.rounds
+            )  # fmt: skip
+            self._live_log = lv
+
+    def _decode_wide(self, tokens, start_pos, nv, acc_prev, slot_remap, kwargs):
+        """The plugin's ``[B, 1 + K]`` verify block -> one round at the narrowest compiled width that holds every row's drafts.  Column 0 = x at position p, columns 1..nv = drafts at p + 1 .. p + nv, the columns past nv are the plugin's
+        PLACEHOLDER / -1 and reach the model as the dummy 0 (they are never accepted: the walk and ``commit_lengths`` stop at nv).  Returns the argmax ids ``[B, 1 + K]`` (columns past the round's width are 0: never read, the walk counts <= nv + 1).
+        Host cost per round is O(B x W) in a handful of numpy ops (no per-row Python); the commit of the previous round rides in the launch (``commit=``) when the model folds it, the feeds go as ONE packed block (``feed=``),
+        and the next round's candidate positions / PLE contexts are built inside the launch -> read window."""
+        sd, w = _spec(), self._wide
+        K, B, T = w.K, self.B, w.timer
+        if T is not None:
+            T.mark("df_in")
+        tokens, start_pos = torch.as_tensor(tokens), torch.as_tensor(start_pos)
+        if tuple(tokens.shape) != (B, 1 + K) or tuple(start_pos.shape) != (B, 1 + K):
+            raise ValueError(
+                f"verify block must be [{B}, {1 + K}] ({wide.ENV}={K}), got tokens {tuple(tokens.shape)}, start_pos {tuple(start_pos.shape)}"
+            )
+        sd.check_spec_side_tensors(nv, acc_prev, B, K)
+        self._flush_wide(
+            carry=False
+        )  # an uncommitted round is committed as 'nothing accepted'; the carried commit rides in this round
+        self.lanes.remap(slot_remap)
+        tok, sp, nvn = tokens.numpy().astype(np.int64), start_pos.numpy().astype(np.int64), nv.numpy().astype(np.int64)
+        pos0 = sp[:, 0]
+        live = pos0 >= 0
+        self._note_live(live)
+        if (
+            live.any() and int(pos0[live].max()) + 2 > self.context
+        ):  # the plugin's own limit (last input position <= max_model_len - 2); the W rows past it are mapped (paged_kv.EXTRA >= W, checked at build)
+            raise Qwen4RequestError(f"position {int(pos0[live].max())} + 2 exceeds the context {self.context}")
+        offered = wide.offered(live, nvn, K)  # [B, K]: the real draft columns
+        if (offered & ((tok[:, 1:] < 0) | (sp[:, 1:] != pos0[:, None] + 1 + np.arange(K)[None, :]))).any():
+            raise ValueError(
+                "verify block: a draft column inside num_valid_drafts must carry a token >= 0 at position p + 1 + j"
+            )
+        nv_live = np.where(live, nvn, 0)
+        width = wide.pick_width(w.widths, 1 + int(nv_live.max()))
+        x = np.where(live, tok[:, 0], 0).astype(np.int64)
+        d = np.where(offered, tok[:, 1:], 0).astype(np.int64)[:, : width - 1]
+        pos = np.where(live, pos0, PARK_POS)
+        self._shifts(self.lanes.to_lanes(live), kwargs.get("rope_deltas_all_users"))
+        x_l, d_l, pos_l, live_l = (self.lanes.to_lanes(v) for v in (x, d, pos, live))
+        commit, self._carry = self._carry, None
+        stage, win = None, SimpleNamespace(cand=None)
+        host = self.model.parts.ple_host if self.model.uses_ple else None
+        if w.feeds:
+            adv_prev = commit[1] if commit is not None else np.ones(B, dtype=np.int64)
+            stage = wide.FeedStage(
+                wide.pack_feed(x_l, pos_l, adv_prev, live_l, self.lanes.to_lanes(nv_live), d_l), width
+            )
+            sel, self._sel = self._sel, None
+            if (
+                sel is not None
+            ):  # the previous round prefetched the tables of every commit length: lane l continues with candidate ``adv[l]``, valid where its actual position is the candidate's
+                stage.prefetched, stage.prefetched_adv = sel.prefetched, sel.adv
+                stage.prefetched_ok = live_l & (pos_l == sel.next_pos)
+
+        def window():  # host-only work inside the launch -> read window (hidden behind the device round on a split model)
+            t0 = time.perf_counter()
+            win.cand = (
+                wide.candidates(x_l, d_l, pos_l, host.contexts[:B], width)
+                if host is not None
+                else (wide.candidates(x_l, d_l, pos_l, np.zeros((B, 0), dtype=np.int64), width)[0], None)
+            )
+            if stage is not None:
+                stage.cand_pos, stage.cand_ctx = win.cand
+                if w.prefetch:
+                    stage.prefetched_next = self.model.prefetch_candidates(stage)
+            if T is not None:
+                T.span("overlap", t0, time.perf_counter())
+
+        if T is not None:
+            T.mark("launch")
+        ro = self._round_wide(
+            x_l, d_l, pos_l, live_l, width, commit=commit if w.folds else None, feed=stage, window=window
+        )
+        if T is not None:
+            T.mark("read")
+        y = np.asarray(ro.y.numpy() if hasattr(ro.y, "numpy") else ro.y)
+        if y.shape != (B, width):
+            raise ValueError(f"model.round_wide returned y {y.shape}, expected {(B, width)}")
+        cand_pos, cand_ctx = win.cand
+        if ro.ctx_after is not None and cand_ctx is not None and not np.array_equal(np.asarray(ro.ctx_after), cand_ctx):
+            raise ValueError(
+                "model ctx_after differs from the host-derived PLE contexts of the round (wide.candidates)"
+            )
+        self._pending.update(
+            live=live, nv=nv_live, cand_pos=cand_pos, ctx_after=cand_ctx if ro.ctx_after is None else ro.ctx_after,
+            prefetched=None if stage is None else stage.prefetched_next,
+        )  # fmt: skip
+        ids = np.zeros((B, 1 + K), dtype=np.int32)
+        ids[:, :width] = self.lanes.to_rows(y.astype(np.int32))
+        out = sd.VerifyOutput(spec_mode="argmax_ids", argmax_ids=torch.from_numpy(ids), hidden=None)
+        if T is not None:
+            T.mark("df_out", int(live.sum()), width)
+        return out
+
+    def _round_wide(self, x, d, pos, live_lane, width, commit=None, feed=None, window=None):
+        """``_round`` at ``width`` rows: x [B], d [B, width - 1], pos [B] in lane order.  The model returns ``wide.WideOut``.  ``commit`` = (pos, adv) of the previous round for a model that folds it into this round's first programs,
+        ``feed`` = the packed ``FeedStage`` for a model that takes it, ``window`` = host work to run between the launch and the read of a model that splits them (else it runs after the round).
+        """
+        if self.paged is not None:
+            lv = np.zeros(2 * self.paged.h, dtype=bool)
+            lv[: self.B] = live_lane
+            self.paged.set_live(lv)
+        xt, dt, pt = (
+            torch.as_tensor(x, dtype=torch.int64),
+            torch.as_tensor(d, dtype=torch.int64),
+            np.asarray(pos, dtype=np.int64),
+        )
+        kw = {k: v for k, v in (("commit", commit), ("feed", feed)) if v is not None}
+        if self._wide.split:
+            h = self.model.launch_wide(xt, dt, pt, width=width, **kw)
+            if window is not None:
+                window()
+            ro = self.model.read_wide(h)
+        else:
+            ro = self.model.round_wide(xt, dt, pt, width=width, **kw)
+            if window is not None:
+                window()
+        self._pending = {
+            "ro": ro,
+            "ctx_after": ro.ctx_after,
+            "pos": np.asarray(pos, dtype=np.int64),
+            "lane_of_row": list(self.lanes.lane),
+            "width": width,
+        }
+        self.stats.rounds += 1
+        self._wide.width_hist[width] += 1
+        return ro
+
+    def _commit_wide(self, adv):
+        """Host commit of the pending round: ``adv`` [B lanes] in [1, width] = the rows each lane keeps (1 + accepted drafts).  The PLE n-gram contexts advance first, as ``_commit``.  A model that folds the commit gets it with the NEXT
+        round (``commit=(pos, adv)``: no launch, no read here; ``_flush`` / ``_apply_carry`` issue it explicitly before a prefill, a warmup end or a shutdown); any other model is committed now.
+        """
+        p, B = self._pending, self.B
+        host = self.model.parts.ple_host if self.model.uses_ple else None
+        if host is not None and p["ctx_after"] is not None:
+            host.contexts[:B] = wide.select_ctx(p["ctx_after"], adv)
+        if self._wide.folds:
+            self._carry = (p["pos"], np.asarray(adv, dtype=np.int64))
+        else:
+            self.model.commit_wide(p["pos"], adv)
+        self._pending = None
+
+    def _flush_wide(self, carry):
+        """A round whose propose never ran is committed with no acceptance; ``carry``: also issue a carried (folded) commit now (a prefill is about to touch lanes, the warmup / shutdown ends)."""
+        if self._pending is not None:
+            self.stats.flushes += 1
+            self._commit_wide(np.ones(self.B, dtype=np.int64))
+        if carry:
+            self._apply_carry()
+
+    def _apply_carry(self):
+        c, self._carry, self._sel = self._carry, None, None
+        if c is not None:
+            self.model.commit_wide(*c)
+
+    def _warmup_decode_wide(self, enable_trace):
+        """``warmup_model_decode`` for every compiled width: idle rounds capture each width's traces (D-177: nothing allocates after this)."""
+        z = np.zeros(self.B, dtype=np.int64)
+        for width in self._wide.widths:
+            for _ in range(TRACE_WARMUP_ROUNDS if enable_trace else 1):
+                commit, self._carry = self._carry, None
+                self._round_wide(
+                    z,
+                    np.zeros((self.B, width - 1), dtype=np.int64),
+                    np.full(self.B, PARK_POS, dtype=np.int64),
+                    np.zeros(self.B, dtype=bool),
+                    width,
+                    commit=commit if self._wide.folds else None,
+                )
+                self._commit_wide(np.ones(self.B, dtype=np.int64))
+        self._apply_carry()
+        if enable_trace:
+            self.model.reset_state()
+            self._sync()
+        self._wide.width_hist = {w: 0 for w in self._wide.widths}
+
+    def _propose_wide(self, num_drafts, committed_tokens, accepted_counts):
+        """Commit the pending round by the plugin's accepted counts, then draft: ``DraftOutput`` [B, K] (row order) with ``num_valid`` = min(the drafter's own count, the runtime ceiling, ``k_by_rows`` of this step's live rows)."""
+        sd, w = _spec(), self._wide
+        K, B, T = w.K, self.B, w.timer
+        if T is not None:
+            T.mark("pr_in")
+        if int(num_drafts) != K:
+            raise ValueError(f"propose_draft_tokens num_drafts {num_drafts} != {K} ({wide.ENV})")
+        sd.check_spec_side_tensors(torch.zeros(B, dtype=torch.int32), accepted_counts, B, K, call="propose")
+        p = self._pending
+        if p is None:  # no verify ran since the last commit: nothing to continue
+            return sd.DraftOutput(
+                draft_token_ids=torch.zeros(B, K, dtype=torch.int32), num_valid=torch.zeros(B, dtype=torch.int32)
+            )
+        live, nv, ro, lor = p["live"], p["nv"], p["ro"], p["lane_of_row"]
+        adv_row = wide.commit_lengths(accepted_counts.numpy(), live, nv)
+        y_rows = wide.gather(ro.y.numpy() if hasattr(ro.y, "numpy") else ro.y, lor)
+        wide.check_committed_is_the_models_prefix(np.asarray(committed_tokens), adv_row, y_rows, live)
+        adv = wide.scatter(
+            adv_row, lor, fill=1
+        )  # rows -> lanes of THIS round (the table cannot move between decode_forward and propose)
+        live_lane = wide.scatter(live, lor, fill=False)
+        if (
+            getattr(ro, "device_adv", None) is not None
+        ):  # stage 1: the plugin's count is the source; a device verdict must agree
+            wide.check_device_adv(ro.device_adv, adv, live_lane)
+        w.adv_hist += np.bincount(adv_row[live], minlength=K + 2)
+        if ROUND_LOG:
+            logger.info(
+                "[qwen4] round %d live lanes %s committed %s",
+                self.stats.rounds, sorted(lor[r] for r in np.flatnonzero(live)), {lor[r]: int(adv_row[r]) for r in np.flatnonzero(live)},
+            )  # fmt: skip
+        prefetched, cand_pos = p.get("prefetched"), p.get("cand_pos")
+        self._commit_wide(adv)
+        if (
+            w.feeds
+        ):  # the next round continues each lane with candidate adv[l] (known now, before the drafts): its prefetched tables + the candidate position it must find
+            self._sel = SimpleNamespace(prefetched=prefetched, adv=adv, next_pos=cand_pos[adv - 1, np.arange(B)])
+        if T is not None:
+            T.mark("pr_commit")
+        res = w.drafter.propose(ro, adv, live_lane, K)
+        if T is not None:
+            T.mark("pr_draft")
+        ids = np.asarray(res.ids.numpy() if hasattr(res.ids, "numpy") else res.ids, dtype=np.int64)
+        if ids.shape != (B, K):
+            raise ValueError(f"drafter returned ids {ids.shape}, expected {(B, K)}")
+        k_row = np.full(B, K, dtype=np.int64)
+        if res.num_valid is not None:
+            k_row = np.minimum(k_row, wide.gather(np.asarray(res.num_valid, dtype=np.int64), lor))
+        k_row = np.where(live, np.minimum(k_row, w.cap(int(live.sum())) if live.any() else 0), 0)
+        offer = np.arange(K)[None, :] < k_row[:, None]
+        rows_ids = wide.gather(ids, lor)
+        if (offer & (rows_ids < 0)).any():
+            raise ValueError("drafter offered a negative token id")
+        draft = np.where(offer, rows_ids, 0).astype(np.int32)
+        out = sd.DraftOutput(
+            draft_token_ids=torch.from_numpy(draft), num_valid=torch.from_numpy(k_row.astype(np.int32))
+        )
+        if T is not None:
+            T.mark("pr_out")
+        return out
 
     # ------------------------------------------------------------------------------------------------------------------ lifecycle
     def release_request(self, slot):

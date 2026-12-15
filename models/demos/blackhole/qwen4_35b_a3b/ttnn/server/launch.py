@@ -4,6 +4,7 @@
 
 ``python -m models.demos.blackhole.qwen4_35b_a3b.ttnn.server.launch 4`` prints ``export`` lines and the command for B = 4 (any of 4 / 8 / 16);
 ``--off`` prints the all-levers-off bisect entry, ``--va`` the verdict-advance catalog entry (S4, not S1-S3), ``--vlm`` the image entry (qwen4_vlm_b4; its V3 device tower by default, ``--vision-tower=host`` the host tower V2).
+K-F option: ``--dfl-k=K`` (the K-draft verify, DFLASH2_PLAN 3.7: ``num_speculative_tokens`` = K and ``QWEN4_DFL_K=K`` in the server env; ``--dfl-kbr=4:7,8:3`` = the per-concurrency draft caps); unset = the width-2 line, byte-identical.
 S4 options: ``--max-model-len=N`` (the context tier, N <= adapter.max_servable_context() = 16000, or 1048576 with QWEN4_PF_QSA_ROWS=1 where a tier above 16384 is a multiple of 4096; the width buckets follow), ``--interleave-prefill-steps=K`` (plugin decode interleave).
 tests/server/test_launch.py feeds it through vLLM's own parser and engine-config build (mock cluster, no chips).
 """
@@ -16,7 +17,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import levers, wide
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server.adapter import ADMITTED_B, DEFAULT_ROOT
 
 BLACKHOLE_DIR = (
@@ -65,9 +66,18 @@ SPECULATIVE_CONFIG = {
 }
 
 
+def dfl_env(k: int | None, kbr: str | None = None) -> dict:
+    """The K-F flag (adapter ``wide.py``): the env the K-draft adapter reads; {} when ``k`` is None (the default launch)."""
+    if k is None:
+        return {}
+    return {wide.ENV: str(int(k))} | ({} if kbr is None else {wide.ENV_KBR: kbr})
+
+
 def serve_env(
     B: int,
     *,
+    dfl_k: int | None = None,
+    dfl_kbr: str | None = None,
     weights_root: str = DEFAULT_ROOT,
     off: bool = False,
     va: bool = False,
@@ -119,7 +129,7 @@ def serve_env(
             # V3 audit F1 (D-372): the tower's stock 256 / 256 windowed SDPA (rows >= 2048) has static CBs ending at 1,239,040 B, above the decode persistent L1 floor 873,216 B/bank (TT_THROW 'static circular buffers clash' at the prewarm of
             # bucket 2048, i.e. at boot).  128 / 128 ends at 550,912 B, 64 / 64 at 305,152 B (mock P150, which reproduces the silicon CB numbers to the byte).  64 is the fallback if the V3 cell shows 128 too thin or numerically off.
             env["QWEN4_VISION_SDPA_CHUNK"] = VISION_DEVICE_SDPA_CHUNK
-    return env | levers.catalog_env(B, off=off, va=va)
+    return env | levers.catalog_env(B, off=off, va=va) | dfl_env(dfl_k, dfl_kbr)
 
 
 def serve_argv(
@@ -130,12 +140,20 @@ def serve_argv(
     vlm: bool = False,
     max_model_len: int = MAX_MODEL_LEN,
     interleave_prefill_steps: int | None = None,
+    dfl_k: int | None = None,
 ) -> list:
     """``vllm serve``: greedy only (generation_config temperature overridden to 0), prefix cache and chunked prefill off.
     ``--chat-template`` is required by vLLM 0.34 and its text is ignored by the Qwen4 tokenizer (it renders with its own encoder, exact ids).
     """
     if B not in ADMITTED_B:
         raise ValueError(f"B={B}: served tiers are {ADMITTED_B}")
+    if dfl_k is not None and not 1 <= dfl_k <= wide.k_max(B):
+        raise ValueError(
+            f"dfl_k={dfl_k}: B={B} x (1 + K) rows must fit the {wide.TILE_ROWS}-row tile (K <= {wide.k_max(B)})"
+        )
+    spec = (
+        SPECULATIVE_CONFIG if dfl_k is None else SPECULATIVE_CONFIG | {"num_speculative_tokens": dfl_k}
+    )  # the plugin's requested_k must be >= the adapter's K (spec_plan rejects less)
     return [
         "vllm", "serve", model_dir,
         "--trust-remote-code",
@@ -151,14 +169,16 @@ def serve_argv(
         "--tool-call-parser", "qwen3_coder",
         "--enable-auto-tool-choice",
         "--reasoning-parser", "qwen3",
-        "--speculative-config", json.dumps(SPECULATIVE_CONFIG),
+        "--speculative-config", json.dumps(spec),
         "--additional-config", json.dumps({"tt": TT_CONFIG | ({} if interleave_prefill_steps is None else {"decode_interleave_prefill_steps": interleave_prefill_steps})}),
         "--port", str(port),
     ] + (["--limit-mm-per-prompt", json.dumps(MM_LIMITS), "--mm-processor-kwargs", json.dumps(MM_PROCESSOR_KWARGS)] if vlm else [])  # fmt: skip
 
 
 def shell_lines(B: int, **kw) -> list:
-    env_kw = {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
+    env_kw = {k: kw[k] for k in ("dfl_k", "dfl_kbr") if k in kw}
+    env_kw |= {k: kw.pop(k) for k in ("off", "va", "weights_root") if k in kw}
+    kw.pop("dfl_kbr", None)
     vlm, tower = kw.get("vlm", False), kw.pop("vision_tower", "device")
     return [
         f"export {k}={shlex.quote(v)}"
@@ -176,12 +196,14 @@ if __name__ == "__main__":
         opt = {
             a.split("=", 1)[0]: int(a.split("=", 1)[1])
             for a in sys.argv[1:]
-            if a.startswith(("--max-model-len=", "--interleave-prefill-steps="))
+            if a.startswith(("--max-model-len=", "--interleave-prefill-steps=", "--dfl-k="))
         }
+        kbr = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--dfl-kbr=")), None)
         tower = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--vision-tower=")), "device")
         lines = shell_lines(
             int(args[0]), off="--off" in sys.argv, va="--va" in sys.argv, vlm="--vlm" in sys.argv, vision_tower=tower,
             **({"max_model_len": opt["--max-model-len"]} if "--max-model-len" in opt else {}),
             **({"interleave_prefill_steps": opt["--interleave-prefill-steps"]} if "--interleave-prefill-steps" in opt else {}),
+            **({"dfl_k": opt["--dfl-k"], "dfl_kbr": kbr} if "--dfl-k" in opt else {}),
         )  # fmt: skip
     print("\n".join(lines))
