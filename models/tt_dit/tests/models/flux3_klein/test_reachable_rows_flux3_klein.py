@@ -10,8 +10,8 @@ import pytest
 
 import ttnn
 
-from ....models.transformers.flux3_klein import transformer_block_flux3_klein as block
 from ....models.transformers.flux3_klein import matmul_configs_flux3_klein as configs
+from ....models.transformers.flux3_klein import transformer_block_flux3_klein as block
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
 from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH
 from ....pipelines.flux3_klein.pipeline_flux3_klein import MULTI_REFERENCE_TOKEN_BUCKETS, REFERENCE_TOKEN_BUCKETS, SIZES

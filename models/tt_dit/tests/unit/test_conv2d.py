@@ -334,7 +334,7 @@ def test_conv2d_shape_params(
 )
 @pytest.mark.parametrize(("out_mesh_axis", "out_channel_splits"), [(1, 8), (None, 3)], ids=["sharded", "indivisible"])
 def test_conv2d_out_channel_splits_refused(
-    *, mesh_device: ttnn.Device, out_mesh_axis: int | None, out_channel_splits: int
+    *, mesh_device: ttnn.Device, out_mesh_axis: int | None, out_channel_splits: int, expect_error
 ) -> None:
     """Output-channel slices need replicated weights whose output channels divide evenly; otherwise the forward
     raises before any conv runs."""
@@ -353,5 +353,5 @@ def test_conv2d_out_channel_splits_refused(
         torch.randn(1, size, size, channels), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT
     )
 
-    with pytest.raises(ValueError, match="output-channel slices need replicated weights"):
+    with expect_error(ValueError, "output-channel slices need replicated weights"):
         tt_model(tt_input)
