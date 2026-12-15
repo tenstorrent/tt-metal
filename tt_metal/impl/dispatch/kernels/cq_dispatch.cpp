@@ -301,6 +301,11 @@ void notify_host_of_completion_queue_write_pointer() {
         cq_write_interface.completion_fifo_wr_ptr | (cq_write_interface.completion_fifo_wr_toggle << 31);
     volatile tt_l1_ptr uint32_t* completion_wr_ptr_addr = get_cq_completion_write_ptr();
     completion_wr_ptr_addr[0] = completion_wr_ptr_and_toggle;
+#if defined(ARCH_QUASAR)
+    // The NOC write below reads this word from L1, and on Quasar nothing orders a RoCC-issued NOC command after an
+    // earlier store. Without the fence it can send the previous write pointer, and the host waits for data forever.
+    asm volatile("fence" ::: "memory");
+#endif
 #if defined(FABRIC_RELAY)
 #if defined(IS_CQ_DRAM_BACKED) && IS_CQ_DRAM_BACKED == 1
     uint64_t pcie_noc_xy = get_noc_addr_from_bank_id<true>(DRAM_BACKED_CQ_BANK_ID, 0);
