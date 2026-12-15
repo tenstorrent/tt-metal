@@ -1,0 +1,4 @@
+CLIP final-c43101b15110 p1 arm lazy sha cb3e5994dbb07653 sound 6de36759eb4e705f wall_s 51.4 kernels compiled 0 EQUAL | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+CLIP final-c43101b15110 p1 arm first sha cb3e5994dbb07653 sound 6de36759eb4e705f wall_s 49.2 kernels compiled 0 EQUAL | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+LEFT -
+VERDICT ok
