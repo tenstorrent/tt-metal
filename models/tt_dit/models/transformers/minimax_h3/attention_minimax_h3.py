@@ -301,7 +301,7 @@ class MiniMaxH3Attention(Module):
         self.exp_ring_max_k_chunk = 512  # largest k worth trying; `_exp_sdpa_l1_bytes` picks down from here
         self.use_exp_ring_sdpa = (
             self.use_ring
-            and ccl_manager.topology == ttnn.Topology.Ring
+            and ccl_manager.get_topology(self.sp_mesh_axis) == ttnn.Topology.Ring
             and not dynamic_length  # the exp ring op keys its program on the length
             and is_blackhole()
             and tp_factor == 4

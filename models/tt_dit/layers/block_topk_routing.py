@@ -164,7 +164,7 @@ class BlockTopKRouting:
         self.kt = -(-k_max // TILE)
         assert self.kt * TILE <= self.n_blocks_pad, (k_max, self.n_blocks_pad)
         self.math_fidelity = math_fidelity
-        self.topology = ccl_manager.topology
+        self.topology = ccl_manager.get_topology(sp_axis)  # the SP ring's own: hops are planned along it
         assert self.topology in (ttnn.Topology.Ring, ttnn.Topology.Linear), self.topology
 
         # One arrival slot per shard of the ring, living for the run: wait-then-decrement carries a fast peer's early
