@@ -4,12 +4,15 @@
 
 #include "concat_tiled_unaligned_program_factory.hpp"
 
+#include <string>
+
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 
@@ -49,14 +52,14 @@ BandGeometry compute_band_geometry(const std::vector<Tensor>& input_tensors) {
     return g;
 }
 
-// Per-core CB bytes the factory allocates; keep in sync with create_descriptor.
-uint64_t required_cb_bytes(const BandGeometry& g, uint32_t tile_bytes) {
-    // c_in double-buffered, c_rm and c_asm single (whole band each), c_out double-buffered.
+// Per-core DFB bytes the factory allocates; keep in sync with create_program_artifacts.
+uint64_t required_dfb_bytes(const BandGeometry& g, uint32_t tile_bytes) {
+    // in double-buffered, rm and asm_band single (whole band each), out double-buffered.
     return static_cast<uint64_t>(3 * g.total_in_wt + 3 * g.out_wt) * tile_bytes;
 }
 
 // Static conditions only (layout, dtype, dims, alignment); no L1 budget. Shared by the
-// eligibility check and the post-selection sanity check in create_descriptor, which runs
+// eligibility check and the post-selection sanity check in create_program_artifacts, which runs
 // after the output buffer is allocated and therefore must not re-evaluate the budget.
 bool is_supported_tiled_unaligned_config(
     const std::vector<Tensor>& input_tensors,
@@ -127,7 +130,7 @@ bool can_use_tiled_unaligned_concat(
     const tt::DataFormat df = datatype_to_dataformat_converter(dtype);
     const uint32_t tile_bytes = tt::tile_size(df);
 
-    // The CBs must fit in the L1 window that is actually free right now: get_max_l1_space
+    // The DFBs must fit in the L1 window that is actually free right now: get_max_l1_space
     // reads the allocator's lowest occupied compute address, which accounts for every live
     // L1 buffer -- this op's inputs as well as unrelated tensors a model keeps resident.
     // When called before the output buffer exists (the routing hook in ttnn::concat), its
@@ -142,11 +145,13 @@ bool can_use_tiled_unaligned_concat(
         pending_output_bytes = get_pending_l1_output_reservation(
             first, out_padded_shape, output_mem_config, dtype, Layout::TILE, /*require_constructible=*/true);
     }
-    return required_cb_bytes(g, tile_bytes) + pending_output_bytes <= free_l1;
+    return required_dfb_bytes(g, tile_bytes) + pending_output_bytes <= free_l1;
 }
 
-ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ConcatTiledUnalignedProgramFactory::create_program_artifacts(
     const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
+    using tt::tt_metal::experimental::KernelAdvancedOptions;
+
     const auto& input_tensors = tensor_args.input_tensors;
     Tensor& output = tensor_return_value;
     const uint32_t num_tensors = input_tensors.size();
@@ -158,6 +163,21 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
             operation_attributes.groups,
             operation_attributes.output_mem_config),
         "ConcatTiledUnalignedProgramFactory selected for an unsupported configuration");
+
+    // Program-scope resource names, function-local so the unity build cannot collide them across ops.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName IN_DFB{"in"};         // tiled input bands, all tensors sequentially
+    const DFBSpecName RM_DFB{"rm"};         // untilized 32x32 blocks, one entry per input tile
+    const DFBSpecName ASM_DFB{"asm_band"};  // assembled row-major output band
+    const DFBSpecName OUT_DFB{"out"};       // tiled output band
+    const TensorParamName OUTPUT{"output"};
+    std::vector<TensorParamName> INPUTS;
+    INPUTS.reserve(num_tensors);
+    for (uint32_t i = 0; i < num_tensors; ++i) {
+        INPUTS.emplace_back(TensorParamName{"input_" + std::to_string(i)});
+    }
 
     const BandGeometry g = compute_band_geometry(input_tensors);
     const tt::DataFormat df = datatype_to_dataformat_converter(input_tensors[0].dtype());
@@ -184,79 +204,167 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
     auto [ncores, all_cores, core_range, core_range_cliff, nbands_per_core, nbands_per_core_cliff] =
         ttnn::split_blocks_for_tilize(available_grid, g.num_bands);
 
-    constexpr uint32_t cb_in = tt::CBIndex::c_0;    // tiled input bands, all tensors sequentially
-    constexpr uint32_t cb_rm = tt::CBIndex::c_1;    // untilized 32x32 blocks, one page per input tile
-    constexpr uint32_t cb_asm = tt::CBIndex::c_2;   // assembled row-major output band
-    constexpr uint32_t cb_out = tt::CBIndex::c_16;  // tiled output band
-
-    ProgramDescriptor desc;
-    auto add_cb = [&](uint32_t index, uint32_t num_pages) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = num_pages * tile_bytes,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(index),
-                .data_format = df,
-                .page_size = tile_bytes,
-            }}},
+    Group<DataflowBufferSpec> dataflow_buffers;
+    dataflow_buffers.reserve(4);
+    auto add_dfb = [&](const DFBSpecName& name, uint32_t num_entries) {
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = tile_bytes,
+            .num_entries = num_entries,
+            .data_format_metadata = df,
         });
     };
-    add_cb(cb_in, 2 * g.total_in_wt);
-    add_cb(cb_rm, g.total_in_wt);
-    add_cb(cb_asm, g.out_wt);
-    add_cb(cb_out, 2 * g.out_wt);
+    add_dfb(IN_DFB, 2 * g.total_in_wt);
+    add_dfb(RM_DFB, g.total_in_wt);
+    add_dfb(ASM_DFB, g.out_wt);
+    add_dfb(OUT_DFB, 2 * g.out_wt);
 
-    // Reader: per band, each input's tile-row back to back.
-    KernelDescriptor reader_desc;
-    {
-        KernelDescriptor::CompileTimeArgs ct_args = {cb_in, num_tensors};
-        for (const auto& t : input_tensors) {
-            TensorAccessorArgs(*t.buffer()).append_to(ct_args);
-        }
-        reader_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
-            "reader_concat_tiled_unaligned.cpp";
-        reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        reader_desc.core_ranges = all_cores;
-        reader_desc.compile_time_args = std::move(ct_args);
-        reader_desc.config = ReaderConfigDescriptor{};
+    // Reader: per band, each input's tile-row back to back. It picks the input with a loop index,
+    // so it reaches the inputs positionally through a TensorBindingSequence.
+    Group<TensorBinding> reader_tensor_bindings;
+    std::vector<std::string> input_accessor_names;
+    reader_tensor_bindings.reserve(num_tensors);
+    input_accessor_names.reserve(num_tensors);
+    for (uint32_t i = 0; i < num_tensors; ++i) {
+        input_accessor_names.push_back("in" + std::to_string(i));
+        reader_tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = INPUTS[i],
+            .accessor_name = input_accessor_names.back(),
+        });
     }
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+            "reader_concat_tiled_unaligned.cpp",
+        .dfb_bindings = {ProducerOf(IN_DFB, "in")},
+        .tensor_bindings = std::move(reader_tensor_bindings),
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_bands", "band_start"},
+                .runtime_array_args = {{.name = "in_wt", .size = num_tensors}},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
+        .advanced_options =
+            KernelAdvancedOptions{
+                .tensor_binding_sequences =
+                    {
+                        KernelAdvancedOptions::TensorBindingSequence{
+                            .sequence_name = "inputs",
+                            .members = input_accessor_names,
+                        },
+                    },
+            },
+    };
 
     // Writer doubles as the band assembler: gathers logical rows out of the untilized blocks,
     // zero-fills the output width padding, then ships the retilized band.
-    KernelDescriptor writer_desc;
-    {
-        KernelDescriptor::CompileTimeArgs ct_args = {
-            cb_rm, cb_asm, cb_out, num_tensors, g.out_wt, g.total_in_wt, tile_row_bytes, out_row_bytes, tail_bytes};
-        TensorAccessorArgs(*output.buffer()).append_to(ct_args);
-        writer_desc.kernel_source =
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source =
             "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
-            "writer_concat_tiled_unaligned.cpp";
-        writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        writer_desc.core_ranges = all_cores;
-        writer_desc.compile_time_args = std::move(ct_args);
-        writer_desc.config = WriterConfigDescriptor{};
-    }
+            "writer_concat_tiled_unaligned.cpp",
+        .dfb_bindings =
+            {
+                ConsumerOf(RM_DFB, "rm"),
+                ProducerOf(ASM_DFB, "asm_band"),
+                ConsumerOf(OUT_DFB, "out"),
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args =
+            {
+                {"num_tensors", num_tensors},
+                {"out_wt", g.out_wt},
+                {"total_in_wt", g.total_in_wt},
+                {"tile_row_bytes", tile_row_bytes},
+                {"out_row_bytes", out_row_bytes},
+                {"tail_bytes", tail_bytes},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_bands", "band_start"},
+                .runtime_array_args =
+                    {
+                        {.name = "in_wt", .size = num_tensors},
+                        {.name = "in_w_bytes", .size = num_tensors},
+                    },
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    KernelDescriptor compute_desc;
-    {
-        std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-        if (fp32_lossless) {
-            unpack_to_dest_mode[cb_in] = UnpackToDestMode::UnpackToDestFp32;
-            unpack_to_dest_mode[cb_asm] = UnpackToDestMode::UnpackToDestFp32;
-        }
-        compute_desc.kernel_source =
-            "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/compute/"
-            "concat_untilize_retilize.cpp";
-        compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_desc.core_ranges = all_cores;
-        compute_desc.compile_time_args = {
-            cb_in, cb_rm, cb_asm, cb_out, g.total_in_wt, g.out_wt, static_cast<uint32_t>(fp32_lossless)};
-        compute_desc.config = ComputeConfigDescriptor{
-            .fp32_dest_acc_en = fp32_lossless,
-            .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-        };
+    // The legacy factory set only fp32_dest_acc_en and unpack_to_dest_mode on its compute config; the
+    // ComputeHardwareConfig defaults match the rest of the legacy descriptor defaults.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
+    if (fp32_lossless) {
+        unpack_modes[IN_DFB] = UnpackMode::UnpackToDest;
+        unpack_modes[ASM_DFB] = UnpackMode::UnpackToDest;
     }
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source =
+            "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/compute/"
+            "concat_untilize_retilize.cpp",
+        // Legacy compute kernels default to O3; Metal 2.0 defaults to O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(IN_DFB, "in"),
+                ProducerOf(RM_DFB, "rm"),
+                ConsumerOf(ASM_DFB, "asm_band"),
+                ProducerOf(OUT_DFB, "out"),
+            },
+        .compile_time_args =
+            {
+                {"total_in_wt", g.total_in_wt},
+                {"out_wt", g.out_wt},
+                {"fp32_lossless", static_cast<uint32_t>(fp32_lossless)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_bands"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi4,
+                .enable_32_bit_dest = fp32_lossless,
+                .unpack_modes = std::move(unpack_modes),
+            },
+    };
+
+    Group<KernelSpec> kernels;
+    kernels.reserve(3);
+    kernels.push_back(std::move(reader_spec));
+    kernels.push_back(std::move(writer_spec));
+    kernels.push_back(std::move(compute_spec));
+
+    Group<TensorParameter> tensor_parameters;
+    tensor_parameters.reserve(num_tensors + 1);
+    for (uint32_t i = 0; i < num_tensors; ++i) {
+        tensor_parameters.push_back(TensorParameter{
+            .unique_id = INPUTS[i],
+            .spec = input_tensors[i].tensor_spec(),
+        });
+    }
+    tensor_parameters.push_back(TensorParameter{
+        .unique_id = OUTPUT,
+        .spec = output.tensor_spec(),
+    });
+
+    ProgramSpec spec{
+        .name = "concat_tiled_unaligned",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = all_cores,
+                },
+            },
+    };
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     const bool has_cliff = !core_range_cliff.empty();
     const auto cores = corerange_to_cores(all_cores);
@@ -265,35 +373,35 @@ ProgramDescriptor ConcatTiledUnalignedProgramFactory::create_descriptor(
         const CoreCoord& core = cores[i];
         const uint32_t nbands = (has_cliff && i == ncores - 1) ? nbands_per_core_cliff : nbands_per_core;
 
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.reserve(2 + 2 * num_tensors);
-        reader_args.push_back(nbands);
-        reader_args.push_back(band_start);
-        for (const auto& t : input_tensors) {
-            reader_args.push_back(t.buffer());
-        }
-        reader_args.append(g.in_wt);
-        reader_desc.emplace_runtime_args(core, reader_args);
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, core, {{"num_bands", nbands}, {"band_start", band_start}});
+        reader_run_args.runtime_array_arg_values["in_wt"][core] = g.in_wt;
 
-        KernelDescriptor::RTArgList writer_args;
-        writer_args.reserve(3 + 2 * num_tensors);
-        writer_args.push_back(output.buffer());
-        writer_args.push_back(nbands);
-        writer_args.push_back(band_start);
-        writer_args.append(g.in_wt);
-        writer_args.append(g.in_w_bytes);
-        writer_desc.emplace_runtime_args(core, writer_args);
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, core, {{"num_bands", nbands}, {"band_start", band_start}});
+        writer_run_args.runtime_array_arg_values["in_wt"][core] = g.in_wt;
+        writer_run_args.runtime_array_arg_values["in_w_bytes"][core] = g.in_w_bytes;
 
-        compute_desc.emplace_runtime_args(core, {nbands});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"num_bands", nbands}});
 
         band_start += nbands;
     }
     TT_FATAL(band_start == g.num_bands, "Band split covered {} of {} bands", band_start, g.num_bands);
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.kernel_run_args.push_back(std::move(compute_run_args));
+    for (uint32_t i = 0; i < num_tensors; ++i) {
+        run_args.tensor_args.emplace(INPUTS[i], input_tensors[i].mesh_tensor());
+    }
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::prim

@@ -8,10 +8,14 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "metal/common/const_utils.hpp"
+#include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 #include "ring_sdpa_fw_device_operation_types.hpp"
 
 namespace ttml::metal::ops::ring_sdpa_fw {
+
+// The SDPA forward chunking every ring step runs with, for a per-device shard of seq_len rows.
+SDPAForwardProgramConfig ring_chunking(uint32_t seq_len);
 
 // Builds one sdpa_fw program per device for this ring step, on the chunk and with the mask that device uses at this
 // step. A device that sits the step out gets an empty descriptor, which the framework skips.
