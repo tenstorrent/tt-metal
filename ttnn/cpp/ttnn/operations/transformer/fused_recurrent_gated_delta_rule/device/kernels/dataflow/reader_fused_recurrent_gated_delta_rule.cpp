@@ -31,6 +31,8 @@
 // Every runtime argument is common to the cores; the core index is the core's coordinates, c = x * grid_y + y, and
 // the unit map gives its unit.
 
+#include <type_traits>
+
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -149,24 +151,32 @@ void kernel_main() {
     // Reserving the whole CB (nothing is pushed yet) gives the base of all its slot sets; the per-token reserve/push
     // below walks them in a fixed order. zero32 is zeroed by the NoC's zero write; every other padding is a local NoC
     // copy of zero32 in 4 KB pieces (the zero write itself goes in small loopback pieces: 96 KB of it cost 3.7 us).
-    // The copies run under their own transaction id (the ids are explained at the state section): with bf16 inputs
-    // no DRAM row lands in a token tile, so they are issued after token 0's and the state's reads and land during
-    // the DRAM latency; with an fp32 input its rows land in the tiles, so the copies go first and are waited for.
+    // With bf16 inputs no DRAM row lands in a token tile, so the copies are issued after token 0's and the state's
+    // reads, under their own transaction id (the ids are explained at the state section), and land during the DRAM
+    // latency; with an fp32 input its rows land in the tiles, so the copies go first and are waited for.
     cb_zero.reserve_back(1);
     noc.async_write_zeros(cb_zero, tb32);
     noc.write_zeros_l1_barrier();
-    const uint64_t zero_src = get_noc_addr(cb_zero.get_write_ptr());
+    // A local L1 handle as the NoC side of a read is a loopback: the copies read this core's own L1 through the NoC.
+    const CoreLocalMem<uint32_t> zero_src(cb_zero.get_write_ptr());
     constexpr uint32_t tok_trid = 15, fill_trid = 14;  // the state columns take ids 1..13
     constexpr bool fill_overlaps = in_bf16 && g_bf16 && b_bf16;
+    // A tagged read also sets the id and polls its outstanding count, so reads are tagged only when others are in
+    // flight.
+    constexpr NocOptions fill_opts = fill_overlaps ? NocOptions::TXN_ID : NocOptions::DEFAULT;
     auto fill_paddings = [&]() {
-        noc_async_read_set_trid(fill_trid);
         constexpr uint32_t nb = cb::token_cb_nbuf;
         const uint32_t nb_used = T > 1 ? nb : 1u;  // slot sets the token loop will touch
         auto zero_fill = [&](CircularBuffer& c, uint32_t capacity_tiles, uint32_t bytes) {
             c.reserve_back(capacity_tiles);
-            const uint32_t dst = c.get_write_ptr();
             for (uint32_t off = 0; off < bytes; off += tb32) {
-                noc_async_read(zero_src, dst + off, (bytes - off < tb32) ? (bytes - off) : tb32);
+                noc.async_read<fill_opts>(
+                    zero_src,
+                    c,
+                    (bytes - off < tb32) ? (bytes - off) : tb32,
+                    {},
+                    {.offset_bytes = off},
+                    {.trid = fill_trid});
             }
         };
         zero_fill(cb_qk, nb * Kt, nb_used * Kt * tb16);
@@ -185,10 +195,11 @@ void kernel_main() {
             }
             compiler_fence();
             for (uint32_t off = 512; off < tb32; off += 512) {
-                noc_async_read(get_noc_addr(ones_base), ones_base + off, 512);
+                noc.async_read<fill_opts>(
+                    CoreLocalMem<uint32_t>(ones_base), cb_ones, 512, {}, {.offset_bytes = off}, {.trid = fill_trid});
             }
         }
-        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = fill_trid});
+        noc.async_read_barrier<fill_opts>({.trid = fill_trid});
         cb_zero.push_back(1);
         cb_ones.push_back(1);
     };
@@ -202,24 +213,28 @@ void kernel_main() {
                         uint32_t f,
                         CircularBuffer& dst_cb,
                         uint32_t dst_off,
-                        uint32_t raw_slot) {
+                        uint32_t raw_slot,
+                        auto tag) {
         if constexpr (in_bf16) {
-            noc.async_read(
+            noc.async_read<decltype(tag)::value>(
                 acc,
                 cb_raw,
                 chunk,
                 {.page_id = page, .offset_bytes = tile_row_off(r, f, 2) & ~(chunk - 1)},
-                {.offset_bytes = raw_slot * chunk});
+                {.offset_bytes = raw_slot * chunk},
+                {.trid = tok_trid});
         } else {
-            noc.async_read(
+            noc.async_read<decltype(tag)::value>(
                 acc,
                 dst_cb,
                 chunk,
                 {.page_id = page, .offset_bytes = tile_row_off(r, f, 4)},
-                {.offset_bytes = dst_off});
+                {.offset_bytes = dst_off},
+                {.trid = tok_trid});
         }
     };
-    auto issue_token_reads = [&](uint32_t t) {
+    constexpr std::integral_constant<NocOptions, NocOptions::DEFAULT> untagged{};
+    auto issue_token_reads = [&](uint32_t t, auto tag) {
         const uint32_t bt = b * T + t;
         const uint32_t qk_page0 = (bt * H_t + kpr) * Kt;
         const uint32_t v_page0 = (bt * HV_t + vpr) * Vt + v_col0;
@@ -233,17 +248,22 @@ void kernel_main() {
         for (uint32_t ki = 0; ki < Kt; ki++) {
             const uint32_t page = qk_page0 + ki;
             const uint32_t dst = ki * tb16;
-            read_row(k_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(0, 0), raw_k + ki * 2);
-            read_row(k_acc, page, kr, 1, cb_qk, dst + cb::off_16x32(0, 1), raw_k + ki * 2 + 1);
-            read_row(q_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(2, 0), raw_q + ki * 2);
-            read_row(q_acc, page, kr, 1, cb_qk, dst + cb::off_16x32(2, 1), raw_q + ki * 2 + 1);
+            // The token's first read carries the tag; the id register is sticky, so the reads after it carry it too.
+            if (ki == 0) {
+                read_row(k_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(0, 0), raw_k, tag);
+            } else {
+                read_row(k_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(0, 0), raw_k + ki * 2, untagged);
+            }
+            read_row(k_acc, page, kr, 1, cb_qk, dst + cb::off_16x32(0, 1), raw_k + ki * 2 + 1, untagged);
+            read_row(q_acc, page, kr, 0, cb_qk, dst + cb::off_16x32(2, 0), raw_q + ki * 2, untagged);
+            read_row(q_acc, page, kr, 1, cb_qk, dst + cb::off_16x32(2, 1), raw_q + ki * 2 + 1, untagged);
         }
         // v16[j]: row 0 = v, the slice's columns.
         for (uint32_t j = 0; j < Vs; j++) {
             const uint32_t page = v_page0 + j;
             const uint32_t dst = j * tb16;
-            read_row(v_acc, page, vr, 0, cb_v, dst + cb::off_16x32(0, 0), raw_v + j * 2);
-            read_row(v_acc, page, vr, 1, cb_v, dst + cb::off_16x32(0, 1), raw_v + j * 2 + 1);
+            read_row(v_acc, page, vr, 0, cb_v, dst + cb::off_16x32(0, 0), raw_v + j * 2, untagged);
+            read_row(v_acc, page, vr, 1, cb_v, dst + cb::off_16x32(0, 1), raw_v + j * 2 + 1, untagged);
         }
         // g, beta: the 64-byte chunk holding element (t % 32, hv % 32) of the (b, t, hv) tile. fp32: the face row,
         // landed as row 0 of the column tile (finish_token picks the element and rebuilds the row); bf16: a raw slot.
@@ -255,14 +275,16 @@ void kernel_main() {
                 cb_raw,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 2) & ~(chunk - 1)},
-                {.offset_bytes = raw_g * chunk});
+                {.offset_bytes = raw_g * chunk},
+                {.trid = tok_trid});
         } else {
             noc.async_read(
                 g_acc,
                 cb_g,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 4)},
-                {.offset_bytes = 0});
+                {.offset_bytes = 0},
+                {.trid = tok_trid});
         }
         if constexpr (b_bf16) {
             noc.async_read(
@@ -270,14 +292,16 @@ void kernel_main() {
                 cb_raw,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 2) & ~(chunk - 1)},
-                {.offset_bytes = raw_b * chunk});
+                {.offset_bytes = raw_b * chunk},
+                {.trid = tok_trid});
         } else {
             noc.async_read(
                 b_acc,
                 cb_b,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 4)},
-                {.offset_bytes = 0});
+                {.offset_bytes = 0},
+                {.trid = tok_trid});
         }
     };
 
@@ -400,14 +424,12 @@ void kernel_main() {
 
     // ---- initial state S (once) and token 0 ---------------------------------------------------------------------
     // Token 0's rows go out first, then the unit's kvs state tiles in column order (tile (i, j) of the slice at CB slot
-    // i*Vs + j, read from the head's tile (i, v_col0 + j)), each
-    // group under its own NoC transaction id: on Blackhole the id register of the read command buffer is sticky, so
-    // every read issued after noc_async_read_set_trid(id) carries that id, and a barrier on an id waits for that id's
-    // reads only. The token's column tiles are built and pushed as soon as its rows land, and column j of the state is
-    // pushed (Kt tiles) as soon as it lands, so the compute runs its constants pass and then column 0 of the read pass
-    // while the rest of the state is in flight (read_vector_pass waits for the state column by column). The state is
-    // the caller's (block h, or ring block idx[h]: caller contract in the Python binding) or zeros replicated from
-    // zero32 when the caller gave none.
+    // i*Vs + j, read from the head's tile (i, v_col0 + j)), each group under its own NoC transaction id, and a barrier
+    // on an id waits for that id's reads only. The token's column tiles are built and pushed as soon as its rows land,
+    // and column j of the state is pushed (Kt tiles) as soon as it lands, so the compute runs its constants pass and
+    // then column 0 of the read pass while the rest of the state is in flight (read_vector_pass waits for the state
+    // column by column). The state is the caller's (block h, or ring block idx[h]: caller contract in the Python
+    // binding) or zeros replicated from zero32 when the caller gave none.
     {
         // ids repeat past 13 columns, so the barrier for column j also waits for column j + 13
         auto col_trid = [](uint32_t j) { return 1u + (j % 13u); };
@@ -415,7 +437,6 @@ void kernel_main() {
             fill_paddings();
         }
         cb_S.reserve_back(kvs);
-        [[maybe_unused]] const uint32_t s_dst = cb_S.get_write_ptr();  // the zero state's landing
         [[maybe_unused]] uint32_t s0_block = h;
         if constexpr (has_state && use_blk_idx) {
             const uint32_t idx_addr = get_common_arg_val<uint32_t>(7);
@@ -430,12 +451,18 @@ void kernel_main() {
             // Watcher-checked caller contract: the block belongs to head h and lies inside the ring.
             ASSERT(s0_block % BH == h && s0_block < T * BH);
         }
-        noc_async_read_set_trid(tok_trid);
-        issue_token_reads(0);
+        issue_token_reads(0, std::integral_constant<NocOptions, NocOptions::TXN_ID>{});
         if constexpr (has_state) {
             for (uint32_t j = 0; j < Vs; j++) {
-                noc_async_read_set_trid(col_trid(j));
-                for (uint32_t i = 0; i < Kt; i++) {
+                // The column's first read sets its id; the sticky register tags the column's other reads too.
+                noc.async_read<NocOptions::TXN_ID>(
+                    s0_acc,
+                    cb_S,
+                    s_tb,
+                    {.page_id = s0_block * kv + v_col0 + j},
+                    {.offset_bytes = j * s_tb},
+                    {.trid = col_trid(j)});
+                for (uint32_t i = 1; i < Kt; i++) {
                     noc.async_read(
                         s0_acc,
                         cb_S,
@@ -445,15 +472,14 @@ void kernel_main() {
                 }
             }
         } else {
-            noc_async_read_set_trid(col_trid(0));
-            for (uint32_t i = 0; i < kvs; i++) {
-                noc_async_read(zero_src, s_dst + i * tb32, tb32);
+            noc.async_read<NocOptions::TXN_ID>(zero_src, cb_S, tb32, {}, {.offset_bytes = 0}, {.trid = col_trid(0)});
+            for (uint32_t i = 1; i < kvs; i++) {
+                noc.async_read(zero_src, cb_S, tb32, {}, {.offset_bytes = i * tb32});
             }
         }
         if constexpr (fill_overlaps) {
             fill_paddings();  // the local copies land during the DRAM reads' latency
         }
-        noc_async_read_set_trid(0);  // the later tokens' reads carry the default id and use the plain barrier
         noc.async_read_barrier<NocOptions::TXN_ID>({.trid = tok_trid});
         finish_token(0);
         if constexpr (has_state) {
@@ -468,9 +494,10 @@ void kernel_main() {
     }
 
     // ---- tokens 1.. --------------------------------------------------------------------------------------------
+    // The only reads in flight from here on: untagged, under the plain barrier.
     for (uint32_t t = 1; t < T; t++) {
         {
-            issue_token_reads(t);
+            issue_token_reads(t, std::integral_constant<NocOptions, NocOptions::DEFAULT>{});
             noc.async_read_barrier();
         }
         finish_token(t);
