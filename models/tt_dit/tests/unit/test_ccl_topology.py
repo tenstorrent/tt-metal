@@ -42,6 +42,12 @@ def test_set_topology_refuses_an_op_or_axis_it_does_not_know(expect_error, op, a
         _manager([Ring, Linear]).set_topology(op, Linear, axis)
 
 
+@pytest.mark.parametrize("topology", [ttnn.Topology.Mesh, ttnn.Topology.Torus, "ring"], ids=["mesh", "torus", "str"])
+def test_set_topology_takes_only_ring_or_linear(expect_error, topology) -> None:
+    with expect_error(ValueError, "takes Ring or Linear"):
+        _manager([Ring, Linear]).set_topology(CCLOp.REDUCE_SCATTER, topology, 0)
+
+
 def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> None:
     manager = _manager([Ring, Linear])
     with expect_error(ValueError, "can't run"):

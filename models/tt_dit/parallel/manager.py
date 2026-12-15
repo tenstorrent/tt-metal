@@ -946,6 +946,8 @@ class CCLManager:
         return wraps
 
     def set_topology(self, op, topology, mesh_axis):
+        if topology not in (ttnn.Topology.Ring, ttnn.Topology.Linear):
+            raise ValueError(f"set_topology takes Ring or Linear, got {topology}")
         if not isinstance(op, CCLOp) or not 0 <= mesh_axis < len(tuple(self.mesh_device.shape)):
             raise ValueError(
                 f"set_topology takes a CCLOp and a mesh axis of {self.mesh_device.shape}, got {op}, {mesh_axis}"
