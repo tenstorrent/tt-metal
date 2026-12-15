@@ -681,15 +681,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(w.layout() == Layout::TILE, "weights must be TILE layout");
     }
 
-    // Only the ring factory supports BFP4 keys. The local shard and gathered K must share the format.
     TT_FATAL(
         q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B,
         "q must be bfloat16 or bfloat8_b (got {})",
         q.dtype());
     TT_FATAL(
-        k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B ||
-            (attrs.has_fused_ring() && k.dtype() == DataType::BFLOAT4_B),
-        "k must be bfloat16 or bfloat8_b, or bfloat4_b for the ring scorer (got {})",
+        k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B || k.dtype() == DataType::BFLOAT4_B,
+        "k must be bfloat16, bfloat8_b or bfloat4_b (got {})",
         k.dtype());
     TT_FATAL(q.layout() == Layout::TILE && k.layout() == Layout::TILE, "q, k must be TILE layout");
 
