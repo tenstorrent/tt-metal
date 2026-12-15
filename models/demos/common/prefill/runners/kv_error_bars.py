@@ -35,6 +35,7 @@ from pathlib import Path
 
 import torch
 
+from models.demos.common.prefill.long_context_accuracy.acceptance_bars import limit_violation
 from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse, pcc, row_sums
 
 ENV = "PREFILL_KV_ERROR_BARS"
@@ -73,14 +74,15 @@ class HalfBar:
 
     def breaches(self, errors: HalfErrors) -> list[str]:
         out = []
-        if self.pcc_min is None and errors.pcc is not None:
+        if errors.pcc is None:
+            if self.pcc_min is not None:
+                out.append("PCC undefined (constant golden) where the bar has a PCC floor")
+        elif self.pcc_min is None:
             out.append(f"PCC {errors.pcc:.5f} where the bar expects a constant golden")
-        elif self.pcc_min is not None and errors.pcc is None:
-            out.append("PCC undefined (constant golden) where the bar has a PCC floor")
-        elif self.pcc_min is not None and not errors.pcc >= self.pcc_min:
-            out.append(f"PCC {errors.pcc:.6f} < {self.pcc_min}")
-        if not errors.nrmse <= self.nrmse_max:
-            out.append(f"NRMSE {errors.nrmse:.5f} > {self.nrmse_max}")
+        elif violation := limit_violation(errors.pcc, "min", self.pcc_min):
+            out.append(f"PCC {errors.pcc:.6f} {violation}")
+        if violation := limit_violation(errors.nrmse, "max", self.nrmse_max):
+            out.append(f"NRMSE {errors.nrmse:.5f} {violation}")
         return out
 
 
