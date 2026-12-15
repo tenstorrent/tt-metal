@@ -830,6 +830,7 @@ ProgramDescriptor routed_combine_descriptor(
         {"ring_size", step_order ? signal->ring_size : 2u},
         {"ring_index", step_order ? signal->ring_index : 0u},
         {"cb_progress", CB_PROGRESS},
+        {"skip_combine", step_order && signal->skip_combine ? 1u : 0u},
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},

@@ -37,6 +37,7 @@ constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
 constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
+constexpr bool SKIP = get_named_compile_time_arg_val("skip_combine") != 0;  // diagnostic: no rows
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
@@ -47,8 +48,9 @@ void kernel_main() {
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
     // step_order: the token tiles in the groups of combine_order.hpp (the same number, in another order)
     using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
-    const uint32_t count =
-        STEP_ORDER ? Order::total(me) : num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
+    const uint32_t count = SKIP        ? 0
+                           : STEP_ORDER ? Order::total(me)
+                                        : num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {

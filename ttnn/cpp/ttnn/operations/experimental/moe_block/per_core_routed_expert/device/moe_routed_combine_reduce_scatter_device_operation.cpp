@@ -31,10 +31,12 @@ constexpr uint32_t RS_DIM = 2;
 // MOE_RS_STEP_ORDER=1 (read at program creation, part of the program hash): the combine writes its rows in the order
 // the ring reduce-scatter reads them (per ring step, per batch) and signals each (step, batch) group, so the
 // reduce-scatter starts on the first group instead of the first whole batch.
-bool step_order_enabled() {
+// MOE_RS_STEP_ORDER=2: diagnostic only (wrong output), the same with no rows combined (the reduce-scatter's own time).
+uint32_t step_order_mode() {
     const char* v = std::getenv("MOE_RS_STEP_ORDER");
-    return v != nullptr && v[0] == '1';
+    return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
 }
+bool step_order_enabled() { return step_order_mode() != 0; }
 
 uint32_t combine_rows(const Tensor& combine_row_index) {
     return combine_row_index.logical_shape().volume() / combine_row_index.logical_shape()[-1];
@@ -119,7 +121,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             .semaphore = signaler->fused_op_receiver_signal_semaphores.at(0),
             .step_order = step_order,
             .ring_size = rs.ring_size,
-            .ring_index = ring_index});
+            .ring_index = ring_index,
+            .skip_combine = step_order_mode() == 2});
     return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
 }
 
@@ -240,7 +243,7 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
         rs.chunks_per_sync,
         rs.num_workers_per_link,
         rs.num_buffers_per_channel,
-        step_order_enabled(),
+        step_order_mode(),
         t);
 }
 

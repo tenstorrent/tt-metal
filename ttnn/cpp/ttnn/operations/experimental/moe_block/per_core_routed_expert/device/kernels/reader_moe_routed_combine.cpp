@@ -60,6 +60,7 @@ constexpr uint32_t BLOCK_BYTES = DB * 32 * 2;  // one row's column block (bf16)
 constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
 constexpr uint32_t RING_INDEX = get_named_compile_time_arg_val("ring_index");
+constexpr bool SKIP = get_named_compile_time_arg_val("skip_combine") != 0;  // diagnostic: no rows
 
 }  // namespace
 
@@ -104,7 +105,7 @@ void kernel_main() {
     uint32_t last_pairs[2] = {0, 0};
     // step_order: the token tiles in the groups of combine_order.hpp
     using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
-    const uint32_t total = STEP_ORDER ? Order::total(me) : num_batches * count;
+    const uint32_t total = SKIP ? 0 : STEP_ORDER ? Order::total(me) : num_batches * count;
     uint32_t group = 0, g_start = 0, g_count = 0, g_j = 0;
     if constexpr (STEP_ORDER) {
         Order::share(me, 0, g_start, g_count);

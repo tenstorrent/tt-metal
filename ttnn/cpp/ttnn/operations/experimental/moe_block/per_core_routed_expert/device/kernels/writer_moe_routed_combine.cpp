@@ -41,6 +41,8 @@ void kernel_main() {
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
     constexpr uint32_t ring_index = get_named_compile_time_arg_val("ring_index");
     constexpr uint32_t cb_progress = get_named_compile_time_arg_val("cb_progress");
+    // diagnostic only (wrong output): no rows combined, every group signalled at once
+    constexpr bool skip_combine = get_named_compile_time_arg_val("skip_combine") != 0;
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     Noc noc;
@@ -91,6 +93,9 @@ void kernel_main() {
         for (uint32_t k = 0; k < Order::G; ++k) {
             uint32_t start, count;
             Order::share(me, k, start, count);
+            if constexpr (skip_combine) {
+                count = 0;
+            }
             for (uint32_t j = start; j < start + count; ++j) {
                 const uint32_t u = Order::unit(ring_index, k, j);
                 for (uint32_t b = 0; b < DT / DB; ++b) {

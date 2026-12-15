@@ -176,6 +176,7 @@ struct CombineSignal {
     bool step_order = false;
     uint32_t ring_size = 0;
     uint32_t ring_index = 0;
+    bool skip_combine = false;  // diagnostic (wrong output): step order with no rows combined
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
