@@ -57,7 +57,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     const int NUM_TOPK_PIPELINE_EXECUTIONS = FULL_RT_DIM;
@@ -158,6 +157,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_datacopy.h"
 #include "llk_sfpu/ckernel_sfpu_topk.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -177,7 +177,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     const int NUM_TOPK_PIPELINE_EXECUTIONS = FULL_RT_DIM;
     const int NUM_VALUE_TILES_PER_ROW      = FULL_CT_DIM / NUM_STAGES;
@@ -203,6 +202,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         SFPU_UNARY_INIT_FN(topk_local_sort, sfpu::topk_init, (APPROX));
 
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(value_math_format, value_math_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         PROFILER_SYNC();
     }
     START_PERF_MEASURE("TILE_LOOP")
@@ -366,7 +366,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t FULL_RT_DIM = params.FULL_RT_DIM;
     const std::uint32_t FULL_CT_DIM = params.FULL_CT_DIM;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
