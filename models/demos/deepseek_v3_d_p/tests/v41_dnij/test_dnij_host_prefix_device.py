@@ -152,6 +152,30 @@ def _harness(mesh_device, tmp_path, max_chunks=4):
     return rt, kv, run, reports
 
 
+def _slot_pages(rt, kv, n_tokens):
+    """DNIJ_RESTORE_PAGES (DS41F-0178 #1): every slot-cache page of slot 0's full chunks [0, n_tokens), every chip:
+    {(chunk start, run index): [per-chip rows]} (restore_pages.runs' order)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.dnij import restore_pages as rp
+
+    st = rt.inner.state(kv.their, 0)
+    out = {}
+    for start in range(0, n_tokens - CHUNK + 1, CHUNK):
+        for j, (cache, t, p0, n) in enumerate(rp.runs(rt, st, start, start + CHUNK)):
+            lo = p0 - t.batch * t.rows
+            sl = t.slice_rows(lo, lo + n)
+            out[start, j] = [ttnn.to_torch(x).clone() for x in ttnn.get_device_tensors(sl)]
+            ttnn.deallocate(sl)
+    return out
+
+
+def _same_pages(want, got, tag):
+    assert got.keys() == want.keys(), tag
+    for k in want:
+        assert len(got[k]) == len(want[k]), (tag, k)
+        for chip, (a, b) in enumerate(zip(want[k], got[k])):
+            assert a.dtype == b.dtype and a.shape == b.shape and bool((a.view(-1) == b.view(-1)).all()), (tag, k, chip)
+
+
 def _same(cold, warm, defer, tag=""):
     for boundary, ((want_all, want_nowin, _), (got_all, got_nowin, restored)) in enumerate(zip(cold, warm), 1):
         # A restored chunk under the deferral leaves its window export for the next chunk / the seal: compare it
@@ -171,6 +195,8 @@ def test_cold_vs_restored(mesh_device, tmp_path):
     cache, rt.host_prefix = rt.host_prefix, None
     cold = run(b, True)
     rt.host_prefix = cache
+    pages = os.environ.get("DNIJ_RESTORE_PAGES") == "1"  # DS41F-0178 #1: the slot caches restored from their pages
+    cold_pages = _slot_pages(rt, kv, len(b)) if pages else None
     run(a, False)
     run([v ^ 1 for v in a], False)  # displace the slot: no accidental success via untouched private rows
     reports.clear()
@@ -188,6 +214,13 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         for key in want:
             assert got[key] == want[key], (boundary, restored, key)
     assert not warm[-1][2], "the last boundary must be a computed chunk (the seal: every window row compared)"
+    hp = rt.host_prefix
+    if pages:  # (the pages were captured when a computed the chunks: both restores of b take the paged path)
+        assert hp.pages["hit"] == 2 and hp.pages["fallback"] == 0, hp.pages
+        _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "warm")
+        print(f"restore pages after warm: {hp.pages}; slot pages identical", flush=True)
+    else:
+        assert hp.pages["hit"] == 0, hp.pages
     xkw = (
         rt.host_prefix.xk_written
     )  # DNIJ_RESTORE_XK: the 3 ratio-2 sources of each restored chunk, keys one fill a chip
@@ -212,6 +245,10 @@ def test_cold_vs_restored(mesh_device, tmp_path):
             assert got.keys() == want.keys()
             for key in want:
                 assert got[key] == want[key], ("devcache", boundary, restored, key)
+        if pages:
+            assert hp.pages["hit"] == 4 and hp.pages["fallback"] == 0, hp.pages
+            _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "warm2")
+            print(f"restore pages after warm2: {hp.pages}; slot pages identical", flush=True)
     if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":
         from dnij_prefix_pairs import benchmark
 

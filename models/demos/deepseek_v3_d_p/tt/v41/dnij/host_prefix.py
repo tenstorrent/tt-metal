@@ -313,6 +313,11 @@ class HostPrefix:
         mib = int(os.environ.get(ENV_DEVCACHE, "0"))
         self.devcache = _DevCache(mib << 20) if mib > 0 else None
         self._devcache_logged = 0
+        # DS41F-0178 #1 DNIJ_RESTORE_PAGES (restore_pages.py): slot caches from a device record of their pages
+        from . import restore_pages
+
+        self._pages = restore_pages.enabled() and self.devcache is not None
+        self.pages = {"hit": 0, "miss": 0, "captured": 0, "full": 0, "fallback": 0}
 
     def bind(self, kv):
         # Identity is the live runtime + allocation, not a path or a guessed model name. No persistent/shared cache.
@@ -457,6 +462,7 @@ class HostPrefix:
                     self._capture_timed(t_cap, start, end, "batched")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
                     self.cone["captured"] += int(cone)
+                    self._pages_put(kv, slot, start, end, h)
                     self.chain[slot] = (end, h, stamp)
                     return hit
                 if self.capture_dev:
@@ -473,6 +479,7 @@ class HostPrefix:
                     self._capture_timed(t_cap, start, end, "blocking" if self._capdefer else "inline")
                     self.store.put(h, parent, start, end, ids, parts, stamp)
                     self.cone["captured"] += int(cone)
+                    self._pages_put(kv, slot, start, end, h)
             self.chain[slot] = (end, h, stamp)
             return hit
         finally:
@@ -623,9 +630,9 @@ class HostPrefix:
                     width,
                     prof,
                     cache=self.devcache,
-                    key=None
-                    if rec is None
-                    else (rec, width, len(items)),  # (NOT `key`: the export-carry loop above rebinds it)
+                    key=(
+                        None if rec is None else (rec, width, len(items))
+                    ),  # (NOT `key`: the export-carry loop above rebinds it)
                 )
                 try:
                     for (k, h, shape), o in zip(items, offs):
@@ -679,12 +686,17 @@ class HostPrefix:
             self.pending[slot] = {"kv": kv, "end": end, "parts": [p.clone() for p in parts[nkv:]]}
         kparts = parts[:nkv] if defer else parts
         prof.mark("flush_pending")
-        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, rec=key) if _flag(ENV_BULK, "1") else None
+        recs = self._pages_get(key, st) if (self._pages and defer and key is not None) else None
+        if recs is not None and self._restore_paged(st, kv, slot, start, end, ids, parts, nkv, recs, key, prof):
+            prof.log(f"restore [{start}, {end}) paged")
+            return
+        rec = None if self._pages else key  # (paged: no old-style device records; this chunk's pages are kept below)
+        dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, rec=rec) if _flag(ENV_BULK, "1") else None
         if self.devcache is not None and self.devcache.hits + self.devcache.misses >= self._devcache_logged + 256:
             from loguru import logger
 
             self._devcache_logged = self.devcache.hits + self.devcache.misses
-            logger.info(f"[dnij host-prefix] device record cache: {self.devcache.stats()}")
+            logger.info(f"[dnij host-prefix] device record cache: {self.devcache.stats()}; pages {self.pages}")
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
@@ -693,6 +705,8 @@ class HostPrefix:
         try:
             nxk = len(xk)
             self._restore_writes(rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe, defer, prof, xk=xk)
+            if self._pages and defer and key is not None:  # (a page miss: keep this chunk's pages for next time)
+                self._pages_put(kv, slot, start, end, key)
             self.xk_written += nxk - len(xk)  # (the key tap POPS what it writes: ctx.host_key is this dict)
             if defer:
                 pass  # (window rings, snapshots and the window export: self.pending[slot])
@@ -706,6 +720,121 @@ class HostPrefix:
                 if t is not None and t.is_allocated():
                     ttnn.deallocate(t)
         prof.log(f"restore [{start}, {end}) defer={int(defer)}")
+
+    def _pages_put(self, kv, slot, start, end, h) -> None:
+        """DNIJ_RESTORE_PAGES: the chunk's slot-cache pages (just written by a computed chunk or an old-path restore)
+        into the device record cache under ("pg", h, page class)."""
+        if not self._pages:
+            return
+        from . import restore_pages
+
+        st = self.rt.inner.state(kv.their, slot)
+        classes = {restore_pages._cls(t) for _, t in restore_pages.targets(self.rt, st)}
+        if all(("pg", h, k) in self.devcache.d for k in classes):
+            return  # (already held: a fallback restore of a chunk whose pages are there)
+        for k in classes:  # (a partial set, a class evicted: drop the rest, capture anew)
+            old = self.devcache.d.pop(("pg", h, k), None)
+            if old is not None:
+                self.devcache.used -= old[1]
+                ttnn.deallocate(old[0])
+        recs = restore_pages.capture(self.rt, st, start, end)
+        ok = True
+        for k, (t, nb) in recs.items():
+            if not (ok and self.devcache.put(("pg", h, k), t, nb)):
+                ok = False
+                ttnn.deallocate(t)
+        self.pages["captured" if ok else "full"] += 1
+
+    def _pages_get(self, h, st):
+        """{page class: record tensor} of chunk ``h`` when every class is in the device record cache, else None."""
+        from . import restore_pages
+
+        classes = sorted({restore_pages._cls(t) for _, t in restore_pages.targets(self.rt, st)})
+        if any(("pg", h, k) not in self.devcache.d for k in classes):
+            self.pages["miss"] += 1
+            return None
+        self.pages["hit"] += 1
+        return {k: self.devcache.get(("pg", h, k)) for k in classes}
+
+    def _bulk_export(self, st, parts, nkv, end, prof=None, rec=None) -> dict:
+        """DNIJ_RESTORE_PAGES: ``_bulk`` of the export's pieces only -- each source's CP2 entry halves ("xe", layer, c),
+        its keys in the export's chip order ("xk", layer; DNIJ_RESTORE_XK) or else its natural keys ("nk", layer)."""
+        lazy = rec is not None and self.devcache is not None and _flag(ENV_LAZY, "0")
+        carries = self._export_carries(parts, nkv, [], entries=True, windows=False, lazy=lazy, end=end)
+        groups = {}
+        for key, rows in carries:
+            groups.setdefault(int(rows.shape[-1]), []).append((key, rows, (1, 1) + tuple(rows.shape)))
+        have = {k[1] for k, _ in carries if k[0] == "xk"}
+        for j, i in enumerate(self.rt.sources):
+            if i not in have:
+                p = parts[2 * j + 1]
+                groups.setdefault(int(p.shape[-1]), []).append((("nk", i), p.reshape(-1, p.shape[-1]), tuple(p.shape)))
+        dev = {}
+        try:
+            for width, items in groups.items():
+                full, offs = _replicated(
+                    self.rt.mesh_device,
+                    [h for _, h, _ in items],
+                    width,
+                    prof,
+                    cache=self.devcache,
+                    key=None if rec is None else (rec, width, len(items), "x"),
+                )
+                try:
+                    for (k, h, shape), o in zip(items, offs):
+                        dev[k] = _rows(full, o, o + int(h.shape[0]), shape)
+                finally:
+                    ttnn.deallocate(full)
+        except BaseException:
+            for t in dev.values():
+                ttnn.deallocate(t)
+            raise
+        return dev
+
+    def _restore_paged(self, st, kv, slot, start, end, ids, parts, nkv, recs, key, prof) -> bool:
+        """DNIJ_RESTORE_PAGES: the slot caches from their pages (restore_pages.restore), the export from the gathered
+        record's entry halves and keys (restore_pages.export_restored), the decoder layers' window skips and the history
+        as ``_restore_writes``; the window work waits in self.pending (DNIJ_RESTORE_DEFER=1, the caller's). False, with
+        nothing written, when the export pieces are not all there or a page record was evicted meanwhile: the caller
+        then takes the old path."""
+        from . import restore_pages
+
+        rt = self.rt
+        dev = self._bulk_export(st, parts, nkv, end, prof=prof, rec=key)
+        xe, xk, nk = {}, {}, {}
+        for k in list(dev):
+            if k[0] == "xe":
+                xe.setdefault(k[1], [None, None])[k[2]] = dev.pop(k)
+            elif k[0] == "xk":
+                xk[k[1]] = dev.pop(k)
+            elif k[0] == "nk":
+                nk[k[1]] = dev.pop(k)
+        try:
+            ok = set(xe) == set(rt.sources) and all(v is not None for pair in xe.values() for v in pair)
+            ok = ok and all(t.is_allocated() for t in recs.values())
+            if not ok:
+                self.pages["fallback"] += 1
+                return False
+            restore_pages.restore(rt, st, start, end, recs)
+            prof.mark("pages")
+            self.xk_written += restore_pages.export_restored(rt, st, kv, slot, start, xe, xk, nk)
+            prof.mark("export")
+        finally:
+            for t in [
+                *(t for pr in xe.values() for t in pr if t is not None),
+                *xk.values(),
+                *nk.values(),
+                *dev.values(),
+            ]:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+        for i in rt.layer_ids:
+            if i in rt.decoder_set:
+                st.window[i].skip(start, end)
+        previous = st.history[:start] if start else ids[:0]
+        st.load_tokens(torch.cat((previous, ids)).long())
+        prof.mark("history")
+        return True
 
     def _restore_writes(
         self, rt, st, kv, slot, start, end, ids, parts, nkv, dev, xe=None, defer=False, prof=None, xk=None
