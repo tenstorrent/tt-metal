@@ -127,8 +127,8 @@ void check_row_block_args(
 
 // The row blocks' named args and barrier tables (kernels/row_block.hpp) on every kernel of one
 // chip's program: the block strides; each kernel's table after its own common args (the named arg
-// row_block_barrier_arg); a lead kernel's roles (row_block_barrier_lead: the cores whose barrier it leads - their RISCs
-// and program semaphores); the coordinator's release list (row_block_barrier_coordinator).
+// row_block_barrier_arg); a lead kernel's roles (row_block_barrier_lead: the cores whose barrier it leads - their
+// active RISCs); the coordinator's release list (row_block_barrier_coordinator).
 void add_row_block_barrier(
     ProgramDescriptor& program,
     uint32_t row_blocks,
@@ -136,7 +136,7 @@ void add_row_block_barrier(
     const std::function<CoreCoord(const CoreCoord&)>& virtual_core_of,
     const std::vector<std::pair<const char*, uint32_t>>& strides) {
     TT_FATAL(row_blocks >= 2 && words != 0, "moe_head: row blocks: {} blocks, block words at {}", row_blocks, words);
-    std::map<uint32_t, uint32_t> riscs, semaphores;
+    std::map<uint32_t, uint32_t> riscs;
     std::map<uint32_t, CoreCoord> cores;
     for (const auto& kernel_descriptor : program.kernels) {
         for (const auto& core : cores_in(kernel_descriptor.core_ranges)) {
@@ -145,16 +145,6 @@ void add_row_block_barrier(
                 !(riscs[key_of(core)] & bits), "moe_head: row blocks: two kernels on one RISC of core {}", core.str());
             riscs[key_of(core)] |= bits;
             cores[key_of(core)] = core;
-        }
-    }
-    for (const auto& semaphore : program.semaphores) {
-        TT_FATAL(
-            semaphore.initial_value == 0,
-            "moe_head: row blocks: semaphore {} starts at {} (the barrier resets them to 0)",
-            semaphore.id,
-            semaphore.initial_value);
-        for (const auto& core : cores_in(semaphore.core_ranges)) {
-            semaphores[key_of(core)] |= 1u << semaphore.id;
         }
     }
     auto lead_of = [&](uint32_t core_key) {
@@ -202,19 +192,17 @@ void add_row_block_barrier(
             for (const auto& core : kernel_cores) {
                 const uint32_t core_key = key_of(core);
                 if (lead_of(core_key) == kernel_bits) {
-                    roles.insert(
-                        roles.end(),
-                        {core_key, riscs.at(core_key), semaphores.contains(core_key) ? semaphores.at(core_key) : 0u});
+                    roles.insert(roles.end(), {core_key, riscs.at(core_key)});
                 }
             }
-            bool alike = !roles.empty() && roles.size() / 3 == kernel_cores.size();
-            for (size_t j = 3; alike && j < roles.size(); j += 3) {
-                alike = roles[j + 1] == roles[1] && roles[j + 2] == roles[2];
+            bool alike = !roles.empty() && roles.size() / 2 == kernel_cores.size();
+            for (size_t j = 2; alike && j < roles.size(); j += 2) {
+                alike = roles[j + 1] == roles[1];
             }
             if (alike) {
-                table.insert(table.end(), {moe_head_row_block_words::kEveryCoreAlike, roles[1], roles[2]});
+                table.insert(table.end(), {moe_head_row_block_words::kEveryCoreAlike, roles[1]});
             } else if (!roles.empty()) {
-                table.push_back(uint32_t(roles.size() / 3));
+                table.push_back(uint32_t(roles.size() / 2));
                 table.insert(table.end(), roles.begin(), roles.end());
             }
             if (int(i) == coordinator_kernel) {

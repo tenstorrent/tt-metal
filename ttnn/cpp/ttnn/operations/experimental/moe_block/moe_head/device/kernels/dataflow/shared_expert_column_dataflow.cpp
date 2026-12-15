@@ -279,11 +279,15 @@ ColumnDataflowArgs read_column_dataflow_args() {
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
-// w_rounds_before_block: the W rounds of the earlier blocks - a round's slot is
-// its index over every round of the call, the blocks' one after another (the compute pops cb_w a round at a time; the
-// semaphores start at 0 every block)
-void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t& w_rounds_before_block) {
-    auto w_slot_of = [&](uint32_t round) { return (w_rounds_before_block + round) % w_slots; };
+// The CB and both weight semaphores run continuously across row blocks. WVALID counts every
+// multicast in this column. WFREE counts one credit per receiver only for rounds sent by this core.
+struct WeightProgress {
+    uint32_t rounds = 0;
+    uint32_t next_credits = engine_rows;
+};
+
+void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightProgress& weights) {
+    auto w_slot_of = [&](uint32_t round) { return (weights.rounds + round) % w_slots; };
     const uint32_t y_address = args.y_address + block * row_block::kYStrideBytes;  // (block b's y)
     constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
     // Row w % engine_rows owns weight block w. The column consumes gate/up steps
@@ -603,7 +607,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         finish_router_phase();
     }
     {  // (after my core's x load: the DRAM serves the x first - the gather is waiting on it)
-        while (*semaphore_word(args.x_loaded_semaphore_id) == 0) {
+        while (*semaphore_word(args.x_loaded_semaphore_id) < block + 1) {
             invalidate_l1_cache();
         }
     }
@@ -860,7 +864,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         // Every receiver credits only the next round. Each sender counts one full column of
         // credits per block it owns, even when consecutive rounds have the same sender.
-        if (send_round < w_rounds && *semaphore_word(w_free_semaphore_id) >= engine_rows * (w_blocks_sent + 1)) {
+        if (send_round < w_rounds && *semaphore_word(w_free_semaphore_id) >= weights.next_credits) {
             const uint32_t w_block = owned[send_index].block, w_tiles = w_block_tiles(w_block);
             if (send_round < prefetch_rounds) {
                 prefetch_w_blocks(send_round + 1);
@@ -875,15 +879,16 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 slot_address,
                 w_tiles * w_tile_bytes,
                 get_semaphore(w_valid_semaphore_id),
-                send_round);
+                weights.rounds + send_round);
             noc_async_writes_flushed();  // A prefetch can now reuse the source slot.
             send_round = advance_round(send_index, send_round);
             ++w_blocks_sent;
+            weights.next_credits += engine_rows;
         }
         // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
         // regions the down pass writes)
         if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= gate_up_passes * gate_up_k_steps) &&
-            *semaphore_word(w_valid_semaphore_id) >= pushed_rounds + 1) {
+            *semaphore_word(w_valid_semaphore_id) >= weights.rounds + pushed_rounds + 1) {
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
             ++pushed_rounds;
@@ -907,7 +912,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             cb_push_back(latent_ready_cb, 1);
         }
     }
-    w_rounds_before_block += w_rounds;
+    weights.rounds += w_rounds;
     for (uint32_t bank = 0; bank < NUM_DRAM_BANKS; ++bank) {  // (y's fence: the barrier below waits for its acks)
         if (y_fence_address[bank]) {
             noc_async_write(y_fence_words + bank * 16, y_fence_address[bank], 4);
@@ -952,10 +957,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const ColumnDataflowArgs args = read_column_dataflow_args();
-    uint32_t w_rounds_before_block = 0;  // (a launch starts the count)
+    WeightProgress weights;
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
-        process_row_block(args, block, w_rounds_before_block);
+        process_row_block(args, block, weights);
         row_block::end(block);
     }
 }

@@ -201,7 +201,7 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
-void process_row_block(const RowDataflowArgs& args, uint32_t block) {
+void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& remote_groups) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
     // (position j's K step: its segment's K segment id in the order, its step there)
     auto step_of = [&](uint32_t position) {
@@ -400,7 +400,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
             credit_row(0);
         }
         noc_async_atomic_barrier();
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(args.x_loaded_semaphore_id)) = 1;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(args.x_loaded_semaphore_id)) = block + 1;
     }
     // (skip_padding_chunks, a padded forward: the row chunks up to the last with a real row only (the rest are
     // padding: no x, no shared expert, no reduce-scatter) - for my NCRISC and compute too (ewords +
@@ -417,7 +417,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
     send_router_x(early_rounds, router_rounds);
     volatile tt_l1_ptr uint32_t* x_ready =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(x_ready_semaphore_id));
-    uint32_t remote_groups = 0;
     uint32_t deferred_next = 0, deferred_end = 0;  // (the last chunk's deferred hand-offs still to send)
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
         // Columns that project the latent first can hand it off while feeding
@@ -588,9 +587,11 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const RowDataflowArgs args = read_row_dataflow_args();
+    // XREADY counts only the remote groups this column owns in live chunks, across the entire launch.
+    uint32_t remote_groups = 0;
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
-        process_row_block(args, block);
+        process_row_block(args, block, remote_groups);
         row_block::end(block);
     }
 }

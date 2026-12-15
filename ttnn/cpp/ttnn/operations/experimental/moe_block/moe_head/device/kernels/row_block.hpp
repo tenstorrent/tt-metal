@@ -31,11 +31,9 @@
 //
 // The barrier between two blocks (BLOCKS > 1, row_block::end). Every RISC of every core finishes block b: its NoC
 // traffic flushed (data movement) or its Tensix pipeline idle (compute), then it marks its done word. Each core has one
-// lead (its NCRISC, else its BRISC): the lead waits for its core's RISCs, counts in on the coordinator core and waits
-// for the go (phase A: no core still runs block b, nothing of block b is in flight). The lead then resets its core's
-// program semaphores to 0 and counts in again (phase B: every core reset); after the second go every RISC runs block
-// b + 1. That is plain synchronization with public APIs: semaphores and NoC atomics, nothing of the launch state is
-// touched.
+// lead (its NCRISC, else its BRISC). It waits for the local RISCs and counts in on the coordinator. One release
+// lets every core reuse its L1 for the next block. X and W semaphores count across blocks, so no core needs to
+// reset another core's state or wait for a second release. The fabric adapter manages its own connection state.
 //
 // The words: persistent, zero, the same L1 address on every core (the host's "blocks" words, 16 B apart): RISC r's
 // done word at 16 r (BRISC 0, NCRISC 1, TRISC 2 .. 4), the go word at 80, the coordinator's count at 96 (one
@@ -48,9 +46,8 @@
 //   [1] the coordinator: logical x | y << 8 | NoC x << 16 | NoC y << 24
 //   [2] the program's cores (the barrier's count)
 //   then (a lead kernel, row_block_barrier_lead) the cores it leads: either 1 << 31 and one role for every core it runs
-//   on, or n and n x (logical x | y << 8, role); a role = (the core's RISCs: bit r for RISC r, the core's program
-//   semaphores: bit s) then (the coordinator kernel, row_block_barrier_coordinator) the release rectangles: n, then n
-//   packed pairs of virtual NoC corners
+//   on, or n and n x (logical x | y << 8, role); a role is the mask of active RISCs on that core.
+//   The coordinator kernel (row_block_barrier_coordinator) also gets n release rectangles as n packed corner pairs.
 #pragma once
 
 #include <cstdint>
@@ -109,11 +106,10 @@ struct BarrierArgs {
     // (lead) the roles from [3]: kEveryCoreAlike (1 << 31) and one role for every core alike, or n and n x (core, role)
     bool every_core_alike() const { return table[3] >> moe_head_row_block_words::kEveryCoreAlikeShift; }
     uint32_t role_cores() const { return table[3]; }
-    uint32_t role_core(uint32_t core) const { return table[4 + 3 * core]; }  // (logical x | y << 8)
-    uint32_t role_riscs(uint32_t core) const { return table[5 + 3 * core]; }
-    uint32_t role_semaphores(uint32_t core) const { return table[6 + 3 * core]; }
+    uint32_t role_core(uint32_t core) const { return table[4 + 2 * core]; }  // (logical x | y << 8)
+    uint32_t role_riscs(uint32_t core) const { return table[5 + 2 * core]; }
     // (coordinator) the multicast rectangles after the roles
-    uint32_t releases_at() const { return every_core_alike() ? 6 : 4 + 3 * role_cores(); }
+    uint32_t releases_at() const { return every_core_alike() ? 5 : 4 + 2 * role_cores(); }
     uint32_t release_ranges() const { return table[releases_at()]; }
     uint32_t release_range(uint32_t index) const { return table[releases_at() + 1 + index]; }
 };
@@ -140,22 +136,19 @@ __attribute__((noinline)) inline void finish() {
 }
 
 #if !defined(COMPILE_FOR_TRISC)
-struct Role {
-    uint32_t riscs = 0, semaphores = 0;
-};
-inline Role g_role;  // (my core's role if this kernel leads it - riscs 0: not the lead; set with g_barrier_args)
-__attribute__((noinline)) inline Role my_role() {
+inline uint32_t g_local_riscs = 0;  // Zero if another kernel leads this core.
+__attribute__((noinline)) inline uint32_t local_riscs() {
     if (g_barrier_args.every_core_alike()) {
-        return Role{g_barrier_args.table[4], g_barrier_args.table[5]};
+        return g_barrier_args.table[4];
     }
     const uint32_t me = moe_head_row_block_words::kLogicalX.pack(get_absolute_logical_x()) |
                         moe_head_row_block_words::kLogicalY.pack(uint32_t(get_absolute_logical_y()));
     for (uint32_t core = 0, cores = g_barrier_args.role_cores(); core < cores; ++core) {
         if (g_barrier_args.role_core(core) == me) {
-            return Role{g_barrier_args.role_riscs(core), g_barrier_args.role_semaphores(core)};
+            return g_barrier_args.role_riscs(core);
         }
     }
-    return Role{};
+    return 0;
 }
 // (lead) one phase of the barrier: count in on the coordinator, which releases every core with go = value
 __attribute__((noinline)) inline void chip_phase(uint32_t value) {
@@ -204,57 +197,38 @@ __attribute__((noinline)) inline void read_barrier_args() {
     g_barrier_args.program_cores = table[2];
 #if !defined(COMPILE_FOR_TRISC)
     if constexpr (kBarrierLead) {
-        g_role = my_role();
+        g_local_riscs = local_riscs();
     }
 #endif
 }
 
-// between block b and b + 1
-__attribute__((noinline)) inline void between(uint32_t block) {
+// Each RISC publishes completion once per block. Only the local lead counts in on the
+// coordinator. After the final block it clears the local words instead, ready for replay.
+__attribute__((noinline)) inline void complete_block(uint32_t completed) {
     finish();
-    const uint32_t phase_a = 2 * block + 1, phase_b = 2 * block + 2;
-    *word(STRIDE * MY_RISC) = phase_a;
+    *word(STRIDE * MY_RISC) = completed;
 #if !defined(COMPILE_FOR_TRISC)
     if constexpr (kBarrierLead) {
-        if (const Role role = g_role; role.riscs) {  // the lead: my core's RISCs, the chip; my semaphores; the chip
+        if (g_local_riscs) {
             for (uint32_t risc = 0; risc < RISCS; ++risc) {
-                if (role.riscs >> risc & 1) {
-                    wait_at_least(STRIDE * risc, phase_a);
+                if ((g_local_riscs >> risc) & 1) {
+                    wait_at_least(STRIDE * risc, completed);
                 }
             }
-            chip_phase(phase_a);
-            for (uint32_t semaphore = 0; semaphore < 32; ++semaphore) {
-                if (role.semaphores >> semaphore & 1) {
-                    noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(semaphore)), 0);
+            if (completed < BLOCKS) {
+                chip_phase(completed);
+            } else {
+                for (uint32_t index = 0; index < WORDS; ++index) {
+                    *word(STRIDE * index) = 0;
                 }
             }
-            chip_phase(phase_b);
             return;
         }
     }
 #endif
-    wait_at_least(GO_WORD, phase_b);
-}
-
-// after the last block: the words back to 0 for the next launch (the lead, once its core's RISCs are done)
-__attribute__((noinline)) inline void after_last() {
-    finish();
-    const uint32_t last_phase = 2 * BLOCKS - 1;
-    *word(STRIDE * MY_RISC) = last_phase;
-#if !defined(COMPILE_FOR_TRISC)
-    if constexpr (kBarrierLead) {
-        if (const Role role = g_role; role.riscs) {
-            for (uint32_t risc = 0; risc < RISCS; ++risc) {
-                if (role.riscs >> risc & 1) {
-                    wait_at_least(STRIDE * risc, last_phase);
-                }
-            }
-            for (uint32_t word_index = 0; word_index < WORDS; ++word_index) {
-                *word(STRIDE * word_index) = 0;
-            }
-        }
+    if (completed < BLOCKS) {
+        wait_at_least(GO_WORD, completed);
     }
-#endif
 }
 
 // At the top of each block: the block the shared headers see (and, at the first of several, the barrier's table).
@@ -271,11 +245,7 @@ inline __attribute__((always_inline)) void begin(uint32_t block) {
 // (nothing with one block).
 inline __attribute__((always_inline)) void end([[maybe_unused]] uint32_t block) {
     if constexpr (BLOCKS > 1) {
-        if (block + 1 < BLOCKS) {
-            between(block);
-        } else {
-            after_last();
-        }
+        complete_block(block + 1);
     }
 }
 }  // namespace row_block
