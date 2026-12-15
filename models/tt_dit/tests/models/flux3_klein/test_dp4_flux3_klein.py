@@ -12,16 +12,17 @@ import ttnn
 
 from ....layers.module import Module
 from ....models.transformers.flux3_klein import transformer_flux3_klein
-from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
-    FUSED_QKV_MLP_IN_GRID_Y,
-    Flux3KleinTransformerBlock,
-)
 from ....models.transformers.flux3_klein.matmul_configs_flux3_klein import (
     SP4_TP2_LOCAL_ROWS,
     register_split_matmul_configs,
 )
+from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
+    FUSED_QKV_MLP_IN_GRID_Y,
+    SHARED_GATHER_QKV_MLP_IN_BLOCKS,
+    Flux3KleinTransformerBlock,
+)
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE,
@@ -85,11 +86,21 @@ def test_fused_qkv_mlp_in_takes_a_ring_tp_axis(ccl, expect_error) -> None:
 
 
 @pytest.mark.parametrize(
-    ("mesh_shape", "tp_axis", "path"),
-    [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul"), ((2, 2), 1, "addcmul")],
+    ("mesh_shape", "tp_axis", "rs_topology", "path"),
+    [
+        ((4, 8), 0, None, "fused"),
+        ((4, 8), 0, ttnn.Topology.Linear, "addcmul"),
+        ((4, 2), 1, None, "addcmul"),
+        ((2, 2), 1, None, "addcmul"),
+    ],
 )
-def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_only(monkeypatch, ccl, mesh_shape, tp_axis, path) -> None:
+def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_only(
+    monkeypatch, ccl, mesh_shape, tp_axis, rs_topology, path
+) -> None:
     used = []
+    manager = ccl(mesh_shape, tp_axis)
+    if rs_topology is not None:
+        manager.set_topology(CCLOp.REDUCE_SCATTER, rs_topology, tp_axis)
 
     class ProjOut:
         def __call__(self, parts):
@@ -105,7 +116,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_only(monkeypatch, c
         attn=SimpleNamespace(forward=lambda **kwargs: ("attn", None)),
         proj_mlp=lambda x, **kwargs: "mlp",
         proj_out=ProjOut(),
-        _ccl_manager=ccl(mesh_shape, tp_axis),
+        _ccl_manager=manager,
         _parallel_config=parallel,
         _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
         _precomputed_qkv_mlp=lambda x_norm: None,
@@ -117,6 +128,12 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_only(monkeypatch, c
     x = SimpleNamespace(padded_shape=(1, 1024, 768), shape=(1, 1024, 768))
     Flux3KleinTransformerBlock.forward(block, x, rope=None, mod=("shift", "scale", "gate"), logical_length=1024)
     assert used == [path]
+
+
+@pytest.mark.parametrize(("is_fsdp", "blocks"), [(True, None), (False, SHARED_GATHER_QKV_MLP_IN_BLOCKS[2, 2][2560])])
+def test_shared_gather_is_off_under_fsdp(is_fsdp, blocks) -> None:
+    block = SimpleNamespace(_is_fsdp=is_fsdp, _parallel_config=_parallel((2, 2), tp_axis=1))
+    assert Flux3KleinTransformerBlock._shared_gather_blocks(block, 2560) == blocks
 
 
 @pytest.mark.parametrize(

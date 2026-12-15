@@ -18,6 +18,7 @@ import torch
 from PIL import Image
 
 from ....models.transformers.flux3_klein.transformer_flux3_klein import TOKEN_MODES, Flux3KleinSequenceLayout
+from ....models.vae.vae_flux3_klein import Flux3KleinVae
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     MAX_REFERENCES,
     MULTI_REFERENCE_TOKEN_BUCKETS,
@@ -82,6 +83,11 @@ def test_reference_bucket(expect_error):
     assert reference_bucket(16384) == 16384
     with expect_error(ValueError, "16385 reference tokens exceed 16384"):
         reference_bucket(16385)
+
+
+def test_encode_refuses_a_side_off_the_16_pixel_grid(expect_error):
+    with expect_error(ValueError, "reference sides must be multiples of 16, got 1032x1024"):
+        Flux3KleinVae.encode(None, Image.new("RGB", (1032, 1024)))
 
 
 @pytest.mark.parametrize("size", list(BFL_MULTI))
