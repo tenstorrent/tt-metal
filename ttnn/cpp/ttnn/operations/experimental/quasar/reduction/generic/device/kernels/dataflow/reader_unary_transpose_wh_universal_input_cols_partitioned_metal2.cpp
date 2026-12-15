@@ -5,8 +5,8 @@
 // Metal 2.0 fork of reader_unary_transpose_wh_universal_input_cols_partitioned.cpp (interleaved H/W
 // reduce reader). Identical dataflow: fill the reduce-scaler DFB once, then stream input tiles into
 // the input DFB in the chunked N/W_skip/H/W_chunk order. CB indices → dfb:: bindings, source
-// TensorAccessor → tensor:: binding (src_addr runtime arg gone), CTAs/RTAs named. Legacy retained for
-// not-yet-ported reduce paths.
+// TensorAccessor → tensor:: binding (src_addr runtime arg gone), CTAs/RTAs named. NO_REDUCE_SCALER (Welford) skips
+// the scaler: no consumer reads it.
 
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
@@ -26,7 +26,6 @@ void kernel_main() {
 
     constexpr uint32_t Ht = get_arg(args::Ht);
     constexpr uint32_t Wt = get_arg(args::Wt);
-    constexpr uint32_t scaler_bits = get_arg(args::scaler_bits);
     constexpr bool use_welford = get_arg(args::use_welford) != 0;
 
     constexpr DataFormat reduce_format = get_dataformat(dfb::in);
@@ -37,9 +36,12 @@ void kernel_main() {
 
     constexpr uint32_t onetile = 1;
 
+#ifndef NO_REDUCE_SCALER
+    constexpr uint32_t scaler_bits = get_arg(args::scaler_bits);
     float scaler_f = __builtin_bit_cast(float, scaler_bits);
     DataflowBuffer cb_scaler(dfb::scaler);
     dataflow_kernel_lib::prepare_reduce_scaler<dfb::scaler, REDUCE_OP, REDUCE_DIM>(cb_scaler, scaler_f);
+#endif
 
     const auto tensor_accessor = TensorAccessor(tensor::input);
 

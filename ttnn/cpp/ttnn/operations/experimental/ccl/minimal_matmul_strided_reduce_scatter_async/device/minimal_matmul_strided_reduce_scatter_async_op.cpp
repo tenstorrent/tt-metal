@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/operations/experimental/ccl/minimal_matmul_strided_reduce_scatter_async/device/minimal_matmul_strided_reduce_scatter_async_op.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/device/minimal_matmul_device_operation.hpp"
 #include "ttnn/operations/experimental/ccl/composite_common.hpp"
@@ -91,7 +91,7 @@ void validate_operands_on_device(const MinimalMatmulStridedReduceScatterAsyncInp
 MinimalMatmulStridedReduceScatterAsync::program_factory_t
 MinimalMatmulStridedReduceScatterAsync::select_program_factory(
     const operation_attributes_t& /*args*/, const tensor_args_t& /*tensor_args*/) {
-    return MinimalMatmulStridedReduceScatterAsyncProgramFactory{};
+    return MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory{};
 }
 
 ttsl::hash::hash_t MinimalMatmulStridedReduceScatterAsync::compute_program_hash(
