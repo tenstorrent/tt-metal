@@ -621,3 +621,31 @@ the saved forwards in `.../full`.
   | ours, decoded clip | -15.9 dB | -14.5 dB | "The quest is alluring, Herald -havers, dols vietar, gudy ondee nag teller mizindiz and weirlydee zirkinwish." |
 
   So the first 5 s are 0.7 dB (authors) and 1.1-1.4 dB (ours) under the line: about as loud, no real words.
+
+### Added 21:40 PST 12-14 (run 7603): the serving project's question (note af2bdeceeab2b38a), new times
+
+- State at 21:36 PST: yyz2-d26u08 up 23 h 22 min (no restart in Quad's test so far), load 37; arm A pid 2620952
+  alive at 1830 % CPU; 4 forwards saved (the fourth at 17:32 PST). Forward 5: block 12/50 at 4104 s, 24/50 at
+  8527 s, 36/50 at 13,497 s (21:17 PST): 414 s a block in the last stretch against 260 s in forward 4, beside
+  task 1870's matched forward on the sibling threads and Quad's test.
+- New times: forward 5 saved about 22:20-22:55 PST 12-14; the final sound (forward 6) and its row about
+  02:15-04:30 PST 12-15, near 02:30 PST if the other jobs have ended. Told before: forward 5 about 21:10-22:20 PST
+  and the final row about 01:30-03:45 PST. The conservative end is past the wake of 03:30 PST and past o900's due
+  of 04:00 PST: said in the times note.
+- Answered the serving project with note 01490fa2b83d5e06 (21:38 PST, 889 characters): no final row by 23:30 PST;
+  the run is task 1841's, the authors' code on task 1808's arm a2 at seed 42 only; seeds 43 and 44 have no
+  authors' run (about 26 h on 24 cores, about 620 CPU hours each; none started); the authors' tool refuses
+  start + last + voice; the early forward-4 read (authors 0.544, ours 0.528, ours at the end 0.519, served 0.518,
+  line 0.68: missed on both, early).
+- Early rows written where the serving project reads them: `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`,
+  last section "2026-12-14, task 1841 ... (EARLY rows, not final ...)", with
+  `voice/early-authors-a2-s42-forward4.wav`, `voice/early-ours-a2-s42-forward4.wav`, `voice/early-ours-a2-s42-end.wav`.
+  A copy of the file from before: `ROWS.md.before-1841-early`. The final run replaces that section: write the
+  forward-5 and forward-6 rows into its table, take the word EARLY out, and remove the three early wavs or keep
+  them beside the final ones under their names.
+- Times note to the coordinator sent (`ROWS flash voice authors, times:`), progress lines on o893 and o900 at
+  21:38 PST; progress.stamp touched at 21:40 PST, so the next 2-hourly line is due about 23:35 PST.
+- The wait is unchanged: `beat1841.sh next due 1797334200` with pass1841.sh, five times. The render was not touched.
+- Next step at the wake (forward 6 saved, or 03:30 PST): as in the section "the wait from here on". If forward 6
+  is not saved at 03:30 PST and the job is alive: one times note, move `wake-by` to the new conservative end
+  and wait again; do not start anything.
