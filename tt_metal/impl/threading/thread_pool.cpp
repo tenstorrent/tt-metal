@@ -9,14 +9,18 @@
 #include <cerrno>
 #include <climits>
 #include <cstdint>
+#include <cctype>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -141,7 +145,13 @@ std::unordered_set<int> fully_allowed_numa_nodes(const std::vector<uint32_t>& al
 std::map<int, int> host_pcie_device_numa_nodes() {
     std::map<int, int> nodes;
     const bool one_node = numa_available() != -1 && numa_max_node() == 0;
-    for (const int device : tt::umd::PCIDevice::get_all_device_ids()) {
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator("/dev/tenstorrent", error)) {
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            continue;
+        }
+        const int device = std::stoi(name);
         int node = -1;
         try {
             const auto info = tt::umd::PCIDevice::read_device_info(fmt::format("/dev/tenstorrent/{}", device));
