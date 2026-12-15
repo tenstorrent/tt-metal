@@ -546,35 +546,34 @@ FORCE_INLINE bool handle(
 // every one with the packet's header as it was and its share of the payload. Each piece's header becomes its own
 // packet's: its payload size, its write's NoC address advanced by the bytes before it, a plain write but for the last
 // (a fused write's atomic increment once, after all of it). Rewritten once, at the first piece: afterwards every header
-// fits its slot. The sender counts all the pieces in at once, after them, so all are here; returns the first piece's
-// header word (load_word) as rewritten, or 0 (nothing rewritten) if they are not.
+// fits its slot. All the pieces are here once the first is counted: the sender counts them in with one update, after
+// them, and packets_ready is the register's whole count. Returns the first piece's header word (load_word) as
+// rewritten.
 template <size_t VC>
 __attribute__((noinline, cold)) uint32_t
-normalize_split(ReceiverChannelProgress& progress, uint32_t header_word, uint32_t arrived) {
+normalize_split(const ReceiverChannelProgress& progress, uint32_t header_word) {
     constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
-    const uint32_t payload = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
-    const uint32_t pieces = (payload + slot_payload - 1) / slot_payload;
-    if (progress.packets_ready < pieces) {
-        progress.packets_ready = arrived;  // the register's count, a later snapshot
-        if (progress.packets_ready < pieces) {
-            return 0;
-        }
-    }
+    uint32_t remaining = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
     const auto* first = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     const tt::tt_fabric::NocSendType type = first->noc_send_type;
     // unicast_write and unicast_seminc_fused share the write's address
-    const uint64_t noc_address = first->command_fields.unicast_write.noc_address;
+    uint64_t noc_address = first->command_fields.unicast_write.noc_address;
     uint32_t index = progress.next_index;
-    for (uint32_t j = 0; j < pieces; j++) {
+    while (true) {
         auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
-        const uint32_t offset = j * slot_payload;
-        const bool last = j + 1 == pieces;
-        header->command_fields.unicast_write.noc_address = noc_address + offset;
-        header->payload_size_bytes = static_cast<uint16_t>(last ? payload - offset : slot_payload);
-        header->noc_send_type = last ? type : tt::tt_fabric::NocSendType::NOC_UNICAST_WRITE;
+        header->command_fields.unicast_write.noc_address = noc_address;
+        if (remaining <= slot_payload) {
+            header->payload_size_bytes = static_cast<uint16_t>(remaining);
+            header->noc_send_type = type;
+            break;
+        }
+        header->payload_size_bytes = static_cast<uint16_t>(slot_payload);
+        header->noc_send_type = tt::tt_fabric::NocSendType::NOC_UNICAST_WRITE;
+        remaining -= slot_payload;
+        noc_address += slot_payload;
         index = ReceiverChannel<VC>::index_after(index);
     }
-    return PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(first);  // a full slot's payload: never 0
+    return PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(first);
 }
 
 // Handles one packet when one is ready: acked under first-level acks, else counted in `arrived` (the register's count
@@ -604,10 +603,7 @@ FORCE_INLINE bool receive(
         constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
         const uint32_t payload = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
         if (__builtin_expect(payload > slot_payload, 0)) {
-            header_word = normalize_split<VC>(progress, header_word, arrived);
-            if (header_word == 0) {
-                return false;
-            }
+            header_word = normalize_split<VC>(progress, header_word);
         }
     }
     uint32_t route_word = 0;

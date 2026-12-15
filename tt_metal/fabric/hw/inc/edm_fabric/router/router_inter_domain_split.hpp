@@ -139,27 +139,29 @@ __attribute__((noinline, cold)) bool send(
         entry = dropped;
         return true;
     }
-    const uint32_t pieces = (payload + peer_payload - 1) / peer_payload;
-    if (!remote.has_room(pieces + min_free - 1)) {
+    if (!remote.has_room_for(payload, peer_payload, min_free - 1)) {
         return false;
     }
-    entry = static_cast<uint8_t>(pieces - 1);
     // the first piece: header and payload, contiguous here
     internal_::eth_send_packet_bytes_unsafe(
         sender_txq_id, slot_addr, remote.next_slot_addr(), header_size + peer_payload);
     remote.take_slot();
-    // the other pieces' headers, then their payloads, into the same peer slots in turn
+    // the other pieces' headers, then their payloads, into the same peer slots in turn: a peer slot's payload each,
+    // the last the rest
     PeerReceiverChannelProgress headers = remote;
-    for (uint32_t i = 1; i < pieces; i++) {
+    for (uint32_t offset = peer_payload; offset < payload; offset += peer_payload) {
         send_when_free(slot_addr, headers.next_slot_addr(), header_size);
         headers.take_slot();
     }
-    for (uint32_t i = 1; i < pieces; i++) {
-        const uint32_t offset = i * peer_payload;
-        const uint32_t size = i + 1 == pieces ? payload - offset : peer_payload;
+    uint32_t pieces = 1;
+    for (uint32_t offset = peer_payload; offset < payload; offset += peer_payload) {
+        const uint32_t remaining = payload - offset;
+        const uint32_t size = remaining < peer_payload ? remaining : peer_payload;
         send_when_free(slot_addr + header_size + offset, remote.next_slot_addr() + header_size, size);
         remote.take_slot();
+        pieces++;
     }
+    entry = static_cast<uint8_t>(pieces - 1);
     while (internal_::eth_txq_is_busy(sender_txq_id)) {
     }
     // all VCs send into the peer's one VC2 receiver channel

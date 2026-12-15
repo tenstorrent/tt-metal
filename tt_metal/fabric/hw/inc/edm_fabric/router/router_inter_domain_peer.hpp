@@ -50,6 +50,11 @@ public:
     static FORCE_INLINE PeerReceiverChannelProgress start() { return PeerReceiverChannelProgress(peer.start_word); }
 
     FORCE_INLINE bool has_room(uint32_t n) const { return free_slots() >= n; }
+    // Whether `bytes` fit the free slots beyond `reserved` of them, `slot_payload` bytes a slot
+    FORCE_INLINE bool has_room_for(uint32_t bytes, uint32_t slot_payload, uint32_t reserved) const {
+        const uint32_t free = free_slots();
+        return free > reserved && (free - reserved) * slot_payload >= bytes;
+    }
     FORCE_INLINE uint32_t next_slot_addr() const { return word >> peer_progress::ADDR_SHIFT; }
     FORCE_INLINE void take_slot() {
         ASSERT(has_room(1));
