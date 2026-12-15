@@ -18,7 +18,7 @@ from loguru import logger
 import ttnn
 import math
 
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.utils_for_testing import assert_numeric_metrics, assert_with_pcc
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
 from tt_py_test_utils_common.utility_functions import (
     is_blackhole,
@@ -331,6 +331,64 @@ def test_group_norm_DRAM_affine_combinations(
         atol=0.043,
         frobenius_threshold=0.01,
     )
+
+
+# A streaming input where the row_affine DFB does not fit in L1, so the plan must leave it out. 960 channels in
+# 32 groups on 2 cores give 15 tile columns per core, so row_affine would add 120 KB. Blocks of 67 tile rows
+# leave ~62 KB free without it.
+@run_for_blackhole("row_affine is Blackhole-only")
+@pytest.mark.requires_grid_size((2, 1))
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["row_affine_off", "row_affine_on"])
+@pytest.mark.parametrize(
+    "n, c, h, w, num_groups, num_out_blocks",
+    [
+        pytest.param(1, 960, 32, 67, 32, 1, id="one_block_of_67_rows"),
+        pytest.param(1, 960, 64, 67, 32, 2, id="two_blocks_of_67_rows"),
+    ],
+)
+def test_group_norm_DRAM_row_affine_streaming_fits_l1(device, n, c, h, w, num_groups, num_out_blocks, fp32_dest_acc_en):
+    torch.manual_seed(0)
+    grid = ttnn.CoreGrid(y=1, x=2)
+    torch_input = torch.rand((n, c, h, w), dtype=torch.bfloat16)
+    torch_weight = torch.rand((c,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((c,), dtype=torch.bfloat16)
+    torch_output = torch.nn.functional.group_norm(
+        torch_input, num_groups, weight=torch_weight, bias=torch_bias, eps=1e-12
+    ).permute(0, 2, 3, 1)
+
+    [gamma_t, beta_t], input_mask = ttnn.dram_group_norm_params_from_torch(
+        [torch_weight, torch_bias], c, num_groups, device, core_grid=grid, return_mask=True
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=True,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+        packer_l1_acc=False,
+    )
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(n, 1, h * w, c),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_output = ttnn.group_norm(
+        tt_input,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        weight=gamma_t,
+        bias=beta_t,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        core_grid=grid,
+        inplace=False,
+        num_out_blocks=num_out_blocks,
+        use_welford=True,
+        compute_kernel_config=compute_kernel_config,
+    )
+    # The point is that the program allocates; the PCC check only confirms it ran.
+    assert_with_pcc(torch_output.reshape(n, 1, h * w, c), ttnn.to_torch(tt_output), pcc=0.99)
 
 
 # Post-commit smoke coverage for the ROW_MAJOR path; the full sweep over GROUP_NORM_ROW_MAJOR_SHAPES

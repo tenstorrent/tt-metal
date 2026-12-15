@@ -919,8 +919,8 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
     if (row_stats_normalize) {
         eltwise_binary_defines["ROW_STATS_NORMALIZE"] = "1";
     }
-    const bool row_affine =
-        groupnorm_uses_row_affine_cb(device->arch(), row_stats_normalize, untilize_out, fp32_dest_acc_en, per_core_Nt);
+    // The plan leaves row_affine out when the DFBs would not fit in L1 with it.
+    const bool row_affine = interleaved_plan.row_affine;
     if (row_affine) {
         eltwise_binary_defines["ROW_AFFINE_FP32"] = "1";
     }
