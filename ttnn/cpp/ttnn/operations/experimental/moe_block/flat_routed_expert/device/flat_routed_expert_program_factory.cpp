@@ -220,8 +220,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     static_assert(X_FWD_DEPTH < 8, "the x forwarder's transaction ids 1 .. X_FWD_DEPTH stay below the weight reads");
     log_info(
         tt::LogOp,
-        "flat_routed_expert: 4 direct x feeders, unicast snakes: {} pieces a block, {} in flight for schedule "
+        "flat_routed_expert: {} direct x feeders, unicast snakes: {} pieces a block, {} in flight for schedule "
         "entries of {}+ row tiles, else {}",
+        p.relay_cores.size(),
         x_pieces,
         X_FWD_DEPTH,
         X_FWD_DEEP_ROW_TILES,
@@ -314,8 +315,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["x_vc"] = 3;
     options["x_feeder0_xy"] = pk(p.relay_cores[0]);
     options["x_feeder1_xy"] = pk(p.relay_cores[1]);
-    options["x_feeder2_xy"] = pk(p.relay_cores[2]);
-    options["x_feeder3_xy"] = pk(p.relay_cores[3]);
+    options["x_feeder_count"] = p.relay_cores.size();
+    options["x_feeder2_xy"] = p.relay_cores.size() == 4 ? pk(p.relay_cores[2]) : 0;
+    options["x_feeder3_xy"] = p.relay_cores.size() == 4 ? pk(p.relay_cores[3]) : 0;
     options["x_feeder2_arr_sem"] = HSFREE;
     options["x_feeder3_arr_sem"] = GATH1;
     options["x_feeder0_arr_sem"] = X_FEEDER0_ARR;
@@ -504,7 +506,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         // All four relay cores are symmetric direct x-feeders (BRISC NOC1 reads 1/4 of x, TRISC tilizes, NCRISC NOC0
         // writes directly into both snake heads' x rings).
         const uint32_t n_feeders = static_cast<uint32_t>(p.relay_cores.size());
-        TT_FATAL(n_feeders == 4, "flat_routed_expert: expected 4 symmetric x feeders (got {})", n_feeders);
+        TT_FATAL(n_feeders == 2 || n_feeders == 4, "flat_routed_expert: expected 2 or 4 symmetric x feeders (got {})", n_feeders);
         constexpr uint32_t X_ROW_MAJOR_CB = 0, X_SUPER_BLOCK_CB = 1;
         const Options x_reader_options = with_added(
             options,

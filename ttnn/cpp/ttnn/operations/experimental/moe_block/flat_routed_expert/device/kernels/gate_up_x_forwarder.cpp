@@ -62,6 +62,8 @@ void kernel_main() {
     const uint32_t snake_index = moe_block_args::arg(4);  // (0 or 1 on snake heads when pxy == 0)
     const uint32_t feeder_freed_sem_addr =
         get_semaphore(snake_index == 0 ? flat_options::x_head0_freed_sem : flat_options::x_head1_freed_sem);
+    constexpr uint32_t n_feeders = get_named_compile_time_arg_val("x_feeder_count");
+    static_assert(n_feeders == 2 || n_feeders == 4);
     const uint64_t feeder_freed[4] = {
         get_noc_addr(flat_options::x_feeder0_xy >> 16, flat_options::x_feeder0_xy & 0xFFFF, feeder_freed_sem_addr),
         get_noc_addr(flat_options::x_feeder1_xy >> 16, flat_options::x_feeder1_xy & 0xFFFF, feeder_freed_sem_addr),
@@ -125,7 +127,7 @@ void kernel_main() {
         if (pxy == 0) {
             bool advanced = false;
             // Consume arrivals in super-block order, even if a later feeder ran ahead.
-            while (*feeder_arrived[head_super_blocks & 3u] >= (head_super_blocks >> 2u) + 1u) {
+            while (*feeder_arrived[head_super_blocks % n_feeders] >= (head_super_blocks / n_feeders) + 1u) {
                 ++head_super_blocks;
                 advanced = true;
             }
@@ -193,7 +195,7 @@ void kernel_main() {
                 rep = freed;
             } else {
                 const uint32_t newly_freed = freed - rep;
-                for (uint32_t feeder = 0; feeder < 4u; ++feeder) {
+                for (uint32_t feeder = 0; feeder < n_feeders; ++feeder) {
                     noc_semaphore_inc(feeder_freed[feeder], newly_freed);
                 }
                 rep = freed;

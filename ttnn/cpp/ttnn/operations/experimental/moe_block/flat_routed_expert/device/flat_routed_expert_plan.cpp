@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <iterator>
@@ -643,7 +644,10 @@ FlatRoutedExpertPlan make_plan(
         preferred_feeder_rows[i] = std::min(row0 + Layout::kDirectFeederRowOffsets[i], row1);
     }
     p.relay_cores.clear();
-    for (uint32_t feeder = 0; feeder < feeder_cols.size(); ++feeder) {
+    // Benchmark only. Select before the first plan is cached in each process.
+    const char* count = std::getenv("MOE_AB_FEEDERS");
+    const uint32_t num_feeders = count && std::atoi(count) == 2 ? 2u : 4u;
+    for (uint32_t feeder = 0; feeder < num_feeders; ++feeder) {
         Core c = first_free(feeder_cols[feeder], preferred_feeder_rows);
         p.relay_cores.push_back(c);
         taken.insert({c.x, c.y});
