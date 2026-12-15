@@ -168,6 +168,15 @@ autograd::TensorPtr rope(
             params.sequence_length);
     }
 
+    // The rotary kernel writes zeros for rows past the end of the tables, forward and backward, instead of failing.
+    TT_FATAL(
+        static_cast<uint64_t>(token_position) + seq_len <= params.sequence_length,
+        "RoPE input needs {} positions starting at {}, but rope_params has tables for {} positions. Build rope_params "
+        "for the longest sequence.",
+        seq_len,
+        token_position,
+        params.sequence_length);
+
     // Slice cos/sin caches to the specific position if provided (for decode mode)
     ttnn::Tensor cos_cache_to_use = params.cos_cache;
     ttnn::Tensor sin_cache_to_use = params.sin_cache;
