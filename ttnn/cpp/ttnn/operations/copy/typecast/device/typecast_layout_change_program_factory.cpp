@@ -157,7 +157,12 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
     // Typecast runs on the tile side by default. With 32-bit Dest, a UInt16 row-major side is cast on
     // row-major chunks instead so tilize / untilize only see 32-bit or 8-bit formats. The tile side is
     // then never block-float: UInt16 <-> block-float does not enable 32-bit Dest.
-    const bool cast_on_row_major = enable_32_bit_dest && row_major.dtype() == DataType::UINT16;
+    // A BFloat16 -> Float32 tilize also casts first: the widening is exact and the Float32 tilize unpacks to
+    // Dest, while a BFloat16 tilize may take Blackhole's fast tilize, which runs Dest as 16-bit and loses -0.0
+    // and NaN.
+    const bool widen_before_tilize =
+        tilize && input.dtype() == DataType::BFLOAT16 && output.dtype() == DataType::FLOAT32;
+    const bool cast_on_row_major = enable_32_bit_dest && (row_major.dtype() == DataType::UINT16 || widen_before_tilize);
     const bool cast_first = tilize == cast_on_row_major;
     const auto mid_format = cast_first ? output_format : input_format;
 

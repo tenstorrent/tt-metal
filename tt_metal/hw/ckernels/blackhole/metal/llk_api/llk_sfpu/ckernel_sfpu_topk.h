@@ -194,12 +194,18 @@ inline void _topk_fuse_tile_() {
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // 9-slot body: one 32-lane vector per replay. The XOR complement runs only in lanes selected
+    // 14-slot body: one 32-lane vector per replay. The XOR complement runs only in lanes selected
     // by the value-sign test; the AND mask and the OR must be unconditional, hence the bracketing.
-    load_replay_buf<Exec>(0, 9, [] {
+    load_replay_buf<Exec>(0, 14, [] {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_7, 0);    // value [bf16|0x0000]
         TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 128);  // index [garbage|u16]
         TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);                        // L1 &= 0x0000FFFF (#50215)
+        // -0.0 -> +0.0, so the two zeros form one tie class: (w << 1) == 0 exactly for the two zero encodings.
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
+        TTI_SFPSHFT(1, 0, p_sfpu::LREG2, 1);
+        TTI_SFPSETCC(0, p_sfpu::LREG2, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0);
+        TOPK_SFPENCC_ALL_LANES_ON();
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, largest ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
         TTI_SFPXOR(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);  // complement enabled lanes
         TOPK_SFPENCC_ALL_LANES_ON();                      // all lanes back on
@@ -208,13 +214,13 @@ inline void _topk_fuse_tile_() {
         TTI_INCRWC(0, 2, 0, 0);  // next 32-lane vector (Matrix-unit issue, free vs the SFPU port)
     });
     for (int i = 1; i < 64; i++) {
-        TTI_REPLAY(0, 9, 0, 0);
+        TTI_REPLAY(0, 14, 0, 0);
     }
 
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // Slots 0..8 now hold the fuse body; make the network re-record its cached windows.
+    // Slots 0..13 now hold the fuse body; make the network re-record its cached windows.
     topk_replay_init = 0;
 }
 
