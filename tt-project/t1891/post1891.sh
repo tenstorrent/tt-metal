@@ -10,8 +10,8 @@ ROOT=/home/smarton/fasth3/tt-metal
 TTP=$ROOT/tt-project/harness/bin/ttp
 W=$ROOT/tt-project/worktrees/t1891
 OUT=${T1891_LAND_OUT:-$W/tmp/land1891}
-LAND=${T1891_POST_LAND:-$ROOT/tt-project/state/runs/7542/t1891-land2}
-CH=${T1891_LAND_CH:-$ROOT/tt-project/state/runs/7542/t1891-p1r2}
+LAND=${T1891_POST_LAND:-$ROOT/tt-project/state/runs/7542/t1891-land3}
+CH=${T1891_LAND_CH:-$ROOT/tt-project/state/runs/7542/t1891-p1r2b}
 HEAD_WANT=95f258fedcf18542fb8cc8d0e1759deefda25963
 DRY=${T1891_POST_DRY:-}
 say() { echo "POST1891 $*"; }
