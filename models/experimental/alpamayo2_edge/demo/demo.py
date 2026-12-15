@@ -27,7 +27,11 @@ import ttnn
 from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.inputs import inputs_from, load_inputs
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
+from models.experimental.alpamayo2_edge.tt.model_config import TRACE_REGION_SIZE
 from models.experimental.alpamayo2_edge.validation import cases
+
+# The first run compiles every program, the second captures the prefill and flow traces; later runs replay.
+WARMUP_RUNS = 2
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -36,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
     source.add_argument("--inputs", type=Path, help="ModelInputs file from validation/prepare_inputs.py")
     source.add_argument("--synthetic", action="store_true", help="the official capture's uniform-noise sample")
     parser.add_argument("--seed", type=int, default=0, help="seeds the CoT sampling and the flow noise")
-    parser.add_argument("--runs", type=int, default=3, help="timed runs after the untimed warmup run")
+    parser.add_argument("--runs", type=int, default=3, help="timed runs after the untimed warmup runs")
     args = parser.parse_args(argv)
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -51,19 +55,19 @@ def main(argv: list[str] | None = None) -> None:
         inputs = load_inputs(args.inputs)
     print(f"{inputs.image_grid_thw.shape[0]} frames, prompt of {inputs.input_ids.shape[1]} tokens", flush=True)
 
-    device = ttnn.open_device(device_id=0)
+    device = ttnn.open_device(device_id=0, trace_region_size=TRACE_REGION_SIZE)
     try:
-        model = Alpamayo2EdgeTT.from_pretrained(device, cfg)
-        # The warmup run compiles the programs and fills the program cache, outside the measurement. Every run
-        # takes the same input and seed; the last one's prediction is shown.
-        model.infer(inputs, seed=args.seed)
-        ttnn.synchronize_device(device)
-        latencies = []
-        for _ in range(args.runs):
-            start = time.perf_counter()
-            prediction = model.infer(inputs, seed=args.seed)
+        # Every run takes the same input and seed; the last one's prediction is shown.
+        with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
+            for _ in range(WARMUP_RUNS):
+                model.infer(inputs, seed=args.seed)
             ttnn.synchronize_device(device)
-            latencies.append(time.perf_counter() - start)
+            latencies = []
+            for _ in range(args.runs):
+                start = time.perf_counter()
+                prediction = model.infer(inputs, seed=args.seed)
+                ttnn.synchronize_device(device)
+                latencies.append(time.perf_counter() - start)
         mean = statistics.mean(latencies)
         print(
             f"Latency over {args.runs} warm runs: mean {mean * 1e3:.1f} ms, "

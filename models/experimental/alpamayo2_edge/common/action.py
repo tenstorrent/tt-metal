@@ -16,13 +16,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Host math of the Alpamayo 2 Edge action path that the TT model runs.
+"""Host math of the Alpamayo 2 Edge action path, checked against the official model's capture.
 
 Ported from NVlabs alpamayo2-edge: the Fourier features of the per-waypoint action input projection
 (`action_in_proj.py`), the Euler flow-matching sampler (`diffusion/flow_matching.py`), the expert position ids and
 attention mask (`expert_utils.py`), and the course-heading unicycle decoder
-(`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`, `geometry/rotation.py`). The tests
-check them against the official model's captured outputs.
+(`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`, `geometry/rotation.py`). The TT model
+builds its flow's inputs with the Fourier frequencies, flow times and position ids here, and decodes its actions with
+`action_to_traj`.
 """
 
 import math
@@ -37,13 +38,15 @@ from models.experimental.alpamayo2_edge.common.config import ActionConfig
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor:
-    """x [...] -> [..., dim]: [sin | cos] * sqrt(2) at `dim // 2` log-spaced frequencies in [1, max_freq].
+def fourier_freqs(dim: int, max_freq: float) -> torch.Tensor:
+    """`dim // 2` log-spaced frequencies in [1, max_freq], in turns per unit. The checkpoint does not store them; they
+    are rebuilt from the config."""
+    return torch.logspace(0, math.log10(max_freq), steps=dim // 2)
 
-    The checkpoint does not store the frequencies; they are rebuilt from the config.
-    """
-    freqs = torch.logspace(0, math.log10(max_freq), steps=dim // 2)
-    arg = x[..., None] * freqs * 2 * torch.pi
+
+def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor:
+    """x [...] -> [..., dim]: [sin | cos] * sqrt(2) at `fourier_freqs(dim, max_freq)`."""
+    arg = x[..., None] * fourier_freqs(dim, max_freq) * 2 * torch.pi
     return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
 
 
@@ -64,16 +67,21 @@ def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> tor
     return torch.cat([*action, timestep], dim=-1)
 
 
+def flow_times(steps: int) -> torch.Tensor:
+    """The Euler steps' start times and the end time, [steps + 1] fp32 from `linspace(0, 1)`: the step sizes are not
+    exactly 1 / steps, as in `FlowMatching._euler`."""
+    return torch.linspace(0.0, 1.0, steps + 1)
+
+
 def euler_sample(
     step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor], noise: torch.Tensor, steps: int
 ) -> torch.Tensor:
     """Integrate the flow from `noise` (t = 0) to actions (t = 1) with `steps` fixed Euler steps.
 
-    `step_fn(x, t)` gets t as [B, 1, ..., 1] at the start of each step. t and dt come from `linspace(0, 1)` in fp32,
-    so dt is not exactly 1 / steps; this matches `FlowMatching._euler`.
+    `step_fn(x, t)` gets t as [B, 1, ..., 1] at the start of each step; t and dt come from `flow_times`.
     """
     batch, n_dim = noise.shape[0], noise.ndim - 1
-    time_steps = torch.linspace(0.0, 1.0, steps + 1, device=noise.device)
+    time_steps = flow_times(steps).to(noise.device)
     x = noise
     for i in range(steps):
         dt = (time_steps[i + 1] - time_steps[i]).view(1, *[1] * n_dim).expand(batch, *[1] * n_dim)

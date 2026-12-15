@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from models.experimental.alpamayo2_edge.common.config import num_layers_override
+from models.experimental.alpamayo2_edge.tt.model_config import TRACE_REGION_SIZE
 
 # For a tests/pcc/ test that runs on the checkpoint only: tests/pcc/conftest.py does not collect its random-weights
 # run. Each use says why.
@@ -23,3 +24,6 @@ def pcc(golden: torch.Tensor, actual: torch.Tensor) -> float:
     """Pearson correlation in fp64, for logging; gates use `assert_quality`, which also rejects NaN."""
     stacked = torch.stack([golden.flatten().double(), actual.flatten().double()])
     return torch.corrcoef(stacked)[0, 1].item()
+
+
+traced_model = pytest.mark.parametrize("device_params", [{"trace_region_size": TRACE_REGION_SIZE}], indirect=True)

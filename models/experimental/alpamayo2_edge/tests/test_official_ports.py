@@ -2,8 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The host code ported from the official package against the official model's capture: CoT sampling, the action
-in-proj's Fourier features, the Euler integrator, the expert's positions and mask, and the action decoder."""
+"""The host code ported from the official package against the official model's capture: the action in-proj's
+Fourier features, the Euler integrator, the expert's positions and mask, the TT expert's cache mask and positions,
+and the action decoder."""
 
 import pytest
 import torch
@@ -15,19 +16,10 @@ from models.experimental.alpamayo2_edge.common.action import (
     expert_mask,
     expert_position_ids,
 )
-from models.experimental.alpamayo2_edge.common.sampling import process_logits, sample
 from models.experimental.alpamayo2_edge.tests.capture import load
+from models.experimental.alpamayo2_edge.tt.expert.inputs import expert_cache_mask, expert_positions
+from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
 from models.experimental.alpamayo2_edge.validation import cases
-
-
-def test_sampling_matches_official(cfg):
-    """The processor chain `generate` runs for the official CoT sampling, and the TT loop's seeded draw from it."""
-    captured = load(cases.PROCESSORS)
-    logits = captured["logits"].clone()
-    assert torch.equal(process_logits(logits, cfg.tokens), captured["scores"])
-    draw = sample(logits, tokens=cfg.tokens, generator=torch.Generator().manual_seed(5))
-    assert torch.equal(logits, captured["logits"]), "the raw logits must not be modified"
-    assert torch.equal(draw, captured["draw"])
 
 
 # Not the `weights` fixture's name: overriding it would also reparametrize the fixtures that depend on it.
@@ -57,6 +49,19 @@ def test_expert_position_ids_match_official(cfg, sample_inputs, official):
     rope_deltas = sample_inputs.rope_deltas.repeat_interleave(batch, dim=0)
     positions = expert_position_ids(official["offsets"], rope_deltas, cfg.action.n_waypoints)
     assert torch.equal(captured, positions.expand(3, -1, -1))
+
+
+def test_tt_expert_inputs_match_official(cfg, sample_inputs, official):
+    """The TT expert's mask over the whole cache shows the action tokens what the official mask over the prefix and
+    the action tokens does, and nothing between; its positions are the official ones."""
+    prefix, n = int(official["offsets"][0]), cfg.action.n_waypoints
+    captured = official["expert_attention_mask"][0, 0] == 0
+    visible = expert_cache_mask(prefix, MAX_CACHE_LEN, n) == 0
+    assert torch.equal(visible[:, :prefix], captured[:, :prefix])
+    assert torch.equal(visible[:, -n:], captured[:, prefix:])
+    assert not visible[:, prefix:-n].any()
+    rope_delta = int(sample_inputs.rope_deltas.reshape(-1)[0])
+    assert torch.equal(expert_positions(prefix, rope_delta, n), official["expert_position_ids"][:, 0])
 
 
 def test_expert_frame_keeps_each_rows_offset():
