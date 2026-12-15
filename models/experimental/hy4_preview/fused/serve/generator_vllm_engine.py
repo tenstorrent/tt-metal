@@ -435,6 +435,12 @@ class HYV4EngineForCausalLM:
             return SpecReject(
                 reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
             )
+        fork_err = _hy4_fork_import_error()
+        if fork_err is not None:
+            return SpecReject(
+                reason=f"draft_steps requires vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}",
+                supported_k=(),
+            )
         return SpecPlan(
             effective_k=k,
             lanes_per_request=1,  # (a conversation's block takes the rows a pass has free: 1 .. 1 + k)
