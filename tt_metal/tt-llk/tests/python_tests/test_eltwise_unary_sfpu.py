@@ -2466,3 +2466,72 @@ def test_exponential_clamp_negative(clamp_negative: bool):
     assert torch.all(
         is_valid
     ), f"Test failed: {(~is_valid).sum()} elements outside tolerance (atol={atol}, rtol={rtol})"
+
+
+# UnaryEq / UnaryNe on Int32 against the harness scalar 5: equality boundaries, zero and sign, power-of-two edges,
+# INT_MIN and INT_MAX. Exact integer comparison. The scalar is UNARY_COMP_INT_SCALAR in
+# tests/helpers/include/sfpu_operations.h and must match it.
+_COMP_UNARY_INT_SCALAR = 5
+_COMP_UNARY_INT_VALUES = sorted(
+    {
+        v
+        for c in (
+            _COMP_UNARY_INT_SCALAR,
+            0,
+            -_COMP_UNARY_INT_SCALAR,
+            1 << 15,
+            1 << 16,
+            1 << 30,
+            -(1 << 16),
+            -(1 << 30),
+        )
+        for v in (c - 1, c, c + 1)
+    }
+    | {_COMP_UNARY_INT_SCALAR + (1 << k) for k in (8, 16, 24, 30)}
+    | {_COMP_UNARY_INT_SCALAR - (1 << k) for k in (8, 16, 24, 30)}
+    | {
+        2**31 - 1,
+        2**31 - 2,
+        -(2**31),
+        -(2**31) + 1,
+        2**31 - 1 - _COMP_UNARY_INT_SCALAR,
+        -(2**31) + _COMP_UNARY_INT_SCALAR,
+        -1,
+        1,
+    }
+)
+
+
+@parametrize(
+    mathop=[MathOperation.UnaryEq, MathOperation.UnaryNe], input_dimensions=[[64, 64]]
+)
+def test_eltwise_unary_sfpu_comp_int32_edges(mathop, input_dimensions):
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    n = input_dimensions[0] * input_dimensions[1]
+    vals = torch.tensor(_COMP_UNARY_INT_VALUES, dtype=torch.int32)
+    src_A = vals.repeat(n // vals.numel() + 1)[:n]
+    x = src_A.to(torch.int64)
+    golden = (
+        (x == _COMP_UNARY_INT_SCALAR)
+        if mathop == MathOperation.UnaryEq
+        else (x != _COMP_UNARY_INT_SCALAR)
+    ).to(torch.int64)
+    res = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+    got = torch.tensor(res, dtype=torch.int64)
+    bad = torch.nonzero(got != golden).flatten()
+    assert bad.numel() == 0, f"{bad.numel()} mismatches, first: " + ", ".join(
+        f"{int(src_A[i])} -> {int(got[i])} want {int(golden[i])}"
+        for i in bad[:8].tolist()
+    )
