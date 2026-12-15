@@ -9,6 +9,9 @@
 #include "ttnn/operations/experimental/adaptive_pool/adaptive_pools_nanobind.hpp"
 #include "ttnn/operations/experimental/cnn/convert_to_chw/convert_to_chw_nanobind.hpp"
 #include "ttnn/operations/experimental/cnn/convert_to_hwc/convert_to_hwc_nanobind.hpp"
+#include "ttnn/operations/experimental/cnn/ct2_dw_conv1d/ct2_dw_conv1d_nanobind.hpp"
+#include "ttnn/operations/experimental/cnn/ct2_sub_conv0_dw0/ct2_sub_conv0_dw0_nanobind.hpp"
+#include "ttnn/operations/experimental/cnn/ct2_fused_ops/ct2_fused_ops_nanobind.hpp"
 #include "ttnn/operations/experimental/conv3d/conv3d_nanobind.hpp"
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/fast_reduce_nc_nanobind.hpp"
 #include "ttnn/operations/experimental/reduction/deepseek_moe_fast_reduce_nc/deepseek_moe_fast_reduce_nc_nanobind.hpp"
@@ -109,6 +112,9 @@ namespace ttnn::operations::experimental {
 void py_module(nb::module_& mod) {
     slice_write::bind_slice_write(mod);
     padded_slice::bind_padded_slice(mod);
+    cnn::detail::bind_ct2_dw_conv1d(mod);
+    cnn::detail::bind_ct2_sub_conv0_dw0(mod);
+    cnn::detail::bind_ct2_fused_ops(mod);
 
     transformer::detail::bind_concatenate_heads(mod);
     transformer::detail::bind_split_qkv(mod);

@@ -988,11 +988,18 @@ MeshEvent FDMeshCommandQueue::enqueue_record_event_helper(
             notify_host);
     };
 
-    for_each_local(mesh_device_, event.device_range(), [&](const auto& coord) {
-        dispatch_thread_pool_->enqueue(
-            [&dispatch_lambda, coord]() { dispatch_lambda(coord); }, mesh_device_->impl().get_device(coord)->id());
-    });
-    dispatch_thread_pool_->wait();
+    if (event.device_range().shape().mesh_size() == 1) {
+        const auto coord = *event.device_range().begin();
+        if (mesh_device_->impl().is_local(coord)) {
+            dispatch_lambda(coord);
+        }
+    } else {
+        for_each_local(mesh_device_, event.device_range(), [&](const auto& coord) {
+            dispatch_thread_pool_->enqueue(
+                [&dispatch_lambda, coord]() { dispatch_lambda(coord); }, mesh_device_->impl().get_device(coord)->id());
+        });
+        dispatch_thread_pool_->wait();
+    }
     return event;
 }
 

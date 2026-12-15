@@ -1331,6 +1331,17 @@ static void sdpa_inner_loop_step(
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
     CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
 
+#ifdef BROADCAST_PROVIDED_MASK_Q
+    uint32_t bcast_mask_first_col = active_Sk;
+    if constexpr (use_provided_mask) {
+        CircularBuffer(cb_mask_in).wait_front(Sk_chunk_t + 1);
+        bcast_mask_first_col = ckernel::read_tile_value(cb_mask_in, Sk_chunk_t, 0);
+        if (bcast_mask_first_col > active_Sk) {
+            bcast_mask_first_col = active_Sk;
+        }
+    }
+#endif
+
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)");
         CircularBuffer(cb_q_in).wait_front(q_wait_tiles);
@@ -1429,6 +1440,22 @@ static void sdpa_inner_loop_step(
         // non-causal attention with no mask at all (uses_lightweight_mask == false).
         // uses_lightweight_mask hoisted above the kt loop.
         if constexpr (use_provided_mask) {
+#ifdef BROADCAST_PROVIDED_MASK_Q
+            if (bcast_mask_first_col < active_Sk) {
+                const uint32_t mask_cols = active_Sk - bcast_mask_first_col;
+                constexpr bool mask_needs_reconfig = sdpa_unpack_format_changed<cb_qkt_im, cb_mask_in>();
+                begin_mask_l1_accumulate<mask_needs_reconfig>(cb_qkt_im, cb_mask_in);
+                for (uint32_t row = 0; row < qkt_subblock_h; ++row) {
+                    const uint32_t out_offset =
+                        (q_subblock * qkt_subblock_h + row) * KT_stride + bcast_mask_first_col;
+                    l1_acc_tile_run(cb_mask_in, bcast_mask_first_col, cb_qkt_im, out_offset, mask_cols);
+                }
+                end_mask_l1_accumulate();
+                if constexpr (mask_needs_reconfig) {
+                    reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
+                }
+            }
+#else
             // Dense user-provided mask: the full per-position mask, applied on every K chunk (no
             // chunk skipping); the user mask defines the visible region. begin_mask_l1_accumulate
             // reconfigs srcA to the mask format so block-float (bfp8/bfp4) masks decode correctly.
@@ -1447,6 +1474,7 @@ static void sdpa_inner_loop_step(
             // Restore srcA to fp16 for the following max reduce / next-subblock Q@KT.
             reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
             CircularBuffer(cb_mask_in).pop_front(mask_subblock_tiles);
+#endif
         } else if constexpr (uses_lightweight_mask) {
             // Lightweight stamp: causal and/or padding masks. Active for ring, causal non-ring, or
             // non-causal padded with a partial-tile mask (single-chip streaming partial-K case).
@@ -1522,6 +1550,12 @@ static void sdpa_inner_loop_step(
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
     }
+
+#ifdef BROADCAST_PROVIDED_MASK_Q
+    if constexpr (use_provided_mask) {
+        CircularBuffer(cb_mask_in).pop_front(Sk_chunk_t + 1);
+    }
+#endif
 
     // In-place latent-V reads K^T again in Phase 2, so defer the K^T pop until after the
     // softmax@V matmul (handled where the materialized-V pop would normally fire).

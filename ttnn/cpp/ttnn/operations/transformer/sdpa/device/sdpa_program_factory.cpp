@@ -481,6 +481,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         detail::determine_largest_subblock_size(Sq_chunk_t, Sk_chunk_t, dst_size);
 
     const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    const bool broadcast_provided_mask_q =
+        use_provided_mask && (attn_mask.value().logical_shape()[2] == TILE_HEIGHT) && (Sq > TILE_HEIGHT);
+    TT_FATAL(
+        !broadcast_provided_mask_q || use_streaming_compute,
+        "Row-broadcast provided mask (mask_shape[2]==32 < Sq) requires streaming SDPA compute");
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
@@ -504,7 +509,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     uint32_t v_tiles = Sk_chunk_t * vDHt * 2;  // double buffer
     uint32_t mask_tiles = lightweight_mask
                               ? lightweight_mask_tile_count(is_causal, has_sliding_window, lw_partial_active)
-                              : Sq_chunk_t * Sk_chunk_t * 2;  // double buffer
+                              : (broadcast_provided_mask_q ? (Sk_chunk_t + 1) * 2
+                                                           : Sq_chunk_t * Sk_chunk_t * 2);  // double buffer
     uint32_t qk_tiles = Sq_chunk_t * Sk_chunk_t;
     uint32_t out_im_tiles = Sq_chunk_t * vDHt;
     uint32_t out0_t = Sq_chunk_t * vDHt;  // finalized below once out_out_subblock_h is known
@@ -756,6 +762,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines_map["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines_map["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    if (broadcast_provided_mask_q) {
+        defines_map["BROADCAST_PROVIDED_MASK_Q"] = "1";
+    }
     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
 
     KernelDescriptor::Defines defines(defines_map.begin(), defines_map.end());

@@ -27,3 +27,7 @@ void bind_convert_to_chw(nb::module_& mod) {
 }
 
 }  // namespace ttnn::operations::experimental::cnn::detail
+
+#include "../ct2_dw_conv1d/ct2_dw_conv1d_nanobind.cpp"
+#include "../ct2_sub_conv0_dw0/ct2_sub_conv0_dw0_nanobind.cpp"
+#include "../ct2_fused_ops/ct2_fused_ops_nanobind.cpp"

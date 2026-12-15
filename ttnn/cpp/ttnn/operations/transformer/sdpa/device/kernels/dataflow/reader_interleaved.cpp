@@ -342,10 +342,15 @@ void kernel_main() {
                 decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
             if (decoded.nb != prev_nb) {
                 if constexpr (!broadcast_provided_mask_batch) {
+#ifdef BROADCAST_PROVIDED_MASK_Q
+                    constexpr uint32_t mask_Sqt = 1;
+#else
+                    constexpr uint32_t mask_Sqt = valid_Sqt;
+#endif
                     if constexpr (broadcast_provided_mask_heads) {
-                        mask_batch_offset = decoded.nb * valid_Sqt * valid_Skt;
+                        mask_batch_offset = decoded.nb * mask_Sqt * valid_Skt;
                     } else {
-                        mask_batch_offset = decoded.nb * valid_Sqt * valid_Skt * NQH;
+                        mask_batch_offset = decoded.nb * mask_Sqt * valid_Skt * NQH;
                     }
                 }
                 if constexpr (is_chunked) {
@@ -600,6 +605,59 @@ void kernel_main() {
                 // without waiting for the whole Sq_chunk_t x Sk_chunk_t block (matches the per-subblock
                 // wait/pop in compute_streaming.hpp).
                 if constexpr (use_provided_mask) {
+#ifdef BROADCAST_PROVIDED_MASK_Q
+                    // Row-broadcast 1-tile-tall mask [B, 1/H, 32, Sk]: read ONLY Sk_chunk_t tiles once per k_chunk
+                    // and scan row 0 to pass first_nz_col in tile Sk_chunk_t (skipping all-zero unmasked tiles!).
+                    uint32_t mask_row_start = mask_batch_offset;
+                    if constexpr (!broadcast_provided_mask_heads) {
+                        mask_row_start += nq * valid_Skt;
+                    }
+                    cb_mask.reserve_back(Sk_chunk_t + 1);
+                    const uint32_t mask_base_ptr = cb_mask.get_write_ptr();
+                    uint32_t mask_write_ptr = mask_base_ptr;
+                    uint32_t barrier_count = 0;
+                    for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                        const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                        const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                        if (k_valid) {
+                            noc.async_read(
+                                mask_reader,
+                                CoreLocalMem<uint32_t>(mask_write_ptr),
+                                mask_tile_bytes,
+                                {.page_id = mask_row_start + global_k_tile},
+                                {});
+                        } else {
+                            fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                        }
+                        mask_write_ptr += mask_tile_bytes;
+                        if (++barrier_count == barrier_threshold) {
+                            noc.async_read_barrier();
+                            barrier_count = 0;
+                        }
+                    }
+                    noc.async_read_barrier();
+                    uint32_t first_nz_col = 0;
+                    if constexpr (mask_tile_bytes == 2048) {
+                        invalidate_l1_cache();
+                        first_nz_col = Sk_chunk_t;
+                        for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                            const volatile tt_l1_ptr uint32_t* tp =
+                                reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(mask_base_ptr + col * 2048u);
+                            uint32_t acc = 0;
+                            for (uint32_t w = 0; w < 8; ++w) {
+                                acc |= tp[w] | tp[128 + w];
+                            }
+                            if (acc != 0) {
+                                first_nz_col = col;
+                                break;
+                            }
+                        }
+                    }
+                    volatile tt_l1_ptr uint32_t* meta_ptr =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(mask_base_ptr + Sk_chunk_t * mask_tile_bytes);
+                    meta_ptr[0] = first_nz_col;
+                    cb_mask.push_back(Sk_chunk_t + 1);
+#else
                     uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
                     if constexpr (!broadcast_provided_mask_heads) {
                         mask_row_start += nq * valid_Sqt * valid_Skt;
@@ -637,6 +695,7 @@ void kernel_main() {
                             mask_row_start += valid_Skt;
                         }
                     }
+#endif
                 }
 
                 // Complete K forward: flush write and signal receiver(s)

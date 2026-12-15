@@ -15,6 +15,35 @@
 
 using ttnn::operations::matmul::KernelActivation;
 
+#ifdef TRISC_PACK
+namespace ct2_bmm_sfpu {
+inline void init_fast_silu_pack() {
+    sfpi::vConstFloatPrgm0 = -369.329925537109375f;  // -256 / ln(2)
+    sfpi::vConstFloatPrgm1 = 32498.0f;               // centered Schraudolph bias
+    sfpi::vConstFloatPrgm2 = 0.99609375f;            // centers Blackhole approx_recip truncation bias
+}
+
+inline void calculate_fast_silu_pack() {
+#pragma GCC unroll 4
+    for (int d = 0; d < 4; d++) {
+        sfpi::vFloat x0 = sfpi::dst_reg[0];
+        sfpi::vFloat x1 = sfpi::dst_reg[1];
+
+        sfpi::vFloat v0 = sfpi::vConstFloatPrgm0 * x0 + sfpi::vConstFloatPrgm1;
+        sfpi::vFloat v1 = sfpi::vConstFloatPrgm0 * x1 + sfpi::vConstFloatPrgm1;
+        sfpi::vUInt u0 = sfpi::convert<sfpi::vUInt16>(v0, sfpi::RoundMode::Nearest);
+        sfpi::vUInt u1 = sfpi::convert<sfpi::vUInt16>(v1, sfpi::RoundMode::Nearest);
+        sfpi::vFloat e0 = sfpi::as<sfpi::vFloat>(sfpi::shft(u0, 15));
+        sfpi::vFloat e1 = sfpi::as<sfpi::vFloat>(sfpi::shft(u1, 15));
+
+        sfpi::dst_reg[0] = sfpi::approx_recip(e0 + sfpi::vConstFloatPrgm2) * x0;
+        sfpi::dst_reg[1] = sfpi::approx_recip(e1 + sfpi::vConstFloatPrgm2) * x1;
+        sfpi::dst_reg += 2;
+    }
+}
+}  // namespace ct2_bmm_sfpu
+#endif
+
 // Helper templates to select activation variants based on parameters
 template <KernelActivation ACT, uint32_t PARAM0 = 0, uint32_t PARAM1 = 0>
 struct ActivationInitHelper {
@@ -29,6 +58,7 @@ struct ActivationInitHelper {
     FORCE_INLINE static void init() {
         if constexpr (ACT == KernelActivation::SILU) {
             silu_tile_init_pack();
+            PACK(ct2_bmm_sfpu::init_fast_silu_pack());
         } else if constexpr (ACT == KernelActivation::TANH) {
             // PARAM0: 0 = accurate, non-zero = fast
             tanh_tile_init_pack<PARAM0 != 0>();
@@ -71,7 +101,7 @@ struct ActivationApplyHelper {
 
     FORCE_INLINE static void apply(uint32_t tile_index) {
         if constexpr (ACT == KernelActivation::SILU) {
-            silu_tile_pack(tile_index);
+            PACK(_llk_math_eltwise_unary_sfpu_params_(ct2_bmm_sfpu::calculate_fast_silu_pack, tile_index, VectorMode::RC));
         } else if constexpr (ACT == KernelActivation::TANH) {
             // PARAM0: 0 = accurate, non-zero = fast
             tanh_tile_pack<PARAM0 != 0>(tile_index);

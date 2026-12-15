@@ -231,11 +231,19 @@ void kernel_main() {
 #ifdef FUSE_BIAS
     constexpr uint32_t bias_dfb_id = get_named_compile_time_arg_val("cb_bias");
     constexpr uint32_t bias_ntiles = get_named_compile_time_arg_val("bias_ntiles");
-    constexpr uint32_t mm_out_dfb_id = mm_partials_dfb_id;
     // true: row-0 broadcast ([N] / [...,1,N]); false: elementwise add_tiles (bias has multiple M rows).
     constexpr bool row_broadcast_bias = static_cast<bool>(get_compile_time_arg_val(18));
+#if defined(PACKER_L1_ACC) && !defined(FP32_DEST_ACC_EN) && !defined(BIAS_FULL_BLOCK) && !defined(PACK_RELU)
+    // Fuse bias (and optional PACK-thread SFPU activation!) directly into the final K-block reload into DST
+    // so we pack straight to out_dfb with full writer + FPU/SFPU overlap and zero extra 154-tile spill+reload pass.
+    constexpr bool fuse_bias_in_last_reload = (!untilize_out) && (num_blocks_inner_dim >= 2);
+#else
+    constexpr bool fuse_bias_in_last_reload = false;
+#endif
+    constexpr uint32_t mm_out_dfb_id = fuse_bias_in_last_reload ? untilize_mode_out_dfb_id : mm_partials_dfb_id;
     DataflowBuffer bias_dfb(bias_dfb_id);
 #else
+    constexpr bool fuse_bias_in_last_reload = false;
     constexpr uint32_t mm_out_dfb_id = untilize_mode_out_dfb_id;
 #endif
     DataflowBuffer mm_out_dfb(mm_out_dfb_id);
@@ -332,6 +340,13 @@ void kernel_main() {
 
                     in0_dfb.wait_front(in0_block_num_tiles);
                     in1_dfb.wait_front(in1_block_num_tiles);
+#ifdef FUSE_BIAS
+                    if constexpr (fuse_bias_in_last_reload) {
+                        if (last_out && ((b == 0 && bh == 0) || num_blocks_w_dim > 1)) {
+                            bias_dfb.wait_front(bias_ntiles);
+                        }
+                    }
+#endif
 
                     uint32_t in0_index_subblock_offset = 0;
                     for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
@@ -349,16 +364,54 @@ void kernel_main() {
 
                             tile_regs_acquire();
                             if (enable_reload) {
-                                reload_from_cb_to_dst(
-                                    in0_dfb_id,
-                                    in1_dfb_id,
-                                    mm_partials_dfb_id,
-                                    mm_partials_reload_dfb_id,
-                                    in1_transpose_tile,
-                                    out_subblock_num_tiles,
-                                    out_subblock_w,
-                                    out_subblock_h,
-                                    in0_block_w);
+#ifdef FUSE_BIAS
+                                if constexpr (fuse_bias_in_last_reload) {
+                                    reconfig_data_format(in1_dfb_id, mm_partials_dfb_id, in0_dfb_id, bias_dfb_id);
+                                    if constexpr (row_broadcast_bias) {
+                                        add_bcast_rows_init(mm_partials_dfb_id, bias_dfb_id);
+                                    } else {
+                                        add_init(mm_partials_dfb_id, bias_dfb_id);
+                                    }
+                                    mm_partials_dfb.wait_front(out_subblock_num_tiles);
+                                    for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
+                                        uint32_t bias_tile_idx = in1_index_subblock_offset;
+                                        for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
+                                            const uint32_t safe_bias_tile_idx =
+                                                (is_last_in1_subblock_padded && k >= last_subblock_w_valid)
+                                                    ? 0u
+                                                    : bias_tile_idx;
+                                            if constexpr (row_broadcast_bias) {
+                                                add_tiles_bcast_rows(
+                                                    mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
+                                            } else {
+                                                add_tiles(mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
+                                            }
+                                            bias_tile_idx++;
+                                        }
+                                    }
+                                    mm_partials_dfb.pop_front(out_subblock_num_tiles);
+                                    reconfig_data_format(mm_partials_dfb_id, in1_dfb_id, bias_dfb_id, in0_dfb_id);
+                                    matmul_block_init(
+                                        in0_dfb_id,
+                                        in1_dfb_id,
+                                        static_cast<uint32_t>(in1_transpose_tile),
+                                        out_subblock_w,
+                                        out_subblock_h,
+                                        in0_block_w);
+                                } else
+#endif
+                                {
+                                    reload_from_cb_to_dst(
+                                        in0_dfb_id,
+                                        in1_dfb_id,
+                                        mm_partials_dfb_id,
+                                        mm_partials_reload_dfb_id,
+                                        in1_transpose_tile,
+                                        out_subblock_num_tiles,
+                                        out_subblock_w,
+                                        out_subblock_h,
+                                        in0_block_w);
+                                }
                             }
 
 #ifndef SKIP_COMPUTE
@@ -394,12 +447,24 @@ void kernel_main() {
                                 tile_regs_commit();
                                 mm_out_dfb.reserve_back(out_subblock_num_tiles);
 
-#if defined SFPU_ACTIVATION and not defined FUSE_BIAS
-                                apply_activation_from_pack<
-                                    activation_type,
-                                    activation_param0,
-                                    activation_param1,
-                                    activation_param2>(out_subblock_num_tiles);
+#if defined(SFPU_ACTIVATION)
+                                if constexpr (fuse_bias_in_last_reload) {
+                                    apply_activation_from_pack<
+                                        activation_type,
+                                        activation_param0,
+                                        activation_param1,
+                                        activation_param2>(out_subblock_num_tiles);
+                                } else {
+#ifndef FUSE_BIAS
+                                    apply_activation_from_pack<
+                                        activation_type,
+                                        activation_param0,
+                                        activation_param1,
+                                        activation_param2>(out_subblock_num_tiles);
+#else
+                                    tile_regs_wait();
+#endif
+                                }
 #else
                                 tile_regs_wait();
 #endif
@@ -410,7 +475,9 @@ void kernel_main() {
 
 #ifdef PACKER_L1_ACC
 #ifdef FUSE_BIAS
-                                if (block == 0) {  // no accumulation for first iteration
+                                if constexpr (fuse_bias_in_last_reload) {
+                                    pack_reconfig_l1_acc(0);
+                                } else if (block == 0) {  // no accumulation for first iteration
                                     pack_reconfig_l1_acc(0);
                                 } else {
                                     pack_reconfig_l1_acc(1);
@@ -454,18 +521,30 @@ void kernel_main() {
 
 #ifdef PACKER_L1_ACC
 #ifdef FUSE_BIAS
-                    if (block < num_blocks_inner_dim - 1) {
-                        // Wait/pop in subblock-sized steps so the step size
-                        // matches the bias section's wait_front(out_subblock_num_tiles),
-                        // satisfying the CB API requirement that all wait_front
-                        // increments on a given CB are identical.
-                        for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
-                            mm_partials_dfb.wait_front(out_subblock_num_tiles);
-                            mm_partials_dfb.pop_front(out_subblock_num_tiles);
+                    if constexpr (fuse_bias_in_last_reload) {
+                        if (block < num_blocks_inner_dim - 2) {
+                            for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
+                                mm_partials_dfb.wait_front(out_subblock_num_tiles);
+                                mm_partials_dfb.pop_front(out_subblock_num_tiles);
+                            }
                         }
+                        if (block == num_blocks_inner_dim - 2) {
+                            enable_reload = true;
+                        }
+                    } else {
+                        if (block < num_blocks_inner_dim - 1) {
+                            // Wait/pop in subblock-sized steps so the step size
+                            // matches the bias section's wait_front(out_subblock_num_tiles),
+                            // satisfying the CB API requirement that all wait_front
+                            // increments on a given CB are identical.
+                            for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
+                                mm_partials_dfb.wait_front(out_subblock_num_tiles);
+                                mm_partials_dfb.pop_front(out_subblock_num_tiles);
+                            }
+                        }
+                        // never reload when with bias, bias uses intermediate buffer
+                        enable_reload = false;
                     }
-                    // never reload when with bias, bias uses intermediate buffer
-                    enable_reload = false;
 #else
                     // Last iteration does spill and reload to output buffer
                     if (block < num_blocks_inner_dim - 2) {
@@ -489,88 +568,90 @@ void kernel_main() {
                 }
 
 #ifdef FUSE_BIAS
+                if constexpr (!fuse_bias_in_last_reload) {
 #ifdef PACK_RELU
-                // if last block we pack the final result with relu enabled
-                pack_relu_config(ReluConfig::zero());
+                    // if last block we pack the final result with relu enabled
+                    pack_relu_config(ReluConfig::zero());
 #endif
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                pack_reconfig_data_format(out_dfb_id);
+                    pack_reconfig_data_format(out_dfb_id);
 #endif
 #ifdef PACKER_L1_ACC
-                pack_reconfig_l1_acc(0);
+                    pack_reconfig_l1_acc(0);
 #endif
-                reconfig_data_format(in1_dfb_id, mm_partials_dfb_id, in0_dfb_id, bias_dfb_id);
-                if constexpr (row_broadcast_bias) {
-                    add_bcast_rows_init(mm_partials_dfb_id, bias_dfb_id);
-                } else {
-                    add_init(mm_partials_dfb_id, bias_dfb_id);
-                }
-                // Reader only pushes bias once when num_blocks_w_dim == 1;
-                // the tiles stay in the CB for reuse across bh/batch iterations.
-                if ((b == 0 && bh == 0) || num_blocks_w_dim > 1) {
-                    bias_dfb.wait_front(bias_ntiles);
-                }
-                for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
-                    uint32_t in1_index_subblock_offset = 0;
-                    for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
-                        // See matmul stage: the last in1 subblock has padded lanes whose bias tile was
-                        // never pushed by the reader. Redirect those out-of-range bias_tile_idx reads to
-                        // tile 0 of cb_bias to keep them in-bounds; the resulting padded output columns
-                        // are dropped by the writer.
-                        const bool is_last_in1_subblock_padded =
-                            last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
-                        // Redundant wait since we know data was just pushed
-                        mm_partials_dfb.wait_front(out_subblock_num_tiles);
-                        tile_regs_acquire();
-                        for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
+                    reconfig_data_format(in1_dfb_id, mm_partials_dfb_id, in0_dfb_id, bias_dfb_id);
+                    if constexpr (row_broadcast_bias) {
+                        add_bcast_rows_init(mm_partials_dfb_id, bias_dfb_id);
+                    } else {
+                        add_init(mm_partials_dfb_id, bias_dfb_id);
+                    }
+                    // Reader only pushes bias once when num_blocks_w_dim == 1;
+                    // the tiles stay in the CB for reuse across bh/batch iterations.
+                    if ((b == 0 && bh == 0) || num_blocks_w_dim > 1) {
+                        bias_dfb.wait_front(bias_ntiles);
+                    }
+                    for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
+                        uint32_t in1_index_subblock_offset = 0;
+                        for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
+                            // See matmul stage: the last in1 subblock has padded lanes whose bias tile was
+                            // never pushed by the reader. Redirect those out-of-range bias_tile_idx reads to
+                            // tile 0 of cb_bias to keep them in-bounds; the resulting padded output columns
+                            // are dropped by the writer.
+                            const bool is_last_in1_subblock_padded =
+                                last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
+                            // Redundant wait since we know data was just pushed
+                            mm_partials_dfb.wait_front(out_subblock_num_tiles);
+                            tile_regs_acquire();
+                            for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
 #ifdef BIAS_FULL_BLOCK
-                            // The bias CB holds a full [M, N] tile block. m_tile is this output tile's
-                            // row within that block; bias_tile_idx is the position of the matching bias
-                            // tile in the CB (row m_tile, column in1_index_subblock_offset). Only
-                            // matmul_multicore_reuse_optimized loads the full block; other callers load a
-                            // single bias row and use the N-only index below.
-                            const uint32_t m_tile = in0_subblock * out_subblock_h + j;
-                            uint32_t bias_tile_idx = m_tile * in1_block_w + in1_index_subblock_offset;
+                                // The bias CB holds a full [M, N] tile block. m_tile is this output tile's
+                                // row within that block; bias_tile_idx is the position of the matching bias
+                                // tile in the CB (row m_tile, column in1_index_subblock_offset). Only
+                                // matmul_multicore_reuse_optimized loads the full block; other callers load a
+                                // single bias row and use the N-only index below.
+                                const uint32_t m_tile = in0_subblock * out_subblock_h + j;
+                                uint32_t bias_tile_idx = m_tile * in1_block_w + in1_index_subblock_offset;
 #else
-                            uint32_t bias_tile_idx = in1_index_subblock_offset;
+                                uint32_t bias_tile_idx = in1_index_subblock_offset;
 #endif
-                            for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
-                                const uint32_t safe_bias_tile_idx =
-                                    (is_last_in1_subblock_padded && k >= last_subblock_w_valid)
-                                        ? 0u              // Padded output columns with tile 0 of cb_bias added are
-                                        : bias_tile_idx;  // dropped by the writer.
+                                for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
+                                    const uint32_t safe_bias_tile_idx =
+                                        (is_last_in1_subblock_padded && k >= last_subblock_w_valid)
+                                            ? 0u              // Padded output columns with tile 0 of cb_bias added are
+                                            : bias_tile_idx;  // dropped by the writer.
 
-                                if constexpr (row_broadcast_bias) {
-                                    add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
-                                } else {
-                                    add_tiles(mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
+                                    if constexpr (row_broadcast_bias) {
+                                        add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
+                                    } else {
+                                        add_tiles(mm_partials_dfb_id, bias_dfb_id, i, safe_bias_tile_idx, i);
+                                    }
+                                    bias_tile_idx++;
                                 }
-                                bias_tile_idx++;
                             }
-                        }
-                        tile_regs_commit();
+                            tile_regs_commit();
 
-                        mm_partials_dfb.pop_front(out_subblock_num_tiles);
+                            mm_partials_dfb.pop_front(out_subblock_num_tiles);
 
-                        // Pack out to output buffer
-                        untilize_mode_out_dfb.reserve_back(out_subblock_num_tiles);
+                            // Pack out to output buffer
+                            untilize_mode_out_dfb.reserve_back(out_subblock_num_tiles);
 
 #ifdef SFPU_ACTIVATION
-                        apply_activation_from_pack<
-                            activation_type,
-                            activation_param0,
-                            activation_param1,
-                            activation_param2>(out_subblock_num_tiles);
+                            apply_activation_from_pack<
+                                activation_type,
+                                activation_param0,
+                                activation_param1,
+                                activation_param2>(out_subblock_num_tiles);
 #else
-                        tile_regs_wait();
+                            tile_regs_wait();
 #endif
-                        for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-                            pack_tile(i, untilize_mode_out_dfb_id);
-                        }
-                        tile_regs_release();
-                        untilize_mode_out_dfb.push_back(out_subblock_num_tiles);
+                            for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
+                                pack_tile(i, untilize_mode_out_dfb_id);
+                            }
+                            tile_regs_release();
+                            untilize_mode_out_dfb.push_back(out_subblock_num_tiles);
 
-                        in1_index_subblock_offset += out_subblock_w;
+                            in1_index_subblock_offset += out_subblock_w;
+                        }
                     }
                 }
                 if constexpr (num_blocks_w_dim > 1) {
@@ -599,21 +680,23 @@ void kernel_main() {
                     pack_untilize_uninit(mm_partials_dfb_id);
                 }
                 if constexpr (batch > 1 || num_blocks_w_dim > 1 || num_blocks_h_dim > 1) {
+                    if constexpr (!fuse_bias_in_last_reload) {
 #ifdef FUSE_BIAS
-                    // reconfigure unpacker df for src A and src B
-                    reconfig_data_format(mm_partials_dfb_id, in1_dfb_id, bias_dfb_id, in0_dfb_id);
+                        // reconfigure unpacker df for src A and src B
+                        reconfig_data_format(mm_partials_dfb_id, in1_dfb_id, bias_dfb_id, in0_dfb_id);
 #else
-                    // reconfigure unpacker df for src A
-                    reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
+                        // reconfigure unpacker df for src A
+                        reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
 #endif
-                    // reconfigure init for matmul
-                    matmul_block_init(
-                        in0_dfb_id,
-                        in1_dfb_id,
-                        static_cast<uint32_t>(in1_transpose_tile),
-                        out_subblock_w,
-                        out_subblock_h,
-                        in0_block_w);
+                        // reconfigure init for matmul
+                        matmul_block_init(
+                            in0_dfb_id,
+                            in1_dfb_id,
+                            static_cast<uint32_t>(in1_transpose_tile),
+                            out_subblock_w,
+                            out_subblock_h,
+                            in0_block_w);
+                    }
                 }
             }
         }
