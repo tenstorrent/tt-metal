@@ -14,8 +14,8 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>           // TT_FATAL
-#include <tt-metalium/constants.hpp>   // tt::constants::TILE_WIDTH
-#include <tt-metalium/core_coord.hpp>  // CoreCoord
+#include <tt-metalium/data_formats/tile_constants.hpp>  // tt::constants::TILE_WIDTH
+#include <tt-metalium/vocabulary/core_coord.hpp>        // CoreCoord
 
 #include "ttnn/distributed/types.hpp"                 // ttnn::MeshCoordinate
 #include "ttnn/operations/ccl/ccl_common.hpp"         // get_linearized_index_from_physical_coord
@@ -55,6 +55,50 @@ inline DsaQkBatching dsa_qk_batching(uint32_t subblock_basis, uint32_t QC, uint3
     const bool single_chunk = (qk_batch_heads == subblock_basis) && !stream_heads;
     const uint32_t qk_col_batch = (KC >= 2 && single_chunk) ? KC : 1u;
     return {qk_batch_heads, qk_col_batch};
+}
+
+// Packer gate (relu path, all heads resident, one k-chunk batch): the gate w is folded into a bf16 copy of q
+// as |w| * q, and each matmul pass of one head over `cols` k-columns relu-packs straight into two
+// L1-accumulated sums -- positive-w rows and negative-w rows -- whose difference is the head-summed score.
+// It replaces the cb_qk staging strip + gate-multiply phase. `cols` divides KC and fits DEST. Below 4
+// columns per pass the per-matmul-call overhead outweighs the removed gate phase. The gated q copy, the two
+// sums and the gate sign tile must fit in the cb_qk strip they replace, and the QC * HB 32-bit sign masks
+// must fit one tile; otherwise the gate multiply stays. A synthesized gate overwrites the sign tile, so it
+// keeps the gate multiply too.
+struct PackerGate {
+    bool enabled;
+    uint32_t cols;  // k-columns per matmul pass
+};
+struct PackerGateShape {
+    bool apply_relu;
+    bool synthesize_gate;
+    bool stream_heads;
+    uint32_t qk_col_batch;
+    uint32_t qk_batch_heads;
+    uint32_t QC;
+    uint32_t KC;
+    uint32_t HB;
+    uint32_t Dt;
+    uint32_t dst_size;
+    uint32_t acc_tile_bytes;
+    uint32_t bf16_tile_bytes;
+};
+inline PackerGate packer_gate_for(const PackerGateShape& s) {
+    uint32_t cols = 1;
+    for (uint32_t c = std::min(s.KC, s.dst_size); c > 1; --c) {
+        if (s.KC % c == 0) {
+            cols = c;
+            break;
+        }
+    }
+    constexpr uint32_t min_cols = 4;
+    const uint64_t gate_bytes =
+        uint64_t{s.HB} * s.QC * s.Dt * s.bf16_tile_bytes + uint64_t{2} * s.KC * s.acc_tile_bytes + s.bf16_tile_bytes;
+    const uint64_t strip_bytes = uint64_t{s.qk_col_batch} * s.qk_batch_heads * s.acc_tile_bytes;
+    const bool signs_fit = uint64_t{s.QC} * s.HB <= s.bf16_tile_bytes / sizeof(uint32_t);
+    const bool enabled = s.apply_relu && !s.synthesize_gate && !s.stream_heads && s.qk_col_batch > 1 &&
+                         cols >= min_cols && gate_bytes <= strip_bytes && signs_fit;
+    return {enabled, cols};
 }
 
 // Shared physical axis tables preserve harvested/non-contiguous coordinates.
@@ -114,7 +158,12 @@ inline bool rotation_exact_sp_geometry(const operation_attributes_t& args) {
 // (row, col) and rotates over mesh_rows slabs of mesh_cols * chunk_local. 1 everywhere else. The metadata
 // path folds this into the reader's geometry split, so host and device regroup identically.
 inline uint32_t query_geometry_split(const operation_attributes_t& args) {
-    return (args.has_fused_ring() && args.fused_ring->full_mesh) ? args.fused_ring->mesh_cols : 1u;
+    if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
+        return 1u;
+    }
+    // The TP windows run along the inner mesh axis of the tensor-rank order: columns when row-major,
+    // rows when column-major (SP on mesh axis 1).
+    return args.fused_ring->column_major ? args.fused_ring->mesh_rows : args.fused_ring->mesh_cols;
 }
 
 struct QueryGeometryRanks {
@@ -122,7 +171,8 @@ struct QueryGeometryRanks {
     uint32_t tp_index;
 };
 
-// (SP rank, TP window) that causal geometry sees for a canonical row-major tensor rank.
+// (SP rank, TP window) that causal geometry sees for a canonical tensor rank (row-major, or column-major with
+// full_mesh_outer_axis 1).
 inline QueryGeometryRanks query_geometry_ranks(
     const operation_attributes_t& args, uint32_t device_index, uint32_t tp_index) {
     const uint32_t split = query_geometry_split(args);
@@ -139,8 +189,9 @@ inline DeviceCausalGeometry device_causal_geometry(
     const uint32_t split = has_bc ? query_geometry_split(args) : 1u;
     TT_FATAL(
         !has_bc || args.block_cyclic->sp % split == 0,
-        "indexer_score: full-mesh block-cyclic sp={} must be a multiple of mesh_cols={}",
+        "indexer_score: full-mesh block-cyclic sp={} must be a multiple of the inner mesh dim ({})={}",
         has_bc ? args.block_cyclic->sp : 0u,
+        (args.has_fused_ring() && args.fused_ring->column_major) ? "mesh_rows" : "mesh_cols",
         split);
     const uint32_t sp = has_bc ? args.block_cyclic->sp / split : 1u;
     // Stored block-cyclic geometry is in compressed K rows; causal ownership remains in query-token units.
@@ -169,7 +220,8 @@ inline uint32_t device_index_for(
 }
 
 // The fused full-mesh ring communicates in snake order while K ownership and causal geometry stay in
-// canonical row-major order. Axis mode keeps the historical identity mapping.
+// canonical row-major order (column-major when full_mesh_outer_axis is 1). Axis mode keeps the historical identity
+// mapping.
 inline uint32_t transport_rank_for(
     const operation_attributes_t& args, const ttnn::MeshCoordinate& coord, const Tensor& q) {
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
@@ -184,8 +236,11 @@ inline uint32_t transport_to_tensor_rank(const operation_attributes_t& args, uin
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
         return transport_rank;
     }
-    return ttnn::ccl::snake_ring::row_major_index(
-        transport_rank, args.fused_ring->mesh_rows, args.fused_ring->mesh_cols, args.fused_ring->snake_orientation);
+    const auto& fused = *args.fused_ring;
+    return fused.column_major ? ttnn::ccl::snake_ring::column_major_index(
+                                    transport_rank, fused.mesh_rows, fused.mesh_cols, fused.snake_orientation)
+                              : ttnn::ccl::snake_ring::row_major_index(
+                                    transport_rank, fused.mesh_rows, fused.mesh_cols, fused.snake_orientation);
 }
 
 // The two non-hashed runtime args derived from k's shape + the optionals. Single source for both create()

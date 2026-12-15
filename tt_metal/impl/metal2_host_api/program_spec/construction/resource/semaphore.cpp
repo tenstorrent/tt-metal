@@ -4,39 +4,17 @@
 
 #include "impl/metal2_host_api/program_spec/construction/resource/resource.hpp"
 
-#include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <map>
-#include <memory>
-#include <numeric>
-#include <optional>
-#include <set>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
-#include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>  // fmt::formatter<tt::DataFormat> for TT_FATAL messages
-#include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
 #include "impl/metal2_host_api/helpers.hpp"
-#include "impl/metal2_host_api/llk_metadata.hpp"
-#include "impl/context/metal_context.hpp"
 
-namespace tt::tt_metal::experimental {
+namespace tt::tt_metal {
 
 namespace {
 
@@ -81,14 +59,9 @@ bool cached_geometry_ok(const SemaphoreSpec& sem, const SemaphoreBinderInfo& bin
            sem_nodes.merge(binders.binder_node_set).num_cores() == sem_nodes.num_cores() && all_binders_are_dm(binders);
 }
 
-// Check if the cached tier is available on this target device. Arch and the target device both
-// come from the program's own env (BuildProgramFromSpec builds against the mesh device's env),
+// Arch comes from the program's own env (BuildProgramFromSpec builds against the mesh device's env),
 // not the default context.
 bool is_gen2_target(const Hal& hal) { return hal.get_arch() == tt::ARCH::QUASAR; }
-
-bool cached_tier_available(MetalEnvImpl& env) {
-    return env.get_rtoptions().get_target_device() != tt::TargetDevice::Emule;
-}
 
 // Picks the fastest access path that keeps this semaphore's operations atomic. Every
 // binder is treated as a possible reader and writer.
@@ -118,7 +91,7 @@ SemScope ResolveSemaphoreScope(const SemaphoreSpec& sem, const SemaphoreBinderIn
     }
 
     // Gen2, all binders are DMs on the same 1 node as the semaphore
-    if (cached_tier_available(env) && cached_geometry_ok(sem, binders)) {
+    if (cached_geometry_ok(sem, binders)) {
         return SemScope::DM_LOCAL_CACHED;
     }
 
@@ -203,4 +176,4 @@ SemaphoreHandles RegisterSemaphores(
     return SemaphoreHandles{.id = std::move(semaphore_name_to_id), .scope = std::move(semaphore_name_to_scope)};
 }
 
-}  // namespace tt::tt_metal::experimental
+}  // namespace tt::tt_metal

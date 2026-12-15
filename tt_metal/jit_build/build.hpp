@@ -14,7 +14,7 @@
 #include <string_view>
 #include <vector>
 
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "jit_build/types.hpp"
 #include "jit_build_options.hpp"
 #include <tt-umd/types/arch.hpp>
@@ -77,6 +77,8 @@ public:
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
     uint64_t get_build_key() const { return build_key_; }
+    // The "-DNAME[=VALUE] " flags every kernel build gets (debug tools, profiler, device defines).
+    const std::string& get_defines() const { return defines_; }
 
     // Where firmware binaries are loaded/linked from. Defaults to out_firmware_root_.
     // May differ when binaries are provided from an external source.
@@ -136,6 +138,8 @@ protected:
     std::string extra_link_objs_;
     std::string weakened_firmware_name_;
 
+    // True for every TENSIX compute (TRISC) state; the replay opt-out applies to all three.
+    bool is_compute_{};
     // HAL-provided compile flags enabling RVV codegen on this state; empty when the arch or
     // processor does not support it. Appended to a kernel's recipe cflags only when that
     // kernel opted in (JitBuildSettings::get_rvv_enabled), so default builds are unchanged.

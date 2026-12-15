@@ -26,7 +26,10 @@ namespace ckernel {
  * at the very top of the kernel - by compute_kernel_hw_startup(icb, ocb), which performs the one-time
  * hardware configuration. copy_init() then reconfigures the unpacker/math pipeline for the copy op and
  * is the function to call before copy_tile() (including when switching to copy from another op). It
- * does not reconfigure the unpacker data types. Eltwise-unary / SFPU kernels use this same init:
+ * does not reconfigure the unpacker data types, with one exception on Quasar: in a kernel that unpacks
+ * to a 32-bit DEST, a copy through SrcA sets unpacker 1 to the copied operand's format, because the
+ * 32-bit DEST datacopy retags SrcB through unpacker 1. The next init that unpacks an operand into
+ * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
  * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
@@ -77,14 +80,16 @@ ALWI void copy_init(
 }
 // clang-format off
 /**
- * Issues a single clear-SrcA unpacker NOP: it toggles the unpacker engine only -- no CB read, no DST
- * write, and it does NOT pop/drain the CB (the surrounding cb_pop_front does that). Call it between
- * cb_wait_front and cb_pop_front when a CB is being drained but its tile data is not needed.
+ * Issues a single unpacker NOP -- no CB read, no DST write, and it does NOT pop/drain the CB (the
+ * surrounding cb_pop_front does that). Call it between cb_wait_front and cb_pop_front when a CB is
+ * being drained but its tile data is not needed.
  *
- * On Quasar this is required: the hardware needs a real unpacker op between a WAIT_TILES and its
- * POP_TILES on the same CB, or the POP can retire before the tiles are available (TEN-4746 / #48552).
- * This NOP steps the unpacker to satisfy that ordering while reading nothing, so it does not disturb
- * PACKER_L1_ACC. On WH/BH there is no such ordering requirement and this compiles to a bare SrcA flush.
+ * What the NOP does differs per architecture:
+ * - Quasar: required. The hardware needs a real unpacker op between a WAIT_TILES and its POP_TILES on the same CB, or
+ *   the POP can retire before the tiles are available. The NOP only steps the unpacker to satisfy that ordering; it
+ *   leaves SrcA untouched.
+ * - WH/BH: there is no such ordering requirement and this compiles to a bare SrcA flush.
+ * On every architecture it reads nothing from L1, so PACKER_L1_ACC is undisturbed.
  * Each architecture supplies its own llk_unpack_dummy(); this helper dispatches to it through
  * UNPACK(...). This call is only available on the compute engine.
  *
@@ -112,6 +117,8 @@ ALWI void dummy_unpack(std::uint32_t cb_id) { UNPACK((llk_unpack_dummy(cb_id)));
  * up to index n-1 (in a FIFO order). The DST register buffer must be in acquired state via
  * acquire_dst call. This call is blocking and is only available on the compute
  * engine.
+ * On Quasar with UnpackToDestEn, call tile_regs_borrow<FROM, DstClient::UNPACK>() before copying
+ * and tile_regs_return<FROM, DstClient::UNPACK>() afterward. FROM must own the Dest section.
  *
  * Return value: None
  *
@@ -142,6 +149,7 @@ ALWI void copy_tile(std::uint32_t in_cb_id, std::uint32_t in_tile_index, std::ui
  * state via *acquire_dst* call, and `cb_wait_front(n)` must have made at least
  * `start_in_tile_index + ntiles` tiles available in the input CB. This call is blocking and is only
  * available on the compute engine.
+ * On Quasar, unpacking directly to Dest requires a loan, just like copy_tile.
  *
  * NOTE: In the future the blocking must be folded further into a hardware MOP / REPLAY buffer (as
  * is being done for Quasar) inside llk-lib, so the whole block issues as a single packed op, without
@@ -175,82 +183,5 @@ ALWI void copy_block(
           BroadcastType::NONE,
           UnpackToDestEn>(start_dst_tile_index, ntiles, in_cb_id)));
 }
-
-// =====================================================================================================================
-// Deprecated API
-//
-// The functions below implement the old copy / eltwise-unary programming model. The new model is:
-//   compute_kernel_hw_startup(icb, ocb);  // once at the start of MAIN
-//   copy_init(icb);                       // before copy_tile
-// Generic data-format reconfiguration is done via reconfig_data_format_srca (from reconfig_data_format.h).
-// =====================================================================================================================
-
-// clang-format off
-/**
- * Perform a init for the copy tile operation.
- *
- * Return value: None
- *
- * | Argument | Description                                      | Type     | Valid Range | Required |
- * |----------|--------------------------------------------------|----------|-------------|----------|
- * | cbid     | The identifier of the input circular buffer (CB) | uint32_t | 0 to 31     | True     |
- */
-// clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-[[deprecated("Renamed to copy_init(). This will be removed after 20-09-2026.")]] ALWI void copy_tile_init(
-    std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
-    LLK_SAN_FUNCTION();
-    copy_init<is_fp32_dest_acc_en>(cbid, 0, false, call_line);
-}
-
-// clang-format off
-/**
- * Perform the init short for copy tile. This does not reconfigure the unpacker data types.
- *
- * Return value: None
- *
- * | Argument                    | Description                                       | Type     | Valid Range                                                         | Required |
- * |-----------------------------|---------------------------------------------------|----------|--------------------------------------------------------------------|----------|
- * | cbid                        | The identifier of the input circular buffer (CB)  | uint32_t | 0 to 31                                                            | True     |
- * | transpose                   | Flag to perform transpose on SrcA                 | uint32_t | Any positive value will indicate transpose is set                  | False    |
- * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value will indicate transpose within 16x16 face is set | False    |
- */
-// clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-[[deprecated("Renamed to copy_init(). This will be removed after 20-09-2026.")]] ALWI void copy_tile_to_dst_init_short(
-    std::uint32_t cbid,
-    std::uint32_t transpose = 0,
-    std::uint32_t transpose_within_16x16_face = false,
-    std::uint32_t call_line = __builtin_LINE()) {
-    LLK_SAN_FUNCTION();
-    copy_init<is_fp32_dest_acc_en>(cbid, transpose, transpose_within_16x16_face, call_line);
-}
-
-// clang-format off
-/**
- * Reconfigures SrcA to the new operand's data format and re-inits the copy op.
- *
- * Return value: None
- *
- * | Argument       | Description                                                       | Type     | Valid Range                                       | Required |
- * |----------------|-------------------------------------------------------------------|----------|---------------------------------------------------|----------|
- * | old_cbid       | The identifier of the previous input circular buffer (CB) to SrcA | uint32_t | 0 to 31                                           | True     |
- * | new_cbid       | The identifier of the new input circular buffer (CB) to SrcA      | uint32_t | 0 to 31                                           | True     |
- * | transpose      | Flag to perform transpose on SrcA                                 | uint32_t | Any positive value will indicate transpose is set | False    |
- */
-// clang-format on
-#ifndef ARCH_QUASAR
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-[[deprecated(
-    "Call reconfig_data_format_srca(old, new) then copy_init(new, transpose). This will be removed after "
-    "20-09-2026.")]] ALWI void
-copy_tile_to_dst_init_short_with_dt(std::uint32_t old_cbid, std::uint32_t new_cbid, std::uint32_t transpose = 0) {
-    LLK_SAN_FUNCTION();
-    // This reconfig call checks if old operand has different data format to
-    // new operand idx, otherwise no reconfig call occurs
-    reconfig_data_format_srca(old_cbid, new_cbid);
-    copy_init<is_fp32_dest_acc_en>(new_cbid, transpose);
-}
-#endif
 
 }  // namespace ckernel

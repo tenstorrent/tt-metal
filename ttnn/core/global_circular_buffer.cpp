@@ -9,14 +9,16 @@
 #include <memory>
 #include <unordered_set>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/experimental/global_circular_buffer.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+
+#include "ttnn/core.hpp"
 
 namespace ttnn::global_circular_buffer {
 
@@ -26,7 +28,11 @@ GlobalCircularBuffer create_global_circular_buffer(
     uint32_t size,
     BufferType buffer_type) {
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.create_global_circular_buffer");
-    return tt::tt_metal::experimental::GlobalCircularBuffer(*device, sender_receiver_core_mapping, size, buffer_type);
+    return tt::tt_metal::experimental::GlobalCircularBuffer(
+        ttnn::core::current_mesh_command_queue(*device),
+        sender_receiver_core_mapping,
+        size,
+        buffer_type);
 }
 
 namespace {
@@ -42,10 +48,15 @@ namespace {
 // layouts). num_shards == ring_size for recv-contig is enforced separately by the validator. At one
 // receiver per bank the prefetcher reads a WIDTH_SHARDED weight as receiver-contiguous while this
 // checks it as K-row-major; the two layouts name the same bytes there, so the checks agree.
-bool is_receiver_contiguous_weight(const ttnn::Tensor& weight) {
-    TT_FATAL(weight.buffer() != nullptr && weight.buffer()->is_dram(), "prefetcher weight must live in DRAM");
+bool is_receiver_contiguous_weight(const ttnn::Tensor& weight, uint32_t receiver_count) {
+    TT_FATAL(weight.is_allocated() && weight.buffer()->is_dram(), "prefetcher weight must live in DRAM");
     if (weight.buffer()->has_shard_spec()) {
-        return false;  // legacy K-row-major (WIDTH_SHARDED)
+        // ttnn also derives a legacy 2D shard spec for an NdShardSpec weight with one shard per DRAM bank (a
+        // grouped (G, K, N/n) shard flattens to (G*K, N/n)). Like detect_layout_mode, treat it as
+        // receiver-contiguous when it has an NdShardSpec with exactly one shard per receiver.
+        const auto& bds = weight.buffer()->buffer_distribution_spec();
+        return weight.nd_shard_spec().has_value() && bds.has_value() &&
+               static_cast<uint32_t>(bds->num_shards()) == receiver_count;
     }
     return weight.nd_shard_spec().has_value();
 }
@@ -107,7 +118,7 @@ uint32_t validate_recv_contig_weight_for_matmul_1d(
     // The receiver-contiguous weight is an NdShardSpec DRAM tensor: num_shards == receiver_count,
     // each shard (full K, N/receiver_count). This is also exactly what the manager's
     // detect_layout_mode keys on.
-    TT_FATAL(weight.buffer() != nullptr && weight.buffer()->is_dram(), "weight must live in DRAM");
+    TT_FATAL(weight.is_allocated() && weight.buffer()->is_dram(), "weight must live in DRAM");
     const auto& nd_opt = weight.nd_shard_spec();
     TT_FATAL(
         nd_opt.has_value(),
@@ -224,7 +235,7 @@ uint32_t validate_krow_major_weight_for_matmul_1d(
         recv_per_bank);
     const uint32_t num_senders = receiver_count / recv_per_bank;
 
-    TT_FATAL(weight.buffer() != nullptr && weight.buffer()->is_dram(), "weight must live in DRAM");
+    TT_FATAL(weight.is_allocated() && weight.buffer()->is_dram(), "weight must live in DRAM");
     TT_FATAL(
         weight.buffer()->has_shard_spec(),
         "weight must be WIDTH_SHARDED across the DRAM banks (ttnn.MemoryConfig(TensorMemoryLayout.WIDTH_SHARDED, "
@@ -325,7 +336,7 @@ uint32_t tensor_prefetcher_block_count_for_matmul_1d(
     const GlobalCircularBuffer& gcb) {
     const uint32_t receiver_count = gcb.receiver_cores().num_cores();
     TT_FATAL(receiver_count > 0, "global_cb has no receivers");
-    if (is_receiver_contiguous_weight(weight)) {
+    if (is_receiver_contiguous_weight(weight, receiver_count)) {
         return validate_recv_contig_weight_for_matmul_1d(program_config, weight, receiver_count, SlabDepth::WeightK);
     }
     // Weight checks first: they establish num_global_cb_receivers > 0 and that it divides the
@@ -344,7 +355,7 @@ uint32_t tensor_prefetcher_block_count_for_matmul_1d(
         tt::tt_metal::experimental::GetPrefetcherPipeReceiverCores(ttnn::prefetcher_pipe_refs(prefetcher_pipes))
             .num_cores();
     TT_FATAL(receiver_count > 0, "prefetcher_pipes has no receivers");
-    if (is_receiver_contiguous_weight(weight)) {
+    if (is_receiver_contiguous_weight(weight, receiver_count)) {
         return validate_recv_contig_weight_for_matmul_1d(
             program_config,
             weight,

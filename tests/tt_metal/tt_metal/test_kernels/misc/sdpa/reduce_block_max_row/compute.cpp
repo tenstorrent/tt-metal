@@ -7,28 +7,30 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "api/compute/reduce_custom.h"
 #include "api/compute/binary_max_min.h"
 #include "tensor_shape.h"
 
 void kernel_main() {
-    constexpr std::uint32_t qk_im_cb = get_compile_time_arg_val(0);
-    constexpr std::uint32_t prev_max_cb = get_compile_time_arg_val(1);
-    constexpr std::uint32_t out_max_cb = get_compile_time_arg_val(2);
-    constexpr std::uint32_t scale_cb = get_compile_time_arg_val(3);
-    constexpr std::uint32_t Sq_chunk_t = get_compile_time_arg_val(4);
-    constexpr std::uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
-    constexpr std::uint32_t do_eltwise = get_compile_time_arg_val(6);
+    // The buffers are DataflowBuffers that this kernel is both the producer and the consumer of; each borrows the
+    // memory of a host-preloaded L1 tensor.
+    constexpr std::uint32_t qk_im_cb = dfb::qk_im;
+    constexpr std::uint32_t prev_max_cb = dfb::prev_max;
+    constexpr std::uint32_t out_max_cb = dfb::out_max;
+    constexpr std::uint32_t scale_cb = dfb::scale;
+    constexpr std::uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr std::uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
+    constexpr std::uint32_t do_eltwise = get_arg(args::do_eltwise);
     // Operand tile geometry: 4 faces for a 32x32 tile, 2 faces for a 16x32 tiny tile.
-    constexpr std::uint32_t num_faces = get_compile_time_arg_val(7);
+    constexpr std::uint32_t num_faces = get_arg(args::num_faces);
     // 16x32 tiny tile (num_faces=2) is a single face-row (num_faces_r_dim=1); 32x32 (num_faces=4) is 2x2.
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, num_faces);
 
     // Init compute
     compute_kernel_hw_startup<SrcOrder::Reverse>(qk_im_cb, qk_im_cb, qk_im_cb);
-    matmul_init(qk_im_cb, qk_im_cb);
 
     // Inputs: qk_im (rows * cols tiles), prev_max (rows tiles if used), scale (1 tile)
     cb_push_back(qk_im_cb, Sq_chunk_t * Sk_chunk_t);
@@ -53,7 +55,7 @@ void kernel_main() {
 
     for (std::uint32_t i = 0; i < rows; i++) {
         tile_regs_acquire();
-        reduce_block_max_row_init<cols, /*respect_trigger=*/false>(tensor_shape, out_max_cb);
+        reduce_block_max_row_init<cols, /*respect_trigger=*/false>(tensor_shape, qk_im_cb, scale_cb, out_max_cb);
         reduce_block_max_row<cols, /*respect_trigger=*/false>(
             tensor_shape, qk_im_cb, scale_cb, i * cols, reduce_dst_idx);
         reduce_block_max_row_uninit(qk_im_cb);

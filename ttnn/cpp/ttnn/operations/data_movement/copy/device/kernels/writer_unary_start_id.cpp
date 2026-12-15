@@ -6,15 +6,14 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    uint32_t num_tiles = get_arg_val<uint32_t>(1);
-    uint32_t start_id = get_arg_val<uint32_t>(2);
+    uint32_t num_tiles = get_arg(args::num_tiles);
+    uint32_t start_id = get_arg(args::start_id);
 
-    constexpr uint32_t cb_id_out = get_compile_time_arg_val(0);
     Noc noc;
-    DataflowBuffer dfb_out(cb_id_out);
+    DataflowBuffer dfb_out(dfb::out0);
 
 #ifdef OUT_SHARDED
     dfb_out.wait_front(num_tiles);
@@ -22,11 +21,10 @@ void kernel_main() {
 
     // single-tile ublocks
     constexpr uint32_t onetile = 1;
-    const uint32_t tile_bytes = get_tile_size(cb_id_out);
+    const uint32_t tile_bytes = dfb_out.get_tile_size();
 
     // TensorAccessor handles both interleaved and sharded outputs.
-    constexpr auto dst_args = TensorAccessorArgs<1>();
-    const auto s = TensorAccessor(dst_args, dst_addr);
+    const auto s = TensorAccessor(tensor::dst);
 
 #ifdef BACKWARDS
     uint32_t end_id = start_id - num_tiles;

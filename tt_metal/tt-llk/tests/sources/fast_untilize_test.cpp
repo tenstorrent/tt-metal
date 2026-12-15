@@ -36,7 +36,6 @@ constexpr auto FAST_UNTILIZE_INTERNAL_DEST_SYNC = ckernel::FAST_UNTILIZE_INTERNA
 static constexpr bool DST_ACCUM_MODE = is_fp32_dest_acc_en;
 #endif
 
-static_assert(PERF_RUN_TYPE != PerfRunType::L1_CONGESTION, "L1 congestion mode is not supported for fast_untilize");
 static_assert(BLOCK_CT_DIM == FULL_CT_DIM, "fast_untilize_test expects one full tile row per kernel instance");
 static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses the standard fallback path");
 
@@ -48,7 +47,6 @@ static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses th
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
 
@@ -68,7 +66,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            _perf_unpack_loop_set_valid<true, is_fp32_dest_acc_en>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
+            _perf_unpack_stream_set_valid<true, is_fp32_dest_acc_en, PERF_RUN_TYPE>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
         }
         else if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
         {
@@ -141,14 +139,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
+
+    if constexpr (!CONFIGURE_REMAP)
+    {
+        // Skip-remap callers (conv3d) rely on an earlier op having enabled the
+        // Dest remap. Stand in for that op here, outside the zones, so INIT
+        // measures only the skip-remap init.
+        _llk_math_reconfig_remap_(true /* remap_enable */);
+    }
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        llk_math_fast_untilize_init();
+        if constexpr (CONFIGURE_REMAP)
+        {
+            llk_math_fast_untilize_init();
+        }
+        else
+        {
+            llk_math_fast_untilize_init_skip_remap();
+        }
         PROFILER_SYNC();
     }
     {
@@ -159,7 +171,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            _perf_math_loop_clear_valid<true, is_fp32_dest_acc_en>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
+            _perf_math_stream_clear_valid<true, is_fp32_dest_acc_en, PERF_RUN_TYPE>(LOOP_FACTOR * FULL_RT_DIM * FULL_CT_DIM * 4);
             PROFILER_SYNC();
         }
         else if constexpr (FAST_UNTILIZE_SINGLE_UNIT)
@@ -225,14 +237,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
 
-#ifdef LLK_PROFILER
-    constexpr std::uint32_t NUM_GUARD = 0;
-#else
+#ifndef SPEED_OF_LIGHT
     const std::uint32_t NUM_GUARD = params.NUM_GUARD_TILES;
+#else
+    constexpr std::uint32_t NUM_GUARD = NUM_GUARD_TILES;
 #endif
 
     const std::uint32_t total_tiles = FULL_RT_DIM * FULL_CT_DIM;

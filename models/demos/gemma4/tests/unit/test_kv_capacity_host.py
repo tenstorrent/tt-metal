@@ -12,11 +12,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, bounded_ring_modulo
+from models.demos.gemma4.tt.attention import SPEC_RING_HEADROOM_ENV, Gemma4Attention, bounded_ring_modulo
 from models.demos.gemma4.tt.attention.prefill import (
     _bounded_ring_tail_blocks,
     _owner_lane_device_index,
     _paged_tail_block_range,
+    ring_hygiene_rows,
 )
 from models.demos.gemma4.tt.capacity import (
     BFP8_BYTES,
@@ -33,6 +34,7 @@ from models.demos.gemma4.tt.capacity import (
 )
 from models.demos.gemma4.tt.generator import ChunkedPrefillPageTableGuardMixin
 from models.demos.gemma4.tt.generator import ChunkedPrefillPageTableGuardMixin as Generator
+from models.demos.gemma4.tt.warmup_isls import PREFILL_PAD_BUCKETS_ENV
 
 try:
     import vllm  # noqa: F401
@@ -513,12 +515,12 @@ def test_the_pool_is_allocated_from_the_ring_not_the_window(monkeypatch):
     from types import SimpleNamespace
 
     monkeypatch.delenv(SPEC_RING_HEADROOM_ENV, raising=False)
-    m = gv.Gemma4DFlashForCausalLM.__new__(gv.Gemma4DFlashForCausalLM)
+    m = gv.Gemma4DFlashContractForCausalLM.__new__(gv.Gemma4DFlashContractForCausalLM)
     m._bounded_sliding_kv_cache = True
     m.model_args = [SimpleNamespace(max_batch_size=32)]
     m.model = [SimpleNamespace(mesh_config=None, lane_slots=0)]  # no lane fold: the pool is per max batch
     monkeypatch.setattr(
-        gv.Gemma4DFlashForCausalLM,
+        gv.Gemma4DFlashContractForCausalLM,
         "_text_config",
         lambda self: SimpleNamespace(sliding_window=WINDOW_bounded_ring_spec_headroom),
     )
@@ -545,6 +547,16 @@ def test_wrapped_window_walks_the_ring_in_position_order():
     blocks, first_row, take = _bounded_ring_tail_blocks(ROW, 1100, 1024, 1024, 64)
     assert take == 1024 and first_row == 12  # 76 - 64
     assert blocks == [100 + b for b in range(1, 16)] + [100, 101]
+    # The same wrap bounds what a fresh fill zeroes (``_zero_fill_ring``): a query at p < W - 1 reads the slots of
+    # positions below 0 at the ring's end, so an exact ring is zeroed whole and a ring with speculative headroom
+    # only in its headroom half -- a window's worth of zeros either way, never the ring's (the MTP rail's 2048
+    # ring paid two windows per sliding layer per prefill: 31B QB2 random c1 TTFT +17 ms, 2026-10-30).
+    assert ring_hygiene_rows(1024, 1024) == (1024, 0)
+    assert ring_hygiene_rows(2048, 1024) == (1024, 1024)
+    assert ring_hygiene_rows(4096, 1024) == (1024, 3072)
+    assert ring_hygiene_rows(2048, None) == (2048, 0) and ring_hygiene_rows(2048, 0) == (2048, 0)
+    assert ring_hygiene_rows(512, 1024) == (512, 0), "a window the ring does not exceed keeps the whole ring"
+    assert ring_hygiene_rows(0, 1024) == (0, 0) and ring_hygiene_rows(None, 1024) == (0, 0)
 
 
 def test_short_window_and_block_zero():
@@ -713,3 +725,117 @@ def test_unbounded_last_chunk_is_noop():
     )
     assert start == 100352
     assert last_idx == 440
+
+
+# ===== GEMMA4_PREFILL_PAD_BUCKETS x the bounded ring: the finer bucket's page table never drops below the window
+def _padded_prefill_generator(calls, *, window=None):
+    """A bare mixin with a 64-token-block layer-0 pool and, with ``window``, a bounded sliding layer; its eager
+    single-user prefill records the token width and page-table columns it is handed."""
+    generator = object.__new__(ChunkedPrefillPageTableGuardMixin)
+    layers = [SimpleNamespace(self_attn=None)]
+    if window:
+        config = SimpleNamespace(cache_position_modulo=window)
+        layers.append(SimpleNamespace(self_attn=SimpleNamespace(config=config)))
+    generator.model = [
+        SimpleNamespace(
+            mesh_config=None, layers=layers, hidden_size_per_layer_input=0, bounded_sliding_kv_cache=bool(window)
+        )
+    ]
+    generator.model_args = [SimpleNamespace(max_prefill_chunk_size=4096)]
+    generator._prefill_forward_single_user_text_eager = (
+        lambda tokens, page_table=None, **kw: calls.append((tuple(tokens.shape), tuple(page_table.shape))) or "logits"
+    )
+    return generator
+
+
+@pytest.mark.parametrize("window, cols", [(None, 4), (1024, 16)])
+def test_the_finer_bucket_trims_its_page_table_but_never_below_the_bounded_window(monkeypatch, window, cols):
+    monkeypatch.setenv(PREFILL_PAD_BUCKETS_ENV, "256,512,1024")
+    calls = []
+    generator = _padded_prefill_generator(calls, window=window)
+    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]  # layer 0's K pool: 64-token blocks
+    tokens = torch.zeros(1, 1024, dtype=torch.long)  # the shared loop's 1024-token call for a 143-token prompt
+    tokens[0, :143] = 1
+    page_table = torch.arange(1, 33, dtype=torch.int32).reshape(1, 32)
+    generator.prefill_forward_single_user_text(
+        tokens, page_table, kv_cache=kv_cache, last_token_idx=142, model_id=0, user_id=0
+    )
+    assert calls == [((1, 256), (1, cols))], "4 blocks of 64 for the 256 bucket; the ring's 16 under bounded"
+    assert generator._g4_tail_gen_by_owner[2] == (1, 256), "the next chunk is expected at the bucket, not at 1024"
+
+
+def _recording_prefill_generator():
+    """A bounded-window mixin that records the tail key each prefill binds and every tail it releases.
+
+    Returns ``(prefill, released)``: ``prefill(first_block, start)`` runs a 128-token single-user prefill from
+    ``start`` for the request whose ring row starts at ``first_block`` and returns the tail key it bound.
+    """
+    generator = _padded_prefill_generator([], window=1024)
+    bound, released = [], []
+    generator._bind_sliding_tail_key = bound.append
+    generator._release_all_sliding_prefill_tails = lambda *_, req_key=None, **__: released.append(req_key)
+    kv_cache = [[SimpleNamespace(shape=(64, 8, 64, 256))], None]
+
+    def prefill(first_block: int, start: int) -> int:
+        page_table = torch.arange(first_block, first_block + 16, dtype=torch.int32).reshape(1, 16)
+        tokens = torch.ones(1, 128, dtype=torch.long)
+        generator.prefill_forward_single_user_text(
+            tokens, page_table, kv_cache=kv_cache, num_cached_tokens=start, last_token_idx=127, model_id=0, user_id=0
+        )
+        return bound[-1]
+
+    return generator, prefill, released
+
+
+def test_a_resumed_request_keeps_its_own_sliding_tail_key_across_other_requests_prefills(monkeypatch):
+    """A chunked request resumed after another request's fresh prefill binds its own tail key, not the other's.
+
+    The shared sequential loop passes ``user_id=0`` (the row of a one-row page table) for every request, so the
+    tail key must come from the request's page table. Both requests here end their first chunk at 128, so a key
+    shared through that row index would hand the resumed request the other request's window.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    _, prefill, released = _recording_prefill_generator()
+
+    first = prefill(0, 0)
+    other = prefill(16, 0)
+    resumed = prefill(0, 128)
+    assert other != first, f"two requests with different page tables share tail key {first}"
+    assert resumed == first, f"resumed key {resumed} != first-chunk key {first} (other request: {other})"
+    assert first not in released, f"the in-flight request's tail was released: {released}"
+
+
+def test_request_owned_tails_stay_within_the_tail_pool(monkeypatch):
+    """A new request beyond the tail pool releases the least recently prefilled request's tail.
+
+    A finished request is never resumed, so without this bound its tail would stay on device until another request
+    happened to start at the same first block.
+    """
+    monkeypatch.delenv(PREFILL_PAD_BUCKETS_ENV, raising=False)
+    generator, prefill, released = _recording_prefill_generator()
+    generator.model[0].layers[1].self_attn._tail_pool = [None, None]
+
+    first = prefill(0, 0)
+    second = prefill(16, 0)
+    prefill(0, 128)  # the first request resumes, so the second is now the least recently prefilled
+    third = prefill(32, 0)
+    assert released == [second], f"released {released}; expected only the second request's tail {second}"
+    assert list(generator._g4_tail_gen_by_owner) == [1, 33], f"owners kept: {list(generator._g4_tail_gen_by_owner)}"
+    assert third not in released and first not in released, f"a recent request's tail was released: {released}"
+
+
+@pytest.mark.parametrize("release", [{"req_key": 7}, {}, {"clear_persistent": True}], ids=["one_key", "all", "hard"])
+def test_releasing_a_sliding_tail_drops_its_end(release):
+    """A released tail's recorded end goes with it.
+
+    An evicted owner restarts its generation, so its next chunk reuses the same tail key; a stale end would then
+    describe a tail the ring rebuild did not produce.
+    """
+    attn = object.__new__(Gemma4Attention)
+    attn.config = SimpleNamespace(sliding_prefill_tail_persistent=None)
+    attn._sliding_tails_by_key = {7: None, 8: None}
+    attn._tail_pool_map = {7: 0, 8: 1}
+    attn._sliding_tail_ends = {7: 130, 8: 256}
+    attn._release_sliding_prefill_tail(**release)
+    expected = {8: 256} if "req_key" in release else {}
+    assert attn._sliding_tail_ends == expected, f"ends after release {release}: {attn._sliding_tail_ends}"

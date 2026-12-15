@@ -5,20 +5,21 @@
 #include "ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_1d_program_factory.hpp"
 #include "ttnn/operations/matmul/device/utilities/matmul_utilities.hpp"
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 
 #include "ttnn/prefetcher_pipe.hpp"
@@ -28,6 +29,7 @@
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/operations/matmul/shared_with_host/activation_type.hpp"
+#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 
 using namespace tt;
 
@@ -36,29 +38,32 @@ using ttnn::operations::unary::UnaryWithParam;
 
 using tt::tt_metal::MeshTensor;
 
+using tt::tt_metal::AddRuntimeArgsForNode;
+using tt::tt_metal::DataflowBufferSpec;
+using tt::tt_metal::DataMovementHardwareConfig;
+using tt::tt_metal::DFBBinding;
+using tt::tt_metal::DFBEndpointType;
+using tt::tt_metal::DFBSpecName;
+using tt::tt_metal::Group;
 using tt::tt_metal::KernelBuildOptLevel;
-using tt::tt_metal::experimental::AddRuntimeArgsForNode;
-using tt::tt_metal::experimental::DataflowBufferSpec;
-using tt::tt_metal::experimental::DataMovementHardwareConfig;
-using tt::tt_metal::experimental::DFBBinding;
-using tt::tt_metal::experimental::DFBEndpointType;
-using tt::tt_metal::experimental::DFBSpecName;
-using tt::tt_metal::experimental::Group;
-using tt::tt_metal::experimental::KernelRunArgs;
-using tt::tt_metal::experimental::KernelSpec;
-using tt::tt_metal::experimental::KernelSpecName;
+using tt::tt_metal::KernelRunArgs;
+using tt::tt_metal::KernelSpec;
+using tt::tt_metal::KernelSpecName;
+using tt::tt_metal::ProgramRunArgs;
+using tt::tt_metal::ProgramSpec;
+using tt::tt_metal::ScratchpadBinding;
+using tt::tt_metal::ScratchpadSpec;
+using tt::tt_metal::ScratchpadSpecName;
+using tt::tt_metal::SemaphoreBinding;
+using tt::tt_metal::SemaphoreSpec;
+using tt::tt_metal::SemaphoreSpecName;
+using tt::tt_metal::TensorBinding;
+using tt::tt_metal::TensorParameter;
+using tt::tt_metal::TensorParamName;
+using tt::tt_metal::WorkUnitSpec;
 using tt::tt_metal::experimental::PrefetcherPipeArgument;
 using tt::tt_metal::experimental::PrefetcherPipeParameter;
 using tt::tt_metal::experimental::PrefetcherPipeParamName;
-using tt::tt_metal::experimental::ProgramRunArgs;
-using tt::tt_metal::experimental::ProgramSpec;
-using tt::tt_metal::experimental::SemaphoreBinding;
-using tt::tt_metal::experimental::SemaphoreSpec;
-using tt::tt_metal::experimental::SemaphoreSpecName;
-using tt::tt_metal::experimental::TensorBinding;
-using tt::tt_metal::experimental::TensorParameter;
-using tt::tt_metal::experimental::TensorParamName;
-using tt::tt_metal::experimental::WorkUnitSpec;
 
 namespace ttnn::prim {
 
@@ -90,7 +95,7 @@ static void reserve_multicast_tail(
         .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/mcast_tail_reservation.cpp",
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = dfb, .accessor_name = "reserved", .endpoint_type = DFBEndpointType::CONSUMER}},
-        .hw_config = tt::tt_metal::experimental::ComputeHardwareConfig{},
+        .hw_config = tt_metal::ComputeHardwareConfig{},
     });
     work_units.push_back(WorkUnitSpec{
         .name = "multicast_tail_storage", .kernels = {producer, consumer}, .target_nodes = idle_cores});
@@ -129,6 +134,15 @@ uint32_t get_preferred_noc(
     // std::endl;
 
     return use_dedicated_noc ? 1 : noc;
+}
+
+void set_runtime_args(
+    tt_metal::Program& program,
+    tt_metal::KernelHandle kernel,
+    const std::vector<std::pair<CoreCoord, std::vector<uint32_t>>>& runtime_args) {
+    for (const auto& [core, args] : runtime_args) {
+        tt_metal::SetRuntimeArgs(program, kernel, core, args);
+    }
 }
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_program_and_create_override_variables(
@@ -227,7 +241,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = (in1_is_locally_sharded || use_global_cb)
@@ -317,7 +331,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
 
     CoreRangeSet in0_mcast_sender_cores =
         num_cores_to_corerangeset_in_subcoregrids(start_core, in0_sender_num_cores, matmul_core_rect, row_major);
-    CoreCoord in0_mcast_sender_cores_grid = in0_mcast_sender_cores.bounding_box().grid_size();
 
     CoreRangeSet all_cores_with_work =
         num_cores_to_corerangeset_in_subcoregrids(start_core, num_cores_with_work, matmul_core_rect, row_major);
@@ -339,8 +352,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     CoreRangeSet in0_mcast_cores_without_work_and_in_receiver_grid;
     CoreRangeSet in0_mcast_cores_without_work_and_not_in_receiver_grid;
     CoreRangeSet in0_mcast_receivers;
-    std::vector<uint32_t> in0_mcast_noc_x;
-    std::vector<uint32_t> in0_mcast_noc_y;
     if (in0_is_sharded) {
         in0_mcast_cores_with_work_and_in_receiver_grid = all_cores_with_work;
 
@@ -366,17 +377,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 matmul_core_rect,
                 row_major);
         }
-
-        in0_mcast_noc_x.reserve(in0_mcast_sender_cores_grid.x);
-        in0_mcast_noc_y.reserve(in0_mcast_sender_cores_grid.y);
-        for (uint32_t core_idx_x = 0; core_idx_x < in0_mcast_sender_cores_grid.x; ++core_idx_x) {
-            in0_mcast_noc_x.push_back(
-                device.worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
-        }
-        for (uint32_t core_idx_y = 0; core_idx_y < in0_mcast_sender_cores_grid.y; ++core_idx_y) {
-            in0_mcast_noc_y.push_back(
-                device.worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
-        }
     } else {
         in0_mcast_cores_with_work_and_in_receiver_grid = CoreRangeSet({CoreRange(start_core, start_core)});
         if (in0_mcast_receiver_num_cores > 1) {
@@ -388,15 +388,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 receiver_start_core, num_cores - 1, matmul_core_rect, row_major);
         }
     }
-
-    // Mcast args
-    auto in0_mcast_sender_semaphore_id = tt_metal::CreateSemaphore(program, mcast_storage_cores, INVALID);
-    auto in0_mcast_receiver_semaphore_id = tt_metal::CreateSemaphore(program, mcast_storage_cores, INVALID);
-
-    CoreCoord top_left_core = in0_mcast_receiver_cores_bounding_box.start_coord;
-    CoreCoord bottom_right_core = in0_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -430,9 +421,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     std::vector<uint32_t> in0_sender_compile_time_args;
     if (in0_is_sharded) {
         in0_sender_compile_time_args = {
-            (std::uint32_t)1,  // core_has_output_block_work
-            (std::uint32_t)1,  // core_in_in0_receiver_mcast_grid
-
+            (std::uint32_t)1,                                           // core_has_output_block_work
             (std::uint32_t)in0_block_num_tiles,                         // in0_block_num_tiles
             (std::uint32_t)in0_block_num_tiles * in0_single_tile_size,  // in0_block_size_bytes
             (std::uint32_t)in0_last_ktile_w,
@@ -442,14 +431,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
             (std::uint32_t)num_blocks,        // num_blocks
             (std::uint32_t)out_num_blocks_x,  // num_blocks_x
             (std::uint32_t)out_num_blocks_y,  // num_blocks_y
-            // in0 mcast args
-            (std::uint32_t)in0_mcast_sender_semaphore_id,
-            (std::uint32_t)in0_mcast_receiver_semaphore_id,
-            (std::uint32_t)in0_mcast_receiver_num_dests,  // in0_mcast_num_dests
-            (std::uint32_t)in0_mcast_receiver_num_cores,  // in0_mcast_num_cores
-            (std::uint32_t)(in0_mcast_sender_cores_grid.x),
-            (std::uint32_t)(in0_mcast_sender_cores_grid.y),
-            (std::uint32_t)(false),
             (std::uint32_t)(in0_shard_width_in_tiles),
             (std::uint32_t)(in0_shard_height_in_tiles),
             (std::uint32_t)(in0_block_w),
@@ -478,11 +459,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
             (std::uint32_t)num_blocks,        // num_blocks
             (std::uint32_t)out_num_blocks_x,  // num_blocks_x
             (std::uint32_t)out_num_blocks_y,  // num_blocks_y
-            // in0 mcast args
-            (std::uint32_t)in0_mcast_sender_semaphore_id,
-            (std::uint32_t)in0_mcast_receiver_semaphore_id,
-            (std::uint32_t)num_cores - 1,                     // in0_mcast_num_dests
-            (std::uint32_t)in0_mcast_receiver_num_cores - 1,  // in0_mcast_num_cores
             // batch args
             (std::uint32_t)M * K,  // MtKt
             (std::uint32_t)B,      // batch
@@ -515,11 +491,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
         (std::uint32_t)num_blocks,        // num_blocks
         (std::uint32_t)out_num_blocks_x,  // out_num_blocks_x
         (std::uint32_t)out_num_blocks_y,  // out_num_blocks_y
-        // in1 mcast args
-        (std::uint32_t)0,
-        (std::uint32_t)0,
-        (std::uint32_t)0,  // in1_mcast_num_dests
-        (std::uint32_t)0,  // in1_mcast_num_cores
         // batch args
         (std::uint32_t)K * N,        // KtNt
         (std::uint32_t)B,            // batch
@@ -568,14 +539,10 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
         (std::uint32_t)num_blocks,        // num_blocks
         (std::uint32_t)out_num_blocks_x,  // out_num_blocks_x
         (std::uint32_t)out_num_blocks_y,  // out_num_blocks_y
-        // in0 mcast args
-        (std::uint32_t)in0_mcast_sender_semaphore_id,
-        (std::uint32_t)in0_mcast_receiver_semaphore_id,
         // batch args
         (std::uint32_t)B,     // batch
         (std::uint32_t)false  // get_batch_from_reader
     };
-
     std::map<std::string, std::string> mm_kernel_defines;
     std::map<std::string, std::string> mm_kernel_in0_sender_writer_defines;
     std::map<std::string, std::string> mm_kernel_in1_sender_writer_defines;
@@ -620,40 +587,30 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
     }
 
-    // TODO: SKIP_MCAST flag isn't used for the sharded reader kernel because internal mcast logic already works without
-    // skipping We can use this flag to turn off unnecessary mcast overhead if necessary
-    if (in0_mcast_receiver_num_cores == 1) {
-        mm_kernel_in0_sender_writer_defines["SKIP_MCAST"] = "1";
-    }
-
-    mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
-
-    // Intermediate CB read
-    /*
-    Blackhole architecture alignment issue workaround for tiny tiles:
-
-    Problem: When reading tiny tiles from DRAM to circular buffers (CB), address alignment
-    issues occur. DRAM tile addresses are 64-byte aligned within each block, but L1 CB
-    addresses are not necessarily aligned due to non-64-byte-aligned page sizes.
-
-    Example scenario:
-    - Two consecutive 544-byte tiles (16x32 tile of dtype bfloat8_b) stored on different DRAM banks
-    - CB configured with size=2 to hold both tiles
-
-    Result:
-    - Tile 0: DRAM Bank 0, Address 64    → CB L1 Address 0   (64-byte aligned ✓)
-    - Tile 1: DRAM Bank 1, Address 64    → CB L1 Address 544 (not 64-byte aligned ✗)
-
-    Solution: Use an intermediate single-tile CB as a staging area. Read each tile into
-    the intermediate CB first, then copy to the destination CB. This ensures proper
-    alignment at the cost of additional memory bandwidth overhead.
-
-    Note: This workaround should only be used for this specific alignment issue case.
-    */
-
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
     tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
     tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
+
+    using namespace ttnn::kernel_lib::host;
+    McastSenderConfig sender_config = McastExplicitFixedSenderConfig{.senders_per_group = {start_core}};
+    if (in0_is_sharded) {
+        const uint32_t num_blocks_per_shard = in0_shard_width_in_tiles / in0_block_w;
+        const uint32_t num_active_senders = (num_blocks + num_blocks_per_shard - 1) / num_blocks_per_shard;
+        if (num_active_senders > 1) {
+            sender_config = McastRotatingSenderConfig{
+                .sender_cores = num_cores_to_corerangeset_in_subcoregrids(
+                    start_core, num_active_senders, matmul_core_rect, row_major),
+                .sender_order = McastCoreOrder::RowMajor};
+        }
+    }
+    Mcast in0_mcast(
+        device,
+        McastConfig{
+            .noc = device.arch() == tt::ARCH::QUASAR ? tt_metal::NOC::NOC_0 : in0_noc,
+            .handshake_cores = all_cores.intersection(CoreRangeSet(in0_mcast_receiver_cores_bounding_box))},
+        CoreRangeSet(in0_mcast_receiver_cores_bounding_box),
+        in0_mcast_receiver_num_cores,
+        sender_config);
 
     if (fuse_op && fused_op_signaler->is_all_gather()) {
         // Create semaphores
@@ -664,104 +621,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
             in0_is_sharded ? ttnn::experimental::ccl::FusedOpSignalerMode::SINGLE
                            : ttnn::experimental::ccl::FusedOpSignalerMode::MULTI);
     }
-
-    auto mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id = tt_metal::CreateKernel(
-        program,
-        in0_is_sharded
-            ? "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-              "reader_bmm_tile_layout_in0_sender_receiver_padding_block_sharded.cpp"
-            : "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_sender_padding.cpp",
-        in0_mcast_cores_with_work_and_in_receiver_grid,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = in0_noc,
-            .compile_args = in0_sender_compile_time_args,
-            .defines = mm_kernel_in0_sender_writer_defines,
-            .named_compile_args = {
-                {"cb_in0", tt::CBIndex::c_0},
-                {"cb_in0_sharded", tt::CBIndex::c_2},
-                {"cb_l1_array", tt::CBIndex::c_6},
-                {"cb_sparsity", tt::CBIndex::c_6},
-                // Indexed/gather mode is sparse-matmul-only; 0 disables it here. The reader reads this
-                // name unconditionally, so every factory building it must pass it. (This block also
-                // serves the block-sharded reader selected above, which simply ignores it.)
-                {"num_active", 0},
-            }});
-
-    tt::tt_metal::KernelHandle mm_kernel_in0_mcast_cores_without_work_and_in_receiver_grid_id = 0;
-    tt::tt_metal::KernelHandle mm_kernel_in0_mcast_cores_without_work_and_not_in_receiver_grid_id = 0;
-    if (in0_is_sharded) {
-        if (in0_mcast_cores_without_work_and_in_receiver_grid.num_cores() > 0) {
-            in0_sender_compile_time_args[0] = 0;  // core_has_output_block_work
-            in0_sender_compile_time_args[1] = 1;  // core_in_in0_receiver_mcast_grid
-            mm_kernel_in0_mcast_cores_without_work_and_in_receiver_grid_id = tt_metal::CreateKernel(
-                program,
-                "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-                "reader_bmm_tile_layout_in0_sender_receiver_padding_block_sharded.cpp",
-                in0_mcast_cores_without_work_and_in_receiver_grid,
-                tt_metal::DataMovementConfig{
-                    .processor = tt_metal::DataMovementProcessor::RISCV_1,
-                    .noc = in0_noc,
-                    .compile_args = in0_sender_compile_time_args,
-                    .defines = mm_kernel_in0_sender_writer_defines,
-                    .named_compile_args = {
-                        {"cb_in0", tt::CBIndex::c_0},
-                        {"cb_in0_sharded", tt::CBIndex::c_2},
-                        {"cb_l1_array", tt::CBIndex::c_6},
-                    }});
-        }
-        if (in0_mcast_cores_without_work_and_not_in_receiver_grid.num_cores() > 0) {
-            in0_sender_compile_time_args[0] = 0;  // core_has_output_block_work
-            in0_sender_compile_time_args[1] = 0;  // core_in_in0_receiver_mcast_grid
-            mm_kernel_in0_mcast_cores_without_work_and_not_in_receiver_grid_id = tt_metal::CreateKernel(
-                program,
-                "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-                "reader_bmm_tile_layout_in0_sender_receiver_padding_block_sharded.cpp",
-                in0_mcast_cores_without_work_and_not_in_receiver_grid,
-                tt_metal::DataMovementConfig{
-                    .processor = tt_metal::DataMovementProcessor::RISCV_1,
-                    .noc = in0_noc,
-                    .compile_args = in0_sender_compile_time_args,
-                    .defines = mm_kernel_in0_sender_writer_defines,
-                    .named_compile_args = {
-                        {"cb_in0", tt::CBIndex::c_0},
-                        {"cb_in0_sharded", tt::CBIndex::c_2},
-                        {"cb_l1_array", tt::CBIndex::c_6},
-                    }});
-        }
-    }
-
-    tt::tt_metal::KernelHandle mm_kernel_in0_receiver_id = 0;
-    if (!in0_is_sharded and in0_mcast_receivers.num_cores() > 0) {
-        mm_kernel_in0_receiver_id = tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_receiver.cpp",
-            in0_mcast_receivers,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_1,
-                .noc = in0_noc,
-                .compile_args = in0_receiver_compile_time_args,
-                .named_compile_args = {
-                    {"cb_in0", tt::CBIndex::c_0},
-                }});
-    }
-
-    auto mm_kernel_in1_sender_writer_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_writer_padding.cpp",
-        all_cores_with_work,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = in1_noc,
-            .compile_args = in1_sender_writer_compile_time_args,
-            .defines = mm_kernel_in1_sender_writer_defines,
-            .named_compile_args = {
-                {"cb_in1", tt::CBIndex::c_1},
-                {"cb_bias", tt::CBIndex::c_3},
-                {"cb_out", tt::CBIndex::c_4},
-                {"cb_sparsity", tt::CBIndex::c_7},
-                {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
-            }});
 
     // Compute kernel compile time args
 
@@ -1046,8 +905,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
             in3_CB_size);
     }
 
-    // Intermediate CB read
-
     // Transpose CB for input0
     if (in0_transpose_tile) {
         const uint32_t in0_transpose_cb_index = tt::CBIndex::c_10;
@@ -1082,21 +939,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     uint32_t in0_last_block_padded_block_tiles_h_skip =
         (out_block_h / out_subblock_h - in0_last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
 
-    CoreCoord start_core_noc = top_left_core_physical;
-    CoreCoord end_core_noc = bottom_right_core_physical;
-    if (in0_noc == tt::tt_metal::NOC::NOC_1) {
-        std::swap(start_core_noc, end_core_noc);
-    }
-    // Quasar is single-NOC / non-torus: the mcast rectangle MUST stay ascending [min..max]. in0_noc =
-    // preferred_noc_for_dram_write(arch), which is NOC_1 on Quasar, so the WH/BH NOC_1 swap above reverses it
-    // to [max..min] -> NoC "multicast invalid range" and the in0 sender hangs (waypoint NMWW). Re-normalize to
-    // ascending on Quasar.
-    if (device.arch() == tt::ARCH::QUASAR) {
-        const CoreCoord lo{std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
-        const CoreCoord hi{std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
-        start_core_noc = lo;
-        end_core_noc = hi;
-    }
+    // Operation runtime arguments per kernel; multicast arguments are appended when each kernel is attached.
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> in0_sender_runtime_args;
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> in0_no_work_in_receiver_grid_runtime_args;
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> in0_no_work_not_in_receiver_grid_runtime_args;
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> in1_sender_writer_runtime_args;
 
     const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
     for (uint32_t i = 0; i < num_cores; ++i) {
@@ -1105,38 +952,17 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
         uint32_t output_idx_y = i / num_blocks_x;
 
         if (in0_is_sharded) {
-            std::vector<uint32_t> mm_in0_sender_args;
-            mm_in0_sender_args.reserve(5 + in0_mcast_noc_x.size() + in0_mcast_noc_y.size());
-            mm_in0_sender_args.push_back(i);
-            mm_in0_sender_args.push_back(start_core_noc.x);
-            mm_in0_sender_args.push_back(start_core_noc.y);
-            mm_in0_sender_args.push_back(end_core_noc.x);
-            mm_in0_sender_args.push_back(end_core_noc.y);
-            mm_in0_sender_args.insert(mm_in0_sender_args.end(), in0_mcast_noc_x.begin(), in0_mcast_noc_x.end());
-            mm_in0_sender_args.insert(mm_in0_sender_args.end(), in0_mcast_noc_y.begin(), in0_mcast_noc_y.end());
-
+            std::vector<uint32_t> mm_in0_sender_args{i};
             if (fuse_op && fused_op_signaler->is_all_gather()) {
                 fused_op_signaler->push_matmul_fused_op_rt_args(mm_in0_sender_args, false);
             }
 
             if (i < num_cores_with_work) {
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id,
-                    core,
-                    mm_in0_sender_args);  // RISCV_0_default
+                in0_sender_runtime_args.emplace_back(core, std::move(mm_in0_sender_args));
             } else if (i < in0_mcast_receiver_num_dests) {
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    mm_kernel_in0_mcast_cores_without_work_and_in_receiver_grid_id,
-                    core,
-                    mm_in0_sender_args);  // RISCV_0_default
+                in0_no_work_in_receiver_grid_runtime_args.emplace_back(core, std::move(mm_in0_sender_args));
             } else {
-                tt_metal::SetRuntimeArgs(
-                    program,
-                    mm_kernel_in0_mcast_cores_without_work_and_not_in_receiver_grid_id,
-                    core,
-                    mm_in0_sender_args);  // RISCV_0_default
+                in0_no_work_not_in_receiver_grid_runtime_args.emplace_back(core, std::move(mm_in0_sender_args));
             }
         }
         // in0 sender and in1 sender
@@ -1145,38 +971,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 // in0 tensor args
                 (std::uint32_t)in0_tensor.address(),
                 (std::uint32_t)in0_tensor_start_tile_id_stride * output_idx_y,  // in0_tensor_start_tile_id
-                // in0 mcast args
-                (std::uint32_t)start_core_noc.x,  // in0_mcast_dest_noc_start_x
-                (std::uint32_t)start_core_noc.y,  // in0_mcast_dest_noc_start_y
-                (std::uint32_t)end_core_noc.x,    // in0_mcast_dest_noc_end_x
-                (std::uint32_t)end_core_noc.y,    // in0_mcast_dest_noc_end_y
-
-                // padding args
-                (std::uint32_t)in0_last_out_block_h,  // last_block_h
-
-                // sparsity args
-                (std::uint32_t)0,  // sparsity_addr
             };
+            mm_in0_sender_args.push_back(in0_last_out_block_h);
+            mm_in0_sender_args.push_back(0);  // sparsity_addr
 
             if (fuse_op && fused_op_signaler->is_all_gather()) {
                 fused_op_signaler->push_matmul_fused_op_rt_args(mm_in0_sender_args, false);
             }
-
-            tt_metal::SetRuntimeArgs(
-                program,
-                mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id,
-                core,
-                mm_in0_sender_args);  // RISCV_0_default
-        }
-        // in0 receiver and in 1 sender
-        else {
-            std::vector<uint32_t> mm_in0_receiver_args = {
-                // in0 mcast args
-                (std::uint32_t)top_left_core_physical.x,  // in0_mcast_sender_noc_x
-                (std::uint32_t)top_left_core_physical.y   // in0_mcast_sender_noc_y
-            };
-            tt_metal::SetRuntimeArgs(
-                program, mm_kernel_in0_receiver_id, core, mm_in0_receiver_args);  // RISCV_1_default
+            in0_sender_runtime_args.emplace_back(core, std::move(mm_in0_sender_args));
         }
         if (i < num_cores_with_work) {
             std::vector<uint32_t> mm_in1_sender_writer_args = {
@@ -1184,12 +986,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 // in1 tensor args
                 (std::uint32_t)in1_tensor.address(),
                 (std::uint32_t)in1_tensor_start_tile_id_stride * output_idx_x,  // in1_tensor_start_tile_id
-                // in1 mcast args
-                (std::uint32_t)0,  // in1_mcast_dest_noc_start_x
-                (std::uint32_t)0,  // in1_mcast_dest_noc_start_y
-                (std::uint32_t)0,  // in1_mcast_dest_noc_end_x
-                (std::uint32_t)0,  // in1_mcast_dest_noc_end_y
-
                 // sparsity args
                 (std::uint32_t)0,  // sparsity_addr
 
@@ -1228,7 +1024,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 mm_in1_sender_writer_args.push_back(0);
             }
 
-            // Bias base address; patched on program-cache hit by override_mcast_in0_program_parameters (idx 18).
+            // Bias base address; patched on program-cache hit by override_mcast_in0_program_parameters (idx 14).
             mm_in1_sender_writer_args.push_back(
                 bias_tensor.has_value() ? (std::uint32_t)bias_tensor->address() : 0);  // smuggled-rta-ok
             mm_in1_sender_writer_args.push_back(
@@ -1245,10 +1041,109 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
                 fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, true);
             }
 
-            tt_metal::SetRuntimeArgs(
-                program, mm_kernel_in1_sender_writer_id, core, mm_in1_sender_writer_args);  // RISCV_0_default
+            in1_sender_writer_runtime_args.emplace_back(core, std::move(mm_in1_sender_writer_args));
         }
     }
+
+    // Every kernel's operation runtime arguments now exist. Attach the multicast after them, then create the
+    // kernels. Sharded senders read a sender ID; interleaved senders read the in0 address, start tile, last block
+    // height, and sparsity address. The fused all-gather arguments follow either prefix.
+    const auto* const in0_sender_source =
+        in0_is_sharded
+            ? "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+              "reader_bmm_tile_layout_in0_sender_receiver_padding_block_sharded.cpp"
+            : "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_sender_padding.cpp";
+    tt_metal::DataMovementConfig in0_sender_config{
+        .processor = tt_metal::DataMovementProcessor::RISCV_1,
+        .noc = in0_noc,
+        .compile_args = in0_sender_compile_time_args,
+        .defines = mm_kernel_in0_sender_writer_defines,
+        .named_compile_args = {
+            {"cb_in0", tt::CBIndex::c_0},
+            {"cb_in0_sharded", tt::CBIndex::c_2},
+            {"cb_l1_array", tt::CBIndex::c_6},
+            {"cb_sparsity", tt::CBIndex::c_6},
+            // Indexed/gather mode is sparse-matmul-only; 0 disables it here. The reader reads this
+            // name unconditionally, so every factory building it must pass it. (This block also
+            // serves the block-sharded reader selected above, which simply ignores it.)
+            {"num_active", 0},
+        }};
+    // Cores without output block work use the same reader with core_has_output_block_work = 0.
+    auto in0_no_work_config = in0_sender_config;
+    in0_no_work_config.compile_args[0] = 0;  // core_has_output_block_work
+
+    in0_mcast.attach(
+        program,
+        in0_mcast_cores_with_work_and_in_receiver_grid,
+        in0_sender_config,
+        "in0_mcast",
+        in0_sender_runtime_args);
+    auto mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id = tt_metal::CreateKernel(
+        program, in0_sender_source, in0_mcast_cores_with_work_and_in_receiver_grid, in0_sender_config);
+    set_runtime_args(program, mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id, in0_sender_runtime_args);
+
+    if (in0_is_sharded && in0_mcast_cores_without_work_and_in_receiver_grid.num_cores() > 0) {
+        auto config = in0_no_work_config;
+        in0_mcast.attach(
+            program,
+            in0_mcast_cores_without_work_and_in_receiver_grid,
+            config,
+            "in0_mcast",
+            in0_no_work_in_receiver_grid_runtime_args);
+        const auto kernel = tt_metal::CreateKernel(
+            program, in0_sender_source, in0_mcast_cores_without_work_and_in_receiver_grid, config);
+        set_runtime_args(program, kernel, in0_no_work_in_receiver_grid_runtime_args);
+    }
+    if (in0_is_sharded && in0_mcast_cores_without_work_and_not_in_receiver_grid.num_cores() > 0) {
+        auto config = in0_no_work_config;
+        in0_mcast.attach(
+            program,
+            in0_mcast_cores_without_work_and_not_in_receiver_grid,
+            config,
+            "in0_mcast",
+            in0_no_work_not_in_receiver_grid_runtime_args);
+        const auto kernel = tt_metal::CreateKernel(
+            program, in0_sender_source, in0_mcast_cores_without_work_and_not_in_receiver_grid, config);
+        set_runtime_args(program, kernel, in0_no_work_not_in_receiver_grid_runtime_args);
+    }
+
+    if (!in0_is_sharded and in0_mcast_receivers.num_cores() > 0) {
+        tt_metal::DataMovementConfig in0_receiver_config{
+            .processor = tt_metal::DataMovementProcessor::RISCV_1,
+            .noc = in0_noc,
+            .compile_args = in0_receiver_compile_time_args,
+            .named_compile_args = {{"cb_in0", tt::CBIndex::c_0}}};
+        // Receivers have no operation runtime arguments; attach adds their multicast arguments.
+        std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> in0_receiver_runtime_args;
+        in0_mcast.attach(program, in0_mcast_receivers, in0_receiver_config, "in0_mcast", in0_receiver_runtime_args);
+        const auto kernel = tt_metal::CreateKernel(
+            program,
+            "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_receiver.cpp",
+            in0_mcast_receivers,
+            in0_receiver_config);
+        set_runtime_args(program, kernel, in0_receiver_runtime_args);
+    }
+
+    tt_metal::DataMovementConfig in1_sender_writer_config{
+        .processor = tt_metal::DataMovementProcessor::RISCV_0,
+        .noc = in1_noc,
+        .compile_args = in1_sender_writer_compile_time_args,
+        .defines = mm_kernel_in1_sender_writer_defines,
+        .named_compile_args = {
+            {"cb_in1", tt::CBIndex::c_1},
+            {"cb_bias", tt::CBIndex::c_3},
+            {"cb_out", tt::CBIndex::c_4},
+            {"cb_sparsity", tt::CBIndex::c_7},
+            {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
+        }};
+    // in1 is never multicast on this path.
+    attach_absent_mcast(in1_sender_writer_config, "in1_mcast");
+    auto mm_kernel_in1_sender_writer_id = tt_metal::CreateKernel(
+        program,
+        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_writer_padding.cpp",
+        all_cores_with_work,
+        in1_sender_writer_config);
+    set_runtime_args(program, mm_kernel_in1_sender_writer_id, in1_sender_writer_runtime_args);
 
     return MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t{
         {mm_kernel_in0_mcast_cores_with_work_and_in_receiver_grid_id, mm_kernel_in1_sender_writer_id},
@@ -1357,7 +1252,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
     // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded CBs are backed by the
     // tensor buffer and keep their natural page size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -1482,15 +1377,18 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
             receiver_start_core, num_cores - 1, matmul_core_rect, row_major);
     }
 
-    // Mcast args
-    auto in1_mcast_sender_semaphore_id = tt_metal::CreateSemaphore(program, mcast_storage_cores, INVALID);
-    auto in1_mcast_receiver_semaphore_id = tt_metal::CreateSemaphore(program, mcast_storage_cores, INVALID);
+    const tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
+    const tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
-    CoreCoord top_left_core = in1_mcast_receiver_cores_bounding_box.start_coord;
-    CoreCoord bottom_right_core = in1_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
-
+    // Mcast args. The receiver bounding box can contain inactive tail fillers; only the other num_cores - 1
+    // workers acknowledge the fixed sender.
+    const auto in1_mcast_grid = CoreRangeSet(in1_mcast_receiver_cores_bounding_box);
+    ttnn::kernel_lib::host::Mcast in1_mcast(
+        device,
+        ttnn::kernel_lib::host::McastConfig{.noc = in1_noc, .handshake_cores = all_cores},
+        in1_mcast_grid,
+        /*receiver_group_size=*/in1_mcast_grid.num_cores(),
+        ttnn::kernel_lib::host::McastExplicitFixedSenderConfig{{{start_core}}});
     const auto& a_padded_shape = operations::matmul::utilities::get_matmul_tensor_padded_shape(a, transpose_a);
     const uint32_t M_per_batch = a_padded_shape[-2] / in0_tile.get_height();
     const auto [in0_tensor_stride_w, in0_tensor_stride_h] =
@@ -1525,11 +1423,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         (std::uint32_t)num_blocks,        // num_blocks
         (std::uint32_t)out_num_blocks_x,  // out_num_blocks_x
         (std::uint32_t)out_num_blocks_y,  // out_num_blocks_y
-        // in0 mcast args
-        (std::uint32_t)0,
-        (std::uint32_t)0,
-        (std::uint32_t)0,  // in0_mcast_num_dests
-        (std::uint32_t)0,  // in0_mcast_num_cores
         // batch args
         (std::uint32_t)M * K,            // MtKt
         (std::uint32_t)in0_B,            // batch
@@ -1561,11 +1454,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         (std::uint32_t)num_blocks,        // num_blocks
         (std::uint32_t)out_num_blocks_x,  // out_num_blocks_x
         (std::uint32_t)out_num_blocks_y,  // out_num_blocks_y
-        // in1 mcast args
-        (std::uint32_t)in1_mcast_sender_semaphore_id,
-        (std::uint32_t)in1_mcast_receiver_semaphore_id,
-        (std::uint32_t)num_cores - 1,                     // in1_mcast_num_dests
-        (std::uint32_t)in1_mcast_receiver_num_cores - 1,  // in1_mcast_num_cores
         // batch args
         (std::uint32_t)K * N,                              // KtNt
         (std::uint32_t)(reuse_in0_in_CB ? in1_B : in0_B),  // batch
@@ -1587,7 +1475,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N,  // MtNt
     };
 
     if (bias_tensor.has_value()) {
@@ -1607,7 +1495,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     if (bias_tensor.has_value()) {
         tt::tt_metal::TensorAccessorArgs(*bias_tensor).append_to(in1_sender_writer_compile_time_args);
     }
-
     std::vector<uint32_t> in1_receiver_writer_compile_time_args = {
         // READER
         // in1 block args
@@ -1616,9 +1503,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         (std::uint32_t)num_blocks,        // num_blocks
         (std::uint32_t)out_num_blocks_x,  // out_num_blocks_x
         (std::uint32_t)out_num_blocks_y,  // out_num_blocks_y
-        // in1 mcast args
-        (std::uint32_t)in1_mcast_sender_semaphore_id,
-        (std::uint32_t)in1_mcast_receiver_semaphore_id,
         // batch args
         (std::uint32_t)(reuse_in0_in_CB ? in1_B : in0_B),  // batch
 
@@ -1635,7 +1519,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N,  // MtNt
     };
 
     if (bias_tensor.has_value()) {
@@ -1685,90 +1569,10 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
         mm_kernel_in1_receiver_writer_defines["OUT_SHARDED"] = "1";
     }
 
-    mm_kernel_in0_sender_defines["SKIP_MCAST"] = "1";
-
-    if (in1_mcast_receiver_num_cores == 1) {
-        mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
-    }
-
-    // Intermediate CB read
-    /*
-    Blackhole architecture alignment issue workaround for tiny tiles:
-
-    Problem: When reading tiny tiles from DRAM to circular buffers (CB), address alignment
-    issues occur. DRAM tile addresses are 64-byte aligned within each block, but L1 CB
-    addresses are not necessarily aligned due to non-64-byte-aligned page sizes.
-
-    Example scenario:
-    - Two consecutive 544-byte tiles (16x32 tile of dtype bfloat8_b) stored on different DRAM banks
-    - CB configured with size=2 to hold both tiles
-
-    Result:
-    - Tile 0: DRAM Bank 0, Address 64    → CB L1 Address 0   (64-byte aligned ✓)
-    - Tile 1: DRAM Bank 1, Address 64    → CB L1 Address 544 (not 64-byte aligned ✗)
-
-    Solution: Use an intermediate single-tile CB as a staging area. Read each tile into
-    the intermediate CB first, then copy to the destination CB. This ensures proper
-    alignment at the cost of additional memory bandwidth overhead.
-
-    Note: This workaround should only be used for this specific alignment issue case.
-    */
-
-    // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
-    tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
-    tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
-
-    auto mm_kernel_in0_sender_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_sender_padding.cpp",
-        all_cores,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = in0_noc,
-            .compile_args = in0_sender_compile_time_args,
-            .defines = mm_kernel_in0_sender_defines,
-            .named_compile_args = {
-                {"cb_in0", tt::CBIndex::c_0},
-                {"cb_in0_sharded", tt::CBIndex::c_2},
-                {"cb_sparsity", tt::CBIndex::c_6},
-                {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
-            }});
-
-    auto mm_kernel_in1_sender_writer_id = tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_writer_padding.cpp",
-        in1_mcast_sender,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_0,
-            .noc = in1_noc,
-            .compile_args = in1_sender_writer_compile_time_args,
-            .defines = mm_kernel_in1_sender_writer_defines,
-            .named_compile_args = {
-                {"cb_in1", tt::CBIndex::c_1},
-                {"cb_bias", tt::CBIndex::c_3},
-                {"cb_out", tt::CBIndex::c_4},
-                {"cb_sparsity", tt::CBIndex::c_7},
-                {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
-            }});
-
-    tt::tt_metal::KernelHandle mm_kernel_in1_receiver_writer_id = 0;
-    if (in1_mcast_receivers.num_cores() > 0) {
-        mm_kernel_in1_receiver_writer_id = tt_metal::CreateKernel(
-            program,
-            "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-            "reader_bmm_tile_layout_in1_receiver_writer_padding.cpp",
-            in1_mcast_receivers,
-            tt_metal::DataMovementConfig{
-                .processor = tt_metal::DataMovementProcessor::RISCV_0,
-                .noc = in1_noc,
-                .compile_args = in1_receiver_writer_compile_time_args,
-                .defines = mm_kernel_in1_receiver_writer_defines,
-                .named_compile_args = {
-                    {"cb_in1", tt::CBIndex::c_1},
-                    {"cb_bias", tt::CBIndex::c_3},
-                    {"cb_out", tt::CBIndex::c_4},
-                }});
-    }
+    // Assemble operation RT prefixes before fixing each kernel's multicast base.
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> mm_kernel_in0_sender_runtime_args;
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> mm_kernel_in1_sender_writer_runtime_args;
+    std::vector<std::pair<CoreCoord, std::vector<uint32_t>>> mm_kernel_in1_receiver_writer_runtime_args;
 
     // Compute kernel compile time args
 
@@ -2016,8 +1820,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
             in3_CB_size);
     }
 
-    // Intermediate CB read
-
     if (in0_transpose_tile) {
         const uint32_t in0_transpose_cb_index = tt::CBIndex::c_10;
         auto in0_transpose_cb_config =
@@ -2054,23 +1856,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     uint32_t last_block_padded_block_tiles_w_skip =
         (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
 
-    CoreCoord start_core_noc = bottom_right_core_physical;
-    CoreCoord end_core_noc = top_left_core_physical;
-    if (in1_noc == tt::tt_metal::NOC::NOC_0) {
-        std::swap(start_core_noc, end_core_noc);
-    }
-    // Quasar single-NOC / non-torus: the mcast rectangle MUST be ascending [min..max]. in1_noc =
-    // preferred_noc_for_dram_read(arch), which is NOC_0 on Quasar, so the NOC_0 swap above fires and already
-    // yields ascending; this per-axis re-normalization is a defensive no-op on Quasar (kept symmetric with the
-    // in0 path, whose NOC_1 swap genuinely reverses the rectangle).
-    if (device.arch() == tt::ARCH::QUASAR) {
-        const CoreCoord lo{std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
-        const CoreCoord hi{std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
-        start_core_noc = lo;
-        end_core_noc = hi;
-    }
-
     const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
+
     for (uint32_t i = 0; i < num_cores; ++i) {
         const auto& core = cores[i];
         uint32_t output_idx_x = i / num_blocks_y;
@@ -2086,12 +1873,6 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                 // in1 tensor args
                 (std::uint32_t)in1_tensor.address(),
                 (std::uint32_t)in1_tensor_start_tile_id_stride * output_idx_x,  // in1_tensor_start_tile_id
-                // in1 mcast args
-                (std::uint32_t)start_core_noc.x,  // in1_mcast_dest_noc_start_x
-                (std::uint32_t)start_core_noc.y,  // in1_mcast_dest_noc_start_y
-                (std::uint32_t)end_core_noc.x,    // in1_mcast_dest_noc_end_x
-                (std::uint32_t)end_core_noc.y,    // in1_mcast_dest_noc_end_y
-
                 // sparsity args
                 (std::uint32_t)0,  // sparsity_addr
 
@@ -2111,10 +1892,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                 (std::uint32_t)(last_x ? last_block_num_nonzero_subblocks_w : out_block_w / out_subblock_w),
                 (std::uint32_t)(last_x ? last_subblock_of_last_block_w : out_subblock_w),
                 (std::uint32_t)(last_x ? last_block_padded_subblock_tiles_addr_skip : 0),
-                (std::uint32_t)(last_x ? last_block_padded_block_tiles_w_skip : 0)};
+                (std::uint32_t)(last_x ? last_block_padded_block_tiles_w_skip : 0),
+            };
 
             if (bias_tensor.has_value()) {
-                // Bias base address; patched on program-cache hit by override_mcast_in1_program_parameters (idx 18).
+                // Bias base address; patched on program-cache hit at operation argument 14.
                 mm_in1_sender_writer_args.push_back((std::uint32_t)bias_tensor->address());  // smuggled-rta-ok
                 mm_in1_sender_writer_args.push_back(
                     (std::uint32_t)per_core_N * output_idx_x);  // in3_tensor_start_tile_id
@@ -2126,22 +1908,17 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                 mm_in1_sender_writer_args.push_back(last_x ? last_out_num_blocks_w : out_num_blocks_x);
             }
 
-            tt_metal::SetRuntimeArgs(
-                program, mm_kernel_in1_sender_writer_id, core, mm_in1_sender_writer_args);  // RISCV_1_default
+            mm_kernel_in1_sender_writer_runtime_args.emplace_back(
+                core, std::move(mm_in1_sender_writer_args));  // RISCV_1_default
         }
         // in0 sender and in1 receiver
         else {
             std::vector<uint32_t> mm_in1_receiver_writer_args = {
-                // READER
-                // in1 mcast args
-                (std::uint32_t)top_left_core_physical.x,  // in1_mcast_sender_noc_x
-                (std::uint32_t)top_left_core_physical.y,  // in1_mcast_sender_noc_y
-
                 // WRITER
                 // out tensor args
                 (std::uint32_t)out_tensor.address(),  // out_tensor_addr
                 ((std::uint32_t)output_idx_x * per_core_N) +
-                    (output_idx_y * per_core_M * N)  // out_tensor_start_tile_id
+                    (output_idx_y * per_core_M * N),  // out_tensor_start_tile_id
             };
 
             {
@@ -2168,31 +1945,92 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
                 mm_in1_receiver_writer_args.push_back(
                     output_idx_x == num_blocks_x - 1 ? last_out_num_blocks_w : out_num_blocks_x);
             }
-
-            tt_metal::SetRuntimeArgs(
-                program,
-                mm_kernel_in1_receiver_writer_id,
-                core,
-                mm_in1_receiver_writer_args);  // RISCV_0_default
+            mm_kernel_in1_receiver_writer_runtime_args.emplace_back(
+                core, std::move(mm_in1_receiver_writer_args));  // RISCV_0_default
         }
         std::vector<uint32_t> mm_in0_sender_args = {
             // in0 tensor args
-            (std::uint32_t)in0_tensor.address(),
+            (std::uint32_t)in0_tensor.address(),                            // in0_tensor_addr
             (std::uint32_t)in0_tensor_start_tile_id_stride * output_idx_y,  // in0_tensor_start_tile_id
-            // in0 mcast args
-            (std::uint32_t)0,  // in0_mcast_dest_noc_start_x
-            (std::uint32_t)0,  // in0_mcast_dest_noc_start_y
-            (std::uint32_t)0,  // in0_mcast_dest_noc_end_x
-            (std::uint32_t)0,  // in0_mcast_dest_noc_end_y
-
-            // padding args
-            (std::uint32_t)per_core_M,  // last_block_h
-
-            // sparsity args
-            (std::uint32_t)0,  // sparsity_addr
-        };
-        tt_metal::SetRuntimeArgs(program, mm_kernel_in0_sender_id, core, mm_in0_sender_args);  // RISCV_1_default
+            (std::uint32_t)per_core_M,                                      // last_block_h
+            (std::uint32_t)0};                                              // sparsity_addr
+        mm_kernel_in0_sender_runtime_args.emplace_back(core, std::move(mm_in0_sender_args));  // RISCV_1_default
     }
+
+    // Every kernel's operation runtime arguments now exist. Attach the multicast after them, then create the kernels.
+    tt_metal::DataMovementConfig in0_sender_config{
+        .processor = tt_metal::DataMovementProcessor::RISCV_1,
+        .noc = in0_noc,
+        .compile_args = in0_sender_compile_time_args,
+        .defines = mm_kernel_in0_sender_defines,
+        .named_compile_args = {
+            {"cb_in0", tt::CBIndex::c_0},
+            {"cb_in0_sharded", tt::CBIndex::c_2},
+            {"cb_sparsity", tt::CBIndex::c_6},
+            {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
+        }};
+    // in0 is never multicast on this path.
+    ttnn::kernel_lib::host::attach_absent_mcast(in0_sender_config, "in0_mcast");
+    auto mm_kernel_in0_sender_id = tt_metal::CreateKernel(
+        program,
+        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in0_sender_padding.cpp",
+        all_cores,
+        in0_sender_config);
+    set_runtime_args(program, mm_kernel_in0_sender_id, mm_kernel_in0_sender_runtime_args);
+
+    tt_metal::DataMovementConfig in1_sender_writer_config{
+        .processor = tt_metal::DataMovementProcessor::RISCV_0,
+        .noc = in1_noc,
+        .compile_args = in1_sender_writer_compile_time_args,
+        .defines = mm_kernel_in1_sender_writer_defines,
+        .named_compile_args = {
+            {"cb_in1", tt::CBIndex::c_1},
+            {"cb_bias", tt::CBIndex::c_3},
+            {"cb_out", tt::CBIndex::c_4},
+            {"cb_sparsity", tt::CBIndex::c_7},
+            {"num_active", 0},  // indexed/gather mode: sparse_matmul only (0 = disabled)
+        }};
+    in1_mcast.attach(
+        program,
+        CoreRangeSet(in1_mcast_sender),
+        in1_sender_writer_config,
+        "in1_mcast",
+        mm_kernel_in1_sender_writer_runtime_args);
+    auto mm_kernel_in1_sender_writer_id = tt_metal::CreateKernel(
+        program,
+        "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/reader_bmm_tile_layout_in1_sender_writer_padding.cpp",
+        in1_mcast_sender,
+        in1_sender_writer_config);
+    set_runtime_args(program, mm_kernel_in1_sender_writer_id, mm_kernel_in1_sender_writer_runtime_args);
+
+    // Placeholder handle is unused when there are no receiver cores.
+    tt_metal::KernelHandle mm_kernel_in1_receiver_writer_id = mm_kernel_in0_sender_id;
+    if (in1_mcast_receivers.num_cores() > 0) {
+        tt_metal::DataMovementConfig in1_receiver_writer_config{
+            .processor = tt_metal::DataMovementProcessor::RISCV_0,
+            .noc = in1_noc,
+            .compile_args = in1_receiver_writer_compile_time_args,
+            .defines = mm_kernel_in1_receiver_writer_defines,
+            .named_compile_args = {
+                {"cb_in1", tt::CBIndex::c_1},
+                {"cb_bias", tt::CBIndex::c_3},
+                {"cb_out", tt::CBIndex::c_4},
+            }};
+        in1_mcast.attach(
+            program,
+            in1_mcast_receivers,
+            in1_receiver_writer_config,
+            "in1_mcast",
+            mm_kernel_in1_receiver_writer_runtime_args);
+        mm_kernel_in1_receiver_writer_id = tt_metal::CreateKernel(
+            program,
+            "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+            "reader_bmm_tile_layout_in1_receiver_writer_padding.cpp",
+            in1_mcast_receivers,
+            in1_receiver_writer_config);
+        set_runtime_args(program, mm_kernel_in1_receiver_writer_id, mm_kernel_in1_receiver_writer_runtime_args);
+    }
+
     return MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t{
         {mm_kernel_in0_sender_id, mm_kernel_in1_sender_writer_id, mm_kernel_in1_receiver_writer_id},
         {cb_src0, cb_src2, cb_output},
@@ -2763,6 +2601,13 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     uint32_t first_col_max_x = device.arch() == tt::ARCH::WORMHOLE_B0 ? 3 : 7;
     uint32_t num_receiver_cores_per_dram = 2;  // default to 2 for wormhole b0 and blackhole
     if (in1_is_dram_sharded) {
+        // Blackhole derives each core's DRAM read offset modulo this count.
+        TT_FATAL(
+            device.arch() == tt::ARCH::WORMHOLE_B0 || ring_size >= in1_tensor.shard_spec()->grid.num_cores(),
+            "matmul gather_in0: the input A shard grid ({} cores) must have at least as many cores as B's DRAM "
+            "shard grid ({} cores)",
+            ring_size,
+            in1_tensor.shard_spec()->grid.num_cores());
         num_receiver_cores_per_dram = ring_size / in1_tensor.shard_spec()->grid.num_cores();
         if (device.arch() == tt::ARCH::WORMHOLE_B0) {
             worker_y_to_dram_bank_first_col[0] = 1;
@@ -3047,9 +2892,9 @@ inline void override_mcast_in1_program_parameters(
         auto& sender_writer_runtime_args =
             GetRuntimeArgs(program, override_variables.kernels.at(1), override_variables.start_core);
         sender_writer_runtime_args[0] = src_b_tensor.address();
-        sender_writer_runtime_args[7] = dst_tensor.address();
+        sender_writer_runtime_args[3] = dst_tensor.address();
         if (bias_tensor.has_value()) {
-            sender_writer_runtime_args[18] = bias_mesh_tensor->address();
+            sender_writer_runtime_args[14] = bias_mesh_tensor->address();
         }
     }
 
@@ -3065,7 +2910,7 @@ inline void override_mcast_in1_program_parameters(
         // in0 sender
         reader_runtime_args[0] = src_a_tensor.address();
         // in1 receiver
-        writer_runtime_args[2] = dst_tensor.address();
+        writer_runtime_args[0] = dst_tensor.address();
     }
 
     if (src0_sharded) {
@@ -3147,9 +2992,9 @@ static void override_mcast_in0_program_parameters(
 
         // in1 sender
         writer_runtime_args[0] = src_b_tensor.address();
-        writer_runtime_args[7] = dst_tensor.address();
+        writer_runtime_args[3] = dst_tensor.address();
         if (bias_tensor.has_value()) {
-            writer_runtime_args[18] = bias_mesh_tensor->address();
+            writer_runtime_args[14] = bias_mesh_tensor->address();
         }
     }
 
@@ -3407,7 +3252,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     bool row_broadcast_bias = true,
     CoreCoord sub_device_start_core = {0, 0},
     const ttnn::PrefetcherPipeList& prefetcher_pipes = {},
-    ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt) {
+    ttsl::optional_reference<const McastIn0Sparsity> sparsity = std::nullopt,
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
     using tt::tt_metal::num_cores_to_corerangeset_in_subcoregrids;
 
     // currently only support transpose of the full tile
@@ -3432,7 +3278,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // Mask-mode sparsity (the sparse matmul): the in0 sender and the in1 sender/writer read the mask
     // page and skip the batches it zeroes, and the in0 receivers and compute loop num_batch_compute
-    // times. Their batch loops scan in0_B outer batches of batchB groups each.
+    // times. Their batch loops scan in0_B outer batches of batchB groups each. In indexed mode
+    // (num_active > 0) the "mask" is the group id list instead: the in0 sender reads nothing, the in1
+    // sender/writer reads the ids only to check them, and every kernel loops num_active times.
     const bool use_sparsity = sparsity.has_value();
     if (use_sparsity) {
         TT_FATAL(
@@ -3448,22 +3296,26 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload, fused bias, or untilize) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back =
+        tt::tt_metal::is_mx(out_tensor.dtype()) && (num_blocks > 1 || bias_tensor.has_value() || untilize_out);
+    tt::DataFormat interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
-    // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment =
+        device.arch() == tt::ARCH::QUASAR
+            ? 1u
+            : tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size =
@@ -3568,10 +3420,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     CoreRangeSet all_cores =
         num_cores_to_corerangeset_in_subcoregrids(start_core, num_cores, matmul_core_rect, row_major);
 
-    CoreRangeSet in0_mcast_sender_cores =
-        num_cores_to_corerangeset_in_subcoregrids(start_core, in0_sender_num_cores, matmul_core_rect, row_major);
-    CoreCoord in0_mcast_sender_cores_grid = in0_mcast_sender_cores.bounding_box().grid_size();
-
     CoreRangeSet all_cores_with_work =
         num_cores_to_corerangeset_in_subcoregrids(start_core, num_cores_with_work, matmul_core_rect, row_major);
     CoreRange in0_mcast_receiver_cores_bounding_box = all_cores_with_work.bounding_box();
@@ -3585,8 +3433,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     CoreRangeSet in0_mcast_cores_without_work_and_in_receiver_grid;
     CoreRangeSet in0_mcast_cores_without_work_and_not_in_receiver_grid;
     CoreRangeSet in0_mcast_receivers;
-    std::vector<uint32_t> in0_mcast_noc_x;
-    std::vector<uint32_t> in0_mcast_noc_y;
     if (in0_is_sharded) {
         in0_mcast_cores_with_work_and_in_receiver_grid = all_cores_with_work;
 
@@ -3613,16 +3459,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 row_major);
         }
 
-        in0_mcast_noc_x.reserve(in0_mcast_sender_cores_grid.x);
-        in0_mcast_noc_y.reserve(in0_mcast_sender_cores_grid.y);
-        for (uint32_t core_idx_x = 0; core_idx_x < in0_mcast_sender_cores_grid.x; ++core_idx_x) {
-            in0_mcast_noc_x.push_back(
-                device.worker_core_from_logical_core({start_core_x + core_idx_x, start_core_y}).x);
-        }
-        for (uint32_t core_idx_y = 0; core_idx_y < in0_mcast_sender_cores_grid.y; ++core_idx_y) {
-            in0_mcast_noc_y.push_back(
-                device.worker_core_from_logical_core({start_core_x, start_core_y + core_idx_y}).y);
-        }
     } else {
         in0_mcast_cores_with_work_and_in_receiver_grid = CoreRangeSet({CoreRange(start_core, start_core)});
         if (in0_mcast_receiver_num_cores > 1) {
@@ -3634,11 +3470,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 receiver_start_core, num_cores - 1, matmul_core_rect, row_major);
         }
     }
-
-    CoreCoord top_left_core = in0_mcast_receiver_cores_bounding_box.start_coord;
-    CoreCoord bottom_right_core = in0_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
 
     uint32_t in0_num_subblocks = (out_block_h / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -3696,17 +3527,16 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     const DFBSpecName INTERM0_ALIAS_DFB{"intermed0_reload_alias"};
     const DFBSpecName BIAS_DFB{"bias"};
     const DFBSpecName IN0_TRANSPOSED_DFB{"in0_transposed"};
-    const DFBSpecName SPARSITY_IN0_DFB{"sparsity_in0"};
-    const DFBSpecName SPARSITY_IN1_DFB{"sparsity_in1"};
+    const DFBSpecName BATCH_VALID_DFB{"batch_valid"};
+
+    const ScratchpadSpecName SPARSITY_IN0_SCRATCH{"sparsity_in0"};
+    const ScratchpadSpecName SPARSITY_IN1_SCRATCH{"sparsity_in1"};
 
     const TensorParamName IN0{"in0"};
     const TensorParamName IN1{"in1"};
     const TensorParamName OUTPUT{"output"};
     const TensorParamName BIAS{"bias"};
     const TensorParamName SPARSITY{"sparsity"};
-
-    const SemaphoreSpecName SENDER_SEM{"in0_mcast_sender"};
-    const SemaphoreSpecName RECEIVER_SEM{"in0_mcast_receiver"};
 
     // ------------------------------------------------------------------
     // Compute-kernel derived sizes (unchanged from the legacy factory)
@@ -3725,8 +3555,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     // the bias add keeps reading the partials buffer via SrcA. The alias is handed to the compute
     // kernel as the MM_PARTIALS_RELOAD_ALIAS define plus its own binding, which selects the alias
     // reload path there. Without bias the reload reads the partials buffer and the flag is set on it.
-    const bool bias_reload_alias =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && bias_tensor.has_value();
+    // Quasar's buffers cannot move the alias's read pointer, so with a fused bias the reload stays on SrcA there
+    // (#67010).
+    const bool reload_partials_to_dest = fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 &&
+                                         !(device.arch() == tt::ARCH::QUASAR && bias_tensor.has_value());
+    const bool bias_reload_alias = reload_partials_to_dest && bias_tensor.has_value();
 
     // ------------------------------------------------------------------
     // Defines
@@ -3740,6 +3573,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     if (use_sparsity) {
         mm_kernel_in0_sender_writer_defines["SPARSITY"] = "1";
         mm_kernel_in1_sender_writer_defines["SPARSITY"] = "1";
+    }
+    // With get_batch_from_reader, each in0 kernel tells the compute kernel on its node, batch by batch,
+    // whether to skip the batch. Quasar has no mailbox from data movement cores to compute, so there the
+    // flags go through the batch_valid buffer (as in the sparse matmul factory).
+    const bool use_batch_valid_dfb =
+        use_sparsity && sparsity->get_batch_from_reader && device.arch() == tt::ARCH::QUASAR;
+    if (use_batch_valid_dfb) {
+        mm_kernel_in0_sender_writer_defines["BATCH_VALID_DFB"] = "1";
+        mm_kernel_defines["BATCH_VALID_DFB"] = "1";
     }
     if (bias_tensor.has_value()) {
         mm_kernel_defines["FUSE_BIAS"] = "1";
@@ -3795,14 +3637,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             std::numeric_limits<uint16_t>::max());
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
     }
-
-    // TODO: SKIP_MCAST flag isn't used for the sharded reader kernel because internal mcast logic already works without
-    // skipping We can use this flag to turn off unnecessary mcast overhead if necessary
-    if (in0_mcast_receiver_num_cores == 1) {
-        mm_kernel_in0_sender_writer_defines["SKIP_MCAST"] = "1";
-    }
-
-    mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
     tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
@@ -4010,30 +3844,34 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         });
     }
 
+    if (use_batch_valid_dfb) {
+        // One 16-bit flag per entry, read by compute with read_tile_value and never unpacked (Quasar has
+        // RawUInt16 but not UInt16). Two entries let an in0 kernel run a batch ahead of compute.
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BATCH_VALID_DFB,
+            .entry_size = tt::tt_metal::hal::get_l1_alignment(),
+            .num_entries = 2,
+            .data_format_metadata = tt::DataFormat::RawUInt16,
+        });
+    }
+
     // The mask page, one copy per kernel that scans it. The in0 sender and the in1 sender/writer
-    // share a node, and a node hosts one producer and one consumer of a buffer, so each gets its own,
-    // which it fills and reads itself (a self-loop).
+    // share a node and each re-reads the mask pages on its own schedule, so each gets its own copy,
+    // which it fills and reads itself. No kernel exchanges FIFO credits on a copy, so each copy is a
+    // kernel-private scratchpad. (A data movement kernel bound as both PRODUCER and CONSUMER of one
+    // DFB is a self-loop, which Gen2 (Quasar) rejects.)
     const uint32_t mask_aligned_page_size =
         use_sparsity ? static_cast<uint32_t>(sparsity->mask.mesh_buffer().get_reference_buffer()->aligned_page_size())
                      : 0u;
+    Group<ScratchpadSpec> scratchpads;
     if (use_sparsity) {
-        for (const auto& name : {SPARSITY_IN0_DFB, SPARSITY_IN1_DFB}) {
-            dataflow_buffers.push_back(DataflowBufferSpec{
+        for (const auto& name : {SPARSITY_IN0_SCRATCH, SPARSITY_IN1_SCRATCH}) {
+            scratchpads.push_back(ScratchpadSpec{
                 .unique_id = name,
-                .entry_size = mask_aligned_page_size,
-                .num_entries = 1,
-                .data_format_metadata = tt::DataFormat::Float16_b,
+                .size_per_node = mask_aligned_page_size,
             });
         }
     }
-
-    ////////////////////////////////////////////////////////////////////////////
-    //                      Semaphores
-    ////////////////////////////////////////////////////////////////////////////
-    Group<SemaphoreSpec> semaphores = {
-        SemaphoreSpec{.unique_id = SENDER_SEM, .target_nodes = mcast_storage_cores},
-        SemaphoreSpec{.unique_id = RECEIVER_SEM, .target_nodes = mcast_storage_cores},
-    };
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Kernels
@@ -4076,14 +3914,12 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     Group<KernelSpec> kernels;
 
     // The kernel that scans the mask fills its own copy of the mask page and reads it back.
-    auto add_sparsity_bindings = [&](KernelSpec& k, const DFBSpecName& mask_dfb) {
+    auto add_sparsity_bindings = [&](KernelSpec& k, const ScratchpadSpecName& mask_scratch) {
         if (!use_sparsity) {
             return;
         }
-        k.dfb_bindings.push_back(DFBBinding{
-            .dfb_spec_name = mask_dfb, .accessor_name = "sparsity", .endpoint_type = DFBEndpointType::PRODUCER});
-        k.dfb_bindings.push_back(DFBBinding{
-            .dfb_spec_name = mask_dfb, .accessor_name = "sparsity", .endpoint_type = DFBEndpointType::CONSUMER});
+        k.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = mask_scratch, .accessor_name = "sparsity"});
         k.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = SPARSITY, .accessor_name = "sparsity"});
     };
 
@@ -4137,25 +3973,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         }
         return b;
     };
-    const Group<SemaphoreBinding> in0_mcast_sem_bindings = {
-        SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = "in0_mcast_sender"},
-        SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = "in0_mcast_receiver"},
-    };
-
-    // The block-sharded sender walks per-sender mcast NOC coordinate lists whose lengths are
-    // compile-time args rather than source literals, so the lists stay runtime varargs: the num_x
-    // x-coordinates first, then the num_y y-coordinates.
-    const uint32_t in0_sender_num_varargs =
-        in0_is_sharded ? static_cast<uint32_t>(in0_mcast_noc_x.size() + in0_mcast_noc_y.size()) : 0u;
-
     // Per-instance compile-time args. The block-sharded source is instantiated three times over
-    // disjoint core sets, differing only on the two flags below.
-    auto make_in0_sender_cta = [&](bool core_has_output_block_work, bool core_in_receiver_grid) {
+    // disjoint core sets, differing only in core_has_output_block_work.
+    auto make_in0_sender_cta = [&](bool core_has_output_block_work) {
         KernelSpec::CompileTimeArgs cta;
         if (in0_is_sharded) {
             cta = {
                 {"core_has_output_block_work", static_cast<uint32_t>(core_has_output_block_work)},
-                {"core_in_in0_receiver_mcast_grid", static_cast<uint32_t>(core_in_receiver_grid)},
                 {"in0_block_num_tiles", in0_block_num_tiles},
                 {"in0_block_size_bytes", in0_block_num_tiles * in0_single_tile_size},
                 {"in0_last_ktile_w", static_cast<uint32_t>(in0_last_ktile_w)},
@@ -4163,11 +3987,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"num_blocks_inner_dim", num_blocks},
                 {"num_blocks_w_dim", out_num_blocks_x},
                 {"num_blocks_h_dim", out_num_blocks_y},
-                {"in0_mcast_num_dests", in0_mcast_receiver_num_dests},
-                {"in0_mcast_num_cores", in0_mcast_receiver_num_cores},
-                {"num_x", static_cast<uint32_t>(in0_mcast_sender_cores_grid.x)},
-                {"num_y", static_cast<uint32_t>(in0_mcast_sender_cores_grid.y)},
-                {"transpose_mcast", 0u},
                 {"shard_width_in_tiles", in0_shard_width_in_tiles},
                 {"shard_height_in_tiles", in0_shard_height_in_tiles},
                 {"in0_block_w", in0_block_w},
@@ -4190,8 +4009,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"num_blocks_inner_dim", num_blocks},
                 {"num_blocks_w_dim", out_num_blocks_x},
                 {"num_blocks_h_dim", out_num_blocks_y},
-                {"in0_mcast_num_dests", num_cores - 1},
-                {"in0_mcast_num_cores", in0_mcast_receiver_num_cores - 1},
                 {"MtKt", M * K},
                 {"in0_B", in0_B},
                 {"in1_B", in1_B},
@@ -4199,7 +4016,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 {"batchB", use_sparsity ? sparsity->batchB : 0u},
                 {"bcast_A", use_sparsity ? static_cast<uint32_t>(sparsity->bcast_A) : 1u},
                 {"get_batch_from_reader", use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
-                {"num_active", 0u},
+                {"num_active", use_sparsity ? sparsity->num_active : 0u},
             };
             if (use_sparsity) {
                 cta.insert({"sparsity_pagesize", mask_aligned_page_size});
@@ -4211,10 +4028,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
 
     // The block-sharded source reads shard_width/height and the mcast lists; the interleaved one
     // reads the in0 tensor. Only the interleaved source binds a tensor accessor.
-    auto make_in0_sender_spec = [&](const KernelSpecName& unique_id,
-                                    bool core_has_output_block_work,
-                                    bool core_in_receiver_grid,
-                                    const DFBSpecName& in0_dfb) {
+    auto make_in0_sender_spec =
+        [&](const KernelSpecName& unique_id, bool core_has_output_block_work, const DFBSpecName& in0_dfb) {
             KernelSpec k{
                 .unique_id = unique_id,
                 .source = in0_sender_source,
@@ -4223,46 +4038,40 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                         .defines = KernelSpec::CompilerOptions::Defines(mm_kernel_in0_sender_writer_defines),
                     },
                 .dfb_bindings = in0_sender_dfb_bindings(core_has_output_block_work, in0_dfb),
-                .semaphore_bindings = in0_mcast_sem_bindings,
-                .compile_time_args = make_in0_sender_cta(core_has_output_block_work, core_in_receiver_grid),
+                .compile_time_args = make_in0_sender_cta(core_has_output_block_work),
                 .hw_config = in0_sender_hw_config,
             };
             if (in0_is_sharded) {
-                k.runtime_arg_schema = {
-                    .runtime_arg_names =
-                        {"sender_id",
-                         "in0_mcast_dest_noc_start_x",
-                         "in0_mcast_dest_noc_start_y",
-                         "in0_mcast_dest_noc_end_x",
-                         "in0_mcast_dest_noc_end_y"},
-                };
-                k.advanced_options.num_runtime_varargs = in0_sender_num_varargs;
+                k.runtime_arg_schema = {.runtime_arg_names = {"sender_id"}};
             } else {
                 k.tensor_bindings = {
                     TensorBinding{.tensor_parameter_name = IN0, .accessor_name = "in0"},
                 };
-                add_sparsity_bindings(k, SPARSITY_IN0_DFB);
-                k.runtime_arg_schema = {
-                    .runtime_arg_names =
-                        {"in0_tensor_start_tile_id",
-                         "in0_mcast_dest_noc_start_x",
-                         "in0_mcast_dest_noc_start_y",
-                         "in0_mcast_dest_noc_end_x",
-                         "in0_mcast_dest_noc_end_y",
-                         "last_block_h"},
-                };
+                add_sparsity_bindings(k, SPARSITY_IN0_SCRATCH);
+                k.runtime_arg_schema = {.runtime_arg_names = {"in0_tensor_start_tile_id", "last_block_h"}};
+            }
+            if (batch_broadcast.has_value()) {
+                operations::matmul::utilities::add_batch_broadcast_args(k, *batch_broadcast, M * K, std::nullopt);
             }
             return k;
         };
 
-    kernels.push_back(make_in0_sender_spec(IN0_SENDER, true, true, IN0_DFB));
+    kernels.push_back(make_in0_sender_spec(IN0_SENDER, true, IN0_DFB));
+    // Only with sparsity, whose in0 is interleaved, so no no-work sender exists to bind it.
+    if (use_batch_valid_dfb) {
+        kernels.back().dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = BATCH_VALID_DFB,
+            .accessor_name = "batch_valid",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        });
+    }
 
     // Both no-work senders work the relay buffer, not in0 (see its declaration above).
     if (has_in0_no_work_in_receiver_kernel) {
-        kernels.push_back(make_in0_sender_spec(IN0_NO_WORK_IN_RECV, false, true, IN0_RELAY_DFB));
+        kernels.push_back(make_in0_sender_spec(IN0_NO_WORK_IN_RECV, false, IN0_RELAY_DFB));
     }
     if (has_in0_no_work_not_in_receiver_kernel) {
-        kernels.push_back(make_in0_sender_spec(IN0_NO_WORK_NOT_IN_RECV, false, false, IN0_RELAY_DFB));
+        kernels.push_back(make_in0_sender_spec(IN0_NO_WORK_NOT_IN_RECV, false, IN0_RELAY_DFB));
     }
 
     // ---- in0 receiver ----------------------------------------------------
@@ -4280,7 +4089,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                         .endpoint_type = DFBEndpointType::PRODUCER,
                     },
                 },
-            .semaphore_bindings = in0_mcast_sem_bindings,
             .compile_time_args =
                 {
                     {"in0_block_num_tiles", in0_block_num_tiles},
@@ -4291,18 +4099,20 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"get_batch_from_reader",
                      use_sparsity ? static_cast<uint32_t>(sparsity->get_batch_from_reader) : 0u},
                 },
-            .runtime_arg_schema =
-                {
-                    .runtime_arg_names = {"in0_mcast_sender_noc_x", "in0_mcast_sender_noc_y"},
-                },
             .hw_config = in0_sender_hw_config,
         });
+        if (use_batch_valid_dfb) {
+            kernels.back().compiler_options.defines["BATCH_VALID_DFB"] = "1";
+            kernels.back().dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            });
+        }
     }
 
     // ---- in1 sender / output writer --------------------------------------
-    // On this path the in1 multicast is skipped entirely (SKIP_MCAST), so the kernel's semaphore
-    // objects are constructed but never used; they are still bound because the kernel constructs
-    // them unconditionally.
+    // in1 is never multicast on this path; the kernel carries an absent in1_mcast channel.
     {
         KernelSpec in1_sender{
             .unique_id = IN1_SENDER_WRITER,
@@ -4326,11 +4136,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                         .endpoint_type = DFBEndpointType::CONSUMER,
                     },
                 },
-            .semaphore_bindings =
-                {
-                    SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = "in1_mcast_sender"},
-                    SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = "in1_mcast_receiver"},
-                },
             .tensor_bindings =
                 {
                     TensorBinding{.tensor_parameter_name = IN1, .accessor_name = "in1"},
@@ -4348,8 +4153,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"num_blocks_inner_dim", num_blocks},
                     {"num_blocks_w_dim", out_num_blocks_x},
                     {"num_blocks_h_dim", out_num_blocks_y},
-                    {"in1_mcast_num_dests", 0u},
-                    {"in1_mcast_num_cores", 0u},
                     {"KtNt", K * N},
                     {"batch", in0_B},
                     {"out_block_num_tiles", out_block_tiles},
@@ -4366,21 +4169,17 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                     {"out_subblock_tile_count", out_subblock_w * out_subblock_h},
                     {"MtNt", M * N},
                     {"compact_output", use_sparsity ? static_cast<uint32_t>(sparsity->compact_output) : 0u},
-                    {"num_active", 0u},
+                    {"num_active", use_sparsity ? sparsity->num_active : 0u},
                 },
             .hw_config = in1_sender_hw_config,
         };
         if (use_sparsity) {
             in1_sender.compile_time_args.insert({"sparsity_pagesize", mask_aligned_page_size});
         }
-        add_sparsity_bindings(in1_sender, SPARSITY_IN1_DFB);
+        add_sparsity_bindings(in1_sender, SPARSITY_IN1_SCRATCH);
 
         Group<std::string> in1_sender_rta_names = {
             "in1_tensor_start_tile_id",
-            "in1_mcast_dest_noc_start_x",
-            "in1_mcast_dest_noc_start_y",
-            "in1_mcast_dest_noc_end_x",
-            "in1_mcast_dest_noc_end_y",
             "out_tensor_start_tile_id",
             "last_block_w",
             "out_num_nonzero_subblocks_h",
@@ -4412,6 +4211,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             in1_sender_rta_names.push_back("last_num_blocks_w_dim");
         }
         in1_sender.runtime_arg_schema = {.runtime_arg_names = std::move(in1_sender_rta_names)};
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in1_sender, *batch_broadcast, std::nullopt, K * N);
+        }
         kernels.push_back(std::move(in1_sender));
     }
 
@@ -4442,7 +4244,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         // below: add a Float32 buffer to the compute kernel and it needs one here too.
         if (fp32_dest_acc_en) {
             const DFBSpecName marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
-            const bool mark = interm0_data_format == tt::DataFormat::Float32;
+            const bool mark = reload_partials_to_dest;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {
                 if (fmt != tt::DataFormat::Float32) {
                     return;
@@ -4524,6 +4326,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
             compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = IN0_TRANSPOSED_DFB,
                 .accessor_name = "in0_transposed",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            });
+        }
+
+        if (use_batch_valid_dfb) {
+            compute_dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = BATCH_VALID_DFB,
+                .accessor_name = "batch_valid",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
         }
@@ -4654,22 +4464,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     uint32_t in0_last_block_padded_block_tiles_h_skip =
         (out_block_h / out_subblock_h - in0_last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
 
-    CoreCoord start_core_noc = top_left_core_physical;
-    CoreCoord end_core_noc = bottom_right_core_physical;
-    if (in0_noc == tt::tt_metal::NOC::NOC_1) {
-        std::swap(start_core_noc, end_core_noc);
-    }
-    // Quasar is single-NOC / non-torus: the mcast rectangle MUST stay ascending [min..max]. in0_noc =
-    // preferred_noc_for_dram_write(arch), which is NOC_1 on Quasar, so the WH/BH NOC_1 swap above reverses it
-    // to [max..min] -> NoC "multicast invalid range" (e.g. 9-5-2-2) and the in0 sender hangs (waypoint NMWW).
-    // Re-normalize to ascending on Quasar.
-    if (device.arch() == tt::ARCH::QUASAR) {
-        const CoreCoord lo{std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
-        const CoreCoord hi{std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
-        start_core_noc = lo;
-        end_core_noc = hi;
-    }
-
     KernelRunArgs in0_sender_run_args{.kernel = IN0_SENDER};
     KernelRunArgs in0_no_work_in_recv_run_args{.kernel = IN0_NO_WORK_IN_RECV};
     KernelRunArgs in0_no_work_not_in_recv_run_args{.kernel = IN0_NO_WORK_NOT_IN_RECV};
@@ -4683,23 +4477,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         uint32_t output_idx_y = i / num_blocks_x;
 
         if (in0_is_sharded) {
-            std::vector<uint32_t> varargs;
-            varargs.reserve(in0_mcast_noc_x.size() + in0_mcast_noc_y.size());
-            varargs.insert(varargs.end(), in0_mcast_noc_x.begin(), in0_mcast_noc_x.end());
-            varargs.insert(varargs.end(), in0_mcast_noc_y.begin(), in0_mcast_noc_y.end());
-
             auto& dst = (i < num_cores_with_work)            ? in0_sender_run_args
                         : (i < in0_mcast_receiver_num_dests) ? in0_no_work_in_recv_run_args
                                                              : in0_no_work_not_in_recv_run_args;
-            AddRuntimeArgsForNode(
-                dst.runtime_arg_values,
-                core,
-                {{"sender_id", i},
-                 {"in0_mcast_dest_noc_start_x", static_cast<uint32_t>(start_core_noc.x)},
-                 {"in0_mcast_dest_noc_start_y", static_cast<uint32_t>(start_core_noc.y)},
-                 {"in0_mcast_dest_noc_end_x", static_cast<uint32_t>(end_core_noc.x)},
-                 {"in0_mcast_dest_noc_end_y", static_cast<uint32_t>(end_core_noc.y)}});
-            dst.advanced_options.runtime_varargs[core] = std::move(varargs);
+            AddRuntimeArgsForNode(dst.runtime_arg_values, core, {{"sender_id", i}});
         }
         // in0 sender and in1 sender
         else if (core == start_core) {
@@ -4707,31 +4488,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
                 in0_sender_run_args.runtime_arg_values,
                 core,
                 {{"in0_tensor_start_tile_id", static_cast<uint32_t>(in0_tensor_start_tile_id_stride * output_idx_y)},
-                 {"in0_mcast_dest_noc_start_x", static_cast<uint32_t>(start_core_noc.x)},
-                 {"in0_mcast_dest_noc_start_y", static_cast<uint32_t>(start_core_noc.y)},
-                 {"in0_mcast_dest_noc_end_x", static_cast<uint32_t>(end_core_noc.x)},
-                 {"in0_mcast_dest_noc_end_y", static_cast<uint32_t>(end_core_noc.y)},
                  {"last_block_h", in0_last_out_block_h}});
         }
-        // in0 receiver and in1 sender
-        else {
-            AddRuntimeArgsForNode(
-                in0_receiver_run_args.runtime_arg_values,
-                core,
-                {{"in0_mcast_sender_noc_x", static_cast<uint32_t>(top_left_core_physical.x)},
-                 {"in0_mcast_sender_noc_y", static_cast<uint32_t>(top_left_core_physical.y)}});
-        }
-
         if (i < num_cores_with_work) {
             const bool last_x = (output_idx_x == num_blocks_x - 1);
             AddRuntimeArgsForNode(
                 in1_sender_run_args.runtime_arg_values,
                 core,
                 {{"in1_tensor_start_tile_id", static_cast<uint32_t>(in1_tensor_start_tile_id_stride * output_idx_x)},
-                 {"in1_mcast_dest_noc_start_x", 0u},
-                 {"in1_mcast_dest_noc_start_y", 0u},
-                 {"in1_mcast_dest_noc_end_x", 0u},
-                 {"in1_mcast_dest_noc_end_y", 0u},
                  {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
                  // padding args (READER)
                  {"last_block_w", last_x ? last_out_block_w : out_block_w},
@@ -4788,11 +4552,46 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         .name = "matmul_multi_core_reuse_mcast_1d_in0",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
-        .semaphores = std::move(semaphores),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
         .advanced_options = {.prefetcher_pipe_parameters = std::move(in1_pipe_relay.parameters)},
     };
+
+    std::vector<KernelSpecName> mcast_kernels{IN0_SENDER};
+    if (has_in0_no_work_in_receiver_kernel) {
+        mcast_kernels.push_back(IN0_NO_WORK_IN_RECV);
+    }
+    if (has_in0_no_work_not_in_receiver_kernel) {
+        mcast_kernels.push_back(IN0_NO_WORK_NOT_IN_RECV);
+    }
+    if (has_in0_receiver_kernel) {
+        mcast_kernels.push_back(IN0_RECEIVER);
+    }
+    ttnn::kernel_lib::host::McastSenderConfig sender_config;
+    if (in0_is_sharded) {
+        const uint32_t num_blocks_per_shard = in0_shard_width_in_tiles / in0_block_w;
+        const uint32_t num_active_senders = (num_blocks + num_blocks_per_shard - 1) / num_blocks_per_shard;
+        const CoreRangeSet active_senders =
+            num_cores_to_corerangeset_in_subcoregrids(start_core, num_active_senders, matmul_core_rect, row_major);
+        if (num_active_senders == 1) {
+            sender_config = ttnn::kernel_lib::host::McastExplicitFixedSenderConfig{.senders_per_group = {start_core}};
+        } else {
+            sender_config = ttnn::kernel_lib::host::McastRotatingSenderConfig{
+                .sender_cores = active_senders, .sender_order = ttnn::kernel_lib::host::McastCoreOrder::RowMajor};
+        }
+    } else {
+        sender_config = ttnn::kernel_lib::host::McastExplicitFixedSenderConfig{.senders_per_group = {start_core}};
+    }
+    ttnn::kernel_lib::host::Mcast in0_mcast(
+        device,
+        {.noc = device.arch() == tt::ARCH::QUASAR ? tt_metal::NOC::NOC_0 : in0_noc,
+         .handshake_cores = all_cores.intersection(CoreRangeSet(in0_mcast_receiver_cores_bounding_box))},
+        CoreRangeSet(in0_mcast_receiver_cores_bounding_box),
+        in0_mcast_receiver_num_cores,
+        sender_config);
+    in0_mcast.attach(spec, run_args, "in0_mcast", mcast_kernels);
+    ttnn::kernel_lib::host::attach_absent_mcast(spec, "in1_mcast", std::array{IN1_SENDER_WRITER});
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
@@ -4800,21 +4599,76 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
     };
 }
 
-// gather_in0 over PrefetcherPipes. The ring is the activation's shard grid in shard order (range by
-// range, which is row-major only within a range): worker i holds in0 shard i and computes output
-// column block i. Each step it forwards the in0 shard it holds to the previous worker (worker 0 to the
-// last, through the hop cores when there are any), so at step s worker i holds shard (i + s) %
-// ring_size and needs that in1 K-block. With stream_in1 the pipes' producer streams each worker its
-// K-blocks in exactly that order (the Tensor prefetcher's identity rotation), and in1 is consumed front
-// to back as it arrives, the same one-block-lookahead loop as mcast_in0 over pipes. Without it they
-// arrive in K order into a ring that holds the whole layer, and compute steps over in1 to walk the
-// layer in ring order.
+// Where the gather ring's worker kernels run: the ring's bounding box when the sub-device's worker grid
+// holds all of it, and otherwise the bounding box of the ring within each rectangle of that grid that
+// holds part of it. Dispatch configures a rectangle with one multicast, so a scattered ring placed on
+// its own cores costs a write per rectangle of the ring where a box costs one; the box's other cores run
+// the kernels idle, at the cost of their per-node runtime args. A box stays inside the sub-device, whose
+// neighbours may be running other programs. The grid's rectangles are its ranges merged, so how the
+// caller wrote the sub-device down does not change the boxes. Hop cores run their own kernels and a
+// worker-sender pipe's sender runs the producer, so neither joins a box. A ring that no one sub-device
+// holds stays on its own cores.
+static CoreRangeSet gather_in0_ring_placement(
+    const tt_metal::distributed::MeshDevice& device,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
+    const CoreRangeSet& ring_cores,
+    const CoreRangeSet& hop_cores,
+    const ttnn::PrefetcherPipeList& prefetcher_pipes) {
+    // Unnamed, the matmul runs on the sub-device holding its cores.
+    const std::vector<tt::tt_metal::SubDeviceId> candidates =
+        sub_device_id.has_value() ? std::vector{*sub_device_id} : device.get_sub_device_ids();
+    std::optional<CoreRangeSet> sub_device_cores;
+    for (const auto& id : candidates) {
+        CoreRangeSet cores = device.worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, id);
+        if (cores.contains(ring_cores)) {
+            sub_device_cores = std::move(cores);
+            break;
+        }
+    }
+    if (!sub_device_cores.has_value()) {
+        return ring_cores;
+    }
+
+    CoreRangeSet outside_box = hop_cores;
+    for (const auto& pipe : prefetcher_pipes) {
+        if (pipe->sender_core_type() == tt::tt_metal::experimental::SenderCoreType::Worker) {
+            outside_box = outside_box.merge(pipe->sender_cores());
+        }
+    }
+    const CoreRange ring_box = ring_cores.bounding_box();
+    if (sub_device_cores->contains(ring_box)) {
+        return CoreRangeSet(ring_box).subtract(outside_box);
+    }
+    const CoreRangeSet sub_device_rectangles = sub_device_cores->merge_ranges();
+    std::vector<CoreRange> boxes;
+    for (const CoreRange& range : sub_device_rectangles.ranges()) {
+        const CoreRangeSet ring_in_range = ring_cores.intersection(CoreRangeSet(range));
+        if (!ring_in_range.empty()) {
+            boxes.push_back(ring_in_range.bounding_box());
+        }
+    }
+    return CoreRangeSet(boxes).subtract(outside_box);
+}
+
+// gather_in0. The ring is the activation's shard grid in shard order (range by range, which is
+// row-major only within a range): worker i holds in0 shard i and computes output column block i. Each
+// step it forwards the in0 shard it holds to the previous worker (worker 0 to the last, through the hop
+// cores when there are any), so at step s worker i holds shard (i + s) % ring_size and needs that in1
+// K-block.
 //
-// The legacy MeshWorkload builder keeps every other gather_in0 transport (DRAM, L1-sharded and
-// GlobalCircularBuffer in1), several weights and the fused reduce-scatter signaler; validation confines
-// this body to what it builds.
+// in1 comes from PrefetcherPipes or from the weight itself. Over pipes with stream_in1 the producer
+// streams each worker its K-blocks in exactly that order (the Tensor prefetcher's identity rotation),
+// and in1 is consumed front to back as it arrives, the same one-block-lookahead loop as mcast_in0 over
+// pipes. Without it they arrive in K order into a ring that holds the whole layer, and compute steps
+// over in1 to walk the layer in ring order. A DRAM weight (interleaved, or width-sharded across the
+// banks) is read a K-block at a time in that order into a double-buffered in1. A weight L1-sharded on
+// the ring is read in place: in1 borrows the worker's shard and compute indexes each K-block in it.
+//
+// The legacy MeshWorkload builder keeps the GlobalCircularBuffer in1 transports, several weights and
+// the fused reduce-scatter signaler.
 static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifacts(
     const tt_metal::distributed::MeshDevice& device,
+    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
     const DeviceComputeKernelConfig& compute_kernel_config,
     bool fp32_dest_acc_en,
     bool packer_l1_acc,
@@ -4838,10 +4692,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     const CoreRangeSet& hop_cores,
     bool stream_in1,
     const ttnn::PrefetcherPipeList& prefetcher_pipes) {
+    const bool use_prefetcher_pipes = !prefetcher_pipes.empty();
+    const bool in1_is_dram_interleaved =
+        !use_prefetcher_pipes && in1_tensor.memory_config().is_dram() && !in1_tensor.is_sharded();
+    const bool in1_is_dram_sharded =
+        !use_prefetcher_pipes && in1_tensor.memory_config().is_dram() && in1_tensor.is_sharded();
+    const bool in1_is_resident = !use_prefetcher_pipes && !in1_tensor.memory_config().is_dram();
     TT_FATAL(
-        !prefetcher_pipes.empty(),
-        "The Metal 2.0 gather_in0 matmul reads in1 only from prefetcher_pipes; every other in1 transport is built by "
-        "the MeshWorkload factory");
+        use_prefetcher_pipes || !stream_in1,
+        "stream_in1 requires in1 delivered into the workers by prefetcher_pipes or a global circular buffer");
 
     constexpr bool row_major = true;
     const CoreRangeSet ring_cores = in0_tensor.shard_spec()->grid;
@@ -4849,6 +4708,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     const auto ring_size = static_cast<uint32_t>(ring.size());
     // Hop cores only pass in0 on, carrying the ring's link from its first core round to its last.
     const std::vector<CoreCoord> hops = corerange_to_cores(hop_cores, std::nullopt, row_major);
+    // The workers' kernels also run, idle, on the cores that fill out the ring's rectangles.
+    const CoreRangeSet ring_placement =
+        gather_in0_ring_placement(device, sub_device_id, ring_cores, hop_cores, prefetcher_pipes);
+    const CoreRangeSet idle_cores = ring_placement.subtract(ring_cores);
 
     // Each in0 shard is one K-block. When K does not fill the ring the last shards are short or empty;
     // the kernels take each one's unpadded width from k_tiles.
@@ -4898,6 +4761,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     const DFBSpecName INTERM0_DFB{"intermed0"};
 
     const TensorParamName IN0{"in0"};
+    const TensorParamName IN1{"in1"};
     const TensorParamName OUTPUT{"output"};
 
     const SemaphoreSpecName RING_SIGNAL_SEM{"in0_ring_signal"};
@@ -4928,21 +4792,47 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         .tile_format_metadata = in0_tile,
     });
 
-    In1PrefetcherPipeRelay in1_pipe_relay = make_in1_prefetcher_pipe_relay(
-        prefetcher_pipes,
-        in1_tensor,
-        ring,
-        "The core holding activation shard i computes output column block i.",
-        IN1_DFB,
-        in1_block_num_tiles,
-        in1_single_tile_size,
-        in1_data_format,
-        in1_tile);
-    dataflow_buffers.push_back(in1_pipe_relay.relay_dfb);
+    In1PrefetcherPipeRelay in1_pipe_relay;
+    // in1's tiles when it is the worker's resident L1 shard (compute reads it in place); 0 otherwise.
+    uint32_t in1_resident_num_tiles = 0;
+    if (use_prefetcher_pipes) {
+        in1_pipe_relay = make_in1_prefetcher_pipe_relay(
+            prefetcher_pipes,
+            in1_tensor,
+            ring,
+            "The core holding activation shard i computes output column block i.",
+            IN1_DFB,
+            in1_block_num_tiles,
+            in1_single_tile_size,
+            in1_data_format,
+            in1_tile);
+        dataflow_buffers.push_back(in1_pipe_relay.relay_dfb);
+    } else {
+        // DRAM in1 is double-buffered, a K-block at a time.
+        uint32_t in1_dfb_num_tiles = 2 * in0_block_w * per_core_N;
+        if (in1_is_resident) {
+            const uint32_t in1_shard_height_in_tiles = in1_tensor.shard_spec()->shape[0] / in1_tile.get_height();
+            const uint32_t in1_shard_width_in_tiles = in1_tensor.shard_spec()->shape[1] / in1_tile.get_width();
+            in1_resident_num_tiles = in1_shard_height_in_tiles * in1_shard_width_in_tiles;
+            in1_dfb_num_tiles = in1_resident_num_tiles;
+        }
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = IN1_DFB,
+            .entry_size = in1_single_tile_size,
+            .num_entries = in1_dfb_num_tiles,
+            .data_format_metadata = in1_data_format,
+            .tile_format_metadata = in1_tile,
+            .borrowed_from = in1_is_resident ? std::optional<TensorParamName>(IN1) : std::nullopt,
+        });
+    }
     // In K order the pipe ring holds the layer (validation checked) and then K-blocks of none of it,
     // which compute steps over to come back round to the layer's first.
     const uint32_t rest_of_ring_blocks =
-        stream_in1 ? 0 : ((in1_pipe_relay.relay_dfb.num_entries / in1_block_num_tiles) - num_blocks);
+        (!use_prefetcher_pipes || stream_in1)
+            ? 0
+            : ((in1_pipe_relay.relay_dfb.num_entries / in1_block_num_tiles) - num_blocks);
+    // Every in1 but the pipes' K-order delivery is consumed in ring order (a resident in1 is indexed in it).
+    const bool in1_in_ring_order = !use_prefetcher_pipes || stream_in1;
 
     // The output stays in the sharded output tensor. When the partials take the output's format they
     // share its region: the two are aliases of each other and both borrow the output. (An untilized
@@ -4974,14 +4864,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     //                      Semaphores
     ////////////////////////////////////////////////////////////////////////////
     Group<SemaphoreSpec> semaphores = {
-        SemaphoreSpec{.unique_id = RING_SIGNAL_SEM, .target_nodes = ring_cores.merge(hop_cores)},
+        SemaphoreSpec{.unique_id = RING_SIGNAL_SEM, .target_nodes = ring_placement.merge(hop_cores)},
     };
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Kernels
     ////////////////////////////////////////////////////////////////////////////
-    // in0 moves between workers on the DRAM-write NOC and in1 is delivered by the pipes; the reader
-    // pinning matches the legacy builder (in0 on RISCV_1, in1 on RISCV_0).
+    // in0 moves between workers on the DRAM-write NOC and in1 on the DRAM-read NOC; the reader pinning
+    // matches the legacy builder (in0 on RISCV_1, in1 on RISCV_0).
     const tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
     const tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
@@ -5018,48 +4908,100 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         .semaphore_bindings = {SemaphoreBinding{
             .semaphore_spec_name = RING_SIGNAL_SEM, .accessor_name = "in0_ring_signal"}},
         .compile_time_args = in0_forward_cta,
-        .runtime_arg_schema = {.runtime_arg_names = {"ring_idx", "next_core_noc_x", "next_core_noc_y"}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"is_worker_core", "ring_idx", "next_core_noc_x", "next_core_noc_y"}},
         .hw_config = in0_forward_hw,
     });
 
-    kernels.push_back(KernelSpec{
-        .unique_id = IN1_READER,
-        .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-                  "reader_bmm_tile_layout_in1_prefetcher_pipe_metal2.cpp",
-        .dfb_bindings =
-            {
-                DFBBinding{
-                    .dfb_spec_name = IN1_DFB, .accessor_name = "in1", .endpoint_type = DFBEndpointType::PRODUCER},
-                DFBBinding{
-                    .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
+    const DataMovementHardwareConfig in1_reader_hw{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                .noc = in1_noc,
             },
-        .compile_time_args =
-            {
-                {"in1_block_num_tiles", in1_block_num_tiles},
-                {"num_blocks", num_blocks},
-                {"out_block_num_tiles", out_block_num_tiles},
-                {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
-                {"rest_of_ring_blocks", rest_of_ring_blocks},
-            },
-        .runtime_arg_schema = {.runtime_arg_names = {"ring_idx"}},
-        .hw_config =
-            DataMovementHardwareConfig{
-                .config_1xx =
-                    DataMovementHardwareConfig::DataMovement1XXConfig{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_0,
-                        .noc = in1_noc,
-                    },
-            },
-        // One accessor over every pipe, one of which is present on each worker.
-        .advanced_options =
-            {.prefetcher_pipe_bindings = {{.pipe_parameter_names = in1_pipe_relay.names, .accessor_name = "in1"}}},
-    });
+    };
+    const Group<DFBBinding> in1_reader_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = IN1_DFB, .accessor_name = "in1", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
+    if (use_prefetcher_pipes) {
+        kernels.push_back(KernelSpec{
+            .unique_id = IN1_READER,
+            .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                      "reader_bmm_tile_layout_in1_prefetcher_pipe_metal2.cpp",
+            .dfb_bindings = in1_reader_dfb_bindings,
+            .compile_time_args =
+                {
+                    {"in1_block_num_tiles", in1_block_num_tiles},
+                    {"num_blocks", num_blocks},
+                    {"out_block_num_tiles", out_block_num_tiles},
+                    {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
+                    {"rest_of_ring_blocks", rest_of_ring_blocks},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
+            .hw_config = in1_reader_hw,
+            // One accessor over every pipe, one of which is present on each worker.
+            .advanced_options =
+                {.prefetcher_pipe_bindings =
+                     {{.pipe_parameter_names = in1_pipe_relay.names,
+                       .accessor_name = "in1",
+                       .extra_nodes = idle_cores}}},
+        });
+    } else {
+        KernelSpec in1_reader{
+            .unique_id = IN1_READER,
+            .source =
+                "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                "reader_bmm_tile_layout_in1_ring_all_gather_metal2.cpp",
+            .dfb_bindings = in1_reader_dfb_bindings,
+            .compile_time_args =
+                {
+                    {"in1_block_height_in_tiles", in0_block_w},
+                    {"in1_block_width_in_tiles", per_core_N},
+                    {"num_blocks", num_blocks},
+                    {"out_block_num_tiles", out_block_num_tiles},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
+            .hw_config = in1_reader_hw,
+        };
+        if (in1_is_resident) {
+            in1_reader.compile_time_args.insert({"in1_resident_num_tiles", in1_resident_num_tiles});
+        } else {
+            in1_reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IN1, .accessor_name = "in1"});
+        }
+        if (in1_is_dram_interleaved) {
+            const uint32_t in1_tensor_width_in_tiles = in1_tensor.padded_shape()[-1] / in1_tile.get_width();
+            in1_reader.compiler_options.defines.insert({"IN1_DRAM_INTERLEAVED", "1"});
+            in1_reader.compile_time_args.insert({"in1_tensor_width_in_tiles", in1_tensor_width_in_tiles});
+        }
+        if (in1_is_dram_sharded) {
+            // Each row of K-block tiles is read in pages of up to 8 KB.
+            const uint32_t per_core_N_size_bytes = per_core_N * in1_single_tile_size;
+            constexpr uint32_t max_packet_size = 8192;
+            const uint32_t in1_block_page_size = std::min(per_core_N_size_bytes, max_packet_size);
+            const uint32_t in1_block_page_size_last = per_core_N_size_bytes > max_packet_size
+                                                          ? per_core_N_size_bytes % max_packet_size
+                                                          : per_core_N_size_bytes;
+            const uint32_t in1_block_width_num_pages =
+                (per_core_N_size_bytes + in1_block_page_size - 1) / in1_block_page_size;
+            const uint32_t in1_shard_width_in_dram = in1_tensor.shard_spec()->shape[1] / in1_tile.get_width();
+            in1_reader.compiler_options.defines.insert({"IN1_DRAM_SHARDED", "1"});
+            in1_reader.compile_time_args.insert({"in1_block_page_size", in1_block_page_size});
+            in1_reader.compile_time_args.insert({"in1_block_page_size_last", in1_block_page_size_last});
+            in1_reader.compile_time_args.insert({"in1_block_width_num_pages", in1_block_width_num_pages});
+            in1_reader.compile_time_args.insert({"in1_shard_width_in_dram", in1_shard_width_in_dram});
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("dram_bank_id");
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("vc");
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("dram_read_offset");
+        }
+        kernels.push_back(std::move(in1_reader));
+    }
 
     // Metal 2.0 requires an unpack mode for every Float32 buffer a compute kernel consumes with 32-bit
     // DEST. fp32 K-partials are reloaded into DEST between blocks; marking them UnpackToDest sends the
     // reload straight to DEST instead of through SrcA, which would truncate them to TF32. The rest get
     // UnpackToSrc.
-    const auto add_float32_unpack_mode = [&](tt::tt_metal::experimental::ComputeHardwareConfig& hw,
+    const auto add_float32_unpack_mode = [&](tt_metal::ComputeHardwareConfig& hw,
                                              const DFBSpecName& name,
                                              tt::DataFormat fmt) {
         if (!fp32_dest_acc_en || fmt != tt::DataFormat::Float32) {
@@ -5082,10 +5024,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
             {"in1_block_w", in1_block_w},
             {"num_blocks", num_blocks},
             {"k_tiles", k_tiles},
-            // stream_in1 delivers each worker's K-blocks in ring order, its own first; otherwise they
-            // arrive in K order and the pipe ring holds the whole layer.
-            {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
+            // stream_in1 and DRAM in1 deliver each worker's K-blocks in ring order, its own first; over pipes
+            // without stream_in1 they arrive in K order and the pipe ring holds the whole layer.
+            {"in1_in_ring_order", static_cast<uint32_t>(in1_in_ring_order)},
             {"rest_of_ring_blocks", rest_of_ring_blocks},
+            {"in1_resident_num_tiles", in1_resident_num_tiles},
             {"out_subblock_h", out_subblock_h},
             {"out_subblock_w", out_subblock_w},
             {"out_subblock_num_tiles", out_subblock_num_tiles},
@@ -5154,7 +5097,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
                         .endpoint_type = DFBEndpointType::CONSUMER},
                 },
             .compile_time_args = std::move(compute_cta),
-            .runtime_arg_schema = {.runtime_arg_names = {"ring_idx"}},
+            .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
             .hw_config = compute_hw,
         });
     }
@@ -5187,7 +5130,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     }
 
     Group<WorkUnitSpec> work_units = {
-        WorkUnitSpec{.name = "ring", .kernels = {IN0_RING, IN1_READER, COMPUTE}, .target_nodes = ring_cores},
+        WorkUnitSpec{.name = "ring", .kernels = {IN0_RING, IN1_READER, COMPUTE}, .target_nodes = ring_placement},
     };
     if (!hops.empty()) {
         work_units.push_back(WorkUnitSpec{.name = "hops", .kernels = {IN0_HOP, HOP_SINK}, .target_nodes = hop_cores});
@@ -5197,26 +5140,170 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         TensorParameter{.unique_id = IN0, .spec = in0_tensor.tensor_spec()},
         TensorParameter{.unique_id = OUTPUT, .spec = out_tensor.tensor_spec()},
     };
+    if (!use_prefetcher_pipes) {
+        tensor_parameters.push_back(TensorParameter{.unique_id = IN1, .spec = in1_tensor.tensor_spec()});
+    }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Runtime args
     ////////////////////////////////////////////////////////////////////////////
+    // DRAM-sharded in1: each worker reads from the DRAM bank its (x, y) maps to, on a VC that counts the
+    // workers before it on its row, and the workers that share a bank start at their own column block of
+    // it. The DRAM banks are split into two column groups (left and right halves of the chip). On
+    // Wormhole: hardcoded mapping; banks 0-3 left column (x <= 3), banks 4-11 right column. On Blackhole:
+    // derived from the optimal DRAM bank API; banks split at x <= 7.
+    std::vector<uint32_t> in1_dram_bank_ids(ring_size, 0);
+    std::vector<uint32_t> in1_dram_vcs(ring_size, 0);
+    std::vector<uint32_t> in1_dram_read_offsets(ring_size, 0);
+    if (in1_is_dram_sharded) {
+        std::map<uint32_t, uint32_t> worker_y_to_dram_bank_first_col;
+        std::map<uint32_t, uint32_t> worker_y_to_dram_bank_second_col;
+        const uint32_t first_col_max_x = device.arch() == tt::ARCH::WORMHOLE_B0 ? 3 : 7;
+        // Blackhole derives each core's DRAM read offset modulo this count.
+        TT_FATAL(
+            device.arch() == tt::ARCH::WORMHOLE_B0 || ring_size >= in1_tensor.shard_spec()->grid.num_cores(),
+            "matmul gather_in0: the input A shard grid ({} cores) must have at least as many cores as B's DRAM "
+            "shard grid ({} cores)",
+            ring_size,
+            in1_tensor.shard_spec()->grid.num_cores());
+        const uint32_t num_receiver_cores_per_dram = ring_size / in1_tensor.shard_spec()->grid.num_cores();
+        if (device.arch() == tt::ARCH::WORMHOLE_B0) {
+            worker_y_to_dram_bank_first_col[0] = 1;
+            worker_y_to_dram_bank_first_col[4] = 2;
+            worker_y_to_dram_bank_first_col[5] = 3;
+            worker_y_to_dram_bank_first_col[9] = 0;
+
+            worker_y_to_dram_bank_second_col[0] = 4;
+            worker_y_to_dram_bank_second_col[1] = 6;
+            worker_y_to_dram_bank_second_col[2] = 9;
+            worker_y_to_dram_bank_second_col[4] = 10;
+            worker_y_to_dram_bank_second_col[5] = 11;
+            worker_y_to_dram_bank_second_col[6] = 8;
+            worker_y_to_dram_bank_second_col[7] = 7;
+            worker_y_to_dram_bank_second_col[9] = 5;
+        } else {
+            auto optimal_dram_workers = device.get_optimal_dram_bank_to_logical_worker_assignment(in1_noc);
+            const uint32_t num_banks = optimal_dram_workers.size();
+            const uint32_t banks_in_first_col = num_banks / 2;
+
+            std::vector<std::pair<uint32_t, uint32_t>> first_col_anchors;   // (y, bank_id)
+            std::vector<std::pair<uint32_t, uint32_t>> second_col_anchors;  // (y, bank_id)
+            first_col_anchors.reserve(banks_in_first_col);
+            second_col_anchors.reserve(num_banks - banks_in_first_col);
+            for (uint32_t bank = 0; bank < num_banks; ++bank) {
+                const auto& core = optimal_dram_workers[bank];
+                if (bank < banks_in_first_col) {
+                    first_col_anchors.push_back({core.y, bank});
+                } else {
+                    second_col_anchors.push_back({core.y, bank});
+                }
+            }
+            // Sort anchors by y-coordinate for nearest-neighbor lookup
+            auto sort_by_y = [](const auto& a, const auto& b) { return a.first < b.first; };
+            std::sort(first_col_anchors.begin(), first_col_anchors.end(), sort_by_y);
+            std::sort(second_col_anchors.begin(), second_col_anchors.end(), sort_by_y);
+            auto find_nearest_bank = [](uint32_t y,
+                                        const std::vector<std::pair<uint32_t, uint32_t>>& anchors) -> uint32_t {
+                if (anchors.empty()) {
+                    return 0;  // Fallback
+                }
+                uint32_t best_bank = anchors[0].second;
+                uint32_t best_dist = std::abs((int)y - (int)anchors[0].first);
+                for (const auto& [anchor_y, bank] : anchors) {
+                    uint32_t dist = std::abs((int)y - (int)anchor_y);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best_bank = bank;
+                    }
+                }
+                return best_bank;
+            };
+            // Build complete maps for all possible y-coordinates (0 to max worker y)
+            auto compute_grid = device.compute_with_storage_grid_size();
+            for (uint32_t y = 0; y < compute_grid.y; ++y) {
+                if (!first_col_anchors.empty()) {
+                    worker_y_to_dram_bank_first_col[y] = find_nearest_bank(y, first_col_anchors);
+                }
+                if (!second_col_anchors.empty()) {
+                    worker_y_to_dram_bank_second_col[y] = find_nearest_bank(y, second_col_anchors);
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < ring_size; ++i) {
+            const CoreCoord& core = ring[i];
+            const auto& worker_y_to_dram_bank =
+                core.x <= first_col_max_x ? worker_y_to_dram_bank_first_col : worker_y_to_dram_bank_second_col;
+            // A row with no bank reads bank 0, as the legacy builder does (its lookup past the map read 0);
+            // test_ring_matmul's grid, moved to fit an N300, relies on it on Wormhole.
+            const auto it = worker_y_to_dram_bank.find(core.y);
+            if (it != worker_y_to_dram_bank.end()) {
+                in1_dram_bank_ids[i] = it->second;
+            } else {
+                log_warning(
+                    tt::LogOp,
+                    "matmul gather_in0: worker core ({}, {}) has no DRAM bank for its row; it reads DRAM bank 0",
+                    core.x,
+                    core.y);
+            }
+            // The dram read offset is x coordinate dependent on Wormhole because all usage on Wormhole
+            // assumes the input core range is column major, whereas Blackhole usage is row major.
+            if (device.arch() == tt::ARCH::WORMHOLE_B0) {
+                in1_dram_read_offsets[i] = (core.x % 2 == 0) ? 1 : 0;
+            } else {
+                in1_dram_read_offsets[i] = i % num_receiver_cores_per_dram;
+            }
+            uint32_t vc = 0;
+            for (uint32_t j = 0; j < i; ++j) {
+                if (ring[j].y == core.y) {
+                    vc = (vc + 1) & 0x3;
+                }
+            }
+            in1_dram_vcs[i] = vc;
+        }
+    }
+
     // Each core passes in0 to the one before it in ring order. The first core's link round to the last
     // runs through the hop cores, in order, when there are any.
     KernelRunArgs in0_ring_run_args{.kernel = IN0_RING};
     KernelRunArgs in1_reader_run_args{.kernel = IN1_READER};
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
-    for (uint32_t i = 0; i < ring_size; ++i) {
-        const CoreCoord next_core = (i > 0) ? ring[i - 1] : (hops.empty() ? ring[ring_size - 1] : hops.front());
-        const CoreCoord next_core_noc = device.worker_core_from_logical_core(next_core);
+    auto add_ring_kernel_args = [&](const CoreCoord& core,
+                                    uint32_t is_worker_core,
+                                    uint32_t ring_idx,
+                                    const CoreCoord& next_core_noc) {
         AddRuntimeArgsForNode(
             in0_ring_run_args.runtime_arg_values,
-            ring[i],
-            {{"ring_idx", i},
+            core,
+            {{"is_worker_core", is_worker_core},
+             {"ring_idx", ring_idx},
              {"next_core_noc_x", static_cast<uint32_t>(next_core_noc.x)},
              {"next_core_noc_y", static_cast<uint32_t>(next_core_noc.y)}});
-        AddRuntimeArgsForNode(in1_reader_run_args.runtime_arg_values, ring[i], {{"ring_idx", i}});
-        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, ring[i], {{"ring_idx", i}});
+        if (in1_is_dram_sharded) {
+            AddRuntimeArgsForNode(
+                in1_reader_run_args.runtime_arg_values,
+                core,
+                {{"is_worker_core", is_worker_core},
+                 {"ring_idx", ring_idx},
+                 {"dram_bank_id", is_worker_core ? in1_dram_bank_ids[ring_idx] : 0},
+                 {"vc", is_worker_core ? in1_dram_vcs[ring_idx] : 0},
+                 {"dram_read_offset", is_worker_core ? in1_dram_read_offsets[ring_idx] : 0}});
+        } else {
+            AddRuntimeArgsForNode(
+                in1_reader_run_args.runtime_arg_values,
+                core,
+                {{"is_worker_core", is_worker_core}, {"ring_idx", ring_idx}});
+        }
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values, core, {{"is_worker_core", is_worker_core}, {"ring_idx", ring_idx}});
+    };
+    for (uint32_t i = 0; i < ring_size; ++i) {
+        const CoreCoord next_core = (i > 0) ? ring[i - 1] : (hops.empty() ? ring[ring_size - 1] : hops.front());
+        add_ring_kernel_args(ring[i], 1, i, device.worker_core_from_logical_core(next_core));
+    }
+    // The idle cores' kernels return before reading their other args.
+    for (const CoreCoord& core : corerange_to_cores(idle_cores, std::nullopt, row_major)) {
+        add_ring_kernel_args(core, 0, 0, CoreCoord{0, 0});
     }
 
     ProgramRunArgs run_args;
@@ -5240,6 +5327,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         {IN0, in0_tensor},
         {OUTPUT, out_tensor},
     };
+    if (!use_prefetcher_pipes) {
+        run_args.tensor_args.emplace(IN1, in1_tensor);
+    }
     add_in1_prefetcher_pipe_run_args(run_args, in1_pipe_relay, prefetcher_pipes);
 
     ProgramSpec spec{
@@ -5298,7 +5388,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     bool output_is_sharded,
     bool untilize_out,
     bool row_broadcast_bias = true,
-    CoreCoord sub_device_start_core = {0, 0}) {
+    CoreCoord sub_device_start_core = {0, 0},
+    const std::optional<operations::matmul::utilities::BatchBroadcast>& batch_broadcast = std::nullopt) {
     // currently only support transpose of the full tile
     bool in0_transpose_tile = in0_tile.get_transpose_of_faces() && in0_tile.get_transpose_within_face();
     bool in1_transpose_tile = in1_tile.get_transpose_of_faces() && in1_tile.get_transpose_within_face();
@@ -5310,22 +5401,26 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     // format without it, which rounds partial sums through a block-float output (e.g. two K blocks).
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    tt::DataFormat interm0_data_format = packer_l1_acc_en
-                                             ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                             : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload, fused bias, or untilize) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back =
+        tt::tt_metal::is_mx(out_tensor.dtype()) && (num_blocks > 1 || bias_tensor.has_value() || untilize_out);
+    tt::DataFormat interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
     uint32_t bias_single_tile_size = bias_tile.get_tile_size(bias_data_format);
 
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on
-    // Blackhole's 64B alignment) are padded to it in DRAM. The interleaved reader copies tiles at
-    // the padded stride, so the in0/in1/bias CBs must hold pages at the aligned stride and the
-    // reader/unpacker walk tiles at the same stride. No-op when already aligned (all bf16 tiles,
-    // 32-wide bfp8, Wormhole). Replaces the staging-CB workaround. Sharded buffers are backed by the
-    // tensor buffer and keep their natural entry size.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment =
+        device.arch() == tt::ARCH::QUASAR
+            ? 1u
+            : tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     uint32_t in0_aligned_tile_size =
         in0_is_sharded ? in0_single_tile_size : tt::align(in0_single_tile_size, dram_alignment);
     uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
@@ -5467,11 +5562,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             receiver_start_core, num_cores - 1, matmul_core_rect, row_major);
     }
 
-    CoreCoord top_left_core = in1_mcast_receiver_cores_bounding_box.start_coord;
-    CoreCoord bottom_right_core = in1_mcast_receiver_cores_bounding_box.end_coord;
-    auto top_left_core_physical = device.worker_core_from_logical_core(top_left_core);
-    auto bottom_right_core_physical = device.worker_core_from_logical_core(bottom_right_core);
-
     const auto& a_padded_shape = operations::matmul::utilities::get_matmul_tensor_padded_shape(a, transpose_a);
     const uint32_t M_per_batch = a_padded_shape[-2] / in0_tile.get_height();
     const auto [in0_tensor_stride_w, in0_tensor_stride_h] =
@@ -5518,9 +5608,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     const TensorParamName IN1{"in1"};
     const TensorParamName OUTPUT{"output"};
     const TensorParamName BIAS{"bias"};
-
-    const SemaphoreSpecName SENDER_SEM{"in1_mcast_sender"};
-    const SemaphoreSpecName RECEIVER_SEM{"in1_mcast_receiver"};
 
     // ------------------------------------------------------------------
     // Compute-kernel derived sizes (unchanged from the legacy factory)
@@ -5602,12 +5689,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             std::numeric_limits<uint16_t>::max());
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
         mm_kernel_in1_receiver_writer_defines["OUT_SHARDED"] = "1";
-    }
-
-    mm_kernel_in0_sender_defines["SKIP_MCAST"] = "1";
-
-    if (in1_mcast_receiver_num_cores == 1) {
-        mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
     }
 
     // in1 is the reader of weights/output writer, and we choose to make it use the optimized reader noc
@@ -5747,14 +5828,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     }
 
     ////////////////////////////////////////////////////////////////////////////
-    //                      Semaphores
-    ////////////////////////////////////////////////////////////////////////////
-    Group<SemaphoreSpec> semaphores = {
-        SemaphoreSpec{.unique_id = SENDER_SEM, .target_nodes = mcast_storage_cores},
-        SemaphoreSpec{.unique_id = RECEIVER_SEM, .target_nodes = mcast_storage_cores},
-    };
-
-    ////////////////////////////////////////////////////////////////////////////
     //                      Kernels
     ////////////////////////////////////////////////////////////////////////////
     // config_1xx applies on WH/BH; config_2xx on Quasar. Like the mcast-in0 path (see the in0/in1 sender
@@ -5805,11 +5878,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                         .endpoint_type = DFBEndpointType::PRODUCER,
                     },
                 },
-            .semaphore_bindings =
-                {
-                    SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = "in0_mcast_sender"},
-                    SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = "in0_mcast_receiver"},
-                },
             .compile_time_args =
                 {
                     {"in0_tensor_stride_w", static_cast<uint32_t>(in0_tensor_stride_w)},
@@ -5826,8 +5894,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                     {"num_blocks_inner_dim", num_blocks},
                     {"num_blocks_w_dim", out_num_blocks_x},
                     {"num_blocks_h_dim", out_num_blocks_y},
-                    {"in0_mcast_num_dests", 0u},
-                    {"in0_mcast_num_cores", 0u},
                     {"MtKt", M * K},
                     {"in0_B", in0_B},
                     {"in1_B", in1_B},
@@ -5839,13 +5905,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                 },
             .runtime_arg_schema =
                 {
-                    .runtime_arg_names =
-                        {"in0_tensor_start_tile_id",
-                         "in0_mcast_dest_noc_start_x",
-                         "in0_mcast_dest_noc_start_y",
-                         "in0_mcast_dest_noc_end_x",
-                         "in0_mcast_dest_noc_end_y",
-                         "last_block_h"},
+                    .runtime_arg_names = {"in0_tensor_start_tile_id", "last_block_h"},
                 },
             .hw_config = in0_sender_hw_config,
         };
@@ -5869,6 +5929,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                 .accessor_name = "in0_sharded",
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
+        }
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in0_sender, *batch_broadcast, M * K, std::nullopt);
         }
         kernels.push_back(std::move(in0_sender));
     }
@@ -5897,11 +5960,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                         .endpoint_type = DFBEndpointType::CONSUMER,
                     },
                 },
-            .semaphore_bindings =
-                {
-                    SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = "in1_mcast_sender"},
-                    SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = "in1_mcast_receiver"},
-                },
             .tensor_bindings =
                 {
                     TensorBinding{.tensor_parameter_name = IN1, .accessor_name = "in1"},
@@ -5919,8 +5977,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                     {"num_blocks_inner_dim", num_blocks},
                     {"num_blocks_w_dim", out_num_blocks_x},
                     {"num_blocks_h_dim", out_num_blocks_y},
-                    {"in1_mcast_num_dests", num_cores - 1},
-                    {"in1_mcast_num_cores", in1_mcast_receiver_num_cores - 1},
                     {"KtNt", K * N},
                     {"batch", reuse_in0_in_dfb ? in1_B : in0_B},
                     {"out_block_num_tiles", out_block_tiles},
@@ -5944,10 +6000,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
 
         Group<std::string> in1_sender_rta_names = {
             "in1_tensor_start_tile_id",
-            "in1_mcast_dest_noc_start_x",
-            "in1_mcast_dest_noc_start_y",
-            "in1_mcast_dest_noc_end_x",
-            "in1_mcast_dest_noc_end_y",
             "out_tensor_start_tile_id",
             "last_block_w",
             "out_num_nonzero_subblocks_h",
@@ -5973,6 +6025,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             in1_sender_rta_names.push_back("last_num_blocks_w_dim");
         }
         in1_sender.runtime_arg_schema = {.runtime_arg_names = std::move(in1_sender_rta_names)};
+        if (batch_broadcast.has_value()) {
+            operations::matmul::utilities::add_batch_broadcast_args(in1_sender, *batch_broadcast, std::nullopt, K * N);
+        }
         kernels.push_back(std::move(in1_sender));
     }
 
@@ -6001,11 +6056,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                         .endpoint_type = DFBEndpointType::CONSUMER,
                     },
                 },
-            .semaphore_bindings =
-                {
-                    SemaphoreBinding{.semaphore_spec_name = SENDER_SEM, .accessor_name = "in1_mcast_sender"},
-                    SemaphoreBinding{.semaphore_spec_name = RECEIVER_SEM, .accessor_name = "in1_mcast_receiver"},
-                },
             .tensor_bindings =
                 {
                     TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"},
@@ -6033,8 +6083,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
         };
 
         Group<std::string> in1_receiver_rta_names = {
-            "in1_mcast_sender_noc_x",
-            "in1_mcast_sender_noc_y",
             "out_tensor_start_tile_id",
             "out_num_nonzero_subblocks_h",
             "out_last_num_nonzero_subblocks_h",
@@ -6271,22 +6319,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
     uint32_t last_block_padded_block_tiles_w_skip =
         (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
 
-    CoreCoord start_core_noc = bottom_right_core_physical;
-    CoreCoord end_core_noc = top_left_core_physical;
-    if (in1_noc == tt::tt_metal::NOC::NOC_0) {
-        std::swap(start_core_noc, end_core_noc);
-    }
-    // Quasar single-NOC / non-torus: the mcast rectangle MUST be ascending [min..max]. in1_noc =
-    // preferred_noc_for_dram_read(arch), which is NOC_0 on Quasar, so the NOC_0 swap above fires and already
-    // yields ascending; this per-axis re-normalization is a defensive no-op on Quasar (kept symmetric with the
-    // in0 path, whose NOC_1 swap genuinely reverses the rectangle).
-    if (device.arch() == tt::ARCH::QUASAR) {
-        const CoreCoord lo{std::min(start_core_noc.x, end_core_noc.x), std::min(start_core_noc.y, end_core_noc.y)};
-        const CoreCoord hi{std::max(start_core_noc.x, end_core_noc.x), std::max(start_core_noc.y, end_core_noc.y)};
-        start_core_noc = lo;
-        end_core_noc = hi;
-    }
-
     KernelRunArgs in0_sender_run_args{.kernel = IN0_SENDER};
     KernelRunArgs in1_sender_run_args{.kernel = IN1_SENDER_WRITER};
     KernelRunArgs in1_receiver_run_args{.kernel = IN1_RECEIVER_WRITER};
@@ -6307,10 +6339,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
                 in1_sender_run_args.runtime_arg_values,
                 core,
                 {{"in1_tensor_start_tile_id", static_cast<uint32_t>(in1_tensor_start_tile_id_stride * output_idx_x)},
-                 {"in1_mcast_dest_noc_start_x", static_cast<uint32_t>(start_core_noc.x)},
-                 {"in1_mcast_dest_noc_start_y", static_cast<uint32_t>(start_core_noc.y)},
-                 {"in1_mcast_dest_noc_end_x", static_cast<uint32_t>(end_core_noc.x)},
-                 {"in1_mcast_dest_noc_end_y", static_cast<uint32_t>(end_core_noc.y)},
                  {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
                  // padding args (READER)
                  {"last_block_w", last_x ? last_out_block_w : out_block_w},
@@ -6341,9 +6369,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             AddRuntimeArgsForNode(
                 in1_receiver_run_args.runtime_arg_values,
                 core,
-                {{"in1_mcast_sender_noc_x", static_cast<uint32_t>(top_left_core_physical.x)},
-                 {"in1_mcast_sender_noc_y", static_cast<uint32_t>(top_left_core_physical.y)},
-                 {"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
+                {{"out_tensor_start_tile_id", (output_idx_x * per_core_N) + (output_idx_y * per_core_M * N)},
                  {"out_num_nonzero_subblocks_h", out_block_h / out_subblock_h},
                  {"out_last_num_nonzero_subblocks_h",
                   last_y ? last_block_num_nonzero_subblocks_h : out_block_h / out_subblock_h},
@@ -6367,10 +6393,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
             in0_sender_run_args.runtime_arg_values,
             core,
             {{"in0_tensor_start_tile_id", static_cast<uint32_t>(in0_tensor_start_tile_id_stride * output_idx_y)},
-             {"in0_mcast_dest_noc_start_x", 0u},
-             {"in0_mcast_dest_noc_start_y", 0u},
-             {"in0_mcast_dest_noc_end_x", 0u},
-             {"in0_mcast_dest_noc_end_y", 0u},
              {"last_block_h", per_core_M}});
     }
 
@@ -6397,10 +6419,23 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
         .name = "matmul_multi_core_reuse_mcast_1d_in1",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
-        .semaphores = std::move(semaphores),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };
+
+    std::vector<KernelSpecName> mcast_kernels{IN1_SENDER_WRITER};
+    if (has_in1_receiver_writer_kernel) {
+        mcast_kernels.push_back(IN1_RECEIVER_WRITER);
+    }
+    ttnn::kernel_lib::host::Mcast in1_mcast(
+        device,
+        {.noc = device.arch() == tt::ARCH::QUASAR ? tt_metal::NOC::NOC_0 : in1_noc, .handshake_cores = all_cores},
+        CoreRangeSet(in1_mcast_receiver_cores_bounding_box),
+        in1_mcast_receiver_num_cores,
+        ttnn::kernel_lib::host::McastExplicitFixedSenderConfig{.senders_per_group = {start_core}});
+    in1_mcast.attach(spec, run_args, "in1_mcast", mcast_kernels);
+    // in0 is never multicast on this path.
+    ttnn::kernel_lib::host::attach_absent_mcast(spec, "in0_mcast", std::array{IN0_SENDER});
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),
@@ -6903,6 +6938,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
     if (gather_in0) {
         return reuse_mcast_1d_optimized_helpers::create_program_gather_in0_artifacts(
             device,
+            operation_attributes.sub_device_id,
             compute_kernel_config,
             fp32_dest_acc_en,
             packer_l1_acc,
@@ -6928,8 +6964,15 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             operation_attributes.prefetcher_pipes);
     }
 
-    const auto in0_B = fuse_batch ? 1 : get_batch_size(a_shape_padded);
-    const auto in1_B = fuse_batch ? 1 : get_batch_size(b_shape_padded);
+    // Broadcast batch dims are read in place, so the senders loop over the output's batches. A batch-1 A keeps the
+    // mcast_in1 program's in0 reuse, which holds A in L1 for every B batch.
+    const bool in0_reuse =
+        get_batch_size(a_shape_padded) == 1 && !mcast_in0 && !program_config.fused_activation.has_value();
+    const auto batch_broadcast =
+        fuse_batch || in0_reuse ? std::nullopt : get_batch_broadcast(a_shape_padded, b_shape_padded);
+    const uint32_t out_B = get_output_batch_size(a_shape_padded, b_shape_padded);
+    const auto in0_B = fuse_batch ? 1 : (batch_broadcast.has_value() ? out_B : get_batch_size(a_shape_padded));
+    const auto in1_B = fuse_batch ? 1 : (batch_broadcast.has_value() ? out_B : get_batch_size(b_shape_padded));
     const auto Mt = get_M_dim(a_shape_padded, in0_tile, fuse_batch);
     const auto Kt = get_K_dim(a_shape_padded, in0_tile);
     const auto Nt = get_N_dim(b_shape_padded, in1_tile);
@@ -7023,7 +7066,9 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
             fused_op_signaler,
             fused_matmul_bias_row_broadcastable(bias),
             sub_device_start_core,
-            operation_attributes.prefetcher_pipes);
+            operation_attributes.prefetcher_pipes,
+            std::nullopt,
+            batch_broadcast);
     }
     return reuse_mcast_1d_optimized_helpers::create_program_mcast_in1_artifacts(
         a,
@@ -7065,7 +7110,8 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseMcast1DProgramFacto
         output.memory_config().is_sharded(),
         untilize_out,
         fused_matmul_bias_row_broadcastable(bias),
-        sub_device_start_core);
+        sub_device_start_core,
+        batch_broadcast);
 }
 
 MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t matmul_multi_core_reuse_mcast_1d_optimized_helper(
@@ -7159,7 +7205,7 @@ MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory::create_mesh_workload(
             }
             auto mesh_grid = pc.allowed_worker_cores.value().bounding_box().grid_size();
             DeviceComputeKernelConfig ckc = attributes.compute_kernel_config.value();
-            tt_metal::Program program{};
+            tt_metal::Program program = tt_metal::CreateProgram(*tensor_args.input_tensors.at(0).device());
             std::optional<ttnn::experimental::ccl::MatmulFusedOpSignaler> empty_signaler = std::nullopt;
             auto b_tensors =
                 std::vector<Tensor>{tensor_args.input_tensors.begin() + 1, tensor_args.input_tensors.end()};

@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#ifndef _NOC_PARAMETERS_H_
-#define _NOC_PARAMETERS_H_
+#ifndef NOC_PARAMETERS_H_
+#define NOC_PARAMETERS_H_
 
 #define VIRTUAL_TENSIX_START_X 1
 #define VIRTUAL_TENSIX_START_Y 2

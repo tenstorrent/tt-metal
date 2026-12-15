@@ -629,17 +629,46 @@ void wait_for_pending_sync() {
     }
 }
 
-size_t remove_empty_parent_directories(const std::filesystem::path& path) {
+static std::optional<std::filesystem::path> normalized_absolute(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::path result = std::filesystem::absolute(path, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    result = result.lexically_normal();
+    if (!result.has_filename() && result.has_relative_path()) {
+        result = result.parent_path();
+    }
+    return result;
+}
+
+static bool is_strictly_inside(const std::filesystem::path& path, const std::filesystem::path& ancestor) {
+    std::filesystem::path rel = path.lexically_relative(ancestor);
+    return !rel.empty() && rel != "." && *rel.begin() != "..";
+}
+
+size_t remove_empty_parent_directories(const std::filesystem::path& path, const std::filesystem::path& stop_at) {
     size_t removed_count = 0;
     std::error_code ec;
+
+    std::optional<std::filesystem::path> start = normalized_absolute(path);
+    std::optional<std::filesystem::path> boundary = normalized_absolute(stop_at);
+    if (!start || !boundary || !is_strictly_inside(*start, *boundary)) {
+        log_debug(
+            tt::LogMetal,
+            "remove_empty_parent_directories: {} is not inside {}, nothing removed",
+            path.string(),
+            stop_at.string());
+        return 0;
+    }
 
     // Sync to ensure directory metadata is fully committed before checking emptiness.
     // This is important in containerized/CI environments where filesystem operations
     // may have delayed commit semantics.
-    sync_filesystem(path);
+    sync_filesystem(*start);
 
-    std::filesystem::path current = path;
-    while (true) {
+    std::filesystem::path current = *start;
+    while (current != *boundary) {
         // Check if directory is empty with NFS-safety retry on ESTALE.
         // A directory is considered empty if it has no entries other than . and ..
         // Retry logic is important in containerized/CI environments where is_empty

@@ -69,6 +69,19 @@ def test_server_repeated_lifespan_stops_workers_and_releases_device(monkeypatch)
                 assert "zero dimension" in bad_shape.json()["detail"]
                 assert events == before, "rejected image reached the device queue"
             assert client.post("/predict", json={"prompt": "x", "images": ["bad image"]}).status_code == 400
+            for fmt, accepted in [("PNG", True), ("JPEG", True), ("TIFF", False), ("BMP", False), ("GIF", False)]:
+                encoded = io.BytesIO()
+                Image.new("RGB", (64, 64), "blue").save(encoded, format=fmt)
+                before = list(events)
+                response = client.post(
+                    "/predict",
+                    json={"prompt": f"{fmt} condition", "images": [base64.b64encode(encoded.getvalue()).decode()]},
+                )
+                if accepted:
+                    assert response.status_code == 200, (fmt, response.text)
+                else:
+                    assert response.status_code == 400, (fmt, response.text)
+                    assert events == before, f"{fmt} condition image reached the device queue"
             for steps in (0, 1):
                 before = list(events)
                 assert client.post("/predict", json={"prompt": "x", "num_steps": steps}).status_code == 422

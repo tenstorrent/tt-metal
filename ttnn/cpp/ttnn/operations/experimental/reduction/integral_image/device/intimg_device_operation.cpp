@@ -24,6 +24,37 @@ void IntImgDeviceOperation::validate_on_program_cache_miss(
         input_dtype == DataType::BFLOAT16 || input_dtype == DataType::FLOAT32,
         "only bf16 and fp32 dtypes are supported, {} was provided instead",
         input_dtype);
+    // The kernels assume 32x32 tiles of four 16x16 faces: the cumsum scans whole tiles, the cross-block carry adds row
+    // 31, and on Quasar the writer moves row 31 to row 0 by face offsets.
+    const auto& tile = tensor_args.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+            tile.get_face_shape()[0] == tt::constants::FACE_HEIGHT &&
+            tile.get_face_shape()[1] == tt::constants::FACE_WIDTH,
+        "intimg supports only 32x32 tiles made of 16x16 faces, but the input uses {}x{} tiles with {}x{} faces",
+        tile.get_height(),
+        tile.get_width(),
+        tile.get_face_shape()[0],
+        tile.get_face_shape()[1]);
+    const uint32_t tile_width = tile.get_width();
+    const auto grid = get_intimg_core_grid(tensor_args.device()->compute_with_storage_grid_size());
+    const uint32_t num_cores = grid.x * grid.y;
+    TT_FATAL(
+        tensor_args.padded_shape()[3] == CORES_X * CORES_Y * tile_width,
+        "intimg runs one {}-wide channel slice on each core of a fixed {}x{} core grid, so the channel dimension must "
+        "be {}, but it is {} (padded {})",
+        tile_width,
+        CORES_X,
+        CORES_Y,
+        CORES_X * CORES_Y * tile_width,
+        input_shape[3],
+        tensor_args.padded_shape()[3]);
+    TT_FATAL(
+        (CORES_X * CORES_Y) % num_cores == 0,
+        "intimg needs the {} channel slices to divide evenly over its {}x{} core grid (device compute grid clipped)",
+        CORES_X * CORES_Y,
+        grid.x,
+        grid.y);
 }
 
 IntImgDeviceOperation::spec_return_value_t IntImgDeviceOperation::compute_output_specs(

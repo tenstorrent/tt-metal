@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
 import os
 import time
 from collections import defaultdict
@@ -13,6 +14,7 @@ from transformers import AutoTokenizer
 import ttnn
 from models.common.sampling import SamplingParams, slice_sampling_params
 from models.common.sampling.tt_log_probs import LogProbsResult
+from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.tt.common import GEMMA4_CP_PREFILL_CHUNK, create_tt_model, gemma4_cp_prefill_engaged
 from models.demos.gemma4.tt.generator_trace import (
     apply_gemma4_prefill_trace_policy,
@@ -25,6 +27,7 @@ from models.demos.gemma4.tt.generator_trace import (
     warmup_gemma4_model_prefill,
 )
 from models.demos.gemma4.tt.lane_prefill import lane_lmhead_gather_enabled, lane_prefill_table_upload_enabled
+from models.demos.gemma4.tt.mesh_orientation import measured_shape_default
 from models.demos.gemma4.tt.model_config import Gemma4ModelArgs
 from models.demos.gemma4.tt.vision.embedders import (
     Gemma4MultimodalEmbedder,
@@ -33,17 +36,18 @@ from models.demos.gemma4.tt.vision.embedders import (
 )
 from models.demos.gemma4.tt.vision.vision_model_config import VisionModelArgs
 from models.demos.gemma4.tt.vision.vision_tower import VisionTower
-from models.tt_transformers.tt.ccl import TT_CCL
-from models.tt_transformers.tt.common import (
-    Mode,
-    get_block_size,
-    get_max_prefill_chunk_size,
-    get_padded_prefill_len,
-    num_blocks_in_seq,
+from models.demos.gemma4.tt.warmup_isls import (
+    gemma4_padded_prefill_len,
+    plan_prefill_pieces,
+    prefill_split_enabled,
+    prefill_trim_width,
 )
+from models.tt_transformers.tt.ccl import TT_CCL
+from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefill_chunk_size, num_blocks_in_seq
 from models.tt_transformers.tt.generator import (
     MAX_BATCHED_PREFILL_SEQ_LEN,
     SUPPORTED_PREFILL_BATCH_SIZES,
+    DeferredDecodeSampling,
     Generator,
     _pad_or_create_page_table,
     batched_prefill_padded_batch,
@@ -126,16 +130,22 @@ def load_vision_state_dict(model_path):
     tensorbins are complete. The vision encoders are not part of that cache, so on a
     warm run they must read their weights from the checkpoint themselves: the 31B
     SigLIP tower and the 12B unified embedder (~1.1 GB / ~80 MB) via the safetensors
-    index, selecting only the vision keys. Hub ids resolve to the local snapshot.
+    index, selecting only the vision keys. Hub ids resolve to the local snapshot, else to the served checkpoint.
     """
     import glob
     from pathlib import Path
 
     path = Path(model_path)
     if not path.is_dir():
-        from huggingface_hub import snapshot_download
+        # A hub id: the local snapshot, as load_state_dict resolves it. huggingface_hub 1.x raises
+        # (IncompleteSnapshotError) for a snapshot that holds only the config and tokenizer vLLM fetched; the served
+        # checkpoint below then serves.
+        try:
+            from huggingface_hub import snapshot_download
 
-        path = Path(snapshot_download(str(model_path), local_files_only=True))
+            path = Path(snapshot_download(str(model_path), local_files_only=True))
+        except Exception as e:
+            logger.info(f"No complete local snapshot for {model_path} ({e}); trying the served checkpoint")
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:
         # The served checkpoint (tt-inference-server's MODEL_WEIGHTS_DIR / HF_MODEL
@@ -458,7 +468,7 @@ def plan_packed_prefill_groups(
         plen, cached = int(plen), int(cached)
         if cached > 0 or plen <= 0:
             continue
-        padded = int(get_padded_prefill_len(plen))
+        padded = int(gemma4_padded_prefill_len(plen))
         if padded > int(max_prefill_chunk_size):
             continue
         buckets.setdefault(padded, []).append(i)
@@ -686,6 +696,33 @@ def _g4_dram_bottom_up_bytes(view) -> int:
     return total
 
 
+TOKEN_READ_SHARD0_ENV = "GEMMA4_TOKEN_READ_SHARD0"
+# Blackhole mesh shapes where the one-shard decode readback is the default (measured: see token_read_shard0_default).
+TOKEN_READ_SHARD0_DEFAULT_SHAPES = ((1, 4), (1, 8))
+
+
+def token_read_shard0_default(mesh_device) -> bool:
+    """Whether a decode step's output (the sampler's tokens, or the logits of a host-sampled step) is read back from
+    device 0's replica alone instead of the whole replicated mesh tensor.
+
+    Under TP the decode logits are all-gathered inside the model and the device sampler's tokens are replicated, so
+    every chip holds the same bytes and ``Gemma4Model.process_output_decode`` consumes shard 0 only; a read of the
+    mesh tensor first pins one fresh host buffer per shard (PinnedMemoryCache::try_pin, 1-4 ms per read at TP 4..8),
+    the one-shard read pins one. ``GEMMA4_TOKEN_READ_SHARD0=1|0`` overrides. Policy when unset: on for the Blackhole
+    mesh shapes in ``TOKEN_READ_SHARD0_DEFAULT_SHAPES`` (those where the served A/B measured a win with the PCC
+    gates intact: the 12B 1x4 QB2 block, and the (1,8) Galaxy DP4 engine with the six port knobs together on the
+    12B and the 31B, see ``default_ccl_oneshot``), off elsewhere (Wormhole; a (1,8) line outside a Blackhole Galaxy,
+    e.g. the unmeasured P150x8 LoudBox: ``mesh_orientation.measured_shape_default``).
+    Never on the lane engine (each lane's chip holds its own rows) or under a row-sharded sampler
+    (``sampling_dp > 1``), whatever the env says: ``_g4_shard0_read_ok``.
+    """
+    env = os.environ.get(TOKEN_READ_SHARD0_ENV, "").strip().lower()
+    if env:
+        return env in ("1", "true", "yes", "on")
+    shape = tuple(int(s) for s in mesh_device.shape) if hasattr(mesh_device, "shape") else ()
+    return is_blackhole() and measured_shape_default(shape, TOKEN_READ_SHARD0_DEFAULT_SHAPES)
+
+
 class ChunkedPrefillPageTableGuardMixin:
     """Gemma4 prefill guards + async decode continuity (no ``tt_transformers`` edits).
 
@@ -820,6 +857,14 @@ class ChunkedPrefillPageTableGuardMixin:
                 return int(pt.shape[0]) if pt.dim() > 1 else 1
         return None
 
+    @staticmethod
+    def _page_tables_identity(page_tables_per_layer):
+        """What makes a per-layer host table list the one already installed: the same tensor objects (kept alive
+        by the record, so an id cannot be reused by a later table) at the same in-place version, in order."""
+        return tuple(
+            (id(pt), int(pt._version)) if isinstance(pt, torch.Tensor) else None for pt in page_tables_per_layer
+        )
+
     @classmethod
     def _install_per_layer_page_tables(cls, model, page_tables_per_layer, *, writer):
         """H2D the per-layer tables into the persistent buffers for their row count and record the writer.
@@ -828,7 +873,10 @@ class ChunkedPrefillPageTableGuardMixin:
         a prefill must re-upload after a decode wrote (its trace inputs rewrite the device table), so a prefill
         forces the upload unless the last writer for this row count was prefill: then the host-side "unchanged"
         shortcut of ``update_persistent_per_layer_page_tables`` may skip the H2D (the chunks of one long prompt,
-        back-to-back prefills on the same table).
+        back-to-back prefills on the same table). A prefill handing this row count the very host tables it
+        already holds (the same tensor objects, unmodified: the restore after a sequential per-user prefill, the
+        chunks of one prompt) is not even compared: the per-layer pad-and-compare of every layer is the host
+        cost of an install when nothing changed (``install=...xN`` on the prefill perf line).
         """
         if not hasattr(model, "update_persistent_per_layer_page_tables"):
             return
@@ -837,8 +885,16 @@ class ChunkedPrefillPageTableGuardMixin:
         if writers is None:
             writers = {}
             model._g4_page_table_writer_by_rows = writers
+        installed = getattr(model, "_g4_page_tables_installed_by_rows", None)
+        if installed is None:
+            installed = {}
+            model._g4_page_tables_installed_by_rows = installed
         last_writer = writers.get(rows) if rows is not None else None
         force = writer == "prefill" and last_writer != "prefill"
+        identity = cls._page_tables_identity(page_tables_per_layer)
+        held = installed.get(rows) if rows is not None else None
+        if writer == "prefill" and not force and held is not None and held[0] == identity:
+            return  # the device already holds exactly these tables, written by prefill
         t0 = time.perf_counter()
         model.update_persistent_per_layer_page_tables(page_tables_per_layer, force=force)
         add = getattr(model, "_g4_pf_add", None)
@@ -848,6 +904,8 @@ class ChunkedPrefillPageTableGuardMixin:
         if rows is None:
             return
         writers[rows] = writer
+        # The tensors are kept with the identity so their ids stay theirs while the record lives.
+        installed[rows] = (identity, list(page_tables_per_layer)) if writer == "prefill" else None
 
     @classmethod
     def _page_tables_written_by_prefill(cls, models, per_submesh) -> bool:
@@ -1140,6 +1198,64 @@ class ChunkedPrefillPageTableGuardMixin:
 
         return trace_id, (tt_tokens, tt_log_probs), trace_input
 
+    # ── GEMMA4_PREFILL_PAD_BUCKETS: the shared loop's call cut back to Gemma 4's own bucket (warmup_isls) ──────
+    def _g4_log_pad_trim(self, width, trim, path):
+        """One INFO line per (padded width, bucket, path) per process, then DEBUG: the shared loop's own
+        "Prefill seq len: 1024" line precedes every trimmed call and would otherwise be the only trace of the
+        width the device ran."""
+        seen = getattr(self, "_g4_pad_trims_logged", None)
+        if seen is None:
+            seen = self._g4_pad_trims_logged = set()
+        key = (int(width), int(trim), path)
+        log = logger.debug if key in seen else logger.info
+        seen.add(key)
+        log(
+            "Gemma4 prefill padding: the {} call padded to {} tokens runs at the {}-token bucket "
+            "(GEMMA4_PREFILL_PAD_BUCKETS)",
+            path,
+            width,
+            trim,
+        )
+
+    def _g4_trim_prefill_tokens(self, tokens, kwargs, num_cached_tokens, path="eager"):
+        """``tokens`` cut to Gemma 4's bucket when the knob names one below the width the shared loop padded to
+        (``prefill_trim_width``: single user, the rows from ``last_token_idx``); every other call keeps its width,
+        as does one whose ids past the bucket are not the loop's zero pad."""
+        trim = prefill_trim_width(
+            int(tokens.shape[-1]),
+            kwargs.get("last_token_idx"),
+            num_cached_tokens,
+            kwargs.get("batch_size", 1),
+        )
+        if trim is None or tokens.dim() != 2 or int(tokens.shape[0]) != 1:
+            return tokens
+        if bool(torch.count_nonzero(tokens[:, trim:])):
+            logger.warning(
+                "Gemma4 prefill padding: ids past the {}-token bucket of a {}-token call are not pad; keeping "
+                "the width",
+                trim,
+                int(tokens.shape[-1]),
+            )
+            return tokens
+        self._g4_log_pad_trim(int(tokens.shape[-1]), trim, path)
+        return tokens[:, :trim]
+
+    def _g4_trim_trace_prefill_call(self, args, kwargs):
+        """The traced single-user call (``prefill_ids`` first, ``prefill_seq_len`` naming the trace key) at
+        Gemma 4's bucket: the key, the captured shape and every replay follow it, and the warmup sweep's mock
+        prompt at that length captures it at boot. Batched calls and the multi-chunk walk keep theirs."""
+        prefill_ids = args[0] if args else kwargs.get("prefill_ids")
+        if prefill_ids is None or not hasattr(prefill_ids, "shape"):
+            return args, kwargs
+        cut = self._g4_trim_prefill_tokens(prefill_ids, kwargs, kwargs.get("num_cached_tokens", 0) or 0, path="traced")
+        if cut is prefill_ids:
+            return args, kwargs
+        kwargs = dict(kwargs, prefill_seq_len=int(cut.shape[-1]))
+        if args:
+            return (cut,) + tuple(args[1:]), kwargs
+        kwargs["prefill_ids"] = cut
+        return args, kwargs
+
     def _easy_trace_prefill(self, *args, **kwargs):
         page_table = kwargs.get("page_table")
         if page_table is None and len(args) >= 2:
@@ -1165,6 +1281,10 @@ class ChunkedPrefillPageTableGuardMixin:
         # Traced multi-chunk always needs the full mapping so every chunk
         # (including sp0) builds a ``chunk_page_table`` for absolute fill.
         force_chunk_pt = bool(kwargs.pop("force_chunk_page_table", False))
+        if not force_chunk_pt:
+            # GEMMA4_PREFILL_PAD_BUCKETS: the single-chunk call at Gemma 4's bucket (the chunk walk's chunks are
+            # whole buckets and keep the chunk's key)
+            args, kwargs = self._g4_trim_trace_prefill_call(args, kwargs)
         if not kwargs.get("num_cached_tokens") and kwargs.get("full_page_table") is not None and not force_chunk_pt:
             kwargs["full_page_table"] = None
         # Defer lm_head outside the trace: capture returns post-norm hidden
@@ -1179,6 +1299,18 @@ class ChunkedPrefillPageTableGuardMixin:
         # The row of the 32-row last-token tile this user's logits land on (the shared loop reads
         # ``(last_token_idx - num_cached_tokens) % 32``); ``_append_prefill_result`` slices it on device.
         self._g4_pf_row = self._g4_prefill_row_record(kwargs.get("last_token_idx"), kwargs.get("num_cached_tokens", 0))
+        # GEMMA4_PREFILL_TAIL_IN_TRACE: the capture and every replay slice the last-token tile at the persistent
+        # bounds, so they take this call's tile before the forward (a pending bucket's compile pass is a real
+        # result too); without a row record (no index) the first tile keeps the capture in range.
+        if int(kwargs.get("batch_size", 1) or 1) == 1:
+            tile_start = (
+                ((self._g4_pf_row[0] - int(kwargs.get("num_cached_tokens", 0) or 0)) // 32) * 32
+                if self._g4_pf_row is not None
+                else 0
+            )
+            for m in self.model:
+                if getattr(m, "_prefill_tail_in_trace", False):
+                    m._write_prefill_tail_bounds(tile_start)
         t0 = time.perf_counter()
         try:
             if force_chunk_pt:
@@ -1427,6 +1559,15 @@ class ChunkedPrefillPageTableGuardMixin:
                 else:
                     attn._release_sliding_prefill_tail(clear_persistent=clear_persistent)
 
+    def _sliding_tail_pool_slots(self):
+        """Slots in a sliding layer's boot-allocated tail pool, or None when no layer has one."""
+        for model in self.model:
+            for layer in getattr(model, "layers", []):
+                pool = getattr(getattr(layer, "self_attn", None), "_tail_pool", None)
+                if pool:
+                    return len(pool)
+        return None
+
     def _bind_sliding_tail_key(self, req_key):
         for model in self.model:
             for layer in getattr(model, "layers", []):
@@ -1434,9 +1575,83 @@ class ChunkedPrefillPageTableGuardMixin:
                 if cfg is not None:
                     cfg._g4_active_req_key = req_key
 
+    def _g4_prefill_pieces(self, tokens, page_table, kv_cache, num_cached_tokens, kwargs):
+        """``plan_prefill_pieces`` for an eager single-user text call, or None: the knob off, a piece of a split
+        call, a batched or multimodal call, no paged KV, a bounded sliding cache (its last chunk is ring-aligned),
+        lane-sharded tables, the traced chunk walk, or per-layer token inputs."""
+        if getattr(self, "_g4_in_prefill_pieces", False) or not prefill_split_enabled():
+            return None
+        last = kwargs.get("last_token_idx")
+        if page_table is None or kv_cache is None or last is None or isinstance(last, (list, tuple)):
+            return None
+        if int(kwargs.get("batch_size", 1) or 1) != 1 or not isinstance(kwargs.get("user_id", 0), int):
+            return None
+        if tokens.dim() != 2 or int(tokens.shape[0]) != 1 or torch.is_tensor(kwargs.get("pixel_values")):
+            return None
+        model_id = kwargs.get("model_id", -1)
+        model = self.model[model_id]
+        if getattr(model, "_g4_mm_prefill_blocks", None) or getattr(model, "_g4_mm_prefill_embeds", None) is not None:
+            return None
+        if bool(getattr(model, "hidden_size_per_layer_input", 0)) or self._uses_bounded_sliding_kv(model_id):
+            return None
+        if bool(getattr(getattr(model, "mesh_config", None), "lane_sharded", False)) or chunked_prefill_trace_enabled():
+            return None
+        rows = int(last) - int(num_cached_tokens or 0) + 1
+        chunk = int(self.model_args[model_id].max_prefill_chunk_size)
+        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+
+    def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
+        """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
+        piece's logits are returned (each earlier piece's last-token logits are dropped)."""
+        logger.debug(
+            "Gemma4 prefill pieces (GEMMA4_PREFILL_SPLIT): {} rows padded to {} after {} cached -> {}",
+            int(kwargs["last_token_idx"]) - int(num_cached_tokens or 0) + 1,
+            int(tokens.shape[-1]),
+            int(num_cached_tokens or 0),
+            pieces,
+        )
+        done, out = 0, None
+        # One request, one sequential row: activate it once and hold it across the pieces (every piece re-enters
+        # this method, whose activation would otherwise move the row cursor to the next user).
+        self._activate_sequential_per_layer_row(page_table)
+        held = [(m, getattr(m, "_sequential_row_active", False)) for m in self.model]
+        for m, _ in held:
+            m._sequential_row_active = True
+        self._g4_in_prefill_pieces = True
+        try:
+            for width, rows in pieces:
+                piece = tokens[:, done : done + rows]
+                if width > rows:
+                    piece = torch.nn.functional.pad(piece, (0, width - rows))
+                if isinstance(out, ttnn.Tensor):
+                    ttnn.deallocate(out)
+                piece_kwargs = dict(kwargs, last_token_idx=int(num_cached_tokens or 0) + done + rows - 1)
+                out = self.prefill_forward_single_user_text(
+                    piece,
+                    page_table,
+                    kv_cache=kv_cache,
+                    num_cached_tokens=int(num_cached_tokens or 0) + done,
+                    **piece_kwargs,
+                )
+                done += rows
+        finally:
+            self._g4_in_prefill_pieces = False
+            for m, was_active in held:
+                m._sequential_row_active = was_active
+        return out
+
     def prefill_forward_single_user_text(
         self, tokens, page_table=None, *, kv_cache=None, num_cached_tokens=0, **kwargs
     ):
+        # GEMMA4_PREFILL_SPLIT: a call whose padding fills most of its last chunk runs as exact pieces + a tail at
+        # its own bucket (warmup_isls.plan_prefill_pieces)
+        pieces = self._g4_prefill_pieces(tokens, page_table, kv_cache, num_cached_tokens, kwargs)
+        if pieces is not None:
+            return self._g4_prefill_in_pieces(tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs)
+        # GEMMA4_PREFILL_PAD_BUCKETS: the shared loop padded ``tokens`` to its bucket (1024 for 129..1024 rows);
+        # the call runs at Gemma 4's own bucket from here on (the page-table trim, the sliding-tail generation's
+        # expected continuation offset and the multimodal embedding suffix all follow ``tokens.shape[-1]``).
+        tokens = self._g4_trim_prefill_tokens(tokens, kwargs, num_cached_tokens)
         # vLLM multimodal: the shared per-user loop hands every user its ``pixel_values``
         # entry; the bridge stages the user's host-merged prompt embeddings there
         # (``_stage_multimodal_prefill``) and text users carry None.
@@ -1473,27 +1688,37 @@ class ChunkedPrefillPageTableGuardMixin:
                 # slot 0 legitimately starts at block id 0, and a falsy key
                 # would silently bypass the pool for that request.
                 req_key = int(pt2d[0, 0]) + 1
-        # Slot source: global_user_id (lane-sharded paths) or the per-call user_id kwarg. Batched prefill
-        # passes a list and stays on the legacy key (it requires num_cached==0, so cold-start reset isolates it).
-        _slot_src = _gid if isinstance(_gid, int) else kwargs.get("user_id")
-        if req_key is not None and isinstance(_slot_src, int):
-            # Prefix caching lets first-block ids collide across requests, so key the stash on the slot plus a
-            # per-slot generation; a start offset other than the slot's expected continuation begins a new one.
-            _slot = int(_slot_src)
+        # Tail owner: global_user_id on lane-sharded paths, else the request's own page key. The shared sequential
+        # loop's user_id is the row of a one-row page table (always 0), so keying on it hands one request's window to
+        # another. Batched prefill passes a list and stays on the legacy key (it requires num_cached==0, so
+        # cold-start reset isolates it).
+        is_single_request_call = isinstance(_gid, int) or isinstance(kwargs.get("user_id"), int)
+        if req_key is not None and is_single_request_call:
+            # Each owner keeps a generation; a start offset other than the owner's expected continuation begins a
+            # new one. The page key is unique per live request only because bounded rings refuse prefix caching
+            # (generator_vllm.py); requests sharing a first block would share an owner and could bind each other's tail.
+            _owner = int(_gid if isinstance(_gid, int) else req_key)
             _start = int(num_cached_tokens or 0)
-            _gens = getattr(self, "_g4_slot_tail_gen", None)
+            _gens = getattr(self, "_g4_tail_gen_by_owner", None)
             if _gens is None:
                 _gens = {}
-                self._g4_slot_tail_gen = _gens
-            _gen, _expected = _gens.get(_slot, (0, None))
+                self._g4_tail_gen_by_owner = _gens
+            _gen, _expected = _gens.pop(_owner, (0, None))  # re-inserted below, so the dict runs oldest first
             if _start == 0 or _expected is None or _start != _expected:
                 if _gen:
                     # Release the previous generation's tail on every layer, or dead keys exhaust the pool
                     # and grow the spill dict without bound.
-                    self._release_all_sliding_prefill_tails(req_key=((_slot + 1) << 24) + _gen)
+                    self._release_all_sliding_prefill_tails(req_key=((_owner + 1) << 24) + _gen)
                 _gen += 1
-            _gens[_slot] = (_gen, _start + int(tokens.shape[-1]))
-            req_key = ((_slot + 1) << 24) + _gen
+            _gens[_owner] = (_gen, _start + int(tokens.shape[-1]))
+            req_key = ((_owner + 1) << 24) + _gen
+            # Page-keyed owners never learn their request finished, so keep at most a pool's worth of them.
+            tail_pool_slots = self._sliding_tail_pool_slots()
+            if not isinstance(_gid, int) and tail_pool_slots:
+                while len(_gens) > tail_pool_slots:
+                    _oldest, (_oldest_gen, _) = next(iter(_gens.items()))
+                    del _gens[_oldest]
+                    self._release_all_sliding_prefill_tails(req_key=((_oldest + 1) << 24) + _oldest_gen)
         self._bind_sliding_tail_key(req_key)
         if page_table is not None and kv_cache is not None:
             block_size = self._effective_paged_block_size(kv_cache)
@@ -2229,10 +2454,10 @@ class ChunkedPrefillPageTableGuardMixin:
         the persistent inputs precedes the capture (no program may load inside it). The capture is an allocation
         event for the decode-trace guard. Returns True when the bucket is (now) captured."""
         from models.demos.gemma4.tt.lane_prefill import (
-            TRACE_SEQ_LENS,
             lane_kv_pool_blocks,
             lane_lmhead_in_trace_enabled,
             lane_trace_capture_width,
+            lane_trace_seq_lens,
             lane_unique_block_rows,
         )
         from models.tt_transformers.tt.common import copy_host_to_device
@@ -2249,7 +2474,7 @@ class ChunkedPrefillPageTableGuardMixin:
         lanes = int(mesh_cfg.lanes)
         lane_slots = int(getattr(model, "lane_slots", 0) or 32)
         max_chunk = int(self.model_args[0].max_prefill_chunk_size)
-        if S not in TRACE_SEQ_LENS or k < 1 or k > lane_slots or k * S > max_chunk:
+        if S not in lane_trace_seq_lens() or k < 1 or k > lane_slots or k * S > max_chunk:
             raise ValueError(f"lane prefill trace bucket {k}x{S} outside the chunk {max_chunk} / slots {lane_slots}")
         model_kv = kv_cache[0] if isinstance(kv_cache, (list, tuple)) else kv_cache
         block_size = self._effective_paged_block_size(model_kv)
@@ -2461,6 +2686,15 @@ class ChunkedPrefillPageTableGuardMixin:
                     moved,
                 )
                 self._g4_lane_trace_registry().pop((k, S), None)
+                # The frame's trace goes back to the trace region with the frame: a popped id kept its trace
+                # buffers for the life of the process (the decode-trace leak of 2026-10-18, here per frame; the
+                # 32x128 frame alone is a sizeable slice of the region). The last replay of this frame was read
+                # back before this call, so nothing of it is in flight. Its persistent inputs and output go with
+                # the registry entry.
+                try:
+                    ttnn.release_trace(mesh, entry["trace_id"])
+                except Exception as e:  # noqa: BLE001 - the frame is off either way; the region keeps the buffers
+                    logger.warning("Gemma4: releasing the dropped lane prefill trace {}x{} raised {!r}", k, S, e)
                 return None
             t_stage = time.perf_counter()
             legacy = fit_table_width(page_tables.to(torch.int32), entry["needed_blocks"])
@@ -2839,24 +3073,163 @@ class ChunkedPrefillPageTableGuardMixin:
             wrote = True
         return wrote
 
-    def sample_decode_on_device(
+    def _g4_shard0_read_ok(self, model) -> bool:
+        """Whether ``model``'s decode outputs are the same on every chip, so one shard is the whole answer."""
+        mesh = getattr(model, "mesh_device", None)
+        if mesh is None or not hasattr(mesh, "get_num_devices") or mesh.get_num_devices() <= 1:
+            return False
+        if getattr(model, "_lane_sharded", False) or int(getattr(model, "sampling_dp", 1) or 1) > 1:
+            return False
+        return token_read_shard0_default(mesh)
+
+    def read_decode_output(self, tt_out, async_read=False, sample_rows=None):
+        """``Generator.read_decode_output`` reading device 0's replica of each rank's decode output (the tokens or
+        the logits; log probs stay on the shared path) when ``token_read_shard0_default`` says so. The host tensor is
+        then a one-shard tensor, which ``Gemma4Model.process_output_decode`` reads as it is; the events under
+        ``async_read`` are recorded per rank as the shared reader does."""
+        outputs = list(tt_out) if isinstance(tt_out, (list, tuple)) else None
+        if (
+            sample_rows is not None
+            or outputs is None
+            or len(outputs) != len(self.model)
+            or not all(
+                isinstance(out[0] if isinstance(out, tuple) else out, ttnn.Tensor) and self._g4_shard0_read_ok(model)
+                for out, model in zip(outputs, self.model)
+            )
+        ):
+            return super().read_decode_output(tt_out, async_read, sample_rows)
+        host_outputs, read_events = [], []
+        for out, model in zip(outputs, self.model):
+            main = out[0] if isinstance(out, tuple) else out
+            host = ttnn.get_device_tensors(main)[0].cpu(blocking=not async_read)
+            if isinstance(out, tuple):
+                log_probs = out[1]
+                host = (host, log_probs.cpu(blocking=not async_read) if log_probs is not None else None)
+            host_outputs.append(host)
+            if async_read:
+                read_events.append(ttnn.record_event(model.mesh_device, 0))
+        return (host_outputs, read_events) if async_read else host_outputs
+
+    # ── GEMMA4_SAMPLING_TRACE: bucket-keyed replay of the device sampler (tt/model.py sampling_trace_default) ──
+    def _g4_sampling_trace_on(self, model_id: int = 0) -> bool:
+        """Whether ``model_id`` replays its sampling trace (its ``_tt_disable_sampling_trace`` is off)."""
+        model = self.model[model_id]
+        return getattr(model, "sampling", None) is not None and not getattr(model, "_tt_disable_sampling_trace", True)
+
+    def _g4_decode_warmup_open(self) -> bool:
+        """Whether sampling traces may still be captured lazily (the decode warmup sweep has not completed; a
+        generator without a warmup sweep, the metal demo, captures on first use as the shared generator does)."""
+        return not getattr(self, "_decode_warmup_complete", False)
+
+    def _g4_sampling_bucket_of(self, prepared):
+        """The decode bucket a prepared capture belongs to: the rows of its page-table input (the batch of its
+        trace key on every non-lane mesh, where the sampling trace applies), else the bucket the capturing caller
+        noted (``_g4_sampling_trace_bucket``), else None (the shared capture then lands in the sampler's current
+        namespace and no bucket replays it)."""
+        from models.tt_transformers.tt.generator import DECODE_PAGE_TABLE_INPUT_IDX
+
+        noted = self.__dict__.pop("_g4_sampling_trace_bucket", None)
+        try:
+            page_table = prepared["device_inputs"][0][DECODE_PAGE_TABLE_INPUT_IDX]
+        except (KeyError, IndexError, TypeError):
+            page_table = None
+        if page_table is not None and len(page_table.shape) == 2:
+            return int(page_table.shape[0])
+        return noted
+
+    def _g4_note_sampling_key(self, sampling_module) -> None:
+        """Record that the sampler's current key ran (eagerly or traced): its programs are warm, so a later
+        capture of that key may skip the eager pre-compile pass."""
+        warm = self.__dict__.setdefault("_g4_sampling_warm_keys", set())
+        warm.add(
+            (
+                bool(sampling_module._penalties_active),
+                bool(getattr(sampling_module, "_log_probs_active", False)),
+                bool(sampling_module.tt_sampling.force_argmax_sampling),
+            )
+        )
+
+    def _g4_sampling_trace_replay_ok(self, sampling_module, grammar_bitmask) -> bool:
+        """Whether this sample may go through the sampler's trace: the plain keys only (no penalties, log probs or
+        grammar mask: those programs allocate per step and stay eager, as the explicit-seed path does inside
+        ``SamplingGenerator.sample``), and outside the warmup only a key whose trace is already captured (a lazy
+        capture under a live request would allocate under the decode trace's allocation guard)."""
+        if grammar_bitmask is not None or sampling_module._penalties_active:
+            return False
+        if getattr(sampling_module, "_log_probs_active", False):
+            return False
+        if self.__dict__.get("_prev_decode_batch") is None:
+            return False  # no decode step named its bucket yet
+        if self._g4_decode_warmup_open():
+            return True
+        _, slot = sampling_module._trace_slot(False, False, sampling_module.tt_sampling.force_argmax_sampling, False)
+        return slot["id"] is not None
+
+    def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
+        """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
+        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
+        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
+        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
+        (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
+        if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
+            return
+        _trace_ids, tt_out_trace, *device_inputs = recorded
+        warm = self.__dict__.get("_g4_sampling_warm_keys", set())
+        for i, model in enumerate(self.model):
+            sampling = getattr(model, "sampling", None)
+            if sampling is None or not self._g4_sampling_trace_on(i):
+                continue
+            logits = tt_out_trace[i]
+            logits = logits[0] if isinstance(logits, tuple) else logits
+            tt_out_tok = self._decode_token_feedback_buffer(model, device_inputs[i])
+            tt_sampling = sampling.tt_sampling
+            log_probs = tt_sampling.log_probs_calculator
+            saved = (
+                sampling._penalties_active,
+                getattr(sampling, "_log_probs_active", False),
+                tt_sampling._force_argmax_sampling,
+                list(log_probs.logprobs_enabled),
+                list(log_probs.num_logprobs),
+            )
+            try:
+                sampling._penalties_active = False
+                sampling._log_probs_active = False
+                log_probs.set_log_probs_mode(False, num_logprobs=0)
+                if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
+                    tt_sampling._force_argmax_sampling = True
+                    _, slot = sampling._trace_slot(False, False, True, False)
+                    if slot["id"] is None:
+                        sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                        logger.info(
+                            "Gemma4 sampling trace: captured bucket {} (greedy) after a decode-trace capture",
+                            sampling._active_trace_bucket,
+                        )
+            finally:
+                sampling._penalties_active = saved[0]
+                sampling._log_probs_active = saved[1]
+                tt_sampling._force_argmax_sampling = saved[2]
+                log_probs.set_log_probs_mode(saved[3], num_logprobs=saved[4])
+
+    def _sample_decode(
         self,
         tt_logits,
         sampling_params,
-        start_pos=None,
-        prompt_tokens=None,
-        output_tokens=None,
-        slot_remap=None,
-        enable_trace=False,
         *,
-        reload_sampling_params: bool,
-        reset_sampling_state: bool,
-        reload_inputs: bool | None = None,
-        skip_precompile: bool = False,
+        start_pos,
+        prompt_tokens,
+        output_tokens,
+        slot_remap,
+        enable_trace,
+        skip_precompile,
+        reload_inputs,
+        reload_sampling_params,
+        reset_sampling_state,
+        grammar_bitmask,
     ):
         """Eager ``tt_out_tok`` inject for padded decode feedback (#51186).
 
-        Shared ``Generator.sample_decode_on_device`` only passes ``tt_out_tok`` when
+        Both ``sample_decode_on_device`` and ``sample_deferred_decode`` sample here.
+        Shared ``Generator._sample_decode`` only passes ``tt_out_tok`` when
         the sampling *trace* is enabled. Gemma4 skips sampling traces
         (``_tt_disable_sampling_trace``), so inject the padded feedback buffer for
         eager sample. Sync only after a real eager writeback — unconditional
@@ -2879,18 +3252,27 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling_module = getattr(self.model[i], "sampling", None)
                 if sampling_module is None:
                     continue
+                if self._g4_sampling_trace_on(i):
+                    # the sampling trace of this decode bucket (its logits buffer and token feedback)
+                    sampling_module.set_trace_bucket(self._prev_decode_batch)
                 feedback = self._gemma4_eager_token_feedback_buffer(i)
                 if feedback is None:
                     continue
                 orig_sample = sampling_module.sample
 
-                def _make_sample(orig, fb):
+                def _make_sample(orig, fb, module):
                     def _sample(logits, *, enable_trace=True, tt_out_tok=None, **kwargs):
                         nonlocal wrote_feedback
                         if tt_out_tok is None:
                             tt_out_tok = fb
                             if not enable_trace:
                                 wrote_feedback = True
+                        if enable_trace and not self._g4_sampling_trace_replay_ok(
+                            module, kwargs.get("grammar_bitmask")
+                        ):
+                            enable_trace = False  # GEMMA4_SAMPLING_TRACE: this key samples eagerly
+                            wrote_feedback = True
+                        self._g4_note_sampling_key(module)
                         return orig(
                             logits,
                             enable_trace=enable_trace,
@@ -2900,10 +3282,10 @@ class ChunkedPrefillPageTableGuardMixin:
 
                     return _sample
 
-                sampling_module.sample = _make_sample(orig_sample, feedback)
+                sampling_module.sample = _make_sample(orig_sample, feedback, sampling_module)
                 restores.append((sampling_module, orig_sample))
 
-            out = super().sample_decode_on_device(
+            out = super()._sample_decode(
                 tt_logits,
                 sampling_params,
                 start_pos=start_pos,
@@ -2915,6 +3297,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
             if host_commit:
                 try:
@@ -2965,11 +3348,22 @@ class ChunkedPrefillPageTableGuardMixin:
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        grammar_bitmask: torch.Tensor | None = None,
         skip_trace_precompile: bool = False,
         prepare_trace: bool = False,
         **kwargs,
     ):
         """Gemma4 decode with batch-keyed traces and explicit reload commands."""
+        if self._deferred_decode_sampling_failed:
+            raise RuntimeError(
+                "a prior deferred device-sampling step failed after decode "
+                "submission; restart the model runner before decoding again"
+            )
+        if self._pending_deferred_decode_sampling is not None:
+            raise RuntimeError(
+                "decode_forward cannot submit another decode before the "
+                "previous deferred device-sampling payload is consumed"
+            )
         if "reset_batch" in kwargs:
             raise TypeError("reset_batch is not supported by decode input update contract v1")
         # Sequential prefill narrows per-layer tables to one row; decode needs
@@ -3017,7 +3411,20 @@ class ChunkedPrefillPageTableGuardMixin:
             )
 
         if defer_device_sampling and on_device_sampling:
-            return tt_decode_output
+            deferred = DeferredDecodeSampling(
+                tt_logits=tt_decode_output,
+                start_pos=start_pos,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                enable_trace=enable_trace,
+                skip_precompile=skip_trace_precompile,
+                reload_inputs=reload_inputs,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            self._pending_deferred_decode_sampling = deferred
+            return deferred
         if sampling_params is not None:
             tt_decode_output = self.sample_decode_on_device(
                 tt_decode_output,
@@ -3031,6 +3438,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_trace_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
         if read_from_device:
             to_host = self.read_decode_output(tt_decode_output)
@@ -3054,10 +3462,17 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _record_decode_trace_text(self, prepared):
         previous = [getattr(m, "_active_page_tables_per_layer", None) for m in self.model]
+        bucket = self._g4_sampling_bucket_of(prepared)
+        for i, model in enumerate(self.model):
+            sampling = getattr(model, "sampling", None)
+            if sampling is not None and bucket is not None and self._g4_sampling_trace_on(i):
+                sampling.set_trace_bucket(int(bucket))  # the shared capture below lands in this bucket's slot
         try:
             for model, tables in zip(self.model, prepared["gemma4_page_tables"]):
                 model._active_page_tables_per_layer = tables
-            return super()._record_decode_trace_text(prepared)
+            recorded = super()._record_decode_trace_text(prepared)
+            self._g4_capture_sampling_traces(prepared, recorded)
+            return recorded
         finally:
             for model, tables in zip(self.model, previous):
                 model._active_page_tables_per_layer = tables
@@ -3183,6 +3598,7 @@ class ChunkedPrefillPageTableGuardMixin:
         if baseline is None:
             # Captured by a warmup path: the level at this first replay is the baseline.
             self._g4_trace_alloc_baseline[decode_trace_key] = self._g4_alloc_levels()
+            self._g4_guard_snapshot()
             return False
         if not getattr(self, "_g4_alloc_check_pending", True):
             # nothing but replays since the last check: no new persistent allocation (the ``alloc`` arming
@@ -3199,6 +3615,7 @@ class ChunkedPrefillPageTableGuardMixin:
             # The level right after the capture can still include tensors the warmup frees later; the
             # lowest level seen at a replay is the true quiescent baseline, so track it downwards.
             self._g4_trace_alloc_baseline[decode_trace_key] = tuple(min(b, c) for b, c in zip(baseline, current))
+            self._g4_guard_snapshot()
             return False
         limit = int(os.environ.get("GEMMA4_TRACE_ALLOC_GUARD_MAX", "8"))
         now = time.monotonic()
@@ -3232,10 +3649,220 @@ class ChunkedPrefillPageTableGuardMixin:
             self._g4_trace_guard_recaptures,
             limit,
         )
+        if self._g4_guard_dump_on():
+            self._g4_guard_dump(self._g4_trace_guard_recaptures, limit)
         return True
 
-    def _g4_release_decode_traces(self, reason: str) -> None:
-        """Release every captured decode trace (and the sampling traces bound to its logits)."""
+    # GEMMA4_TRACE_GUARD_DUMP=1 names the trigger of a fire: one WARNING line per fire listing the allocator blocks
+    # that exist at the fire and did not at the baseline (the allocated entries of the DRAM and L1 block tables,
+    # snapshotted at every baseline the guard takes or keeps), split into the blocks below the largest free gap
+    # (the ones the guard counts) and above it (kernel binaries and other top-down allocations, never counted), as
+    # a histogram per (type, size, region) and per block with the ttnn tensors the generator or a model holds at
+    # that address (one walk through attributes, containers and the objects on the way -- the sampler and its
+    # state, a layer's attention, the drafter decoder -- keyed by buffer address and by id), plus the tensors held
+    # now that were not held at the baseline. Without a block table the line carries the allocator statistics
+    # instead (allocated and largest free bytes per bank, baseline -> now). Off (the default): nothing is read,
+    # snapshotted or walked.
+    #   Gemma4: trace guard dump (re-capture N/MAX): K new block(s), +B B per bank; counted below the largest free
+    #   gap: J block(s), +C B; histogram: TYPE SIZEB xN below|above, ...; blocks: TYPE SIZEB@ADDR below|above
+    #   owner=PATH DTYPE [SHAPE]; ..., ... | new tensors held: PATH DTYPE [SHAPE], ... | no block table: TYPE
+    #   allocated A -> B, largest free C -> D
+    _G4_GUARD_DUMP_ENTRIES = 32
+
+    @staticmethod
+    def _g4_guard_dump_on() -> bool:
+        return os.environ.get("GEMMA4_TRACE_GUARD_DUMP", "0") == "1"
+
+    def _g4_guard_views(self):
+        """``{"DRAM": view, "L1": view}`` of the first mesh; a view that cannot be read is left out."""
+        args = getattr(self, "model_args", None) or []
+        mesh = getattr(args[0], "mesh_device", None) if args else None
+        views = {}
+        for name, buffer_type in (("DRAM", ttnn.BufferType.DRAM), ("L1", ttnn.BufferType.L1)):
+            try:
+                views[name] = ttnn.get_memory_view(mesh, buffer_type)
+            except Exception:  # noqa: BLE001 - diagnostics only
+                continue
+        return views
+
+    @staticmethod
+    def _g4_guard_blocks(view):
+        """``{(address, size)}`` of the allocated blocks of a memory view, or None without a block table."""
+        try:
+            table = list(view.block_table)
+        except Exception:  # noqa: BLE001
+            return None
+        if not table:
+            return None
+        return {
+            (int(b.get("address", 0)), int(b.get("size", 0)))
+            for b in table
+            if str(b.get("allocated", "")).lower() in ("yes", "true", "1")
+        }
+
+    @staticmethod
+    def _g4_guard_stats(view):
+        """(allocated bytes per bank, largest contiguous free bytes per bank) of a memory view."""
+        return tuple(
+            int(getattr(view, name, 0) or 0)
+            for name in ("total_bytes_allocated_per_bank", "largest_contiguous_bytes_free_per_bank")
+        )
+
+    def _g4_guard_tensors(self, budget=60000, max_depth=8):
+        """``{id(tensor): (path, tensor)}`` of every ttnn tensor the generator or its models hold, reached through
+        attributes and containers (dicts, lists, tuples, sets, and the ``__dict__`` of any object on the way: the
+        sampler, its penalties and seed state, a layer's attention and config, the drafter decoder); ``budget``
+        bounds the walk, ``max_depth`` the nesting. Host torch tensors, callables, modules and classes are leaves."""
+        found, seen, stack = {}, set(), []
+        roots = [("generator", self)] + [(f"model[{i}]", m) for i, m in enumerate(getattr(self, "model", None) or [])]
+        for name, root in roots:
+            stack.append((name, root, 0))
+        while stack and budget > 0:
+            path, value, depth = stack.pop()
+            budget -= 1
+            if callable(getattr(value, "buffer_address", None)):
+                found.setdefault(id(value), (path, value))
+                continue
+            if depth >= max_depth or id(value) in seen:
+                continue
+            if isinstance(value, (str, bytes, int, float, bool, type, torch.Tensor)) or value is None:
+                continue
+            if inspect.isroutine(value) or inspect.ismodule(value):
+                continue
+            seen.add(id(value))
+            if isinstance(value, dict):
+                items = [(f"{path}[{key!r}]", item) for key, item in value.items()]
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                items = [(f"{path}[{i}]", item) for i, item in enumerate(value)]
+            else:
+                attrs = getattr(value, "__dict__", None)
+                if not isinstance(attrs, dict):
+                    continue
+                items = [(f"{path}.{key}", item) for key, item in attrs.items()]
+            for item_path, item in items:
+                stack.append((item_path, item, depth + 1))
+        return found
+
+    @staticmethod
+    def _g4_guard_gap(view):
+        """The address the largest free block of a memory view starts at (the gap ``_g4_dram_bottom_up_bytes``
+        counts below), or None without a block table / free block."""
+        try:
+            table = list(view.block_table)
+        except Exception:  # noqa: BLE001
+            return None
+        gap_start, gap_size = None, -1
+        for b in table:
+            if str(b.get("allocated", "")).lower() in ("no", "false", "0") and int(b.get("size", 0)) > gap_size:
+                gap_start, gap_size = int(b.get("address", 0)), int(b.get("size", 0))
+        return gap_start
+
+    def _g4_guard_snapshot(self) -> None:
+        """GEMMA4_TRACE_GUARD_DUMP=1: the allocated blocks, allocator statistics and held tensors at a baseline."""
+        if not self._g4_guard_dump_on():
+            return
+        views = self._g4_guard_views()
+        self._g4_guard_baseline_state = {
+            "blocks": {name: self._g4_guard_blocks(view) for name, view in views.items()},
+            "stats": {name: self._g4_guard_stats(view) for name, view in views.items()},
+            "tensors": set(self._g4_guard_tensors()),
+        }
+
+    @staticmethod
+    def _g4_guard_describe(path, tensor):
+        try:
+            dtype = str(tensor.dtype).replace("DataType.", "")
+        except Exception:  # noqa: BLE001
+            dtype = "-"
+        try:
+            shape = "[" + ",".join(str(int(d)) for d in tensor.shape) + "]"
+        except Exception:  # noqa: BLE001
+            shape = "-"
+        return f"{path} {dtype} {shape}"
+
+    @staticmethod
+    def _g4_guard_capped(items, cap):
+        extra = len(items) - cap
+        return items[:cap] + ([f"and {extra} more"] if extra > 0 else [])
+
+    def _g4_guard_dump(self, n, limit) -> None:
+        """One WARNING line naming what grew since the baseline (``GEMMA4_TRACE_GUARD_DUMP=1``, after a fire)."""
+        state = getattr(self, "_g4_guard_baseline_state", None) or {"blocks": {}, "stats": {}, "tensors": set()}
+        views = self._g4_guard_views()
+        tensors = self._g4_guard_tensors()
+        by_address = {}
+        for path, tensor in tensors.values():
+            try:
+                by_address.setdefault(int(tensor.buffer_address()), []).append((path, tensor))
+            except Exception:  # noqa: BLE001 - a tensor whose address cannot be read is listed by id only
+                continue
+        entries, no_table, histogram = [], [], {}
+        count = total = counted = counted_bytes = 0
+        for name, view in views.items():
+            blocks = self._g4_guard_blocks(view)
+            before = state["blocks"].get(name)
+            if blocks is None or before is None:
+                was, now = state["stats"].get(name, (0, 0)), self._g4_guard_stats(view)
+                no_table.append(f"{name} allocated {was[0]} -> {now[0]}, largest free {was[1]} -> {now[1]}")
+                continue
+            gap = self._g4_guard_gap(view)
+            for address, size in sorted(blocks - before, key=lambda block: (-block[1], block[0])):
+                region = "below" if gap is None or address < gap else "above"
+                count += 1
+                total += size
+                if region == "below":
+                    counted += 1
+                    counted_bytes += size
+                histogram[(name, size, region)] = histogram.get((name, size, region), 0) + 1
+                owners = by_address.get(address)
+                owner = "; ".join(self._g4_guard_describe(p, t) for p, t in owners) if owners else "?"
+                entries.append(f"{name} {size}B@{address} {region} owner={owner}")
+        held = sorted(self._g4_guard_describe(p, t) for i, (p, t) in tensors.items() if i not in state["tensors"])
+        cap = self._G4_GUARD_DUMP_ENTRIES
+        bars = [
+            f"{name} {size}B x{times} {region}"
+            for (name, size, region), times in sorted(histogram.items(), key=lambda kv: (kv[0][0], -kv[0][1], kv[0][2]))
+        ]
+        line = (
+            f"Gemma4: trace guard dump (re-capture {n}/{limit}): {count} new block(s), +{total} B per bank; "
+            f"counted below the largest free gap: {counted} block(s), +{counted_bytes} B; histogram: "
+            + (", ".join(bars) if bars else "none")
+            + "; blocks: "
+            + (", ".join(self._g4_guard_capped(entries, cap)) if entries else "none")
+            + " | new tensors held: "
+            + (", ".join(self._g4_guard_capped(held, cap)) if held else "none")
+        )
+        if no_table:
+            line += " | no block table: " + "; ".join(no_table)
+        logger.warning("{}", line)
+
+    def _g4_note_decode_trace_captured(self, decode_trace_key) -> None:
+        """A decode trace was just captured for ``decode_trace_key``: its baseline is the level now, and every
+        other key's baseline is re-taken at that key's next replay.
+
+        A capture allocates the key's own trace inputs and output after the
+        other keys' captures (the 12B at TP8: the ``[32, V/8]`` bf16 logits,
+        262144 B per bank; a ``[batch, 4096]`` int32 page table, 16384 B per
+        bank per 8 rows; three 128 B controls: 328064 B per bank for the
+        batch-32 key, 278848 for a key of 8 rows or fewer). With per-key
+        baselines a key captured lazily after a release (a bucket first
+        replayed later) read as a stray allocation to the older keys' next
+        check, which released every trace again: a cascade of 0.7 s
+        re-captures, one per first use of a bucket (10 in one 32-user point
+        of the MTP rail). The capture's own buffers are this generator's,
+        not a stray allocation under a replay, so they move every baseline.
+        """
+        self._g4_trace_alloc_baseline = {decode_trace_key: self._g4_alloc_levels()}
+        self._g4_guard_snapshot()
+
+    def _g4_release_decode_traces(self, reason: str, *, in_warmup: bool = False) -> int:
+        """Release every captured decode trace (and the sampling traces bound to its logits).
+
+        Returns the number of traces released. ``in_warmup`` marks a release
+        the decode warmup itself caused (its buckets reallocating the
+        per-layer page tables), logged at INFO; any other release is a
+        WARNING.
+        """
         released = 0
         for _key, tids in list(self.trace_ids_decode.items()):
             if not tids:
@@ -3262,7 +3889,8 @@ class ChunkedPrefillPageTableGuardMixin:
         self.prev_page_table = None
         self._g4_trace_alloc_baseline = {}
         self._g4_recapture_without_precompile = True
-        logger.warning("Gemma4: released {} decode trace(s): {}", released, reason)
+        (logger.info if in_warmup else logger.warning)("Gemma4: released {} decode trace(s): {}", released, reason)
+        return released
 
     def _decode_forward_trace_text(
         self,
@@ -3296,6 +3924,7 @@ class ChunkedPrefillPageTableGuardMixin:
             # count update) against that request's device state, so only the graph is recorded.
             skip_precompile = skip_precompile or bool(getattr(self, "_g4_recapture_without_precompile", False))
             self._g4_recapture_without_precompile = False
+            self._g4_sampling_trace_bucket = batch  # the sampling traces of this capture (GEMMA4_SAMPLING_TRACE)
             trace_ids, tt_out_trace, *device_inputs = self._capture_decode_trace_text(
                 tokens,
                 current_pos,
@@ -3307,7 +3936,7 @@ class ChunkedPrefillPageTableGuardMixin:
             self.trace_ids_decode[decode_trace_key] = trace_ids
             self.trace_inputs_decode[decode_trace_key] = device_inputs
             self.trace_output_decode[decode_trace_key] = tt_out_trace
-            self._g4_trace_alloc_baseline[decode_trace_key] = self._g4_alloc_levels()
+            self._g4_note_decode_trace_captured(decode_trace_key)
             self._g4_alloc_dump(f"cap_b{batch}_")
 
         for i in range(self.data_parallel):
@@ -3527,11 +4156,12 @@ class Gemma4Generator(ChunkedPrefillPageTableGuardMixin, Generator):
             self.mode = Mode.DECODE
             for model in self.model:
                 model.switch_mode(Mode.DECODE)
+            key = (can_sample_on_device, int(decode_page_table.shape[0]) // self.data_parallel)
+            self._g4_sampling_trace_bucket = key[1]  # the sampling traces of this capture (GEMMA4_SAMPLING_TRACE)
             try:
                 trace_ids, outputs, *inputs = self._record_decode_trace_text(prepared_decode)
             finally:
                 self.mode = previous_mode
-            key = (can_sample_on_device, int(decode_page_table.shape[0]) // self.data_parallel)
             self.trace_ids_decode[key] = trace_ids
             self.trace_inputs_decode[key] = inputs
             self.trace_output_decode[key] = outputs
@@ -3611,7 +4241,7 @@ class Gemma4Generator(ChunkedPrefillPageTableGuardMixin, Generator):
             num_cached_per_user = align_num_cached_tokens_to_sdpa(num_cached_per_user)
             start_pos = num_cached_per_user
         prefill_seq_lens = [
-            get_padded_prefill_len(seq_len - num_cached)
+            gemma4_padded_prefill_len(seq_len - num_cached)
             for seq_len, num_cached in zip(prompt_lens_list, num_cached_per_user)
         ]
         is_harmony = tokens.shape[1] > 0 and int(tokens[0, 0]) == 200006
@@ -3996,7 +4626,7 @@ class Gemma4Generator(ChunkedPrefillPageTableGuardMixin, Generator):
             )
         prompt_len = int(tokens.shape[1])
         last_token_idx = (prompt_lens[0] if prompt_lens is not None else prompt_len) - 1
-        prefill_seq_len = get_padded_prefill_len(prompt_len)
+        prefill_seq_len = gemma4_padded_prefill_len(prompt_len)
 
         # 1. Vision -> valid projected soft tokens on device: [num_valid, text_hidden].
         _vision_t0 = time.perf_counter()

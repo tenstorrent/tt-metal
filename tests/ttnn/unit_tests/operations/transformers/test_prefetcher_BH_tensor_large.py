@@ -22,6 +22,8 @@ Every test delivers through DRAM-sender PrefetcherPipes
    spellings. See the comments on those tests for the capture-vs-replay semantics they cover.
 """
 
+import contextlib
+import gc
 import math
 import time
 import zlib
@@ -30,7 +32,7 @@ import torch
 import ttnn
 from loguru import logger
 
-from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_for_slow_dispatch
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_pcc
 from tests.ttnn.unit_tests.operations.prefetcher_common import (
     round_up as _round_up,
@@ -61,6 +63,11 @@ pytestmark = run_for_blackhole("Tensor prefetcher requires Blackhole")
 @pytest.fixture(autouse=True)
 def _require_tensor_prefetcher(device):
     require_tensor_prefetcher(device)
+
+
+def _core_range(x, y):
+    """The one-core CoreRange at grid cell (x, y)."""
+    return ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y))
 
 
 def _bank_to_receivers(contiguous: bool, num_dram_banks: int, recv_per_bank: int, ring_cols: int):
@@ -202,7 +209,7 @@ def test_tensor_prefetcher_pipes_sized_per_consumer(device, expect_error):
     _exact_space, exact_pipes = _make_tensor_prefetcher_pipes(
         device, gather["bank_to_receivers"], exact_ring, single_sender=True
     )
-    l1_alignment = ttnn.get_l1_alignment()  # a pipe ring is a whole number of these
+    l1_alignment = ttnn.get_l1_alignment(device)  # a pipe ring is a whole number of these
     _short_space, short_pipes = _make_tensor_prefetcher_pipes(
         device, gather["bank_to_receivers"], exact_ring - l1_alignment, single_sender=True
     )
@@ -729,6 +736,77 @@ def test_tensor_prefetcher_wait_for_cq_rejects_unknown_queue(device, expect_erro
             ttnn.experimental.wait_for_cq_on_tensor_prefetcher(device, 2)
 
 
+def test_tensor_prefetcher_signal_wait_holds_request(device):
+    """A request queued behind a wait on an op signal reads DRAM only once the signal arrives. The weight
+    is rewritten on the command queue after the request is queued -- and after a pause in which an
+    unheld request would have read it -- and the signal follows the write on that queue, so the matmul
+    must see the rewritten values."""
+    case = _TraceCase(device, num_weight_values=2, seed_tag=b"signal_wait_holds")
+    signal_id = 2
+
+    with tensor_prefetcher_session(device):
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id)
+        case.queue()
+        time.sleep(0.05)
+        ttnn.copy_host_to_device_tensor(case.host_weights[1], case.weight, cq_id=0)
+        ttnn.experimental.signal_tensor_prefetcher(device, signal_id)
+        tt_out = case.linear()
+        ttnn.synchronize_device(device)
+        out_torch = ttnn.to_torch(tt_out)
+
+    passing, msg = case.check(out_torch, 1)
+    assert passing, f"the request read the weight before the signal released it: {msg}"
+
+
+def test_tensor_prefetcher_signal_raised_before_wait_is_kept(device):
+    """Signals raised before their waits are queued are kept, one per wait: both waits pass, and a
+    signal on another id releases neither."""
+    case = _TraceCase(device, seed_tag=b"signal_before_wait")
+    signal_id = 5
+
+    with tensor_prefetcher_session(device):
+        for _ in range(2):
+            ttnn.experimental.signal_tensor_prefetcher(device, signal_id, core=ttnn.CoreCoord(1, 1))
+        ttnn.experimental.signal_tensor_prefetcher(device, signal_id + 1)
+        ttnn.synchronize_device(device)
+        for run in range(2):
+            ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id)
+            tt_out = case.prefetch_and_linear()
+            passing, msg = case.check(ttnn.to_torch(tt_out), 0)
+            assert passing, f"run {run} after an early signal: {msg}"
+        # Release the wait the stray signal on signal_id + 1 was meant for, so it pairs off.
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id + 1)
+
+
+def test_tensor_prefetcher_signal_wait_skipped_in_no_dispatch_capture(device):
+    """A NO_DISPATCH graph capture launches no op, so no signal reaches the prefetcher, and it queues no
+    wait either. A wait left behind would pair with the next real signal, and the next real wait would
+    hold its request forever."""
+    case = _TraceCase(device, seed_tag=b"signal_no_dispatch")
+    signal_id = 3
+
+    with tensor_prefetcher_session(device):
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
+        ttnn.experimental.signal_tensor_prefetcher(device, signal_id)
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id)
+        ttnn.graph.end_graph_capture()
+
+        ttnn.experimental.signal_tensor_prefetcher(device, signal_id)
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id)
+        tt_out = case.prefetch_and_linear()
+        passing, msg = case.check(ttnn.to_torch(tt_out), 0)
+        assert passing, msg
+
+
+def test_tensor_prefetcher_signal_rejects_unknown_signal(device, expect_error):
+    """Signal ids run [0, 8)."""
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, "is out of range"):
+            ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, 8)
+        with expect_error(RuntimeError, "is out of range"):
+            ttnn.experimental.signal_tensor_prefetcher(device, 8)
+
+
 def _streaming_gather_in0_setup(
     device,
     name,
@@ -743,11 +821,15 @@ def _streaming_gather_in0_setup(
     k_tiles=None,
     hop_cores=None,
     act_dtype=ttnn.bfloat16,
+    ring_xs=None,
+    ring_ys=None,
 ):
     """Weight, activation, program config and bank pairing for a gather-in0 matmul over a receiver ring.
 
     The ring is ``num_dram_banks`` columns by ``recv_per_bank`` rows, and ring position P sits at grid
-    cell (P % ring_cols, P // ring_cols) for either distribution. One K-block is one in0 shard wide
+    cell (P % ring_cols, P // ring_cols) for either distribution. ``ring_xs`` / ``ring_ys`` (ascending)
+    move ring column c to grid column ``ring_xs[c]`` and ring row r to grid row ``ring_ys[r]``, which
+    scatters the ring over a larger rectangle. One K-block is one in0 shard wide
     (``k_tiles_per_shard``) and one worker's output columns (``n_tiles_per_receiver``) across; that is
     one ``entry_size`` entry of the pipes. ``out_subblock_w`` defaults to one subblock across
     the worker's columns. ``k_tiles`` below ``k_tiles_per_shard * ring_size`` pads the last in0 shards,
@@ -760,9 +842,16 @@ def _streaming_gather_in0_setup(
     ring_size = num_dram_banks * recv_per_bank
     ring_cols = num_dram_banks
     ring_rows = recv_per_bank
-    receiver_cores = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(ring_cols - 1, ring_rows - 1))}
-    )
+    scattered = ring_xs is not None or ring_ys is not None
+    ring_xs = list(range(ring_cols)) if ring_xs is None else ring_xs
+    ring_ys = list(range(ring_rows)) if ring_ys is None else ring_ys
+    if scattered:
+        # One core per range, listed in ring order, which is also the row-major order the shards walk.
+        receiver_cores = ttnn.CoreRangeSet([_core_range(x, y) for y in ring_ys for x in ring_xs])
+    else:
+        receiver_cores = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(ring_cols - 1, ring_rows - 1))}
+        )
 
     M = ttnn.TILE_SIZE
     K_padded = k_tiles_per_shard * ring_size * ttnn.TILE_SIZE
@@ -849,9 +938,11 @@ def _streaming_gather_in0_setup(
         orientation=ttnn.ShardOrientation.ROW_MAJOR,
         use_height_and_width_as_shard_shape=True,
     )
-    bank_to_receivers = _bank_to_receivers(
-        distribution_strategy != ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, num_dram_banks, recv_per_bank, ring_cols
-    )
+    contiguous = distribution_strategy != ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    bank_to_receivers = [
+        (bank, ttnn.CoreRangeSet([_core_range(ring_xs[r.start.x], ring_ys[r.start.y]) for r in receivers.ranges()]))
+        for bank, receivers in _bank_to_receivers(contiguous, num_dram_banks, recv_per_bank, ring_cols)
+    ]
     return {
         "single_sender": krow_major,
         "ring_size": ring_size,
@@ -1407,12 +1498,11 @@ def test_tensor_prefetcher_gather_in0_pipes(
     ), "second gather_in0 pipes invocation did not hit the program cache"
 
 
-def _hop_cores(device, num_hops):
-    """``num_hops`` single cores in the column right of the ring, one per row from the top."""
-    ring_cols = device.dram_grid_size().x
-    return ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(ring_cols, y), ttnn.CoreCoord(ring_cols, y)) for y in range(num_hops)}
-    )
+def _hop_cores(device, num_hops, x=None):
+    """``num_hops`` single cores in grid column ``x`` (by default the column right of the ring), one per
+    row from the top."""
+    x = device.dram_grid_size().x if x is None else x
+    return ttnn.CoreRangeSet({_core_range(x, y) for y in range(num_hops)})
 
 
 @pytest.mark.parametrize(
@@ -1467,6 +1557,168 @@ def test_tensor_prefetcher_gather_in0_pipes_ring_shapes(device, stream_in1, num_
         f"act_dtype={act_dtype}",
         runs=2,
     )
+
+
+def _scattered_ring(device, recv_per_bank):
+    """Grid columns and rows for a ring scattered over a larger rectangle: the middle grid column is
+    skipped, and the ring's rows are one grid row apart. Returns (ring_xs, ring_ys, gap_x)."""
+    ring_cols = device.dram_grid_size().x
+    gap_x = ring_cols // 2
+    return [x for x in range(ring_cols + 1) if x != gap_x], [2 * r for r in range(recv_per_bank)], gap_x
+
+
+@pytest.mark.parametrize(
+    "distribution_strategy",
+    [ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D, ttnn.ShardDistributionStrategy.CONTIGUOUS_1D],
+    ids=["strided", "contiguous"],
+)
+@pytest.mark.parametrize(
+    "stream_in1,num_hops", [(True, 0), (False, 0), (True, 2)], ids=["ring_order", "k_order", "hop2"]
+)
+def test_tensor_prefetcher_gather_in0_pipes_scattered_ring(device, stream_in1, num_hops, distribution_strategy):
+    """Gather-in0 over Tensor-prefetcher pipes on a ring scattered over a larger rectangle. The
+    workers' kernels run on the rectangle, and on the cores between the ring's columns and rows they
+    are idle. Hop cores in the skipped column run their own kernels, so the rectangle leaves them out.
+    """
+    recv_per_bank = 2
+    ring_xs, ring_ys, gap_x = _scattered_ring(device, recv_per_bank)
+    ring_size = device.dram_grid_size().x * recv_per_bank
+    setup = _streaming_gather_in0_setup(
+        device,
+        f"scattered_{stream_in1}_{num_hops}",
+        2,
+        2,
+        recv_per_bank,
+        ttnn.bfloat16,
+        distribution_strategy,
+        stream_in1=stream_in1,
+        hop_cores=_hop_cores(device, num_hops, x=gap_x) if num_hops else None,
+        ring_xs=ring_xs,
+        ring_ys=ring_ys,
+    )
+    ring_half_blocks = 4 if stream_in1 else 2 * ring_size + 3
+    _space, pipes = _make_tensor_prefetcher_pipes(
+        device, setup["bank_to_receivers"], setup["entry_size"] * ring_half_blocks // 2
+    )
+
+    _prefetch_and_check_runs_over_pipes(
+        device,
+        setup,
+        pipes,
+        _hifi4_compute_kernel_config(device),
+        f"gather_in0_pipes_scattered_ring stream_in1={stream_in1} hops={num_hops} {distribution_strategy}",
+        runs=2,
+    )
+
+
+def _one_core_per_range(cells):
+    """The (x, y) cells as a CoreRangeSet of one core per range, row-major."""
+    return ttnn.CoreRangeSet([_core_range(x, y) for x, y in sorted(cells, key=lambda cell: (cell[1], cell[0]))])
+
+
+def _scattered_ring_sub_devices(device, shape, ring_xs, ring_ys, gap_x):
+    """Each sub-device's Tensix cores for ``shape``, the one holding the ring first. See
+    test_tensor_prefetcher_gather_in0_pipes_scattered_ring_sub_device_shapes."""
+    grid = device.compute_with_storage_grid_size()
+    cells = {(x, y) for y in range(grid.y) for x in range(grid.x)}
+    ring = {(x, y) for y in ring_ys for x in ring_xs}
+    if shape == "split":
+        return [
+            ttnn.CoreRangeSet(
+                [
+                    ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(gap_x - 1, grid.y - 1)),
+                    ttnn.CoreRange(ttnn.CoreCoord(gap_x + 1, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
+                ]
+            )
+        ]
+    if shape == "hole":
+        hole_y = ring_ys[0] + 1
+        hole = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(gap_x - 1, hole_y), ttnn.CoreCoord(gap_x + 1, hole_y))])
+        grid_cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+        return [grid_cores.subtract(hole), hole]
+    if shape == "ring_only":
+        return [_one_core_per_range(ring), _one_core_per_range(cells - ring)]
+    if shape == "checkerboard":
+        ours = ring | {(x, y) for x, y in cells if (x + y) % 2 == 0}
+        return [_one_core_per_range(ours), _one_core_per_range(cells - ours)]
+    assert shape == "per_core", shape
+    return [_one_core_per_range(cells)]
+
+
+@contextlib.contextmanager
+def _loaded_sub_device_manager(device, sub_device_cores):
+    """A sub-device manager with one sub-device per CoreRangeSet of ``sub_device_cores``, loaded while
+    the body runs."""
+    manager = device.create_sub_device_manager([ttnn.SubDevice([cores]) for cores in sub_device_cores], 0)
+    device.load_sub_device_manager(manager)
+    try:
+        yield
+    finally:
+        device.clear_loaded_sub_device_manager()
+        device.remove_sub_device_manager(manager)
+
+
+@skip_for_slow_dispatch("sub-device managers need fast dispatch")
+@pytest.mark.parametrize("shape", ["split", "hole", "ring_only", "checkerboard", "per_core"])
+def test_tensor_prefetcher_gather_in0_pipes_scattered_ring_sub_device_shapes(device, shape):
+    """A scattered ring on a sub-device that is not one rectangle. The workers' kernels run on boxes
+    around the ring that stay inside its sub-device: ``split`` is two rectangles, one each side of the
+    ring's skipped column, which no sub-device holds; ``hole`` gives a second sub-device the cores
+    around that column between the ring's rows; ``ring_only`` gives it every core but the ring's, and
+    ``checkerboard`` every other one. ``per_core`` is the whole grid written one core per range, so
+    the kernels still run on the ring's bounding box. A box outside the sub-device would put the matmul
+    on cores of no sub-device or of two, which dispatch refuses. The matmul names no sub-device; it runs
+    on the one holding its cores."""
+    recv_per_bank = 2
+    ring_xs, ring_ys, gap_x = _scattered_ring(device, recv_per_bank)
+    with _loaded_sub_device_manager(device, _scattered_ring_sub_devices(device, shape, ring_xs, ring_ys, gap_x)):
+        setup = _streaming_gather_in0_setup(
+            device,
+            f"scattered_sub_device_{shape}",
+            2,
+            2,
+            recv_per_bank,
+            ttnn.bfloat16,
+            ttnn.ShardDistributionStrategy.CONTIGUOUS_1D,
+            ring_xs=ring_xs,
+            ring_ys=ring_ys,
+        )
+        _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 2)
+        _prefetch_and_check_runs_over_pipes(
+            device,
+            setup,
+            pipes,
+            _hifi4_compute_kernel_config(device),
+            f"gather_in0_pipes_scattered_ring_sub_device_shapes {shape}",
+            runs=2,
+        )
+        del pipes, _space, setup
+
+
+@skip_for_slow_dispatch("sub-device managers need fast dispatch")
+def test_tensor_prefetcher_gather_in0_pipes_scattered_ring_sub_device_manager_switch(device):
+    """The same scattered-ring matmul with no sub-device manager loaded, where its kernels run on the
+    ring's bounding box, then under a manager that gives every core but the ring's to a second
+    sub-device. The second must not reuse the first's program, whose box would straddle the two."""
+    recv_per_bank = 2
+    ring_xs, ring_ys, gap_x = _scattered_ring(device, recv_per_bank)
+    setup = _streaming_gather_in0_setup(
+        device,
+        "scattered_sub_device_manager_switch",
+        2,
+        2,
+        recv_per_bank,
+        ttnn.bfloat16,
+        ttnn.ShardDistributionStrategy.CONTIGUOUS_1D,
+        ring_xs=ring_xs,
+        ring_ys=ring_ys,
+    )
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], setup["entry_size"] * 2)
+    label = "gather_in0_pipes_scattered_ring_sub_device_manager_switch"
+    compute_kernel_config = _hifi4_compute_kernel_config(device)
+    _prefetch_and_check_runs_over_pipes(device, setup, pipes, compute_kernel_config, f"{label} no manager", runs=1)
+    with _loaded_sub_device_manager(device, _scattered_ring_sub_devices(device, "ring_only", ring_xs, ring_ys, gap_x)):
+        _prefetch_and_check_runs_over_pipes(device, setup, pipes, compute_kernel_config, f"{label} ring_only", runs=2)
 
 
 @pytest.mark.parametrize(
@@ -1908,6 +2160,36 @@ def test_tensor_prefetcher_sparse_matmul_pipes(device, weight_layout, per_core_N
     ), "second sparse matmul over pipes did not hit the program cache"
 
 
+def test_tensor_prefetcher_sparse_matmul_pipes_recarved(device):
+    """Pipes re-carved in place of dropped ones, at their addresses with their geometry, reuse the sparse
+    matmul's cached program: the cache hit rebinds it to the replacements, which deliver the second run's
+    experts."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    addresses = [(pipe.buffer_address(), pipe.config_address()) for pipe in pipes]
+
+    selections = [(0, 2, 3, 6), (1, 4, 5, 7)]
+    cache_entries_after_first = None
+    for run, active in enumerate(selections):
+        if run > 0:
+            del pipes
+            gc.collect()
+            pipes = ttnn.experimental.create_prefetcher_pipes_for_tensor_prefetcher(
+                space, setup["bank_to_receivers"], support_multi_receiver_shards=False
+            )
+            assert [(pipe.buffer_address(), pipe.config_address()) for pipe in pipes] == addresses
+        with tensor_prefetcher_session(device):
+            sparsity = _to_device_mask(device, _sparse_mask(setup["E"], active))
+            tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity)
+            _check_sparse_output(setup, tt_out, active, f"sparse_pipes_recarved run={run}")
+        if run == 0:
+            cache_entries_after_first = device.num_program_cache_entries()
+
+    assert (
+        device.num_program_cache_entries() == cache_entries_after_first
+    ), "sparse matmul over re-carved pipes did not hit the program cache"
+
+
 @pytest.mark.parametrize("weight_layout", list(_SPARSE_WEIGHT_LAYOUTS), ids=list(_SPARSE_WEIGHT_LAYOUTS))
 def test_tensor_prefetcher_sparse_matmul_pipes_input_a_sparse(device, weight_layout):
     """The down projection: A holds one [M, K] slice per expert ([1, E, M, K]), and in0 skips the
@@ -1967,6 +2249,50 @@ def test_tensor_prefetcher_sparse_matmul_pipes_trace(device):
         ttnn.release_trace(device, trace_id)
 
 
+# Device time ahead of the in-trace mask write: about 3.7 ms at Blackhole's 1.35 GHz AICLK. A prefetcher
+# that passed its wait at once would read the mask inside this window, before the write.
+_MASK_WRITE_DELAY_CYCLES = 5_000_000
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 23887872}], indirect=True)
+def test_tensor_prefetcher_sparse_matmul_pipes_trace_mask_written_in_trace(device):
+    """The MoE router case: an op inside the trace writes the mask the prefetcher reads. Every replay
+    raises an op signal after that write, and the captured wait ahead of the sparse matmul holds its
+    request for that replay's signal, so the prefetcher never reads the previous replay's mask -- even
+    with the write held back behind a device delay. The selections keep the expert count, so a stale
+    mask shows up as wrong experts rather than a hang."""
+    setup = _sparse_pipe_setup(device, "recv_contig_contiguous")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    selections = [(0, 1, 6), (2, 3, 4), (1, 5, 7), (0, 1, 6)]
+    signal_id = 1
+
+    def routed_sparse_matmul(mask_source, sparsity):
+        rows, cols = device.shape[0], device.shape[1]
+        ttnn.apply_device_delay(device, [[_MASK_WRITE_DELAY_CYCLES] * cols for _ in range(rows)])
+        ttnn.copy(mask_source, sparsity)
+        ttnn.experimental.signal_tensor_prefetcher(device, signal_id)
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id, capture_into_trace=True)
+        return _sparse_matmul_over_pipes(setup, pipes, sparsity)
+
+    with tensor_prefetcher_session(device):
+        mask_source = _to_device_mask(device, _sparse_mask(setup["E"], selections[0]))
+        sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+        tt_out = routed_sparse_matmul(mask_source, sparsity)
+        _check_sparse_output(setup, tt_out, selections[0], "sparse_pipes_trace_in_trace warmup")
+
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        tt_out = routed_sparse_matmul(mask_source, sparsity)
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+
+        for replay, active in enumerate(selections):
+            host_mask = ttnn.from_torch(_sparse_mask(setup["E"], active), dtype=ttnn.bfloat16)
+            ttnn.copy_host_to_device_tensor(host_mask, mask_source)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            _check_sparse_output(setup, tt_out, active, f"sparse_pipes_trace_in_trace replay={replay}")
+
+        ttnn.release_trace(device, trace_id)
+
+
 def test_tensor_prefetcher_sparse_matmul_pipes_rejects_ungrouped_selector(device, expect_error):
     """A selector picks groups of a grouped weight; a rank-2 shard has none."""
     setup = _mcast_in0_pipe_setup(device, "recv_contig_strided")
@@ -2015,33 +2341,227 @@ def test_tensor_prefetcher_sparse_matmul_pipes_rejects_outer_batch(device, expec
         )
 
 
-def test_tensor_prefetcher_sparse_matmul_pipes_rejects_indices(device, expect_error):
-    """Indexed mode reads in1 by expert id, which the pipes cannot deliver. The call is rejected before
-    it queues its prefetch request, so the next call over the same pipes gets only its own experts and
-    the prefetcher still stops."""
-    setup = _sparse_pipe_setup(device, "recv_contig_strided")
-    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
-    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], (0, 1)))
-    indices = ttnn.from_torch(
-        torch.tensor([[[[0, 1]]]], dtype=torch.int32),
+def _to_device_indices(device, ids, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """A [1, 1, 1, k] UINT16 list of expert ids."""
+    return ttnn.from_torch(
+        torch.tensor([[[list(ids)]]], dtype=torch.int32),
         device=device,
         dtype=ttnn.uint16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
+        layout=layout,
+        memory_config=memory_config,
+    )
+
+
+def _check_indexed_output(setup, tt_out, ids, label):
+    """Indexed output slot i holds expert ids[i]: A @ W[ids[i]], or A[i] @ W[ids[i]] when A is sparse (one
+    slice per output slot)."""
+    got = ttnn.to_torch(tt_out).float().reshape(-1, setup["M"], setup["N"])
+    assert got.shape[0] == len(ids), f"{label}: expected {len(ids)} output slots, got {got.shape[0]}"
+    a = setup["pt_act"].float()
+    w = setup["pt_weight"].float()
+    pcc_threshold = 0.999 if setup["dtype"] == ttnn.bfloat16 else 0.99
+    for slot, e in enumerate(ids):
+        expected = (a[0, slot] if setup["is_input_a_sparse"] else a[0, 0]) @ w[0, e]
+        passing, output_str = comp_pcc(expected, got[slot], pcc_threshold)
+        logger.info(f"[{label}] slot {slot} expert {e}: {output_str}")
+        assert passing, f"{label} slot {slot} (expert {e}) PCC failed: {output_str}"
+
+
+_INDEX_PLACEMENTS = {
+    "rm_dram": (ttnn.ROW_MAJOR_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "tile_dram": (ttnn.TILE_LAYOUT, ttnn.DRAM_MEMORY_CONFIG),
+    "rm_l1": (ttnn.ROW_MAJOR_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+    "tile_l1": (ttnn.TILE_LAYOUT, ttnn.L1_MEMORY_CONFIG),
+}
+
+
+@pytest.mark.parametrize("placement", list(_INDEX_PLACEMENTS), ids=list(_INDEX_PLACEMENTS))
+@pytest.mark.parametrize("ids", [(5, 0, 3), (2, 2), (7,)], ids=["unsorted", "repeated", "single"])
+def test_tensor_prefetcher_sparse_matmul_pipes_indices(device, placement, ids):
+    """Indexed (gather) mode over the pipes: the op queues an index-list selector over `indices`, so the
+    prefetcher streams exactly the listed experts in list order (unsorted and repeated ids included), and
+    compact output slot i holds expert ids[i]. TILE ids (what ttnn.topk returns) and L1-interleaved ids are
+    read as they are. A second call with other ids reuses the cached program."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    layout, memory_config = _INDEX_PLACEMENTS[placement]
+    # Never read in indexed mode, but still required, with one entry per expert.
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    other_ids = tuple((e + 1) % setup["E"] for e in ids)
+    cache_entries_after_first = None
+    with tensor_prefetcher_session(device):
+        for run, run_ids in enumerate((ids, other_ids)):
+            indices = _to_device_indices(device, run_ids, layout=layout, memory_config=memory_config)
+            tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=indices)
+            _check_indexed_output(setup, tt_out, run_ids, f"sparse_pipes_indices {placement} run={run}")
+            if run == 0:
+                cache_entries_after_first = device.num_program_cache_entries()
+    assert (
+        device.num_program_cache_entries() == cache_entries_after_first
+    ), "second indexed sparse matmul over pipes did not hit the program cache"
+
+
+def test_tensor_prefetcher_sparse_matmul_pipes_indices_input_a_sparse(device):
+    """The down projection in indexed mode: A holds one [M, K] slice per output slot ([1, k, M, K], the
+    compact output of the gate/up projections), and slot i multiplies A[i] by expert ids[i]."""
+    setup = _sparse_pipe_setup(device, "recv_contig_contiguous", is_input_a_sparse=True)
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    ids = (6, 1, 4)
+    pt_act = torch.randn(1, len(ids), setup["M"], setup["pt_act"].shape[-1])
+    tt_act = ttnn.from_torch(
+        pt_act, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    setup = {**setup, "pt_act": pt_act, "tt_act": tt_act}
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    with tensor_prefetcher_session(device):
+        tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, ids))
+        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices_a_sparse")
+
+
+def test_tensor_prefetcher_sparse_matmul_pipes_rejects_bias(device, expect_error):
+    """A per-group bias is read by expert id, which the pipes do not deliver. The call is rejected before it
+    queues its prefetch request, so the next call over the same pipes gets only its own experts."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    bias = ttnn.from_torch(
+        torch.zeros(setup["E"], ttnn.TILE_SIZE, setup["N"]),
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
     )
     with tensor_prefetcher_session(device):
-        with expect_error(RuntimeError, "mask mode only"):
-            ttnn.sparse_matmul(
-                setup["tt_act"],
-                setup["tt_weight"],
-                sparsity=sparsity,
-                program_config=setup["program_config"],
-                indices=indices,
+        with expect_error(RuntimeError, "does not support a per-group bias"):
+            _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, (0, 1)), bias=bias)
+        ids = (2, 5)
+        tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, ids))
+        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices after a rejected call")
+
+
+def test_tensor_prefetcher_sparse_matmul_pipes_rejects_indices_on_several_cores(device, expect_error):
+    """The prefetcher reads `indices` from one NoC endpoint, so an L1 shard grid of two cores is rejected by the op
+    before it queues its prefetch request, and the next call over the same pipes gets only its own experts."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    two_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    ids = (2, 5)
+    sharded_indices = _to_device_indices(
+        device,
+        ids,
+        memory_config=ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(two_cores, [1, len(ids)], ttnn.ShardOrientation.ROW_MAJOR),
+        ),
+    )
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, "the Tensor prefetcher reads `indices` on device"):
+            _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=sharded_indices)
+        tt_out = _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=_to_device_indices(device, ids))
+        _check_indexed_output(setup, tt_out, ids, "sparse_pipes_indices after a rejected call")
+
+
+def test_tensor_prefetcher_rejects_index_list_tile_transposed_within_faces(device, expect_error):
+    """A tile transposed within its faces puts the ids a face height apart, not at a stick's offsets, so the
+    prefetcher would stream the wrong groups; the request is rejected."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    block_count = ttnn.experimental.tensor_prefetcher_block_count_for_matmul_1d(
+        setup["program_config"], setup["tt_weight"], prefetcher_pipes=pipes
+    )
+    transposed_ids = ttnn.from_torch(
+        torch.tensor([[[[3, 1, 2]]]], dtype=torch.int32),
+        device=device,
+        dtype=ttnn.uint16,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile((32, 32), transpose_tile=True),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    index_list = ttnn.experimental.TensorPrefetcherSelectorMode.INDEX_LIST
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, "must not transpose within its faces"):
+            ttnn.experimental.queue_tensor_prefetcher_request(
+                device,
+                [(setup["tt_weight"], block_count, [], transposed_ids, index_list)],
                 prefetcher_pipes=pipes,
             )
-        # Other experts than the rejected call's, so entries it left in the pipes would show here.
-        active = (2, 5)
-        tt_out = _sparse_matmul_over_pipes(setup, pipes, _to_device_mask(device, _sparse_mask(setup["E"], active)))
-        _check_sparse_output(setup, tt_out, active, "sparse_pipes after a rejected call")
+
+
+def _router_logits(E, ids, rank):
+    """Router logits of the given rank whose top-k experts are `ids`, in that (descending score) order."""
+    logits = torch.linspace(-4.0, -1.0, E)
+    for rank_in_topk, e in enumerate(ids):
+        logits[e] = 4.0 - rank_in_topk
+    return logits.reshape([1] * (rank - 1) + [E])
+
+
+def _device_router_logits(device, E, ids, rank):
+    return ttnn.from_torch(
+        _router_logits(E, ids, rank),
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=False):
+    """MoE decode routing: topk -- held back by a device delay -- writes the top-3 expert ids and raises the op
+    signal from its own kernel, and the wait queued ahead of the sparse matmul's prefetch request holds the
+    prefetcher until it has. Returns topk's ids and the matmul's output."""
+    device = logits.device()
+    ttnn.apply_device_delay(device, [[_MASK_WRITE_DELAY_CYCLES] * device.shape[1]] * device.shape[0])
+    _values, tt_ids = ttnn.topk(logits, k=3, dim=-1, prefetcher_signal_id=signal_id)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, signal_id, capture_into_trace=capture_into_trace)
+    return tt_ids, _sparse_matmul_over_pipes(setup, pipes, sparsity, indices=tt_ids)
+
+
+@pytest.mark.parametrize("rank", [2, 4], ids=["2d_logits", "4d_logits"])
+def test_tensor_prefetcher_sparse_matmul_pipes_topk_signal(device, rank):
+    """The MoE decode routing path with nothing in between: ttnn.topk writes the expert ids and raises the op
+    signal from its own kernel, the prefetcher waits for it and reads topk's TILE ids as an index list, and the
+    sparse matmul fills slot i with expert ids[i] -- topk's descending-score order."""
+    setup = _sparse_pipe_setup(device, "recv_contig_strided")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    signal_id = 2
+    with tensor_prefetcher_session(device):
+        for run, ids in enumerate(((6, 1, 3), (0, 7, 2))):
+            logits = _device_router_logits(device, setup["E"], ids, rank)
+            tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id)
+            assert ttnn.to_torch(tt_ids).flatten().tolist() == list(ids)
+            _check_indexed_output(setup, tt_out, ids, f"sparse_pipes_topk_signal rank={rank} run={run}")
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 23887872}], indirect=True)
+def test_tensor_prefetcher_sparse_matmul_pipes_topk_signal_trace(device):
+    """topk -> captured wait -> sparse matmul over pipes, captured into a trace: every replay's topk signals
+    once its ids land, so the replayed request reads that replay's ids even with topk held back behind a
+    device delay."""
+    setup = _sparse_pipe_setup(device, "recv_contig_contiguous")
+    _space, pipes = _make_tensor_prefetcher_pipes(device, setup["bank_to_receivers"], 4 * setup["entry_size"])
+    sparsity = _to_device_mask(device, _sparse_mask(setup["E"], ()))
+    selections = [(0, 1, 6), (5, 2, 3), (7, 4, 1), (0, 1, 6)]
+    signal_id = 3
+    with tensor_prefetcher_session(device):
+        logits = _device_router_logits(device, setup["E"], selections[0], 4)
+        _tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=True)
+        _check_indexed_output(setup, tt_out, selections[0], "sparse_pipes_topk_trace warmup")
+
+        trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+        _tt_ids, tt_out = _topk_routed_sparse_matmul(setup, pipes, sparsity, logits, signal_id, capture_into_trace=True)
+        ttnn.end_trace_capture(device, trace_id, cq_id=0)
+
+        for replay, ids in enumerate(selections):
+            host_logits = ttnn.from_torch(
+                _router_logits(setup["E"], ids, 4), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(host_logits, logits)
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+            _check_indexed_output(setup, tt_out, ids, f"sparse_pipes_topk_trace replay={replay}")
+
+        ttnn.release_trace(device, trace_id)
 
 
 def test_tensor_prefetcher_sparse_matmul_pipes_rejects_ring_without_lookahead(device, expect_error):
@@ -2057,3 +2577,21 @@ def test_tensor_prefetcher_sparse_matmul_pipes_rejects_ring_without_lookahead(de
             program_config=setup["program_config"],
             prefetcher_pipes=pipes,
         )
+
+
+@pytest.mark.parametrize(
+    "shape, k, message",
+    [
+        # Two tile rows on the single-core factory are written by two cores.
+        ((1, 1, 64, 64), 4, "are written by 2 cores"),
+        # Wide k on Blackhole takes the large-k composite route, where several ops write the indices.
+        ((1, 1, 32, 8192), 128, "large-k route"),
+    ],
+    ids=["two_writer_cores", "large_k_route"],
+)
+def test_topk_prefetcher_signal_rejects_multiple_writers(device, expect_error, shape, k, message):
+    """One signal releases one wait, so topk raises it only when one core writes the indices."""
+    tt_input = ttnn.from_torch(torch.randn(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with tensor_prefetcher_session(device):
+        with expect_error(RuntimeError, message):
+            ttnn.topk(tt_input, k=k, dim=-1, prefetcher_signal_id=0)

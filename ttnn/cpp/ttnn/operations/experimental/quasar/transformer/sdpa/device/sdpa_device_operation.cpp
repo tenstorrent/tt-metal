@@ -9,7 +9,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/device.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 using namespace tt::tt_metal;
 
@@ -34,7 +34,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
     // Basic tensor properties
     for (const auto* input_tensor : {&q, &k, &v}) {
         TT_FATAL(input_tensor->storage_type() == StorageType::DEVICE, "Operands to SDPA need to be on device");
-        TT_FATAL(input_tensor->buffer() != nullptr, "Operands to SDPA need to be allocated in buffers on device");
+        TT_FATAL(input_tensor->is_allocated(), "Operands to SDPA need to be allocated in buffers on device");
         TT_FATAL((input_tensor->layout() == Layout::TILE), "Inputs to SDPA must be tilized");
         TT_FATAL(
             input_tensor->dtype() == DataType::BFLOAT16 || input_tensor->dtype() == DataType::BFLOAT8_B ||
@@ -95,8 +95,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 v_shape[3]);
         }
         TT_FATAL(
-            nqh >= nkv && nqh % nkv == 0,
-            "Q num_heads must be >= K num_heads and divisible by K num_heads. Got Q: {}, K: {}",
+            nkv > 0 && nqh >= nkv && nqh % nkv == 0,
+            "Q num_heads must be >= K num_heads and divisible by K num_heads, and K num_heads must be greater than 0. "
+            "Got Q: {}, K: {}",
             nqh,
             nkv);
 
@@ -105,13 +106,13 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             auto k_chunk_size = attrs.program_config->k_chunk_size;
 
             TT_FATAL(
-                q_chunk_size % tt::constants::TILE_WIDTH == 0,
-                "q_chunk_size must be divisible by TILE_SIZE. Got q_chunk_size: {}, TILE_SIZE: {}",
+                q_chunk_size > 0 && q_chunk_size % tt::constants::TILE_WIDTH == 0,
+                "q_chunk_size must be a positive multiple of TILE_SIZE. Got q_chunk_size: {}, TILE_SIZE: {}",
                 q_chunk_size,
                 tt::constants::TILE_WIDTH);
             TT_FATAL(
-                k_chunk_size % tt::constants::TILE_WIDTH == 0,
-                "k_chunk_size must be divisible by TILE_SIZE. Got k_chunk_size: {}, TILE_SIZE: {}",
+                k_chunk_size > 0 && k_chunk_size % tt::constants::TILE_WIDTH == 0,
+                "k_chunk_size must be a positive multiple of TILE_SIZE. Got k_chunk_size: {}, TILE_SIZE: {}",
                 k_chunk_size,
                 tt::constants::TILE_WIDTH);
         }
@@ -152,7 +153,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "When mask is provided to SDPA, it must be in BF16, BFP8, or BFP4 dataformat");
 
             TT_FATAL(
-                mask.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
+                mask.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
                 "When mask is provided to SDPA, it must be in DRAM");
 
             const auto& mask_shape = mask.logical_shape();
@@ -323,8 +324,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             }
         }
         TT_FATAL(
-            nqh >= nkv && nqh % nkv == 0,
-            "Q num_heads must be >= K num_heads and divisible by K num_heads. Got Q: {}, K: {}",
+            nkv > 0 && nqh >= nkv && nqh % nkv == 0,
+            "Q num_heads must be >= K num_heads and divisible by K num_heads, and K num_heads must be greater than 0. "
+            "Got Q: {}, K: {}",
             nqh,
             nkv);
 
@@ -333,13 +335,13 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             auto k_chunk_size = attrs.program_config->k_chunk_size;
 
             TT_FATAL(
-                q_chunk_size % tt::constants::TILE_WIDTH == 0,
-                "q_chunk_size must be divisible by TILE_SIZE. Got q_chunk_size: {}, TILE_SIZE: {}",
+                q_chunk_size > 0 && q_chunk_size % tt::constants::TILE_WIDTH == 0,
+                "q_chunk_size must be a positive multiple of TILE_SIZE. Got q_chunk_size: {}, TILE_SIZE: {}",
                 q_chunk_size,
                 tt::constants::TILE_WIDTH);
             TT_FATAL(
-                k_chunk_size % tt::constants::TILE_WIDTH == 0,
-                "k_chunk_size must be divisible by TILE_SIZE. Got k_chunk_size: {}, TILE_SIZE: {}",
+                k_chunk_size > 0 && k_chunk_size % tt::constants::TILE_WIDTH == 0,
+                "k_chunk_size must be a positive multiple of TILE_SIZE. Got k_chunk_size: {}, TILE_SIZE: {}",
                 k_chunk_size,
                 tt::constants::TILE_WIDTH);
 
@@ -396,7 +398,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                     attention_sink.dtype() == DataType::BFLOAT4_B,
                 "Attention sink must be in BF16, BFP8, or BFP4 dataformat");
             TT_FATAL(
-                attention_sink.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
+                attention_sink.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM,
                 "Attention sink must be in DRAM");
 
             const auto& sink_shape = attention_sink.logical_shape();
@@ -443,7 +445,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
 
         const auto& cu = tensors.cu_window_seqlens.value();
         TT_FATAL(cu.storage_type() == StorageType::DEVICE, "cu_window_seqlens must be on device.");
-        TT_FATAL(cu.buffer() != nullptr, "cu_window_seqlens must be allocated on device.");
+        TT_FATAL(cu.is_allocated(), "cu_window_seqlens must be allocated on device.");
         TT_FATAL(q.device() == cu.device(), "cu_window_seqlens must be on the same device as Q/K/V.");
         TT_FATAL(
             cu.dtype() == DataType::INT32 || cu.dtype() == DataType::UINT32,
@@ -495,7 +497,7 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
         if (tensors.windowed_q_token_offset_tensor.has_value()) {
             const auto& off = tensors.windowed_q_token_offset_tensor.value();
             TT_FATAL(off.storage_type() == StorageType::DEVICE, "windowed_q_token_offset_tensor must be on device.");
-            TT_FATAL(off.buffer() != nullptr, "windowed_q_token_offset_tensor must be allocated on device.");
+            TT_FATAL(off.is_allocated(), "windowed_q_token_offset_tensor must be allocated on device.");
             TT_FATAL(q.device() == off.device(), "windowed_q_token_offset_tensor must be on the same device as Q/K/V.");
             TT_FATAL(
                 off.dtype() == DataType::INT32 || off.dtype() == DataType::UINT32,

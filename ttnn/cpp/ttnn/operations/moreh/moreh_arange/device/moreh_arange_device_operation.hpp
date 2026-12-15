@@ -3,17 +3,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <variant>
+
 #include "ttnn/types.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::moreh::moreh_arange {
 
 struct MorehArangeOperation {
     struct operation_attributes_t {
-        float start;
-        float end;
-        float step;
+        double start;
+        double end;
+        double step;
         bool untilize_out;
         ttnn::MeshDevice* mesh_device;
         const DataType dtype;
@@ -27,10 +29,13 @@ struct MorehArangeOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& output);
+    struct MorehArangeProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& output);
+    };
+    using program_factory_t = std::variant<MorehArangeProgramFactory>;
 
     static void validate_inputs(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
@@ -42,9 +47,9 @@ struct MorehArangeOperation {
 
 namespace ttnn::prim {
 ttnn::operations::moreh::moreh_arange::MorehArangeOperation::tensor_return_value_t moreh_arange(
-    float start,
-    float end,
-    float step,
+    double start,
+    double end,
+    double step,
     ttnn::MeshDevice* mesh_device,
     const std::optional<Tensor>& output,
     bool untilize_out,

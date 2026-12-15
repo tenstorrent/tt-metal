@@ -11,7 +11,7 @@
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
 #include "ttnn/operations/data_movement/view/view.hpp"
 
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 namespace ttnn {
@@ -39,8 +39,10 @@ std::vector<Tensor> split_last_dim_two_chunks_tiled(const Tensor& input_tensor, 
     const uint32_t collapsed = logical[0] * logical[1];
     const ttnn::Shape logical_collapsed({1u, collapsed, logical[2], logical[3]});
     const ttnn::Shape padded_collapsed({1u, collapsed, padded[2], padded[3]});
+    // Collapse is a zero-copy view: keep the input config so a differing output config
+    // is applied by prim::split instead of paying for a pre-split to_memory_config copy.
     const Tensor reshaped_tensor =
-        ttnn::reshape_on_device(input_tensor, logical_collapsed, padded_collapsed, mem_config);
+        ttnn::reshape_on_device(input_tensor, logical_collapsed, padded_collapsed, input_tensor.memory_config());
 
     auto part_reshaped = impl_split_last_dim_two_chunks_tiled(reshaped_tensor, mem_config);
 
@@ -199,8 +201,9 @@ std::vector<ttnn::Tensor> split(
                 return mc;
             }
             auto chunk_padded = per_chunk_padded();
+            // Reuse input grid only when layout and buffer type both match; else synthesize fresh below.
             if (chunk_padded.has_value() && in_mc.is_sharded() && in_mc.shard_spec().has_value() &&
-                in_mc.memory_layout() == mc.memory_layout()) {
+                in_mc.memory_layout() == mc.memory_layout() && in_mc.buffer_type() == mc.buffer_type()) {
                 auto adj = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                     *in_mc.shard_spec(), input_tensor.padded_shape(), *chunk_padded);
                 if (adj.has_value()) {
@@ -209,7 +212,7 @@ std::vector<ttnn::Tensor> split(
             }
             if (chunk_padded.has_value()) {
                 auto synth = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                    input_tensor, *chunk_padded, mc.memory_layout());
+                    input_tensor, *chunk_padded, mc.memory_layout(), mc.buffer_type());
                 return MemoryConfig(mc.memory_layout(), mc.buffer_type(), synth);
             }
             log_warning(tt::LogOp, "ttnn.split: cannot synthesize shard_spec for sharded MC; downgrading to DRAM.");
