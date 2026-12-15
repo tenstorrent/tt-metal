@@ -869,9 +869,13 @@ def get_agmm_config(
     fuse_swiglu=False,
     use_addcmul=False,
     force_transpose=True,
+    use_shape_rows=True,
 ):
     """Resolve (core_grid, MinimalMatmulConfig, num_workers_per_link) for
     `all_gather_minimal_matmul_async`.
+
+    `use_shape_rows` False skips the exact-shape rows: a row has no orientation, so a caller whose op may not
+    orient the grid as `force_transpose or M > N` (a pinned `transpose_core_grid`, a 2-D fabric) turns them off.
 
     Precedence -- anything measured or explicit wins, bit-for-bit identical to the legacy path:
       0. An exact-shape entry (`agmm_shape_configs`, keyed `(M, K, N, cluster_size)`): it overrides an
@@ -909,6 +913,7 @@ def get_agmm_config(
         fuse_swiglu,
         use_addcmul,
         force_transpose,
+        use_shape_rows,
     )
     return ttnn.CoreCoord(grid.x, grid.y), _copy_matmul_config(config), workers
 
@@ -927,11 +932,12 @@ def _resolve_agmm_config(
     fuse_swiglu,
     use_addcmul,
     force_transpose,
+    use_shape_rows,
 ):
     # The op transposes when the caller forces it or the output is wide, and places its in0 muxes
     # on the axis the worker grid leaves free -- reserve a row when transposed, a column when not.
     transpose_core_grid = force_transpose or M > N
-    row = agmm_shape_configs.get((M, K, N, cluster_size))
+    row = agmm_shape_configs.get((M, K, N, cluster_size)) if use_shape_rows else None
     if row and not _agmm_row_fits(row[0], full_grid, transpose_core_grid, num_links):
         log_warning(
             f"agmm_shape_configs row {(M, K, N, cluster_size)}: grid {row[0]} doesn't fit {num_links} links on a "

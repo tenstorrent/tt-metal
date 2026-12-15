@@ -75,11 +75,12 @@ def _to_out_site(cls):
     return lambda: site._to_out_fused_addcmul(_input(K), "residual", "gate", parallel_config=PARALLEL)
 
 
-def _record(monkeypatch) -> list[dict]:
+def _record(monkeypatch, fabric=ttnn.FabricConfig.FABRIC_1D_RING) -> list[dict]:
     calls = []
     monkeypatch.setattr(
         ttnn.experimental, "all_gather_minimal_matmul_async", lambda **kwargs: calls.append(kwargs) or ["out"]
     )
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: fabric)
     return calls
 
 
@@ -156,3 +157,23 @@ def test_col_parallel_linear_with_its_own_config_takes_the_rows_buffers_on_its_g
     linear.forward(_input(K // TP), parallel_config=PARALLEL, matmul_config=config, num_workers_per_link=9)
 
     assert calls[0]["num_buffers_per_channel"] == (buffers or device_constants.agmm_num_buffers_per_channel())
+
+
+@pytest.mark.parametrize(
+    ("fabric", "transpose_core_grid"),
+    [(ttnn.FabricConfig.FABRIC_2D, None), (ttnn.FabricConfig.FABRIC_1D_RING, True)],
+    ids=["fabric_2d", "pinned_orientation"],
+)
+def test_col_parallel_linear_skips_the_row_when_the_op_may_orient_the_grid_otherwise(
+    monkeypatch, exact_rows, fabric, transpose_core_grid
+) -> None:
+    # A row has no orientation; on a 2-D fabric or with a pinned transpose_core_grid the op may not orient the grid as
+    # force_transpose or M > N, so neither the row's grid nor its buffer count may reach the op.
+    linear = _col_parallel_linear()
+    calls = _record(monkeypatch, fabric)
+    matmul.register_shape_configs(agmm={(M, K, N, TP): ((12, 9), (2, 1, 1, (1, 1)), 7)})
+
+    linear.forward(_input(K // TP), parallel_config=PARALLEL, transpose_core_grid=transpose_core_grid)
+
+    assert _blocks(calls[0]["config"]) != (2, 1, 1, 1, 1)
+    assert calls[0]["num_buffers_per_channel"] == device_constants.agmm_num_buffers_per_channel()
