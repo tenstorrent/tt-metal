@@ -50,7 +50,16 @@
 #define NBLK 1
 #endif
 static_assert(NBLK == 1 || ROWS == 8, "row blocks are 8 rows");
-constexpr uint32_t kLive = ROWS * NBLK;  // live rows
+// K-M row group (define RG_BLOCKS = 4: 32 live rows): this core computes ONE block (NBLK = 1) whose index is the LAST
+// runtime argument; the layouts (route rows, score rows, act pages) are those of all RG_BLOCKS blocks. Without
+// RG_BLOCKS kTot = NBLK and blk0 = 0: the K2a program, unchanged.
+#ifdef RG_BLOCKS
+static_assert(NBLK == 1 && ROWS == 8, "RG_BLOCKS: one 8-row block per core");
+constexpr uint32_t kTot = RG_BLOCKS;
+#else
+constexpr uint32_t kTot = NBLK;
+#endif
+constexpr uint32_t kLive = ROWS * kTot;  // live rows
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -59,6 +68,16 @@ void kernel_main() {
     const uint32_t scores_addr = get_arg_val<uint32_t>(3);
     const uint32_t ident_addr = get_arg_val<uint32_t>(4);
     const uint32_t col0 = get_arg_val<uint32_t>(5);
+#ifdef RG_BLOCKS
+    const uint32_t blk0 = get_arg_val<uint32_t>(
+        6
+#ifdef XS_ROUTE_DEV
+        + 3
+#endif
+    );
+#else
+    const uint32_t blk0 = 0;
+#endif
 
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_act = get_compile_time_arg_val(1);
@@ -119,8 +138,8 @@ void kernel_main() {
     for (uint32_t m = 0; m < NBLK; ++m) {
         for (uint32_t k = 0; k < kx; ++k) {
             const uint32_t dst = x_l1 + (m * kx + k) * tiny_bytes;
-            noc_async_read(s_x.get_noc_addr(k, face_off(m)), dst, face_bytes);
-            noc_async_read(s_x.get_noc_addr(k, face_off(m) + x_face1_offset), dst + face_bytes, face_bytes);
+            noc_async_read(s_x.get_noc_addr(k, face_off(blk0 + m)), dst, face_bytes);
+            noc_async_read(s_x.get_noc_addr(k, face_off(blk0 + m) + x_face1_offset), dst + face_bytes, face_bytes);
         }
     }
     noc_async_read_barrier();
@@ -166,7 +185,7 @@ void kernel_main() {
             cb_reserve_back(cb_sc, 1);
             volatile tt_l1_ptr uint32_t* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_sc));
             for (uint32_t r = 0; r < ROWS; ++r) {
-                const uint32_t w = row[m * ROWS + r];
+                const uint32_t w = row[(blk0 + m) * ROWS + r];
                 const uint32_t pair = w | (w << 16);
                 for (uint32_t c = 0; c < 8; ++c) {  // 16 bf16 = 8 words per face row
                     tile[r * 8 + c] = pair;
@@ -184,7 +203,8 @@ void kernel_main() {
         for (uint32_t p = 0; p < pairs; ++p) {
             for (uint32_t m = 0; m < NBLK; ++m) {  // the compute emits (pair, block) in this order
                 cb_wait_front(cb_act, 1);
-                noc_async_write(get_read_ptr(cb_act), s_act.get_noc_addr((j * NBLK + m) * it + col0 + p), tiny_bytes);
+                noc_async_write(
+                    get_read_ptr(cb_act), s_act.get_noc_addr((j * kTot + blk0 + m) * it + col0 + p), tiny_bytes);
                 noc_async_writes_flushed();
                 cb_pop_front(cb_act, 1);
             }

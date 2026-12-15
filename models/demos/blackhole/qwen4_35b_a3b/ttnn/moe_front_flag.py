@@ -31,6 +31,7 @@ ENV_FOLD = "QWEN4_R1_FOLD"
 ENV_DEAD_FOLD = "QWEN4_MF_DEAD_FOLD"
 ENV_STREAM = "QWEN4_MOE_STREAM"
 ENV_STREAM_ROWS = "QWEN4_MOE_STREAM_ROWS"
+ENV_MOE32 = "QWEN4_MOE32"
 STREAM_ROWS_OK = (
     2,
     4,
@@ -92,6 +93,13 @@ def stream_enabled() -> bool:
     return on
 
 
+def moe32_enabled() -> bool:
+    """``QWEN4_MOE32=1`` (default OFF; K-M, D-759; needs ``QWEN4_MOE_STREAM=1``): a 32-live-row build (B W = 32) runs the row-group stream experts (``experts_stream.cmm`` rows 32: 4 cores per
+    DRAM reader, one 8-row block each, the weights multicast) instead of the stock ``moe_compute`` block.  Needs the stream-layout weight copy (+4.22 GiB / chip at B >= 8).
+    """
+    return os.environ.get(ENV_MOE32, "0") == "1"
+
+
 def stream_rows(rows=None) -> int:
     """Live rows of the stream ops: the caller's (the model derives (k + 1) B) or the ``QWEN4_MOE_STREAM_ROWS`` test override; a value the ops do not support raises
     (never a silent stock fallback in a measured cell)."""
@@ -115,7 +123,15 @@ def block_opts(live=None, rows=None) -> mb.BlockOpts:
         )
     if stream_enabled():
         n = stream_rows(rows)
-        if (
+        if n == 32 and moe32_enabled():  # K-M row-group kernel (the NBLK 4 program of D-253's loss is never built)
+            kw.update(
+                stream=True,
+                stream_rows=n,
+                stream32=True,
+                stream_drop_xrm=os.environ.get(ENV_STREAM + "_DROP_XRM", "0") == "1",
+                stream_only=os.environ.get(ENV_STREAM + "_ONLY", "0") == "1",
+            )
+        elif (
             n > mb.STREAM_MAX_ROWS
         ):  # D-253: rows 16 is correct but slower than the stock block: the stock block runs (no stream weights built), the effective print says so
             kw.update(stream_off_rows=n)

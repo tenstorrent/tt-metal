@@ -120,6 +120,7 @@ class BlockOpts:
     stream_drop_xrm: bool = False  # stream: the front does not write moe_compute's x rows (the stock fallback then runs the untilize op): False keeps the front IDENTICAL to the shipped one (the in-situ A/B), True = the final config
     stream_only: bool = False  # stream: the moe_compute weights are not uploaded (``FileExperts(stream_only)``): the stream copy is the only one; ``use_stream`` cannot be turned off
     stream_off_rows: int = 0  # the stream was requested for this many live rows (> STREAM_MAX_ROWS) and is OFF (D-253): the stock block runs; read by the effective-flag print only
+    stream32: bool = False  # K-M (``QWEN4_MOE32``, default OFF): stream_rows = 32 runs the row-group kernel (``cmm`` rows 32); without it rows > STREAM_MAX_ROWS is refused
     stream_rows: int = 8  # live rows the stream ops compute, (k + 1) B in {2, 4, 8, 16}; the rows >= stream_rows of the block partial hold only the shared partial
 
 
@@ -189,7 +190,7 @@ class MoeBlock:
     ):
         """``routed_weights`` = (w0, w1, w2) ``[E, H, I]`` / ``[E, I, H]`` of THIS chip's slice for ``opts.stream``, or a ``experts_stream.cache.StreamWeights`` (default: the host weights of ``experts``)."""
         if (
-            opts.stream and opts.stream_rows > STREAM_MAX_ROWS
+            opts.stream and opts.stream_rows > STREAM_MAX_ROWS and not (opts.stream32 and opts.stream_rows == 32)
         ):  # before anything is built: the model never builds the NBLK = 2 program (D-253)
             raise ValueError(
                 f"BlockOpts.stream with {opts.stream_rows} rows: the stream path is a rows <= {STREAM_MAX_ROWS} lever only (D-253: rows 16 loses to the stock block); "

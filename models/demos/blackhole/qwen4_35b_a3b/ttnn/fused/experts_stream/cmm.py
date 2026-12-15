@@ -36,11 +36,14 @@ ACT_DTYPE = (
 )  # audit-2 G5: ONE definition of the activation / shared-partial / block-output data format (the xd dest-reuse add needs cb_sh == cb_act)
 XG_BUFS_DEFAULT = 3  # xg_reader.cpp: the ring depth (in k-blocks of kt tiles) when the XG_BUFS define is absent
 
+RG_ROWS = 32  # K-M: 32 live rows = 4 row blocks of 8, one core per block, weights multicast from one reader per group (``rg_mc.h``)
+RG_GROUP = RG_ROWS // 8
 ROWS_OK = (
     2,
     4,
     8,
     16,
+    RG_ROWS,
 )  # rows = 1: the x gather's second face piece (32 B) is not 64 B aligned to its L1 slot (sim UndefinedBehavior in noc_cmd_ctrl: read alignment)
 
 
@@ -68,7 +71,14 @@ _check_route_page()
 
 
 def _defines(
-    rows: int, experts: int, route: "Route | None" = None, trim_k: int = 0, shared: bool = False, nblk: int = 1, bufs=0
+    rows: int,
+    experts: int,
+    route: "Route | None" = None,
+    trim_k: int = 0,
+    shared: bool = False,
+    nblk: int = 1,
+    bufs=0,
+    rg: int = 0,
 ):
     """ROWS, the active-count clamp and the expert-id clamp (audit 2 E4: an id >= XS_E_LOCAL reads expert 0 with a zero scale);
     XS_ROUTE_DEV with a ``route`` (the ids / scale rows are decoded on device from moe_front's idx / scores shards), XS_TRIM_K (the tail's
@@ -77,6 +87,10 @@ def _defines(
     d = [("ROWS", str(rows)), ("XS_MAX_ACTIVE", str(MAX_ACTIVE)), ("XS_E_LOCAL", str(experts))]
     if nblk > 1:
         d.append(("NBLK", str(nblk)))
+    if (
+        rg
+    ):  # K-M row group: the kernels compute ONE block (NBLK absent = 1) of the rg blocks of the route / act / out layouts
+        d.append(("RG_BLOCKS", str(rg)))
     if bufs:
         d.append(("XG_BUFS", str(bufs)))
     if route:
@@ -299,6 +313,16 @@ def _check_rows(rows: int, fidelity):
     assert fidelity == ttnn.MathFidelity.LoFi, "custom_mm is LoFi only"
 
 
+def _group_of(rows: int) -> int:
+    """K-M: 32 rows run as row groups of RG_GROUP cores (one 8-row block each); every other rows value is the K2a program."""
+    return RG_GROUP if rows == RG_ROWS else 1
+
+
+def _rg_semaphores(op):
+    """rg_mc.h: id 0 = credits (on the sender), id 1 = the chunk counter word (on the receivers), both start at 0 on every launch."""
+    return [ttnn.SemaphoreDescriptor(id=i, core_ranges=op.cores, initial_value=0) for i in (0, 1)]
+
+
 class GateUpStreamCmm(_BankStreamOp):
     """(x, ids, scores, weights, ident, act): act[j] = score_j[:, None] * silu(x @ Wg_e) * (x @ Wu_e) for the active experts e = ids[1 + j],
     j < A, on the first ``rows`` rows of x, as short tiles (see the module doc)."""
@@ -315,7 +339,7 @@ class GateUpStreamCmm(_BankStreamOp):
         fidelity=ttnn.MathFidelity.LoFi,
         trim: float = 1.0,
     ):
-        super().__init__(mesh, readers)
+        super().__init__(mesh, readers, group=_group_of(rows))
         _check_rows(rows, fidelity)
         # the tail's trim_constant; the device-side routing (route=...) applies it, a host-built scores tensor must already carry it
         self.trim_k = int(round((trim - 1.0) * (1 << 20)))
@@ -334,8 +358,8 @@ class GateUpStreamCmm(_BankStreamOp):
         assert self.P % readers == 0, f"{self.P} column pairs per bank do not split over {readers} readers"
         self.pairs = self.P // readers
         # audit 2 E3: act page j * it + col0 + p is written by exactly one (core, pair): every one of the `it` pages per expert slot
-        assert self.pairs * len(self.assignments) == self.it, (
-            f"gate|up geometry: pairs {self.pairs} x cores {len(self.assignments)} != intermediate tiles {self.it} "
+        assert self.pairs * (len(self.assignments) // self.group) == self.it, (
+            f"gate|up geometry: pairs {self.pairs} x column owners {len(self.assignments) // self.group} != intermediate tiles {self.it} "
             "(some act pages would stay unwritten)"
         )
         self.col_bytes = self.kt * BFP4_TILE_BYTES
@@ -368,6 +392,9 @@ class GateUpStreamCmm(_BankStreamOp):
 
     def _program(self, x, ids, scores, weights, ident, act, route):
         R, NB = self.tile, self.nblk  # R = the short tile height, NB row blocks (live rows = R * NB)
+        rg = self.group if self.group > 1 else 0
+        if rg:
+            NB = 1  # a row-group core computes ONE block; the layouts (route, act pages) are those of all `rg` blocks
         tiny = R * 64
         bufs = (
             3 if NB == 1 else 4
@@ -410,21 +437,29 @@ class GateUpStreamCmm(_BankStreamOp):
                     route.drain_y,
                     route.local_lo,
                 ]
-            reader_rt[core.x][core.y] = [
-                weights.buffer_address(),
-                idx_a,
-                bank,
-                vc,
-                r * 2 * self.pairs * self.col_bytes,
-            ] + rd_x
-            writer_rt[core.x][core.y] = [
-                x.buffer_address(),
-                act.buffer_address(),
-                idx_a,
-                sc_a,
-                ident.buffer_address(),
-                bank * self.P + r * self.pairs,
-            ] + wr_x
+            reader_rt[core.x][core.y] = (
+                [
+                    weights.buffer_address(),
+                    idx_a,
+                    bank,
+                    vc,
+                    r * 2 * self.pairs * self.col_bytes,
+                ]
+                + rd_x
+                + self.rg_args.get((core.x, core.y), [])
+            )
+            writer_rt[core.x][core.y] = (
+                [
+                    x.buffer_address(),
+                    act.buffer_address(),
+                    idx_a,
+                    sc_a,
+                    ident.buffer_address(),
+                    bank * self.P + r * self.pairs,
+                ]
+                + wr_x
+                + ([self.blk[(core.x, core.y)]] if rg else [])
+            )
         reader_ct = [
             cb_w,
             cb_idx,
@@ -443,7 +478,7 @@ class GateUpStreamCmm(_BankStreamOp):
             writer_ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
         compute_ct = [cb_x, cb_w, cb_meta, cb_sc, cb_id, cb_act, self.kt, self.pairs]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts, route, self.trim_k, nblk=NB, bufs=bufs if NB > 1 else 0)
+        defs = _defines(R, self.experts, route, self.trim_k, nblk=NB, bufs=bufs if NB > 1 else 0, rg=rg)
         _check_xg_rings(defs, NB, self.kt, cbs[1].total_size // BFP4_TILE_BYTES, cbs[6].total_size // tiny)
         kernels = [
             ttnn.KernelDescriptor(
@@ -473,7 +508,7 @@ class GateUpStreamCmm(_BankStreamOp):
                 ),
             ),
         ]
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=_rg_semaphores(self) if rg else [], cbs=cbs)
 
 
 class DownStreamCmm(_BankStreamOp):
@@ -493,7 +528,7 @@ class DownStreamCmm(_BankStreamOp):
         fidelity=ttnn.MathFidelity.LoFi,
         gu: "GateUpStreamCmm | None" = None,
     ):
-        super().__init__(mesh, readers)
+        super().__init__(mesh, readers, group=_group_of(rows))
         _check_rows(rows, fidelity)
         self.gu = gu  # audit-2 G7: the xg op this xd consumes the act of: both programs decode the SAME Route (checked per call)
         self.rows, self.experts = rows, experts
@@ -505,10 +540,10 @@ class DownStreamCmm(_BankStreamOp):
         self.cols = self.ht // self.banks // readers
         # audit 2 E3: out page col0 + c is written by exactly one core
         assert (
-            self.cols * len(self.assignments) == self.ht
-        ), f"down geometry: cols {self.cols} x cores {len(self.assignments)} != output tiles {self.ht} (some out pages would stay unwritten)"
+            self.cols * (len(self.assignments) // self.group) == self.ht
+        ), f"down geometry: cols {self.cols} x column owners {len(self.assignments) // self.group} != output tiles {self.ht} (some out pages would stay unwritten)"
         assert (
-            self.nblk * self.cols <= 8
+            self.nblk // self.group * self.cols <= 8 if self.group > 1 else self.nblk * self.cols <= 8
         ), "the output tiles of a core stay in DEST (4 FP32 tiles, 8 with SyncFull: nblk * cols tiles)"
         self.col_bytes = self.kt * BFP4_TILE_BYTES
         self.expert_stride = (self.ht // self.banks) * self.col_bytes
@@ -550,6 +585,9 @@ class DownStreamCmm(_BankStreamOp):
 
     def _program(self, act, ids, weights, out, route, shared):
         R, NB = self.tile, self.nblk
+        rg = self.group if self.group > 1 else 0
+        if rg:
+            NB = 1  # a row-group core computes ONE block of the rg blocks of the act / out layouts
         tiny = R * 64
         ids_page = ROUTE_PAGE_BYTES if route else IDS_PAGE_BYTES
         cb_act, cb_w, cb_idx, cb_meta, cb_ids, cb_sh, cb_stage, cb_out = 0, 1, 2, 3, 4, 5, 6, 16
@@ -579,13 +617,17 @@ class DownStreamCmm(_BankStreamOp):
             x_args = []  # XS_ROUTE_DEV extra runtime args (xs_route.h)
             if route:
                 x_args = [route.drain_x, route.drain_y, route.local_lo, route.scores.buffer_address()]
-            reader_rt[core.x][core.y] = [
-                weights.buffer_address(),
-                idx_a,
-                bank,
-                vc,
-                r * self.cols * self.col_bytes,
-            ] + x_args
+            reader_rt[core.x][core.y] = (
+                [
+                    weights.buffer_address(),
+                    idx_a,
+                    bank,
+                    vc,
+                    r * self.cols * self.col_bytes,
+                ]
+                + x_args
+                + self.rg_args.get((core.x, core.y), [])
+            )
             writer_rt[core.x][core.y] = (
                 [
                     act.buffer_address(),
@@ -595,6 +637,7 @@ class DownStreamCmm(_BankStreamOp):
                 ]
                 + x_args
                 + ([shared.buffer_address()] if shared is not None else [])
+                + ([self.blk[(core.x, core.y)]] if rg else [])
             )
         reader_ct = [
             cb_w,
@@ -617,7 +660,7 @@ class DownStreamCmm(_BankStreamOp):
             writer_ct += [cb_sh, cb_stage] + ttnn.TensorAccessorArgs(shared).get_compile_time_args()
             compute_ct += [cb_sh]
         dm = ttnn.DataMovementConfigDescriptor
-        defs = _defines(R, self.experts, route, shared=shared is not None, nblk=NB)
+        defs = _defines(R, self.experts, route, shared=shared is not None, nblk=NB, rg=rg)
         kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "xd_reader.cpp"),
@@ -650,4 +693,4 @@ class DownStreamCmm(_BankStreamOp):
                 ),
             ),
         ]
-        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        return ttnn.ProgramDescriptor(kernels=kernels, semaphores=_rg_semaphores(self) if rg else [], cbs=cbs)

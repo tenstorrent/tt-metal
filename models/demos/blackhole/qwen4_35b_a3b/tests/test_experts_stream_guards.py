@@ -11,8 +11,10 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stream as xs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.experts_stream import cmm
 
 
-def _fake_init(self, mesh, readers, exclude=()):
+def _fake_init(self, mesh, readers, exclude=(), group=1):
     self.banks = 8
+    self.group = group
+    self.blk, self.rg_args = {}, {}
     self.assignments = [None] * (8 * readers)
 
 

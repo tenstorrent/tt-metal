@@ -140,7 +140,10 @@ def paged_extra(base: int, env=None) -> int:
 def moe_stream_forced_off(env=None) -> bool:
     """K-C finding: ``model_build.stream_rows`` accepts {2, 4, 8, 16, 32} live rows only (B W = 20 | 24 at W = 5 | 6 refuse at build) and rows >= 16 run the STOCK block anyway (D-253), so the wide path
     never builds the stream experts (``QWEN4_MOE_STREAM=1`` of the B = 4 server spec is ignored there, not an error)."""
-    return active(env)
+    env_ = os.environ if env is None else env
+    return (
+        active(env) and env_.get("QWEN4_MOE32") != "1"
+    )  # K-M: the row-group kernel builds the stream at B W = 32 (other widths: stream_rows refuses at build)
 
 
 # ---- row maps beyond mtp_k's k <= 3 --------------------------------------------------------------------------------------------------------------------------

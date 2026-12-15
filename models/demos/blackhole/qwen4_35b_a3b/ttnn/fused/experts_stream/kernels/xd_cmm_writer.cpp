@@ -48,10 +48,22 @@
 #define NBLK 1
 #endif
 static_assert(NBLK == 1 || ROWS == 8, "row blocks are 8 rows");
+// K-M row group (define RG_BLOCKS = 4: 32 live rows): this core computes ONE block (NBLK = 1) whose index is the LAST
+// runtime argument; the act pages / route rows / output tile rows are those of all RG_BLOCKS blocks. Without RG_BLOCKS:
+// the K2a program.
+#ifdef RG_BLOCKS
+static_assert(NBLK == 1 && ROWS == 8, "RG_BLOCKS: one 8-row block per core");
+constexpr uint32_t kTot = RG_BLOCKS;
+#ifndef XD_SHARED
+#error "RG_BLOCKS needs XD_SHARED"
+#endif
+#else
+constexpr uint32_t kTot = NBLK;
+#endif
 #if NBLK > 1 && !defined(XD_SHARED)
 #error "NBLK > 1 needs XD_SHARED (the output is the full [32, H] tile; the short RM output holds ROWS rows)"
 #endif
-constexpr uint32_t kLive = ROWS * NBLK;
+constexpr uint32_t kLive = ROWS * kTot;
 
 void kernel_main() {
     const uint32_t act_addr = get_arg_val<uint32_t>(0);
@@ -77,6 +89,11 @@ void kernel_main() {
 #endif
         ;
     const uint32_t shared_addr = get_arg_val<uint32_t>(kSharedArg);
+#ifdef RG_BLOCKS
+    const uint32_t blk0 = get_arg_val<uint32_t>(kSharedArg + 1);
+#else
+    const uint32_t blk0 = 0;
+#endif
     constexpr uint32_t cb_sh = get_compile_time_arg_val(ids_args.next_compile_time_args_offset());
     constexpr uint32_t cb_stage = get_compile_time_arg_val(ids_args.next_compile_time_args_offset() + 1);
     constexpr auto sh_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset() + 2>();
@@ -114,24 +131,35 @@ void kernel_main() {
 
 #ifdef XD_SHARED
     {
-        cb_reserve_back(cb_stage, cols);
-        const uint32_t stage = get_write_ptr(cb_stage);
+        // kLive == 32: every row of the output tile is written by some block (routed + shared), so no core copies the
+        // whole shared tile (the 4 cores of a group share each output page: a late whole-tile copy would overwrite
+        // another block's finished rows)
+        constexpr bool kStageTile = kLive < 32;
+        if constexpr (kStageTile) {
+            cb_reserve_back(cb_stage, cols);
+        }
+        const uint32_t stage = kStageTile ? get_write_ptr(cb_stage) : 0;
         cb_reserve_back(cb_sh, NBLK * cols);
         const uint32_t sh_l1 = get_write_ptr(cb_sh);
         for (uint32_t c = 0; c < cols; ++c) {
-            noc_async_read(s_sh.get_noc_addr(col0 + c), stage + c * tile_bytes, tile_bytes);
+            if constexpr (kStageTile) {
+                noc_async_read(s_sh.get_noc_addr(col0 + c), stage + c * tile_bytes, tile_bytes);
+            }
             for (uint32_t m = 0; m < NBLK; ++m) {
                 const uint32_t dst = sh_l1 + (m * cols + c) * tiny_bytes;
-                noc_async_read(s_sh.get_noc_addr(col0 + c, face_off(m)), dst, face_bytes);
-                noc_async_read(s_sh.get_noc_addr(col0 + c, face_off(m) + 512), dst + face_bytes, face_bytes);
+                noc_async_read(s_sh.get_noc_addr(col0 + c, face_off(blk0 + m)), dst, face_bytes);
+                noc_async_read(s_sh.get_noc_addr(col0 + c, face_off(blk0 + m) + 512), dst + face_bytes, face_bytes);
             }
         }
         noc_async_read_barrier();
         cb_push_back(cb_sh, NBLK * cols);
-        for (uint32_t c = 0; c < cols; ++c) {
-            noc_async_write(stage + c * tile_bytes, s_out.get_noc_addr(col0 + c), tile_bytes);
+        if constexpr (kStageTile) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                noc_async_write(stage + c * tile_bytes, s_out.get_noc_addr(col0 + c), tile_bytes);
+            }
+            noc_async_write_barrier();  // the full shared tile is in the page before the routed rows are written over
+                                        // it
         }
-        noc_async_write_barrier();  // the full shared tile is in the page before the routed rows are written over it
     }
 #endif
     for (uint32_t j = 0; j < num_sel; ++j) {
@@ -140,7 +168,7 @@ void kernel_main() {
         for (uint32_t m = 0; m < NBLK; ++m) {
             for (uint32_t c = 0; c < it; ++c) {
                 noc_async_read(
-                    s_act.get_noc_addr((j * NBLK + m) * it + c), dst + (m * it + c) * tiny_bytes, tiny_bytes);
+                    s_act.get_noc_addr((j * kTot + blk0 + m) * it + c), dst + (m * it + c) * tiny_bytes, tiny_bytes);
             }
         }
         noc_async_read_barrier();
@@ -153,8 +181,8 @@ void kernel_main() {
     for (uint32_t m = 0; m < NBLK; ++m) {
         for (uint32_t c = 0; c < cols; ++c) {
             const uint32_t s = src + (m * cols + c) * tiny_bytes;
-            noc_async_write(s, s_out.get_noc_addr(col0 + c, face_off(m)), face_bytes);
-            noc_async_write(s + face_bytes, s_out.get_noc_addr(col0 + c, face_off(m) + 512), face_bytes);
+            noc_async_write(s, s_out.get_noc_addr(col0 + c, face_off(blk0 + m)), face_bytes);
+            noc_async_write(s + face_bytes, s_out.get_noc_addr(col0 + c, face_off(blk0 + m) + 512), face_bytes);
         }
     }
 #else
