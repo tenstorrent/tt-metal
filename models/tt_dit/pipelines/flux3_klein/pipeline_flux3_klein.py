@@ -542,32 +542,38 @@ class Flux3KleinPipeline:
         )
 
     def _free_unused_ccl_buffers(self, layout: tuple, free_others: bool, free_other_sizes: bool = False) -> None:
-        """Credits the CCL ping-pong pairs (keyed by shape, never evicted) the previous request used to its layout and,
-        with `free_others`, frees the allocated pairs only other layouts of its size have used, as
-        _free_other_transformer_states does for transformer states: a (4, 2) group cannot hold every 4096 layout's
-        pairs. Pairs of a shape the layouts share stay once each has used them; pairs another size
-        used stay too (freed, they would be re-created mid-render on its next request), unless `free_other_sizes` frees
-        every pair no layout of this size used."""
-        for index, ccl in enumerate(self._ccl_managers):
-            for key in ccl.take_used_ping_pong_keys():
-                self._ccl_buffer_users.setdefault((index, key), set()).add(self._last_request_shape)
-        self._last_request_shape = layout
-        if not free_others and not free_other_sizes:
-            return
-        live = [ccl.ping_pong_keys() for ccl in self._ccl_managers]
-        stale = [
-            (i, key)
-            for (i, key), users in self._ccl_buffer_users.items()
-            if key in live[i]
-            and (
-                (free_others and layout not in users and all(user is None or user[1] == layout[1] for user in users))
-                or (free_other_sizes and all(user is None or user[1] != layout[1] for user in users))
-            )
-        ]
+        """Credits the CCL ping-pong pairs (keyed by shape, never evicted) the previous request used to it, then frees
+        the pairs `_stale_ccl_pairs` names: a (4, 2) group cannot hold every 4096 layout's pairs."""
+        self._credit_ccl_pairs(layout)
+        stale = self._stale_ccl_pairs(layout, other_layouts=free_others, other_sizes=free_other_sizes)
         if stale:
             ttnn.synchronize_device(self._device)
         for index, key in stale:
             self._ccl_managers[index].free_ping_pong_buffers([key])
+
+    def _credit_ccl_pairs(self, layout: tuple) -> None:
+        for index, ccl in enumerate(self._ccl_managers):
+            for key in ccl.take_used_ping_pong_keys():
+                self._ccl_buffer_users.setdefault((index, key), set()).add(self._last_request_shape)
+        self._last_request_shape = layout
+
+    def _stale_ccl_pairs(self, layout: tuple, *, other_layouts: bool, other_sizes: bool) -> list[tuple]:
+        """The allocated pairs to free before `layout`, as _free_other_transformer_states does for transformer states.
+        With `other_layouts`: the pairs only other layouts of its size have used (a pair the layouts share stays once
+        each has used it). With `other_sizes`: every pair no layout of its size used; otherwise those stay (freed, they
+        would be re-created mid-render on that size's next request)."""
+        if not other_layouts and not other_sizes:
+            return []
+        live = [ccl.ping_pong_keys() for ccl in self._ccl_managers]
+        return [
+            (index, key)
+            for (index, key), users in self._ccl_buffer_users.items()
+            if key in live[index]
+            and (
+                (other_layouts and _used_only_by_other_layouts_of_size(users, layout))
+                or (other_sizes and _used_only_by_other_sizes(users, layout))
+            )
+        ]
 
     def _prepare_latent_host(self, seed: int, h: int, w: int, sp: int) -> tuple[torch.Tensor, ttnn.Tensor]:
         """The noise and its padded, SP-sharded fp32 host tensor (no device access)."""
@@ -842,6 +848,14 @@ class _TransformerStateKey(NamedTuple):
     lengths: tuple[tuple[str, int], ...]
     attended_text_length: int
     ids_digest: tuple
+
+
+def _used_only_by_other_layouts_of_size(users: set, layout: tuple) -> bool:
+    return layout not in users and all(user is None or user[1] == layout[1] for user in users)
+
+
+def _used_only_by_other_sizes(users: set, layout: tuple) -> bool:
+    return all(user is None or user[1] != layout[1] for user in users)
 
 
 def _transformer_state_key(
