@@ -28,7 +28,7 @@ constexpr size_t kMaxV2FabricMuxClients = 64;
 // The number of clients of `mux`: one for each node of each kernel that binds it.
 size_t NumFabricMuxClients(const ValidationContext& ctx, const experimental::FabricMuxSpec& mux) {
     size_t num_clients = 0;
-    for (const KernelSpec* kernel : ctx.collected.fabric_mux_clients.at(mux.unique_id)) {
+    for (const KernelSpec* kernel : ctx.collected.fabric_mux_binders.at(mux.unique_id)) {
         num_clients += ctx.collected.kernel_node_set.at(kernel->unique_id).num_cores();
     }
     return num_clients;
@@ -40,9 +40,9 @@ void ValidateFabricMuxTerminationMaster(
     const experimental::FabricMuxSpec& mux,
     const experimental::FabricMuxSpecV1Config& config) {
     const auto& master = config.termination_master;
-    const auto& clients = ctx.collected.fabric_mux_clients.at(mux.unique_id);
+    const auto& binders = ctx.collected.fabric_mux_binders.at(mux.unique_id);
     TT_FATAL(
-        std::ranges::any_of(clients, [&](const KernelSpec* kernel) { return kernel->unique_id == master.kernel; }),
+        std::ranges::any_of(binders, [&](const KernelSpec* kernel) { return kernel->unique_id == master.kernel; }),
         "FabricMuxSpec '{}' has termination master kernel '{}', which does not bind the mux",
         mux.unique_id,
         master.kernel);
@@ -98,7 +98,7 @@ void ValidateFabricMuxBindings(const KernelSpec& kernel, tt::ARCH arch) {
 void ValidateFabricMuxesUsed(const ValidationContext& ctx) {
     for (const auto& mux : ctx.spec.advanced_options.fabric_muxes) {
         TT_FATAL(
-            ctx.collected.fabric_mux_clients.contains(mux.unique_id),
+            ctx.collected.fabric_mux_binders.contains(mux.unique_id),
             "FabricMuxSpec '{}' is defined but not bound by any kernel",
             mux.unique_id);
         const size_t num_clients = NumFabricMuxClients(ctx, mux);
@@ -135,7 +135,7 @@ void ValidateFabricMuxNodes(const ValidationContext& ctx) {
             mux.unique_id,
             mux.node.str());
         const std::string_view hint =
-            "Hint: the Program gives a mux node to the runtime, and places nothing of its own there";
+            "Hint: the mux server assumes exclusive access to its node, so the Program places nothing of its own there";
         for (const auto& [kernel_name, nodes] : ctx.collected.kernel_node_set) {
             TT_FATAL(
                 !nodes.contains(mux.node),

@@ -88,8 +88,8 @@ struct CollectedSpecData {
     // - Every kernel in a vector has a MeshSocket binding naming this key.
     std::unordered_map<experimental::MeshSocketParamName, std::vector<const KernelSpec*>> mesh_socket_binders;
 
-    // Fabric mux clients (derived from kernel fabric mux bindings), in the order of ProgramSpec::kernels.
-    // Tracks which kernels bind a given FabricMuxSpec.
+    // Fabric mux binders (derived from kernel fabric mux bindings), in the order of ProgramSpec::kernels.
+    // Tracks which kernels bind a given FabricMuxSpec. Each node of such a kernel is one mux client.
     //
     // Invariants:
     // - Every key is a key in fabric_mux_by_name.
@@ -97,7 +97,7 @@ struct CollectedSpecData {
     // - Every pointer is non-nullptr.
     // - Every pointer k is the registered kernel: kernel_by_name[k->unique_id] == k.
     // - Every kernel in a vector has a fabric mux binding naming this key.
-    std::unordered_map<experimental::FabricMuxSpecName, std::vector<const KernelSpec*>> fabric_mux_clients;
+    std::unordered_map<experimental::FabricMuxSpecName, std::vector<const KernelSpec*>> fabric_mux_binders;
 
     // DFB endpoint info (derived from kernel bindings).
     //

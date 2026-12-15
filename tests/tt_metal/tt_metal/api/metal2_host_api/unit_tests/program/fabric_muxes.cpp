@@ -44,10 +44,10 @@ using ::testing::_;
 using ::testing::ElementsAre;
 using ::testing::IsSupersetOf;
 
-// The word of a V1 or V2 client's mux args that holds the client's channel.
+// Not a public API: the word of a V1 or V2 client's mux args that holds the client's channel.
 constexpr size_t kFabricMuxChannelWordForTest = 2;
 
-// The word of a V1 or V2 client's mux args that holds the mux's num_buffers_per_client.
+// Not a public API: the word of a V1 or V2 client's mux args that holds the mux's num_buffers_per_client.
 constexpr size_t kFabricMuxNumBuffersPerClientWordForTest = 3;
 
 // Not a public API: the words of a V1 client's mux args that hold the semaphore in which the mux publishes its map's
@@ -65,7 +65,7 @@ constexpr size_t kV1TerminationMasterNocXWordForTest = 16;
 constexpr size_t kV1TerminationMasterNocYWordForTest = 17;
 constexpr size_t kV1IsTerminationMasterWordForTest = 20;
 
-// Not a public API: the channel word of each node of kernel "client" in MakeSpecWithFabricMuxForTest.
+// Not a public API: the set of channel words of the nodes of kernel "client" in MakeSpecWithFabricMuxForTest.
 std::set<uint32_t> ClientChannelsForTest(distributed::MeshWorkload& workload) {
     std::set<uint32_t> channels;
     for (const CoreCoord& node : test_helpers::kFabricMuxClientNodesForTest) {
@@ -150,7 +150,7 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V1MuxRunsOneKernelOnItsNode) {
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxRunsTwoKernelsOnItsNode) {
-    // The runtime runs the forwarder and the manager of a V2 mux on the mux node.
+    // The runtime runs two kernels of a V2 mux on the mux node.
     distributed::MeshWorkload workload(
         fixture_device(),
         MakeSpecWithFabricMuxForTest(
@@ -179,7 +179,7 @@ TEST_F(ProgramSpecFabric1DTest, CPU_ClientsOfV1MuxGetOneChannelEach) {
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1ClientArgsNameTheTerminationMasterNode) {
-    // Each V1 client's mux args name the node of the termination master that the spec gives.
+    // A V1 client's mux args name the node of the termination master that the spec gives.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(
         fixture_neighbour_direction(),
         experimental::FabricMuxSpecV1Config{
@@ -365,14 +365,14 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxReservesL1ForItsWholeMap) {
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_ScratchpadNeverSharesTheL1ReservationOfAMuxMap) {
-    // A shared scratchpad gets its own L1 reservation, even when its name matches the mux map's internal name.
+    // A shared scratchpad gets its own L1 reservation, even when it has the same name as a fabric mux.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
     spec.scratchpads = {ScratchpadSpec{
-        .unique_id = ScratchpadSpecName{"fabric_mux::mux"},
+        .unique_id = ScratchpadSpecName{"mux"},
         .size_per_node = 16,
         .advanced_options = {.allow_instance_multi_binding = true}}};
     spec.kernels[0].scratchpad_bindings = {
-        {.scratchpad_spec_name = ScratchpadSpecName{"fabric_mux::mux"}, .accessor_name = "scratch"}};
+        {.scratchpad_spec_name = ScratchpadSpecName{"mux"}, .accessor_name = "scratch"}};
     distributed::MeshWorkload workload(fixture_device(), spec);
     Program& program = workload.get_programs().begin()->second;
     EXPECT_NE(

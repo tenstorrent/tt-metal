@@ -440,7 +440,8 @@ private:
 
     MemoryMap memory_map_{};
 
-    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1. Only place_in_program_local_l1 sets
+    // program_local_l1_cb_index_.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
@@ -541,7 +542,8 @@ private:
     // base_l1_address: the forwarder and the manager read the map's address from their first common runtime arg, and
     // the mux publishes it in semaphore `l1_base_semaphore_id` of the mux core when it starts. Returns the number of
     // bytes that the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
-    // The config must be built with base_l1_address = 0.
+    // The config must be built with base_l1_address = 0. Call before get_fabric_mux_v2_named_compile_time_args() and
+    // append_client_connection_rt_args().
     uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
 
     // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
@@ -581,7 +583,8 @@ private:
 
     size_t memory_map_end_address_ = 0;
 
-    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1. Only place_in_program_local_l1 sets
+    // program_local_l1_cb_index_.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;

@@ -239,6 +239,7 @@ struct FabricDevices {
 };
 
 // The fabric devices of `devices` of `mesh_device`, for a Program with `what` (for example "fabric connections").
+// Fails if the fabric is disabled or uses the UDM fabric tensix config.
 // precondition: `devices` is in the shape of `mesh_device`.
 FabricDevices ResolveFabricDevices(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, std::string_view what);
@@ -280,7 +281,7 @@ public:
     FabricLinkUsage(size_t num_devices, bool exclusive);
 
     // Records that `owner` uses (direction, link) of the device at `device_index`, whose fabric node is `src`.
-    // precondition: with exclusive use, no other user has that (direction, link) of the device.
+    // With exclusive use, fails if another user already uses that (direction, link) of the device.
     void claim(
         size_t device_index,
         const tt::tt_fabric::FabricNodeId& src,

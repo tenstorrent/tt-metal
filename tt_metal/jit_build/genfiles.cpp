@@ -733,7 +733,7 @@ void write_kernel_args_generated_header(const std::filesystem::path& out_dir, co
     // CRTA-side note: the vararg section starts at crta_layout.vararg_section_offset,
     // which already accounts for both the user-named CRTAs and the TensorBinding section.
     // RTA-side note: likewise, rta_layout.vararg_section_offset accounts for the user-named RTAs,
-    // the per-node TensorBinding section and the fabric connection section.
+    // the per-node TensorBinding section, the fabric connection section and the fabric mux section.
     content << "FORCE_INLINE uint32_t get_vararg(uint32_t idx) { return get_arg_val<uint32_t>("
             << rta_layout.vararg_section_offset << " + idx); }\n"
             << "FORCE_INLINE uint32_t get_common_vararg(uint32_t idx) { return get_common_arg_val<uint32_t>("

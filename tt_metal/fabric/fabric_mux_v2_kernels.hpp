@@ -25,10 +25,11 @@ struct FabricMuxV2Kernels {
     tt::tt_metal::NOC manager_noc = tt::tt_metal::NOC::RISCV_1_default;
 };
 
-// The kernels of a V2 mux, whose forwarder uses `forwarder_noc`, on a mux core with the semaphores
-// `forwarder_ready_semaphore_id` and `manager_init_done_semaphore_id`. `config_named_compile_time_args` are the named
-// compile-time args of the mux's config (FabricMuxV2Config::get_fabric_mux_v2_named_compile_time_args).
-// precondition: `forwarder_noc` is RISCV_0_default or RISCV_1_default; the manager uses the other NOC.
+// The kernels of a V2 mux on a mux core with the semaphores `forwarder_ready_semaphore_id` and
+// `manager_init_done_semaphore_id`. `config_named_compile_time_args` are the named compile-time args of the mux's
+// config (FabricMuxV2Config::get_fabric_mux_v2_named_compile_time_args). The forwarder uses `forwarder_noc`, and the
+// manager uses the other NOC.
+// Fails if `forwarder_noc` is not RISCV_0_default or RISCV_1_default.
 FabricMuxV2Kernels describe_fabric_mux_v2_kernels(
     std::unordered_map<std::string, uint32_t> config_named_compile_time_args,
     uint32_t forwarder_ready_semaphore_id,

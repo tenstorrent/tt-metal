@@ -209,7 +209,7 @@ void CollectResourceUsers(const ProgramSpec& spec, CollectedSpecData& collected)
                 "Kernel '{}' binds FabricMuxSpec '{}', which is not defined",
                 kernel.unique_id,
                 binding.fabric_mux_spec_name);
-            collected.fabric_mux_clients[binding.fabric_mux_spec_name].push_back(&kernel);
+            collected.fabric_mux_binders[binding.fabric_mux_spec_name].push_back(&kernel);
         }
         for (const auto& binding : kernel.advanced_options.prefetcher_pipe_bindings) {
             for (const auto& pipe_name : binding.pipe_parameter_names) {

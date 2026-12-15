@@ -81,8 +81,8 @@ void kernel_main() {
 }
 )";
 
-// Connects to the V2 mux of the binding token fabric_mux::v2::to_receiver and up()s the receiver's GlobalSemaphore
-// `increments` times through it.
+// Connects to the V2 mux of the binding token fabric_mux::v2::to_receiver, up()s the receiver's GlobalSemaphore
+// `increments` times through it, and then ends its mux client.
 constexpr const char* kV2ClientSource = R"(
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -200,8 +200,8 @@ uint32_t ReceiverReportAddressForTest(MeshDevice& device) {
     return device.allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1) + (32 * 1024);
 }
 
-// A workload whose Metal 2.0 kernel on kReceiverNode down()s `expected` increments from `sem`, then reports how many
-// it saw.
+// A workload whose Metal 2.0 kernel on kReceiverNode down()s `expected` increments from `sem`, then reports the
+// increments it took and the semaphore value left.
 MeshWorkload MakeReceiverWorkloadForTest(MeshDevice& device, const GlobalSemaphore& sem, uint32_t expected) {
     using namespace tt::tt_metal;
     KernelSpec receiver{

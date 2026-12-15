@@ -4,7 +4,8 @@
 
 #pragma once
 
-// Mock-device fixtures and helpers for Metal 2.0 fabric connection tests (ProgramAdvancedOptions::fabric_connections).
+// Mock-device fixtures and helpers for Metal 2.0 fabric connection and fabric mux tests
+// (ProgramAdvancedOptions::fabric_connections and ProgramAdvancedOptions::fabric_muxes).
 // Kernels are compiled but never run.
 
 #include <algorithm>
@@ -258,7 +259,7 @@ inline std::vector<uint32_t> WriterRuntimeArgsOnDeviceForTest(
 // The version-specific config of a fabric mux spec.
 using FabricMuxVersionSpecificConfigForTest = decltype(experimental::FabricMuxSpec::version_specific_config);
 
-// The nodes of kernel "client" in MakeSpecWithFabricMuxForTest: three nodes next to the mux node {0, 0}.
+// The default nodes of kernel "client" in MakeSpecWithFabricMuxForTest: the three nodes {1, 0} to {3, 0}.
 inline const NodeRange kFabricMuxClientNodesForTest{NodeCoord{1, 0}, NodeCoord{3, 0}};
 
 // A V1 fabric mux config whose termination master is the first node of kernel "client" in
@@ -269,7 +270,7 @@ inline experimental::FabricMuxSpecV1Config MakeFabricMuxV1ConfigForTest() {
 }
 
 // A fabric mux spec "mux" on node {0, 0} toward `target` over link 0, with one buffer per client and the
-// version-specific config `config`.
+// version-specific config `config` (by default, the V1 config of MakeFabricMuxV1ConfigForTest).
 inline experimental::FabricMuxSpec MakeFabricMuxForTest(
     experimental::FabricTarget target, FabricMuxVersionSpecificConfigForTest config = MakeFabricMuxV1ConfigForTest()) {
     return experimental::FabricMuxSpec{

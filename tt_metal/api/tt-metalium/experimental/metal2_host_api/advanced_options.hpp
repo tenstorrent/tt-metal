@@ -101,10 +101,11 @@ struct ProgramAdvancedOptions {
     // See fabric_connections_spec.hpp.
     Group<FabricConnectionsSpec> fabric_connections;
 
-    // Relaxations of the checks on the Program's fabric connections (fabric_connections).
+    // Relaxations of the checks on the Program's fabric connections (fabric_connections) and fabric muxes
+    // (fabric_muxes).
     struct FabricConnectionAdvancedOptions {
         // Turns off the check that, on each device, each (direction, link) is used by at most one
-        // fabric connection of the Program.
+        // fabric connection or fabric mux of the Program.
         // The op must then make sure that its kernels share each fabric router correctly,
         // for example by having only one connection to a router open at a time.
         bool disable_exclusive_fabric_link_check = false;

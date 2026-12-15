@@ -420,7 +420,7 @@ LoweredKernel LowerKernel(
         static_cast<uint32_t>(kernel_spec.advanced_options.mesh_socket_bindings.size());
 
     // Fabric connection bindings: their per-node RTA section follows the per-node TensorBinding section and
-    // precedes the RTA varargs.
+    // precedes the fabric mux section.
     FabricConnectionBindingsForKernel fc_bindings = ResolveFabricConnectionBindingsForKernel(
         kernel_spec,
         resources.fabric_connections,

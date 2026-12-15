@@ -195,7 +195,7 @@ struct ScratchpadBindingHandle {
     uint32_t allocated_address = 0;           // L1 base address; 0 until allocated or bound
     std::optional<LLKMetadata> llk_metadata;  // LLK related metadata (dataformat/ tile format)
     // Present only if the binding handle could share it's allocation with another scratchpad.
-    // Set for allow_instance_multi_binding or override_placement. Grouping allocations
+    // Set for allow_instance_multi_binding, override_placement, and the map of a fabric mux. Grouping allocations
     // does not itself permit multiple binding kernel instances on a reserved node.
     // For all the scratchpad binding handle sharing the same identifier,
     // the size_bytes are all equivalent.

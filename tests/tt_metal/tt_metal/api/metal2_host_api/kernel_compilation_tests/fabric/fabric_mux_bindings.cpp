@@ -45,7 +45,8 @@ void kernel_main() {}
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2FabricMuxBindingEmitsV2TokenJITSmoke) {
-    // A kernel that binds a V2 mux gets a V2 token in fabric_mux::v2, and no V1 token.
+    // A kernel that binds a V2 mux gets a V2 token in fabric_mux::v2, which get_token_if_present finds, and no V1
+    // token.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}));
     spec.kernels[0].source = KernelSpec::SourceCode{kV2TokenKernel};

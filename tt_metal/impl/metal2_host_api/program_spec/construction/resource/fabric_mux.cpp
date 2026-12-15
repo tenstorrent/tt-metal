@@ -47,7 +47,7 @@ std::string MuxOwner(const experimental::FabricMuxSpec& mux) {
 // The clients of `mux`: each node of each kernel that binds it, in kernel order and then node order.
 std::vector<FabricMuxClient> MuxClients(const experimental::FabricMuxSpec& mux, const CollectedSpecData& collected) {
     std::vector<FabricMuxClient> clients;
-    for (const KernelSpec* kernel : collected.fabric_mux_clients.at(mux.unique_id)) {
+    for (const KernelSpec* kernel : collected.fabric_mux_binders.at(mux.unique_id)) {
         for (const NodeCoord& node : corerange_to_cores(collected.kernel_node_set.at(kernel->unique_id))) {
             clients.push_back(FabricMuxClient{.kernel = kernel->unique_id, .node = node});
         }
@@ -113,7 +113,7 @@ FabricConnectionBindingHandle MuxRouterConnectionHandle(
 }
 
 // A V1 mux of `mux` with `clients`. The words of a client are, in order:
-//   [mux NOC x, mux NOC y, channel id, buffers per channel, channel buffer size, l1 base semaphore id,
+//   [mux NOC x, mux NOC y, channel id, buffers per client, channel buffer size, l1 base semaphore id,
 //    channel base offset, connection info offset, connection handshake offset, flow control offset,
 //    buffer index offset, local flow control semaphore id, local teardown semaphore id,
 //    local buffer index semaphore id, local scratch semaphore id, termination signal offset,

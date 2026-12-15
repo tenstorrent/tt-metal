@@ -149,8 +149,8 @@ FORCE_INLINE void fabric_endpoint_terminate(
     noc_async_write_barrier();
 }
 
-// Metal 2.0 bindings to a V1 fabric mux (KernelAdvancedOptions::FabricMuxBinding): the runtime args of a client, from
-// the first word of its binding token.
+// Metal 2.0 bindings to a V1 fabric mux (KernelAdvancedOptions::FabricMuxBinding): the runtime args of a mux client,
+// from the first runtime arg of its binding.
 namespace fabric_mux_v1_binding {
 enum Word : uint32_t {
     MUX_NOC_X,

@@ -105,8 +105,7 @@ void kernel_main() {
 )";
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxClientConnectsFromTokenIfPresentJITSmoke) {
-    // A kernel source that is used with and without the binding connects from the token that get_token_if_present
-    // finds.
+    // A V2 mux client connects from the token that get_token_if_present finds.
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(
         MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}));
     spec.kernels[0].source = KernelSpec::SourceCode{kMuxClientIfBoundKernel};

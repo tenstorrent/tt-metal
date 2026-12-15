@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Structural invariants of ProgramAdvancedOptions::fabric_muxes: who binds each mux, which nodes a mux takes from the
-// Program, and how a mux shares the links of a device with the Program's fabric connections.
+// Program, how many clients and buffers a mux has, which client is the termination master of a V1 mux, the target and
+// link of a mux in each fabric mode, and how a mux shares the links of a device with the Program's fabric connections.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -216,7 +217,7 @@ TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxWithZeroBuffersPerClientFails) {
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1TerminationMasterInKernelThatDoesNotBindTheMuxFails) {
-    // The termination master of a V1 mux is a kernel that binds the mux.
+    // The kernel of a V1 mux's termination master binds the mux.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(
         fixture_neighbour_direction(),
         experimental::FabricMuxSpecV1Config{
@@ -229,7 +230,7 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V1TerminationMasterInKernelThatDoesNotBindTh
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_V1TerminationMasterOutsideItsKernelNodesFails) {
-    // The termination master of a V1 mux is a node of its kernel.
+    // The node of a V1 mux's termination master is a node of its kernel.
     experimental::FabricMuxSpec mux = MakeFabricMuxForTest(
         fixture_neighbour_direction(),
         experimental::FabricMuxSpecV1Config{
@@ -247,7 +248,8 @@ TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxTargetWithoutNeighbourFails) {
     ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_direction_without_neighbour()));
     EXPECT_THAT(
         [&] { distributed::MeshWorkload(fixture_device(), spec); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("FabricMuxSpec 'mux'")));
+        ThrowsMessage<std::runtime_error>(
+            AllOf(HasSubstr("FabricMuxSpec 'mux'"), HasSubstr("has no fabric neighbour in direction"))));
 }
 
 TEST_F(ProgramSpecFabric1DTest, CPU_FabricMuxOnLinkPastTheLastLinkFails) {
