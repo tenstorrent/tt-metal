@@ -1478,6 +1478,74 @@ notes:
   closed: '2026-12-15T15:47:02'
   why_closed: 'agent''s (3) accepted: the 262k difference is plain top-k core-count ties (ag == fla byte for byte, 124/8192
     rows all 512th-value ties, 0 mismatches); data movement exact; the unit stays strict on anything ties do not explain'
+- id: OV-143
+  tasks:
+  - FIX.13
+  status: closed
+  t: '2026-12-15T17:15:45'
+  text: 'The overseer stopped attempt 3 (overseer): Overseer 17:2x: started by an unscoped resume by mistake; not part of
+    today''s queue. Not a judgement on the work.'
+  closed: '2026-12-15T17:15:49'
+  why_closed: the abort was mine (unscoped resume), not about FIX.13's work
+- id: OV-144
+  tasks:
+  - CP.2
+  status: closed
+  t: '2026-12-15T17:22:48'
+  text: 'OWNER 2026-12-15: do NOT assume the longest request history is the axis. More long histories in a chunk load the
+    fabric links more (each chip receives only its own request''s history, but the transfers share links), so the SUM or
+    the COUNT of long histories may matter. Test it directly: hold the longest history fixed and vary how many requests
+    carry it. Cells: 4x2k with 1, 2 and 4 requests at h (the rest at 8192) and 8x1k with 1, 2, 4 and 8 requests at h (the
+    rest at 8192), for h = 196608, 262144 and 524288; basic vs engine, 16 rounds, steady and resumed, exposed transfer time
+    per chunk. Report exposed ms and the engine-vs-basic margin against (a) the longest history, (b) the sum, (c) the count
+    of long requests, and say which predicts the winner across ALL cells (equal-history cells included). Keep the equal-history
+    sweep from the brief but cut it to h = 163840, 196608, 229376, 262144, 327680 for 4x2k and 8x1k (4x1792s at 196608 and
+    262144 only) to stay within ~30 device minutes. The recommendation may be a rule on the sum, the count or the longest,
+    or a combination; CP.3 implements what the data supports.'
+  closed: '2026-12-15T17:24:42'
+  why_closed: superseded by the owner's full sweep design (next note)
+- id: OV-145
+  tasks:
+  - CP.2
+  status: closed
+  t: '2026-12-15T17:22:50'
+  text: 'The overseer stopped attempt 1 (perf): OWNER: the sweep must test whether the sum / count of long histories matters,
+    not assume the longest; see the new note. Your edits are kept: continue from them.'
+  closed: '2026-12-15T17:24:43'
+  why_closed: superseded by the owner's full sweep design (next note)
+- id: OV-146
+  tasks:
+  - CP.2
+  status: open
+  t: '2026-12-15T17:24:43'
+  text: 'OWNER 2026-12-15 (replaces the brief''s cell list and every earlier note): a sweep large enough to draw meaningful
+    conclusions about the packed history-transfer plans; no assumption that the longest request history is the axis (more
+    long histories in a chunk may load the shared fabric links: the sum or the count may matter). Plans: basic (long hiding
+    off, engine off) and engine (GATHER_ENGINE_ALWAYS); long hiding as a control only in the cells marked L. Packings: 4x2k,
+    8x1k and 1x8k (one 8192-token segment, packed path; also the single served 8192 request at the equal-history points,
+    whose engine is SINGLE_GATHER_ENGINE: say which plans it has). (A) Equal histories, every packing: h = 65536, 131072,
+    196608 (L), 262144 (L), 393216, 524288, 786432, 1024000. (B) Mixed histories, 4x2k and 8x1k: the longest at 1024000
+    with the others at 8192; the longest at 1024000 with the others at 262144; an AgentX-like spread (61k / 139k / 308k
+    / 547k for 4x2k; the same twice for 8x1k); the longest at 524288 with the others at 65536. (C) Count of long histories
+    at a fixed longest, 4x2k with 1, 2, 4 and 8x1k with 1, 2, 4, 8 requests at h (the rest at 8192), h = 196608, 262144,
+    524288 (L at 262144). Per cell and plan: 16 rounds in seeded random plan order, CP.1''s fresh-traffic rules, steady
+    AND resumed walls, exposed transfer ms, device ms from one profiled chunk, 0 builds, the plan asserted per chunk. Stop
+    rule: if a cell''s paired margin is within 1x its IQR after 16 rounds, run 16 more (once). Report per cell exposed ms
+    and the engine-vs-basic paired margin, then fit which quantity predicts the winner across ALL cells: the longest history,
+    the sum, the count of long requests, or a combination (show the misclassified cells for each); give the recommended
+    rule and cutoffs. One model load on the resident runner; switch plans and histories in-process. Expect ~1.5-2 h of device
+    time: run the cells in the order A, C, B and write each cell''s record as it finishes (a cut run keeps its finished
+    cells).'
+- id: OV-147
+  tasks:
+  - CP.2
+  status: open
+  t: '2026-12-15T17:37:40'
+  text: 'Overseer 17:38 (measurement reuse, owner rule): attempt 1''s gate run (17:22-17:37) already measured the equal-history
+    cells 131072..393216 for 4x2k, 4x1792s and 8x1k into /scratch/dnijemcevic/cp2/probe.json (43 records). Keep that file;
+    do not re-measure those cells unless their record lacks a field the analysis needs (then measure only that). Write the
+    new cells beside them. Its second run failed with NeedsFreshProcess (ENGRAM_TABLE differs from the runner''s held model):
+    give every run of the sweep the same env so one load serves it.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

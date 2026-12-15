@@ -3880,8 +3880,8 @@ tasks:
     metrics:
       cp2_*_steady_ms: '> 0'
 - id: CP.3
-  title: 'OWNER 2026-12-15: two packed history-transfer modes: delete long hiding (PACKED_LONG_HIDE) and set the gather engine''s cutoff on the longest
-    request history to CP.2''s measured crossover'
+  title: 'OWNER 2026-12-15: two packed history-transfer modes: delete long hiding (PACKED_LONG_HIDE) and choose basic plan vs gather engine by the rule
+    CP.2 measures (longest, sum or count of long request histories)'
   step: perf
   role: perf
   device: true
@@ -3899,10 +3899,11 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md
   brief:
     details: 'OWNER 2026-12-15 (''assess whether we can just use two modes, not 3''): CP.1 and CP.2 (results/CP.*_report.md) measured long hiding winning
-      nowhere. Make the packed history transfers two modes: the basic plan below a cutoff on the LONGEST request history, the gather engine at or above
-      it. (1) Set GATHER_ENGINE_MIN_HIST''s default to CP.2''s recommended value (settings.py, with the CP.2 evidence in its text). If CP.2 found that one
-      value does not fit every packing or the mixed chunks, STOP and report before changing anything. (2) Delete long hiding: the PACKED_LONG_HIDE setting
-      and every path only it reaches (gather_hide._long_plan / _long_items and the pieces'' planning, history_gather''s prefetch_prepare piece helpers,
+      nowhere. Make the packed history transfers two modes: the basic plan or the gather engine per chunk, chosen by the rule CP.2 recommends (the longest
+      history, the sum, the count of long histories, or a combination), for packed chunks and for the single served request alike. (1) Implement that rule
+      as runtime data (never part of a program key: both plans are warmed at startup) with its cutoffs as settings.py defaults carrying the CP.2 evidence.
+      If CP.2 found no rule that classifies its cells correctly, STOP and report before changing anything. (2) Delete long hiding: the PACKED_LONG_HIDE
+      setting and every path only it reaches (gather_hide._long_plan / _long_items and the pieces'' planning, history_gather''s prefetch_prepare piece helpers,
       index_keys'' wide decode grid if only long hiding selects it, hooks.py''s call-time entry), the tests'' and gates'' references (tests that force it:
       drop that side, keep their other checks), and update PACKED_DESIGN.md / BREADCRUMBS / repo_map / known_issues (DS41-576 is then moot). Main''s ops
       are untouched. The engine''s own path and the basic plan stay byte-for-byte as they are. (3) tasks.yaml gates still pass DS41_PACKED_LONG_HIDE=on:
