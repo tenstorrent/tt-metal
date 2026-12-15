@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 
-from ..parallel.manager import _2D_FABRICS, CCLOp
+from ..parallel.manager import CCLOp
 from ..utils.device_constants import agmm_num_buffers_per_channel
 from ..utils.matmul import (
     agmm_shape_buffers,
@@ -455,7 +455,7 @@ class ColParallelLinear(Module):
             # unswept shapes go through the v3 rule engine (see utils/agmm_rules.py).
             # An exact-shape row has no orientation: it applies only where the op orients the grid by
             # force_transpose or M > N (no pinned transpose_core_grid, not a 2-D fabric).
-            use_shape_rows = transpose_core_grid is None and ttnn.get_fabric_config(self.mesh_device) not in _2D_FABRICS
+            use_shape_rows = transpose_core_grid is None and not self.ccl_manager.fabric_is_2d
             if matmul_config is None:
                 core_grid, matmul_config, num_workers_per_link = get_agmm_config(
                     M,

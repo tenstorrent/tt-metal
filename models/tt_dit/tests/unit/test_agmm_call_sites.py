@@ -40,6 +40,7 @@ def _ccl_manager():
     return SimpleNamespace(
         num_links=1,
         topology=ttnn.Topology.Ring,
+        fabric_is_2d=False,
         get_topology=lambda mesh_axis, op=None: ttnn.Topology.Ring,
         get_ag_ping_pong_buffer=lambda *args, **kwargs: None,
         get_ag_ping_pong_semaphore=lambda mesh_axis: None,
@@ -75,12 +76,11 @@ def _to_out_site(cls):
     return lambda: site._to_out_fused_addcmul(_input(K), "residual", "gate", parallel_config=PARALLEL)
 
 
-def _record(monkeypatch, fabric=ttnn.FabricConfig.FABRIC_1D_RING) -> list[dict]:
+def _record(monkeypatch) -> list[dict]:
     calls = []
     monkeypatch.setattr(
         ttnn.experimental, "all_gather_minimal_matmul_async", lambda **kwargs: calls.append(kwargs) or ["out"]
     )
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: fabric)
     return calls
 
 
@@ -149,21 +149,18 @@ def test_col_parallel_linear_with_its_own_config_takes_the_rows_buffers_on_its_g
 
 
 @pytest.mark.parametrize(
-    ("fabric", "transpose_core_grid", "row_used"),
-    [
-        (ttnn.FabricConfig.FABRIC_1D_RING, None, True),
-        (ttnn.FabricConfig.FABRIC_2D, None, False),
-        (ttnn.FabricConfig.FABRIC_1D_RING, True, False),
-    ],
+    ("fabric_is_2d", "transpose_core_grid", "row_used"),
+    [(False, None, True), (True, None, False), (False, True, False)],
     ids=["ring", "fabric_2d", "pinned_orientation"],
 )
 def test_col_parallel_linear_takes_the_row_only_where_the_op_orients_the_grid_by_its_shape(
-    monkeypatch, exact_rows, fabric, transpose_core_grid, row_used: bool
+    monkeypatch, exact_rows, fabric_is_2d: bool, transpose_core_grid, row_used: bool
 ) -> None:
     # A row has no orientation: on a 2-D fabric or with a pinned transpose_core_grid the op may not orient the grid as
     # force_transpose or M > N, so neither the row's grid nor its buffer count may reach the op there.
     linear = _col_parallel_linear()
-    calls = _record(monkeypatch, fabric)
+    linear.ccl_manager.fabric_is_2d = fabric_is_2d
+    calls = _record(monkeypatch)
     matmul.register_shape_configs(agmm={(M, K, N, TP): ((12, 9), (2, 1, 1, (1, 1)), 7)})
 
     linear.forward(_input(K // TP), parallel_config=PARALLEL, transpose_core_grid=transpose_core_grid)
