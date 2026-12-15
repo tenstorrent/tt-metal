@@ -59,7 +59,7 @@ def test_llama():
                 {**hf_config, "model_type": "llama"}, max_sequence_length, **overrides
             ),
             model=llama.model,
-            layout=llama.layout,
+            spec=llama.spec,
         ),
     )
     yield "test_llama"
@@ -226,7 +226,7 @@ def test_from_hf_builds_a_llama_with_lora_that_starts_as_the_base(tmp_path):
     ids, _ = _llama(tmp_path)
     built = from_hf(tmp_path, max_sequence_length=64, lora=HfLora(("q_proj", "v_proj"), rank=4, alpha=8))
     assert isinstance(built.model, LoraModel) and isinstance(built.base, Llama)
-    assert set(built.layout) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
+    assert set(built.hf_spec.ttml_names) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
     assert trainable and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
     plain = from_hf(tmp_path, max_sequence_length=64)
@@ -246,7 +246,7 @@ def test_from_hf_builds_a_registered_model_type_with_the_shared_loader(tmp_path,
     directory = _renamed(tmp_path / "llama", tmp_path / test_llama, test_llama)
     built = from_hf(directory, max_sequence_length=64, lora=HfLora(("q_proj", "v_proj")))
     assert built.spec.model_type == "test_llama" and built.loaded.left_at_init == ()
-    assert set(built.layout) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
+    assert set(built.hf_spec.ttml_names) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
     llama = from_hf(tmp_path / "llama", max_sequence_length=64)
     built.model.eval()
     llama.model.eval()
@@ -271,16 +271,18 @@ def test_from_hf_builds_a_qwen3(tmp_path):
 def test_a_load_that_leaves_a_parameter_at_its_initial_value_is_refused(tmp_path, monkeypatch, expect_error):
     """Qwen3's loader leaves a parameter its table doesn't map at its initial value (a LoRA adapter, say). The base
     model from_hf loads has none, so one left at init is a weight the checkpoint lacks, and would train from noise."""
+    from dataclasses import replace
+
     import ttml.models.qwen3.hf_format as qwen3_hf_format
 
     _qwen3(tmp_path, tied=True)
-    full = qwen3_hf_format.hf_layout
+    full = qwen3_hf_format._build_hf_spec
 
-    def short_one(config, parameter_names=None, root="Qwen3"):
-        layout = full(config, parameter_names, root)
-        return {name: layout[name] for name in sorted(layout)[1:]}
+    def short_one(config, parameter_names=None, root=None):
+        spec = full(config, parameter_names, root=root)
+        return replace(spec, rules=spec.rules[1:])
 
-    monkeypatch.setattr(qwen3_hf_format, "hf_layout", short_one)
+    monkeypatch.setattr(qwen3_hf_format, "_build_hf_spec", short_one)
     with expect_error(RuntimeError, "has no tensor for 1 parameters of the model"):
         from_hf(tmp_path, max_sequence_length=32)
 
