@@ -434,6 +434,8 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 }
 
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
+    // Before reading the device list: reshape() replaces it under this lock.
+    auto lock = lock_api_function_();
     // Two copies, so the default one is compiled without the fan-out path.
     if (mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
         mesh_device_->impl().get_devices().size() > 1) {
@@ -444,12 +446,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
 }
 
 // With `FanOut`, every device write, including the go signals to unused devices, runs in one parallel_for on the
-// dispatch pool.
+// dispatch pool. Called with the API lock held.
 template <bool FanOut>
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
     host_capture::note_fast_dispatch(mesh_device_->impl().metal_env().get_rtoptions());
-    auto lock = lock_api_function_();
     in_use_ = true;
     // The active sub-device manager id doubles as the key for per-program cached command sequences.
     const uint64_t active_sub_device_manager_id = *mesh_device_->get_active_sub_device_manager_id();
