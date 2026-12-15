@@ -594,7 +594,7 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc",
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,stages",
-        "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix",
+        "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,split_fuse_ix1,split_fuse_gcix",
         "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix,stages",
     ],
     ids=[
