@@ -4,7 +4,7 @@
 step is validated against the stock program (the phase 1 program, itself validated against the torch mirror and G-E1 on silicon). The stock ``DraftTT`` stays the oracle of the device
 algebra; ``mirror.DraftMirror`` the oracle of the math.
 
-Programs per layer of the D6 block, stock -> fused (measured counts: ``tools/draft_op_count.py``): conv 40 -> 6 (one kernel_projection matmul + pre + post apply per sublayer), ring write 6 -> 1."""
+D5 of all layers: 62 -> 10 programs. Programs per layer of the D6 block, stock -> fused (measured counts: ``tools/draft_op_count.py``): conv 40 -> 6 (one kernel_projection matmul + pre + post apply per sublayer), ring write 6 -> 1."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv
 class FusedOpts:
     conv: bool = True  # fused/dyn_conv (+ one kernel_projection matmul per sublayer)
     ring: bool = True  # fused/draft_ring write (device slot arithmetic, no hit / keep tables)
+    d5: bool = True  # D5 context append of all layers at once: batched kv matmuls, ONE norm / rope chain, ONE ring program (needs ring)
 
 
 class DraftFused(DraftTT):
@@ -29,8 +30,18 @@ class DraftFused(DraftTT):
         super().__init__(*a, **kw)
         self.o = opts or FusedOpts()
         cfg, h = self.cfg, self.cfg.hidden
+        if self.o.d5 and not self.o.ring:
+            raise ValueError("FusedOpts.d5 needs ring")
         self.pos_ctx = self._pos_tensor()
         self.pos_blk = self._pos_tensor()
+        if self.o.d5:
+            hd, L = cfg.hd, cfg.layers
+            w = self.rank.w_kv_all.reshape(cfg.hidden, L, 2, hd)  # columns (layer, k | v, hd)
+            self.D5 = dict(
+                wk=self._t(w[:, :, 0].permute(1, 0, 2).unsqueeze(1).contiguous()),  # [L, 1, hidden, hd]: batch = layer
+                wv=self._t(w[:, :, 1].permute(1, 0, 2).unsqueeze(1).contiguous()),
+                gk=self._t(torch.stack([ls.k_norm for ls in self.rank.layers]).reshape(L, 1, 1, hd)),
+            )
         self.F = []
         for ls in self.rank.layers:
             base = lambda b: ttnn.from_torch(
@@ -84,6 +95,29 @@ class DraftFused(DraftTT):
             self.pos_ctx if ctx else self.pos_blk,
             row_layout=1 if ctx else 0,
         ).write(k, v)
+
+    def append(self, taps_cat, T: RoundTables, dev_tables=None):
+        """D5 for ALL layers in 10 programs: fc, hidden_norm, K and V matmuls batched over the layers (in0 broadcast), one norm + gamma, rope (rot matmul, x * cos, addcmul), ONE ring write."""
+        if not self.o.d5:
+            return super().append(taps_cat, T, dev_tables)
+        d = dev_tables or self.upload_ctx(T)
+        cfg = self.cfg
+        ctxh = self.ctx_kv_rows(taps_cat)
+        k5, v5 = self.mm(ctxh, self.D5["wk"]), self.mm(ctxh, self.D5["wv"])  # [L, 1, 32, hd]
+        kn = ttnn.rms_norm(k5, epsilon=cfg.eps, memory_config=DRAM, compute_kernel_config=self.ckc)
+        kn = ttnn.multiply(kn, self.D5["gk"], memory_config=DRAM)  # per-layer gamma (rows broadcast)
+        k = ttnn.addcmul(
+            ttnn.multiply(kn, d["cos"], memory_config=DRAM),
+            self.mm(kn, self.rot_k),
+            d["sin"],
+            value=1.0,
+            memory_config=DRAM,
+        )  # x cos + (x rot) sin
+        DraftRingWrite(
+            self.dev, self.lanes, cfg.ring_slots, cfg.hd, self.ringK, self.ringV, self.pos_ctx, row_layout=1
+        ).write(k, v5)
+        for t in (ctxh, k5, v5, kn, k):
+            ttnn.deallocate(t)
 
     # ------------------------------------------------------------------------------------------------------------------------ D6
     def block_steps(self, ids, T: RoundTables):

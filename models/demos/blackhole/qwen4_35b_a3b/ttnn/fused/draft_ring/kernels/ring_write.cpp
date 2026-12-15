@@ -8,17 +8,21 @@
 // (the table is a persistent tensor the host or the verdict rewrites between replays).
 //
 // Tensors (DRAM interleaved, TILE bf16 unless noted):
-//   rows_k, rows_v : [1, 1, 32, 128]            the 32 rows (4 tiles each); row of (lane u, j) = ROW_LAYOUT 0: u * 8 +
-//   j (block, lane-major), 1: j * B + u (verify layout, D5) ring_k, ring_v : [B, 1, RS, 128]            lane u's slot s
-//   = row s % 32 of tile row s / 32; page = (u * RS / 32 + s / 32) * 4 + c  (RS % 32 == 0) pos            : [1, 1, 1,
-//   16] uint32 RM    word u = p_u (the anchor / first row position of lane u)
-// One unit = (K or V, lane, tile column c of the 4): a unit read-modify-writes the (at most two) ring tiles its lane's
-// 8 consecutive slots fall in, copying the rows' 32-element column block (two 16-element face rows per row) out of the
-// rows tile. Units never share a tile, so no cross-core step. A unit costs 2-3 tile reads + 1-2 tile writes.
-// Compile-time args: 0 B, 1 RS, 2 ROW_LAYOUT, 3 HT (= head_dim / 32), then TensorAccessorArgs of rows_k, rows_v, pos,
-// ring_k, ring_v. Runtime args: 0..4 their addresses, 5 unit. Unit u: which = u / (B * HT) (0 = K), lane = (u / HT) %
-// B, c = u % HT. -DDR_MUTANT=1: write at slot p_u mod RS for every row (no per-row advance): the test's negative
-// control.
+//   rows_k, rows_v : [L, 1, 32, W]              the 32 rows of layer l (tile row 0); the 4 tiles of K / V are tile
+//   columns RK_OFF / RV_OFF .. + 3 of tile row 0 of layer l (page = l * W / 32 + OFF + c), so a V that sits inside a
+//   wider tensor (a qkv or a kv matmul output) is read in place; row of (lane u, j) = ROW_LAYOUT 0: u * 8 + j (block,
+//   lane-major), 1: j * B + u (verify layout, D5) ring_k, ring_v : L tensors [B, 1, RS, 128]  one per layer (same
+//   buffer config; addresses are runtime args); lane u's slot s = row s % 32 of tile row s / 32; page = (u * RS / 32 +
+//   s / 32) * 4 + c  (RS % 32 == 0) pos            : [1, 1, 1, 16] uint32 RM    word u = p_u (the anchor / first row
+//   position of lane u)
+// One unit = (layer, K or V, lane, tile column c of the 4): a unit read-modify-writes the (at most two) ring tiles its
+// lane's 8 consecutive slots fall in, copying the rows' 32-element column block (two 16-element face rows per row) out
+// of the rows tile. Units never share a tile, so no cross-core step. A unit costs 2-3 tile reads + 1-2 tile writes.
+// Compile-time args: 0 B, 1 RS, 2 ROW_LAYOUT, 3 HT (= head_dim / 32), 4 L, 5 RK_STRIDE, 6 RK_OFF, 7 RV_STRIDE, 8 RV_OFF
+// (tiles), then TensorAccessorArgs of rows_k, rows_v, pos, ring_k, ring_v. Runtime args: 0 rows_k, 1 rows_v, 2 pos, 3
+// unit, 4 .. 4 + L - 1 the K ring addresses, then the L V ring addresses. Unit u: layer = u / (2 * B * HT), which = (u
+// / (B * HT)) % 2 (0 = K), lane = (u / HT) % B, c = u % HT. -DDR_MUTANT=1: write at slot p_u mod RS for every row (no
+// per-row advance): the test's negative control.
 
 #include <cstdint>
 
@@ -38,7 +42,10 @@ void kernel_main() {
     constexpr uint32_t RS = get_compile_time_arg_val(1);
     constexpr uint32_t ROW_LAYOUT = get_compile_time_arg_val(2);
     constexpr uint32_t HT = get_compile_time_arg_val(3);
-    constexpr auto rk_args = TensorAccessorArgs<4>();
+    constexpr uint32_t L = get_compile_time_arg_val(4);
+    constexpr uint32_t RK_STRIDE = get_compile_time_arg_val(5), RK_OFF = get_compile_time_arg_val(6);
+    constexpr uint32_t RV_STRIDE = get_compile_time_arg_val(7), RV_OFF = get_compile_time_arg_val(8);
+    constexpr auto rk_args = TensorAccessorArgs<9>();
     constexpr auto rv_args = TensorAccessorArgs<rk_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<rv_args.next_compile_time_args_offset()>();
     constexpr auto gk_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
@@ -49,10 +56,10 @@ void kernel_main() {
     const auto rows_k = TensorAccessor(rk_args, get_arg_val<uint32_t>(0));
     const auto rows_v = TensorAccessor(rv_args, get_arg_val<uint32_t>(1));
     const auto pos = TensorAccessor(pos_args, get_arg_val<uint32_t>(2));
-    const auto ring_k = TensorAccessor(gk_args, get_arg_val<uint32_t>(3));
-    const auto ring_v = TensorAccessor(gv_args, get_arg_val<uint32_t>(4));
-    const uint32_t unit = get_arg_val<uint32_t>(5);
-    const uint32_t which = unit / (B * HT), lane = (unit / HT) % B, c = unit % HT;
+    const uint32_t unit = get_arg_val<uint32_t>(3);
+    const uint32_t layer = unit / (2 * B * HT), which = (unit / (B * HT)) % 2, lane = (unit / HT) % B, c = unit % HT;
+    const auto ring_k = TensorAccessor(gk_args, get_arg_val<uint32_t>(4 + layer));
+    const auto ring_v = TensorAccessor(gv_args, get_arg_val<uint32_t>(4 + L + layer));
     const Noc noc;
 
     // scratch: [pos 64 B][rows tile][ring tile 0][ring tile 1]
@@ -77,7 +84,7 @@ void kernel_main() {
             rows_k,
             CoreLocalMem<uint32_t>(base + o_rows),
             tile_bytes,
-            {.page_id = c, .offset_bytes = 0},
+            {.page_id = layer * RK_STRIDE + RK_OFF + c, .offset_bytes = 0},
             {.offset_bytes = 0});
         noc.async_read(
             ring_k,
@@ -98,7 +105,7 @@ void kernel_main() {
             rows_v,
             CoreLocalMem<uint32_t>(base + o_rows),
             tile_bytes,
-            {.page_id = c, .offset_bytes = 0},
+            {.page_id = layer * RV_STRIDE + RV_OFF + c, .offset_bytes = 0},
             {.offset_bytes = 0});
         noc.async_read(
             ring_v,

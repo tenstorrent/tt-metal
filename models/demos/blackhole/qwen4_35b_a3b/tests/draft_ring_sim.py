@@ -5,7 +5,7 @@
     cd /home/ttuser/ssinghal/wt/qwen4_dfl_ke && source /home/ttuser/ssinghal/qwen4_program/bin/ke_env.sh && ke_tree_env
     /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run ke_ring -t 1200 -- $PY models/demos/blackhole/qwen4_35b_a3b/tests/draft_ring_sim.py
 
-Cases: both row layouts; positions all over the ring incl. tile-boundary crossings (s0 % 32 in 25..31) and the wraparound (s0 + 7 >= RS), p far beyond RS (the 1M-context case), lanes at different
+Cases: L = 3 layers in one program with V read in place from a wider tile row (offset 2); both row layouts; positions all over the ring incl. tile-boundary crossings (s0 % 32 in 25..31) and the wraparound (s0 + 7 >= RS), p far beyond RS (the 1M-context case), lanes at different
 positions; two consecutive writes into the same ring (the second must keep the first's untouched slots). The mutant (every row at slot p) must differ. One SUMMARY line."""
 
 import sys
@@ -71,6 +71,48 @@ for layout in (0, 1):
         total += 1
         if not (np.array_equal(got_k, ref_k) and np.array_equal(got_v, ref_v)):
             bad.append((layout, ci, p))
+# L layers in ONE program, K from one tensor and V from a wider one (the matmul output layout [L, 1, 32, 2 hd] = k | v per layer, and a tile-column offset inside a row of 6 tiles)
+L = 3
+for layout in (0, 1):
+    rk_t = [up(torch.zeros(B, 1, RS, HD)) for _ in range(L)]
+    rv_t = [up(torch.zeros(B, 1, RS, HD)) for _ in range(L)]
+    pos_t = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    op = DraftRingWrite(dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=layout)
+    ref_k = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
+    ref_v = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
+    for ci, p in enumerate(cases[:4]):
+        kk = bf(rng.standard_normal((L, 32, HD)).astype(np.float32)).float().numpy()
+        vv = bf(rng.standard_normal((L, 32, HD)).astype(np.float32)).float().numpy()
+        junk = (
+            bf(rng.standard_normal((L, 32, 2 * HD)).astype(np.float32)).float().numpy()
+        )  # 2 tiles of other data on each side of V
+        wide = np.concatenate(
+            [junk[..., :64], vv, junk[..., 64:]], -1
+        )  # [L, 32, 64 + 128 + 64 + ... ] -> V at tile column 2
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(
+                torch.tensor(p + [0] * (16 - B), dtype=torch.int32).reshape(1, 1, 1, 16),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            ),
+            pos_t,
+        )
+        op.write(up(bf(kk).reshape(L, 1, 32, HD)), up(bf(wide).reshape(L, 1, 32, wide.shape[-1])), 0, 2)
+        total += L
+        for l in range(L):
+            ref_k[l], ref_v[l] = reference_ring_write(ref_k[l], kk[l], p, layout), reference_ring_write(
+                ref_v[l], vv[l], p, layout
+            )
+            got_k = ttnn.to_torch(rk_t[l]).float().numpy().reshape(B, RS, HD)
+            got_v = ttnn.to_torch(rv_t[l]).float().numpy().reshape(B, RS, HD)
+            if not (np.array_equal(got_k, ref_k[l]) and np.array_equal(got_v, ref_v[l])):
+                bad.append(("multi", layout, ci, l))
 # the mutant must differ from the reference on the same data
 ring_k_t, ring_v_t = up(torch.zeros(B, 1, RS, HD)), up(torch.zeros(B, 1, RS, HD))
 op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1)
