@@ -226,3 +226,30 @@ Next: times note (firmed) by 16:15 PST; send j2a through the broker (device-lint
   0 / 1-11 / 12-42 / 43-70 / 71) and against the device's `$Q/out/j1/fed-ref2v.pt` forward 1; a CPU-against-CPU compare
   script is still to write; (3) j2 rows; (4) R4 rows after its forward 1 (copy to `$Q/in/cpu-fl107`, send the fl107 arm at
   shift 6); (5) `ttp obligation progress o942` by 16:50 PST.
+
+## 16:05 PST 12-14: hand-off of run 7531 (8 compactions), status waiting. Read this first.
+
+Running by themselves (all write in `tt-project/state/runs/7531/`, `<name>.log` and `<name>.rc`):
+- `t1917-r3row` (watchr3.sh): when `forward00.pt` of either half-precision copy exists (yyz2-d35u02 `t1917-r3c`, forward 1
+  began 16:02:56 PST, noise equals the device arm's by sha256; yyz2-c21u08 `t1917-r3b`, about 18:08 PST) it copies the file to
+  yyz2-d30u08 `$Q/in/cpu-bf16`, runs `bin/cmpcpu1917.py` (new: half against fp32 for the forwards both folders hold, the
+  device's forward 1 against both; self-test reproduced job 358's row), posts `ROWS per-forward read R3 (forward 1)` to the
+  watcher and to ltx-rt-mac, files obligation progress. Result in `/home/smarton/fasth3/data/t1917/r3/` (first-box,
+  r3-forward1.txt, r3-note.txt, r3-note.id). Exit 3 copy, 4 compare, 5 a cell missing (no note sent: post by hand), 75 none in 4 h.
+- `t1917-j2` (sendj2.sh) sends j2a and j2b behind task 1916's jobs; `t1917-j2rows` (readj2.sh) then runs cmp1917.py on
+  yyz2-d30u08 and posts `R1 (3), set-ups` and `R2 (defaults off)`; files in `/home/smarton/fasth3/private/t1917/j2/`.
+  Check its notes went out (note-j2a.id, note-j2b.id); a cell it could not read means no note: read cmp-j2a.txt and post by hand.
+- `t1917-beat` (beat1917.sh): one obligation progress line at 17:50 PST if the R3 row is not out by then.
+- yyz2-d26u08 `detach/t1917-r4-fp32-s6` (relaunch1917.sh): at 16:03 PST the first R4 run had not yet left with 75. Check
+  `t1917-r4-fp32.rc` = 75, the line `goes on after block N from block-ckpt.pt` and the shift-6 sigmas in the new log.
+- job1917.sh with the shift argument (arg 4) IS staged on yyz2-d30u08 `$Q/bin` (sha b1f6476651a2).
+
+Next wake, in order: (1) R3 forward 1: read r3-forward1.txt and the note; write the reading (device forward 1 against the
+half-precision forward 1 says whether the 0.846 is the tree or half precision itself). (2) End only the slower R3 copy:
+`touch <its T>/stop`, wait for exit 75, remove the stop file; keep the other to forward 4. yyz2-d35u02: stop at once if serving
+says on thread 3fc85c266a05ed85 its timed seconds are spoiled; nothing new there before its timed-part-done note. (3) j2 rows
+as above; book box-hours. (4) R4: when `ref-fl107-s42-fp32/forward00.pt` exists copy the folder to yyz2-d30u08
+`$Q/in/cpu-fl107` with the prompt and pictures, send `T1917_FL_PROMPT=ex4-prompt.txt T1917_FL_FIRST=first.png
+T1917_FL_LAST=last.png bash $Q/bin/job1917.sh fl2v=free,fed fl 107 6.0` through send.sh behind task 1916; name shift 6 and
+adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with room (yyz2-c31u02 after Quad's free note).
+(5) R5 forward 1 of the small pass once cores are free. (6) R3 forwards 2-4, the sheet and rows table, receipt for o942.
