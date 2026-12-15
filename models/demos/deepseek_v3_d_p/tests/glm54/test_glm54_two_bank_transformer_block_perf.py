@@ -33,21 +33,22 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     SHARED_ROLES,
     SP_AXIS,
     TP_AXIS,
-    _mesh_params,
     build_two_bank_sparse_sdpa_perf_case,
+    two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_moe_impl
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_layer_state_dict, glm_random_moe_weights
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CHUNK_TOKENS,
+    CI_RUN,
     REAL_DATA_CASES,
     REAL_DATA_LAYERS,
+    REAL_GATED,
     real_data_for,
 )
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import CI_RUN, MODES, REAL_GATED
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -210,7 +211,7 @@ def _setup(request, layer, data):
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(5400)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(request, mesh_device, device_params, layer, data):
@@ -244,7 +245,7 @@ def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(request, me
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(5400)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_transformer_block_full_perf(request, mesh_device, device_params, layer, data):

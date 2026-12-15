@@ -16,16 +16,15 @@ from models.common.utility_functions import is_blackhole, skip_with_llk_assert, 
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
-    _mesh_params,
-    _scalar,
+    replicated_uint32_scalar,
     synthetic_topk,
+    two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS, WARM_CACHE_TOKENS
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import MODES
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, ring_rows
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -58,7 +57,8 @@ class _IndexBuild:
             tp_sequence_sharded=True,
         )
         start = _INDEX_RING_BASE - CHUNK_TOKENS
-        self.chunk_start, self.chunk_end = _scalar(mesh_device, start), _scalar(mesh_device, start + CHUNK_TOKENS)
+        self.chunk_start = replicated_uint32_scalar(mesh_device, start)
+        self.chunk_end = replicated_uint32_scalar(mesh_device, start + CHUNK_TOKENS)
         host = synthetic_topk(start, sp, tp, rows, topk, "median", seed=17)
         self.topk_set = ttnn.from_torch(
             torch.from_numpy(host.view(np.int32)),
@@ -118,7 +118,7 @@ def _report_index_build(device_params, mesh_device, name, step):
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params):
     """Time the joint list build once per top-k group, with the window already prepared."""
     require_high_power("GLM-5.4 two-bank joint_list perf")
@@ -133,7 +133,7 @@ def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params):
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params):
     """Time the window setup that runs once per chunk.
 

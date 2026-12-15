@@ -32,22 +32,23 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     ROLES,
     SHARED_ROLES,
     TwoBankSparseSdpaPerfCase,
-    _mesh_params,
     build_two_bank_sparse_sdpa_perf_case,
+    two_bank_mesh_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CHUNK_TOKENS,
+    CI_RUN,
     REAL_DATA_CASES,
     REAL_DATA_LAYERS,
+    REAL_GATED,
     SCENARIO_CACHE_TOKENS,
     real_data_for,
 )
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_mla_perf import CI_RUN, MODES, REAL_GATED
 from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -107,7 +108,7 @@ def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5)
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("prior", PRIOR_KV, ids=[f"prior{p}" for p in PRIOR_KV])
 def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, prior):
     require_high_power(f"GLM-5.4 two-bank perf at prior KV {prior}")
@@ -207,7 +208,7 @@ def _measure_and_report(
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)  # At 512k the prefix takes 100 forwards.
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, layer, data):
@@ -240,7 +241,7 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer, data):
@@ -278,7 +279,7 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer
 @skip_with_watcher("Watcher perturbs kernel timing")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_params, layer):
     """Use GLM-5.3 top-k from the final 1M chunk (L14 median or L62 max).

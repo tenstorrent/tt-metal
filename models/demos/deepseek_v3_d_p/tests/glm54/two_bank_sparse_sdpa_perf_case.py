@@ -119,7 +119,7 @@ def synthetic_topk(start: int, sp: int, tp: int, rows: int, topk: int, profile: 
     return out
 
 
-def _scalar(mesh_device, value: int) -> ttnn.Tensor:
+def replicated_uint32_scalar(mesh_device, value: int) -> ttnn.Tensor:
     return ttnn.from_torch(
         torch.tensor([[[[value]]]], dtype=torch.int32),
         device=mesh_device,
@@ -295,7 +295,7 @@ class TwoBankSparseSdpaPerfCase:
         )
         self.shard_dims = [None, None]
         self.shard_dims[TP_AXIS], self.shard_dims[SP_AXIS] = -1, -2
-        self.metadata = [_scalar(mesh_device, v) for v in (0, prior, prior + CHUNK_TOKENS)]
+        self.metadata = [replicated_uint32_scalar(mesh_device, v) for v in (0, prior, prior + CHUNK_TOKENS)]
         self.index_sets = {
             g: g for g in range(len(self.groups))
         }  # a group's top-k set number, its key in the held list
@@ -601,7 +601,7 @@ def build_two_bank_sparse_sdpa_perf_case(request, mesh_device, prior: int, **kwa
     return case
 
 
-def _mesh_params():
+def two_bank_mesh_params():
     return [
         pytest.param(
             (8, 4),

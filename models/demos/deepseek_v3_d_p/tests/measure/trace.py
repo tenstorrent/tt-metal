@@ -83,6 +83,25 @@ def time_traced(traced):
     return [(time.perf_counter() - t0) * 1e3]
 
 
+def segmented_traced_us(mesh_device, fn, n=20):
+    """Mean host time in microseconds over back-to-back segmented replays of fn(controller)."""
+
+    def capture_step():
+        # Dispatch may return a borrowed buffer. Keep it out of TracedStep's output cleanup.
+        fn(controller)
+
+    with TracedStep(mesh_device, capture_step, compile_runs=0) as traced:
+        controller = traced.controller
+        fn(None)  # Compile eagerly before attaching a controller to the captured call.
+        traced.capture()
+        controller.replay()
+        t0 = time.perf_counter()
+        for _ in range(n):
+            controller.replay(sync=False)
+        ttnn.synchronize_device(mesh_device)
+        return (time.perf_counter() - t0) / n * 1e6
+
+
 def measure_host(mesh_device, step, *, attach=None, detach=None):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
     traced output against the last timed eager output."""

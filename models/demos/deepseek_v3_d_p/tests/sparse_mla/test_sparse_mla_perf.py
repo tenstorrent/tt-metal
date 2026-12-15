@@ -33,7 +33,6 @@ GLM-5.3 (last full indexer layer, as a stage) and K3.1 x warm/cold/long x sparse
 scaled-FP8 cache / dense ring-MLA baseline. Narrow with -k, e.g. -k "glm_5_3 and cold and kv_scaled_fp8".
 """
 
-import os
 import time
 
 import pytest
@@ -42,14 +41,16 @@ import torch
 import ttnn
 from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
-from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, MODES, band_failure, gate
 from models.demos.deepseek_v3_d_p.tests.measure.timing import time_untraced
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
+    CI_RUN,
     GATE_CASES,
     LONG_CACHE_TOKENS,
     REAL_DATA_CASES,
+    REAL_GATED,
     SCENARIO_CACHE_TOKENS,
     WARM_CACHE_TOKENS,
     build_sparse_perf_case,
@@ -65,7 +66,6 @@ from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_m
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
-MODES = ("untraced", "traced")
 # Host time in ms through device synchronization for one chunk. Each tuple contains
 # warm untraced, warm traced, long untraced and long traced times, in that order.
 # Untraced uses the fastest sample. Traced uses the replay time.
@@ -98,7 +98,6 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
     ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
 }
 # Galaxy 8x4 gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
-REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
         "L58-median": (2.03, 1.82, 4.00, 3.80),
@@ -126,7 +125,6 @@ PERF_TARGETS_MS = {
 }
 # Traced output must match the untraced output of the same forward.
 TRACE_PCC = 0.9999
-CI_RUN = os.environ.get("CI") == "true"
 
 
 def _device_tensors(tensor):

@@ -20,11 +20,12 @@ from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check  # noqa: E402
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     LOOP_LAYERS,
-    _mesh_params,
     build_two_bank_sparse_sdpa_perf_case,
+    two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
+from models.demos.deepseek_v3_d_p.tests.measure.trace import segmented_traced_us
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 
 
@@ -80,7 +81,7 @@ def _dense_reference(case, layer, q_copy):
 
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_matches_dense_gather(request, mesh_device, device_params, layer, presend):
@@ -147,7 +148,7 @@ DISPATCH_CEILINGS_US = {
 
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (sparse SDPA, KV dispatch) are Blackhole-only")
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
+@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer):
     """Time the six dispatch steps as mean host time per traced replay.
@@ -155,7 +156,6 @@ def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer
     The joint list has 128 window entries and 2,048 top-k entries. Its width
     requires k_chunk=128. Only steps with a ceiling can fail on time.
     """
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.test_sparse_kv_dispatch_glm import _segmented_traced_us
     from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
@@ -228,7 +228,7 @@ def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer
         "attention + prefix dispatch on sub-devices": lambda c: ttnn.deallocate(attention_beside_prefix(c)),
     }
     assert tuple(steps) == DISPATCH_STEPS
-    measured = {name: _segmented_traced_us(mesh_device, fn) for name, fn in steps.items()}
+    measured = {name: segmented_traced_us(mesh_device, fn) for name, fn in steps.items()}
     for name, us in measured.items():
         logger.info(f"GLM-5.4 two-bank dispatch perf L{layer} {name}: {us:.1f} us")
         print(f"GLM-5.4 two-bank dispatch perf L{layer} {name}: {us:.1f} us")

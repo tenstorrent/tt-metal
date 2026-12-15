@@ -54,6 +54,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
+CI_RUN = os.environ.get("CI") == "true"
 GALAXY_SP = 8
 # Galaxy-global scenario sizes: a 5k chunk over a 50k (warm) or 500k (long) cache. A 4x4 stage runs 2.5k chunks.
 CHUNK_TOKENS = 5120
@@ -77,6 +78,8 @@ REAL_DATA_TRACE = Path(
         "GLM53_MLA_REAL_DATA_TRACE", Path(GLM53Adapter.prefill_trace_default).parent / "glm53-real-prompt-517k"
     )
 )
+# Order of the captured depths in Galaxy timing target tuples.
+REAL_GATED = ("64k", "512k")
 # name -> cache tokens; the timed chunk follows the cache.
 REAL_DATA_CASES = {"64k": 61440, "128k": 128000, "256k": 256000, "512k": LONG_CACHE_TOKENS}
 # The full layers whose top-k picks the median and the most distinct rows on this prompt. (The fewest, L2's, times like
