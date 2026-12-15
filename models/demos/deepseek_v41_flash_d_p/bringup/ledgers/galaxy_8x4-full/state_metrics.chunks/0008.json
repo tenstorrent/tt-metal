@@ -1714,6 +1714,9 @@
   "top5_overlap_c8192_last": 1.0,
   "top5_overlap_c8192_last_limit": 0.994286
  },
+ "IX.5": {
+  "determinism_max_abs_diff": 0.0
+ },
  "LD.1": {
   "ladder_lanes1x8k_b2b_tok_s_p1024000": 78242.6,
   "ladder_lanes1x8k_b2b_tok_s_p1024000_tagentic_cc": 78242.6,

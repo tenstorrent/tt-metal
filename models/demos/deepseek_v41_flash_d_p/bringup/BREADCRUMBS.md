@@ -964,3 +964,36 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
   models.demos.common.bringup gate MB.1 --spec $BRINGUP_SPEC --check` (one load ~3 min + ~100 s; determinism unit a
   fresh 40-layer load).
+
+## IX.5 (perf role, investigation only): where the ring indexer score's time goes at long history
+- Expected saving of this step: none (no model / settings / fork change). Prior: from IL.1's zones and the roofline
+  (~1.1 TFLOP and ~70-140 MB of keys a call a chip at 1M), not DRAM-bound and not at the FPU floor. Options were
+  expected in the -1..-5 ms a chunk range at 1M, host ~0.
+- Load: needs only a held TtIndexer (its dtypes, grid, ring, compute config). The gate's layers 0-20 load on the
+  resident runner, no layer run, random inputs at the real shapes (the time does not depend on values). No full-model
+  load.
+- What was done (test only): tests/perf/test_indexer_score_probe.py. Per position (131k / 262k / 524k / 1M) it runs
+  9 forms of ttnn.bringup.ds41.ring_indexer_score: ship, resumed, plain, max, hifi2, k4, ring, d64, h16. Timing is
+  the real-time profiler's program time, slowest chip, 7 calls after 2 warm-ups.
+  - The per-kernel zones (IZ.1) need the device profiler at the open, which the resident runner refuses. They were
+    not re-run: IL.1's zones on the same form are reused.
+  - In-chunk times are WD.6's, not re-measured.
+  - Golden CPU study of how many 32-key blocks a query tile's top-512 touches: from s56320's topk_idx.
+- Result (results/IX.5_report.md, IX.5_probe.json; DS41-585):
+  - ship 845 / 1376 / 2677 / 4790 us a call.
+  - Fit in the chunk: 170 us + 9.82 us per 1k keys.
+  - At 1M: block maxima +333 us, head dim 64 -300, bfp4 keys -186, ring +86, HiFi2 order +1245.
+  - ~81 % of the call is per (score tile, head) overhead: the relu packs, the gate MAC calls, DEST passes, untilize /
+    transpose.
+  - 16 heads measured slower than 32 (not used for the split).
+  - Ranked (ms a chunk, 262k / 1M):
+    1. kernel per-head trim, -0.7..-1.3 / -2.4..-4.7;
+    2. INDEX_K_FORMAT=bfp4, -0.36 / -0.61 (owner's call, P.40);
+    3. cheaper maxima, 0 / -0.3..-0.55;
+    4. k chunk 64 on LoFi, -0.1..-0.3 / -0.3..-1.0;
+    5. coarse block pre-selection, approximate: golden ceiling 30-67 % of blocks still touched at 1M.
+  - Sharing a score across sources departs from the reference.
+- Gotcha: a resident submit without --results writes metrics.results_dir() into generated/bringup_adhoc. The probe
+  json was copied to results/ by hand.
+- Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate IX.5 --spec $BRINGUP_SPEC --check` (layers 0-20 load ~3 min + ~2.7 min probe).

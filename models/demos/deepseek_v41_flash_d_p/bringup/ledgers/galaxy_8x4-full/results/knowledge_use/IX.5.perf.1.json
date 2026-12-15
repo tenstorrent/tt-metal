@@ -1,0 +1,89 @@
+{
+ "used": [
+  {
+   "id": "DS41-542",
+   "how": "IL.1's zones on the shipped transposed exact-LoFi form reused as the per-phase split (no device-profiler open); the probe's 'ship' form is that call",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-519",
+   "how": "probe uses q chunk 128 at 256 rows (110 score cores), the shipped config",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-384",
+   "how": "serving's keys_gathered form vs the fused ring timed side by side to price the ring transfers",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-508",
+   "how": "head sum as an FPU matmul listed as not worth doing (measured slower)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "K-83",
+   "how": "in-chunk vs alone gap at 1M attributed partly to the gather column's concurrent sends, alone times taken on keys_gathered calls with no barrier",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-460",
+   "how": "column 11 is the gather engine's at 1M: 'more cores' option ruled out",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-542",
+   "evidence": "'LoFi is then unpacker-bound' is incomplete: IX.5 d64 form (head dim 64 halves the qk unpacks) is only -7 % at 1M (4467 -> 4168 us, results/IX.5_report.md); the floor is the per-(score tile, head) relu-pack / gate-MAC path (~150 cycles a head a tile), not the qk unpacks",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "how to split a fused op's time on the resident runner without the device profiler (variant forms that remove one part each, real-time profiler per program)",
+  "a resident submit without --results writes the test's results_dir() into generated/bringup_adhoc, not the ledger's results/",
+  "the ring indexer score is not linear in the head count (16 heads slower than 32 at 262k+): head-count variants do not split it"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: no model, fork or padding change; the d64 / h16 / k4 forms are probe inputs, not model paths"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "the probe times the resumed start (write_start = p + 128) next to steady at all 4 positions (results/IX.5_report.md table: equal within noise); WD.6 has no resumed in-chunk indexer row, stated in the report, not re-measured"
+  }
+ ],
+ "cited_only": [
+  "DS41-299",
+  "DS41-444",
+  "DS41-585"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.5",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T23:41:33",
+  "head": "0693d6c5197",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.5.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.5_probe.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.5_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.5.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_indexer_score_probe.py"
+  ]
+ }
+}
