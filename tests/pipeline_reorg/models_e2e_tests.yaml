@@ -1638,7 +1638,6 @@
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
   cmd: |
-    unset HF_HUB_OFFLINE
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
     # for 4 seeds at 480p), then the device scores them once the test has released it. The device
