@@ -36,8 +36,10 @@ void bind_conv2d(nb::module_& mod) {
         with the input in [N, H, W, C] order. For more information, see the `CNNs on Tenstorrent Architectures
         <https://github.com/tenstorrent/tt-metal/blob/main/tech_reports/CNNs/ttcnn.md>`_ tech report.
 
-        The convolution runs in L1 when the input is in L1, or when `slice_config` is ``L1Full``. Otherwise, for an
-        input on the host or in DRAM, it slices the input and the output through DRAM.
+        With `slice_config` ``ttnn.Conv2dL1FullSliceConfig``, or with no `slice_config` and an input in L1, the
+        convolution runs in L1. With a DRAM slice config, or with no `slice_config` and an input on the host or in DRAM,
+        it slices the input and the output through DRAM; a DRAM slice config needs an input on the host or in DRAM. A
+        1x1 convolution with stride 1, no padding and dilation 1 runs as a matmul instead, whatever the slice config.
 
         Keyword Args:
             input_tensor (ttnn.Tensor): the input, in [N, H, W, C] or [1, 1, N * H * W, C] format, on the host or on the device.
@@ -57,8 +59,8 @@ void bind_conv2d(nb::module_& mod) {
             bias_tensor (ttnn.Tensor, optional): the bias, in [1, 1, 1, out_channels] format on the host in ROW_MAJOR layout, or a bias already prepared on the device by ``ttnn.prepare_conv_bias``. Defaults to `None`.
             conv_config (ttnn.Conv2dConfig, optional): the sharding, blocking, weights data type and output layout of the convolution. Defaults to `None`, which uses ``ttnn.Conv2dConfig()``.
             compute_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration. Defaults to `None`, which picks one from the device and the input and weights data types.
-            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output when the convolution runs in L1. Defaults to `None`, which keeps the convolution's L1 sharded output.
-            slice_config (ttnn.Conv2dSliceConfig, optional): how the input and the output are sliced through DRAM; ``L1Full`` runs the whole convolution in L1. Defaults to `None`, which runs in L1 for an input in L1, and otherwise slices through DRAM with an automatically chosen slice type and count.
+            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output when the convolution runs in L1 or as a matmul. Defaults to `None`, which keeps the output where the convolution puts it.
+            slice_config (ttnn.Conv2dSliceConfig, optional): where the convolution runs: ``ttnn.Conv2dL1FullSliceConfig`` runs it in L1, and ``ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=n)`` or ``ttnn.Conv2dDRAMSliceWidth`` slices it through DRAM in `n` slices, with 0 choosing the count. Defaults to `None`, which runs in L1 for an input in L1, and otherwise slices through DRAM with an automatically chosen slice type and count.
             return_output_dim (bool, optional): whether to also return the output height and width. Defaults to `False`.
             return_weights_and_bias (bool, optional): whether to also return the weights and bias as prepared on the device, to pass to later calls with the same arguments. Defaults to `False`.
 
@@ -95,8 +97,9 @@ void bind_conv2d(nb::module_& mod) {
                * - BFLOAT8_B
                  - TILE
 
-            The output layout is `conv_config.output_layout`, TILE by default. A ROW_MAJOR output needs the convolution
-            to run in L1.
+            The output layout is `conv_config.output_layout`, TILE by default. A ROW_MAJOR output needs a kernel other
+            than 1x1 with stride 1, no padding and dilation 1, and the convolution to run in L1 or in two or more DRAM
+            slices.
 
             Supported weight dtypes and layouts, on the host:
 
@@ -124,7 +127,7 @@ void bind_conv2d(nb::module_& mod) {
         Memory Support:
             - Interleaved: DRAM and L1
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
-            - Output: L1 sharded, or `memory_config`, when the convolution runs in L1; DRAM interleaved when it slices through DRAM
+            - Output: L1 sharded when the convolution runs in L1, DRAM interleaved otherwise; `memory_config` sets it when the convolution runs in L1 or as a matmul
         )doc";
 
     ttnn::bind_function<"conv2d">(
