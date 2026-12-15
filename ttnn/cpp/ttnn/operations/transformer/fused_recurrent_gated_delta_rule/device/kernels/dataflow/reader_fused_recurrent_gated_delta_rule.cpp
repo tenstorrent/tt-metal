@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Reader: initial state S [K,V] once (from s0, the ring, or zeros built in-kernel), then per token the tiny-tile
-// operands of the two-pass recurrence (see ../fused_recurrent_gdn_cb.hpp for the plan). All CB tiles are fp32.
+// operands of the two-pass recurrence (see ../fused_recurrent_gdn_cb.hpp for the plan). All buffer tiles are fp32.
 // Device 2.0 API.
 //
 // The core runs one unit: V-slice s of head (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt
@@ -35,10 +35,12 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/debug/assert.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include "../fused_recurrent_gdn_cb.hpp"
 #include "../fused_recurrent_gdn_units.hpp"
@@ -65,56 +67,35 @@ constexpr uint32_t tile_row_off(uint32_t r, uint32_t f, uint32_t e) {
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Vt = get_compile_time_arg_val(1);
-    constexpr uint32_t use_blk_idx = get_compile_time_arg_val(2);
-    constexpr uint32_t has_state = get_compile_time_arg_val(3);  // 0: S is zeros, built here
-    constexpr uint32_t in_bf16 = get_compile_time_arg_val(4);    // q, k, v dtype
-    constexpr uint32_t g_bf16 = get_compile_time_arg_val(5);
-    constexpr uint32_t b_bf16 = get_compile_time_arg_val(6);
-    constexpr uint32_t H = get_compile_time_arg_val(7);
-    constexpr uint32_t HV = get_compile_time_arg_val(8);
-    constexpr uint32_t G = get_compile_time_arg_val(9);    // HV / H
-    constexpr uint32_t NV = get_compile_time_arg_val(10);  // V-slices per head
-    constexpr uint32_t Vs = Vt / NV;                       // the unit's V tile columns
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    constexpr uint32_t use_blk_idx = get_arg(args::use_blk_idx);
+    constexpr uint32_t has_state = get_arg(args::has_state);  // 0: S is zeros, built here
+    constexpr uint32_t in_bf16 = get_arg(args::in_bf16);      // q, k, v dtype
+    constexpr uint32_t g_bf16 = get_arg(args::g_bf16);
+    constexpr uint32_t b_bf16 = get_arg(args::b_bf16);
+    constexpr uint32_t H = get_arg(args::H);
+    constexpr uint32_t HV = get_arg(args::HV);
+    constexpr uint32_t G = get_arg(args::G);    // HV / H
+    constexpr uint32_t NV = get_arg(args::NV);  // V-slices per head
+    constexpr uint32_t Vs = Vt / NV;            // the unit's V tile columns
 
-    constexpr auto q_a = TensorAccessorArgs<11>();
-    constexpr auto k_a = TensorAccessorArgs<q_a.next_compile_time_args_offset()>();
-    constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
-    constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
-    constexpr auto b_a = TensorAccessorArgs<g_a.next_compile_time_args_offset()>();
-    constexpr auto s0_a = TensorAccessorArgs<b_a.next_compile_time_args_offset()>();
-    constexpr auto idx_a = TensorAccessorArgs<s0_a.next_compile_time_args_offset()>();
-
-    const uint32_t T = get_common_arg_val<uint32_t>(0);
-    const uint32_t q_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t k_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t v_addr = get_common_arg_val<uint32_t>(3);
-    const uint32_t g_addr = get_common_arg_val<uint32_t>(4);
-    const uint32_t b_addr = get_common_arg_val<uint32_t>(5);
-    const uint32_t s0_addr = get_common_arg_val<uint32_t>(6);
-    // 7 = block-index buffer address (0 when absent), 8 = its aligned page size, 9 = BH, 10 = the grid stride,
-    // 11 = N and 12 = C of the unit map.
-    const uint32_t grid_y = get_common_arg_val<uint32_t>(10);
+    const uint32_t T = get_arg(args::T);
+    const uint32_t grid_y = get_arg(args::grid_y);
     const uint32_t core = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    const auto units =
-        gdn_decode_units::core_units(get_common_arg_val<uint32_t>(11), get_common_arg_val<uint32_t>(12), core);
+    const auto units = gdn_decode_units::core_units(get_arg(args::N), get_arg(args::C), core);
     const auto unit = gdn_decode_units::unit_at(units.first, HV, NV);  // one unit per core in this build
     const uint32_t h = unit.b * HV + unit.hv;
     const uint32_t v_col0 = unit.s * Vs;  // the slice's first V tile column
 
-    // Source tiles are 32x32 of the tensor's dtype; the state's are fp32. The CB tiles are the tiny ones of the plan.
-    constexpr uint32_t in_e = in_bf16 ? 2u : 4u;
-    constexpr uint32_t g_e = g_bf16 ? 2u : 4u;
-    constexpr uint32_t b_e = b_bf16 ? 2u : 4u;
-    constexpr uint32_t in_tb = 1024u * in_e;
+    // Source tiles are 32x32 of the tensor's dtype (the accessors' page size); the state's are fp32. The buffer tiles
+    // are the tiny ones of the plan.
     constexpr uint32_t s_tb = cb::tile_bytes(cb::tile_32x32);
-    const auto q_acc = TensorAccessor(q_a, q_addr, in_tb);
-    const auto k_acc = TensorAccessor(k_a, k_addr, in_tb);
-    const auto v_acc = TensorAccessor(v_a, v_addr, in_tb);
-    const auto g_acc = TensorAccessor(g_a, g_addr, 1024u * g_e);
-    const auto b_acc = TensorAccessor(b_a, b_addr, 1024u * b_e);
-    const auto s0_acc = TensorAccessor(s0_a, s0_addr, s_tb);
+    const auto q_acc = TensorAccessor(tensor::q);
+    const auto k_acc = TensorAccessor(tensor::k);
+    const auto v_acc = TensorAccessor(tensor::v);
+    const auto g_acc = TensorAccessor(tensor::g);  // the log decay; the kernel takes exp(g)
+    const auto b_acc = TensorAccessor(tensor::beta);
 
     constexpr uint32_t kv = Kt * Vt;                           // the head's state tiles: the page arithmetic
     constexpr uint32_t kvs = Kt * Vs;                          // the unit's state tiles: the CBs
@@ -134,31 +115,38 @@ void kernel_main() {
     const uint32_t gr = hv % 32u, gpr = hv / 32u;  // g, beta: the column of (t, hv)
 
     Noc noc;
-    CircularBuffer cb_qk(cb::qk16), cb_kT(cb::kT16), cb_qc(cb::qcol32), cb_v(cb::v16);
-    CircularBuffer cb_g(cb::gcol32), cb_b(cb::bcol16), cb_ones(cb::ones32), cb_zero(cb::zero32);
-    CircularBuffer cb_S(cb::S);  // its matmul view (c_20) is never pushed: see the CB header
-    // raw64: the bf16 landing zone (64-byte chunks), reader-private; slot s of a token is at s * chunk.
+    DataflowBuffer cb_qk(dfb::qk16), cb_kT(dfb::kT16), cb_qc(dfb::qcol32), cb_v(dfb::v16);
+    DataflowBuffer cb_g(dfb::gcol32), cb_b(dfb::bcol16), cb_ones(dfb::ones32);
+    DataflowBuffer cb_S(dfb::S);  // its matmul view (S_mm) is never pushed: see the plan header
+    // zero32: a zero tile, reader-private, the source of the zero copies.
+    const Scratchpad<uint32_t> zero(scratch::zero32);
+    // raw64: the bf16 landing zone (64-byte chunks), reader-private, bound only with a bf16 input; slot s of a token is
+    // at s * chunk.
     constexpr bool any_bf16 = in_bf16 || g_bf16 || b_bf16;
-    CircularBuffer cb_raw(cb::raw64);
     constexpr uint32_t raw_k = 0, raw_q = 2 * Kt, raw_v = 4 * Kt, raw_g = 4 * Kt + 2 * Vs, raw_b = raw_g + 1;
     uint32_t raw_base = 0;
     if constexpr (any_bf16) {
-        cb_raw.reserve_back(1);
-        raw_base = cb_raw.get_write_ptr();
+        const Scratchpad<uint32_t> raw64(*scratch::get_token_if_present<"raw64">());
+        raw_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(raw64.local_mem()));
     }
+    const CoreLocalMem<uint32_t> raw(raw_base);
+    // The RISC reads the chunks the NoC lands in raw64: on Quasar DM through the uncached L1 alias, as
+    // DataflowBuffer::get_read_ptr() does (the NoC side keeps raw).
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    raw_base += MEM_L1_UNCACHED_BASE;
+#endif
 
-    // ---- once at kernel start: constants and the zero paddings of every per-token CB ----------------------------
-    // Reserving the whole CB (nothing is pushed yet) gives the base of all its slot sets; the per-token reserve/push
-    // below walks them in a fixed order. zero32 is zeroed by the NoC's zero write; every other padding is a local NoC
-    // copy of zero32 in 4 KB pieces (the zero write itself goes in small loopback pieces: 96 KB of it cost 3.7 us).
-    // With bf16 inputs no DRAM row lands in a token tile, so the copies are issued after token 0's and the state's
-    // reads, under their own transaction id (the ids are explained at the state section), and land during the DRAM
-    // latency; with an fp32 input its rows land in the tiles, so the copies go first and are waited for.
-    cb_zero.reserve_back(1);
-    noc.async_write_zeros(cb_zero, tb32);
+    // ---- once at kernel start: constants and the zero paddings of every per-token buffer ------------------------
+    // Reserving the whole buffer (nothing is pushed yet) gives the base of all its slot sets; the per-token
+    // reserve/push below walks them in a fixed order. zero32 is zeroed by the NoC's zero write; every other padding is
+    // a local NoC copy of zero32 in 4 KB pieces (the zero write itself goes in small loopback pieces: 96 KB of it
+    // cost 3.7 us). With bf16 inputs no DRAM row lands in a token tile, so the copies are issued after token 0's and
+    // the state's reads, under their own transaction id (the ids are explained at the state section), and land during
+    // the DRAM latency; with an fp32 input its rows land in the tiles, so the copies go first and are waited for.
+    noc.async_write_zeros(zero, tb32);
     noc.write_zeros_l1_barrier();
     // A local L1 handle as the NoC side of a read is a loopback: the copies read this core's own L1 through the NoC.
-    const CoreLocalMem<uint32_t> zero_src(cb_zero.get_write_ptr());
+    const Scratchpad<uint32_t>& zero_src = zero;
     constexpr uint32_t tok_trid = 15, fill_trid = 14;  // the state columns take ids 1..13
     constexpr bool fill_overlaps = in_bf16 && g_bf16 && b_bf16;
     // A tagged read also sets the id and polls its outstanding count, so reads are tagged only when others are in
@@ -167,7 +155,7 @@ void kernel_main() {
     auto fill_paddings = [&]() {
         constexpr uint32_t nb = cb::token_cb_nbuf;
         const uint32_t nb_used = T > 1 ? nb : 1u;  // slot sets the token loop will touch
-        auto zero_fill = [&](CircularBuffer& c, uint32_t capacity_tiles, uint32_t bytes) {
+        auto zero_fill = [&](auto& c, uint32_t capacity_tiles, uint32_t bytes) {
             c.reserve_back(capacity_tiles);
             for (uint32_t off = 0; off < bytes; off += tb32) {
                 noc.async_read<fill_opts>(
@@ -200,25 +188,24 @@ void kernel_main() {
             }
         }
         noc.async_read_barrier<fill_opts>({.trid = fill_trid});
-        cb_zero.push_back(1);
         cb_ones.push_back(1);
     };
 
     // ---- per-token tiles: the NoC reads (issue) and the column build + push (finish) ----------------------------
-    // One face row of a source tile into the CB tile (fp32: the aligned 64 B row itself) or into a raw64 slot (bf16:
-    // the aligned 64-byte chunk that holds the row and its neighbour).
+    // One face row of a source tile into the buffer tile (fp32: the aligned 64 B row itself) or into a raw64 slot
+    // (bf16: the aligned 64-byte chunk that holds the row and its neighbour).
     auto read_row = [&](const auto& acc,
                         uint32_t page,
                         uint32_t r,
                         uint32_t f,
-                        CircularBuffer& dst_cb,
+                        auto& dst_cb,
                         uint32_t dst_off,
                         uint32_t raw_slot,
                         auto tag) {
         if constexpr (in_bf16) {
             noc.async_read<decltype(tag)::value>(
                 acc,
-                cb_raw,
+                raw,
                 chunk,
                 {.page_id = page, .offset_bytes = tile_row_off(r, f, 2) & ~(chunk - 1)},
                 {.offset_bytes = raw_slot * chunk},
@@ -272,7 +259,7 @@ void kernel_main() {
         if constexpr (g_bf16) {
             noc.async_read(
                 g_acc,
-                cb_raw,
+                raw,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 2) & ~(chunk - 1)},
                 {.offset_bytes = raw_g * chunk},
@@ -289,7 +276,7 @@ void kernel_main() {
         if constexpr (b_bf16) {
             noc.async_read(
                 b_acc,
-                cb_raw,
+                raw,
                 chunk,
                 {.page_id = gb_page, .offset_bytes = tile_row_off(tr, gr / 16u, 2) & ~(chunk - 1)},
                 {.offset_bytes = raw_b * chunk},
@@ -439,20 +426,21 @@ void kernel_main() {
         cb_S.reserve_back(kvs);
         [[maybe_unused]] uint32_t s0_block = h;
         if constexpr (has_state && use_blk_idx) {
-            const uint32_t idx_addr = get_common_arg_val<uint32_t>(7);
-            const uint32_t idx_page_bytes = get_common_arg_val<uint32_t>(8);
-            [[maybe_unused]] const uint32_t BH = get_common_arg_val<uint32_t>(9);
-            CircularBuffer cb_idx(cb::blkidx);
-            const CoreLocalMem<volatile uint32_t> idx(cb_idx.get_write_ptr());
-            const auto idx_acc = TensorAccessor(idx_a, idx_addr, idx_page_bytes);
-            noc.async_read(idx_acc, cb_idx, idx_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
+            [[maybe_unused]] const uint32_t BH = get_arg(args::BH);
+            const Scratchpad<volatile uint32_t> idx(*scratch::get_token_if_present<"blkidx">());
+            const auto idx_acc = TensorAccessor(*tensor::get_token_if_present<"blk_idx">());
+            noc.async_read(idx_acc, idx, idx_acc.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
             noc.async_read_barrier();
-            s0_block = idx[h];
+            {
+                const auto idx_lock = idx.scoped_lock(h, 1);
+                s0_block = idx[h];
+            }
             // Watcher-checked caller contract: the block belongs to head h and lies inside the ring.
             ASSERT(s0_block % BH == h && s0_block < T * BH);
         }
         issue_token_reads(0, std::integral_constant<NocOptions, NocOptions::TXN_ID>{});
         if constexpr (has_state) {
+            const auto s0_acc = TensorAccessor(*tensor::get_token_if_present<"s0">());
             for (uint32_t j = 0; j < Vs; j++) {
                 // The column's first read sets its id; the sticky register tags the column's other reads too.
                 noc.async_read<NocOptions::TXN_ID>(
