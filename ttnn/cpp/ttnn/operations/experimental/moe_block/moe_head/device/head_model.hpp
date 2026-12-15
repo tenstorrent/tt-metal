@@ -68,19 +68,22 @@ public:
     uint32_t payload = 0;
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
+    uint32_t weight_banks = 0;
+    std::vector<uint32_t> weight_region_offsets;  // tiles from the start of the region's DRAM bank
+    uint32_t pair_weight_start = 0;
     // The FFN caches weights by grid, row tile count and K step across sequence
     // lengths. Keep the ordinary down layout for longer calls sharing this key.
     bool pack_paired_down() const {
         const auto& shape = config.shape;
-        return mesh_rows == 4 && mesh_columns == 4 && ring && wrap_y && !shape.transposed && !shape.latent &&
-               shape.hidden_dim == 6144 && shape.shared_expert_dim == 512 && shape.router_candidates == 256 &&
-               shape.w_dtype == WeightDtype::Bf8 && gather_links == 2 && sizing->engine_columns == 11 &&
-               sizing->engine_rows == 10 && sizing->row_tiles_per_core == 2 && sizing->k_step_tiles == 6;
+        return weight_banks == pair::banks && mesh_rows == 4 && mesh_columns == 4 && ring && wrap_y &&
+               !shape.transposed && !shape.latent && shape.hidden_dim == 6144 && shape.shared_expert_dim == 512 &&
+               shape.router_candidates == 256 && shape.w_dtype == WeightDtype::Bf8 && gather_links == 2 &&
+               sizing->engine_columns == 11 && sizing->engine_rows == 10 && sizing->row_tiles_per_core == 2 &&
+               sizing->k_step_tiles == 6;
     }
     bool paired_down = false;
-    uint32_t pair_weight_start() const {
-        return ((sizing->engine_columns * sizing->engine_rows + pair::banks - 1) / pair::banks) *
-               u32(sizing->w_own_tiles);
+    uint32_t weight_bank_pages() const {
+        return pair_weight_start + (pack_paired_down() ? pair::weight_pages_per_bank : 0);
     }
     // gather
     uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;

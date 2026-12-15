@@ -463,7 +463,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     tail.push_back(router_done);
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
-    const uint32_t num_dram_banks = u32(model.mesh->dram_grid_size().x);
     std::vector<std::pair<CoreCoord, Args>> row_args, column_args;
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
         const auto down_passes = reduce_scatter.column_passes(position, core_x);
@@ -538,8 +537,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             Args ncrisc_args = {
                 weight_row,
                 u32(model.engine_virtual_core(core_x, core_y).x),
-                u32((region / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
-                region % num_dram_banks};
+                model.weight_region_offsets[region] * sizing.w_tile_bytes,
+                region % model.weight_banks};
             add(ncrisc_args, router_logits_args);
             add(ncrisc_args, sizing.gate_up_pass_words(core_x));
             for (const auto& pass : down_passes) {
@@ -562,7 +561,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, latent_column_dataflow_args(core_y));
             if (model.paired_down) {
                 const auto panel = (core_x + core_y) % engine_rows;
-                const auto page = model.pair_weight_start() + pair::first_column(position, core_x) * pair::panel;
+                const auto page = model.pair_weight_start + pair::first_column(position, core_x) * pair::panel;
                 add(ncrisc_args,
                     Args{
                         pair::width(position, core_x),

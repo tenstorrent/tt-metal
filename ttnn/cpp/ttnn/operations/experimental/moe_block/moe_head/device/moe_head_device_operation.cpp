@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_head_device_operation.hpp"
+#include "head_model.hpp"
 #include <tracy/Tracy.hpp>
 
 #include <unordered_map>
@@ -142,6 +143,11 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
+    const auto& model = *attrs.model;
+    TT_FATAL(
+        args.w.logical_shape() == ttnn::Shape({1, model.weight_bank_pages() * 32, model.weight_banks * 32}) &&
+            args.w.dtype() == attrs.config.w_dtype,
+        "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     check_dram(args.x, "x");
     const auto& x_shape = args.x.logical_shape();
     const uint32_t row_blocks = attrs.config.shape.row_blocks;  // (the blocks the call runs: x and y hold them all)

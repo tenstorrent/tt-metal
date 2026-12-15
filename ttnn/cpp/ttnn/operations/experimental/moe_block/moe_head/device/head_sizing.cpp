@@ -1276,7 +1276,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         case WeightDtype::Bf16: w_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b); break;
     }
     // A rotation changes the down-pass widths in stream order on each rank.
-    // Size every DRAM region and multicast slot for the largest assignment.
+    // Only the L1 buffers need the grid-wide maximum. Each DRAM region
+    // holds the largest assignment for its own stream across ring positions.
+    weight_region_tiles.resize(engine_columns * engine_rows);
     const uint32_t positions = reduce_scatter->column_rotation ? reduce_scatter->tp_size : 1;
     const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
     for (uint32_t position = 0; position < positions; ++position) {
@@ -1298,6 +1300,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                                ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
                                : down_k_step_tiles * passes[(block - gate_up_blocks) / down_k_steps].width;
                 }
+                auto& region = weight_region_tiles[column * engine_rows + core_y];
+                region = std::max(region, sum);
                 w_own_tiles = std::max(w_own_tiles, sum);
             }
         }

@@ -352,6 +352,18 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 
+    // Keep the existing bank assignment. Each bank packs its own regions
+    // in order, then the paired panels start at the same page on every bank.
+    model.weight_banks = u32(mesh.dram_grid_size().x);
+    std::vector<int64_t> bank_tiles(model.weight_banks);
+    model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
+    for (size_t region = 0; region < sizing.weight_region_tiles.size(); ++region) {
+        auto& next = bank_tiles[region % model.weight_banks];
+        model.weight_region_offsets[region] = u32(next);
+        next += sizing.weight_region_tiles[region];
+    }
+    model.pair_weight_start = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
+
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;
     const uint32_t router_cores_needed = shape.rows / 32 / tp_size / layout.router_iterations;
@@ -675,7 +687,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     // neither a repeated block nor a chunk with padding may borrow these slots.
     model.paired_down = model.pack_paired_down() && shape.rows == 640 && model.row_blocks == 1 && shape.splits == 1 &&
                         (!shape.row_tokens || shape.row_tokens == shape.rows) && model.tiles_per_packet >= 3 &&
-                        mesh.dram_grid_size().x == pair::banks && sizing.args.arena_max >= pair::arena_bytes &&
+                        sizing.args.arena_max >= pair::arena_bytes &&
                         model.x_gather_cb_offset + model.x_gather_cb_bytes <= pair::output_offset &&
                         sizing.at("wown") <= pair::scratch_offset &&
                         sizing.at("hown") >= pair::scratch_offset + 108 * pair::tile_bytes &&

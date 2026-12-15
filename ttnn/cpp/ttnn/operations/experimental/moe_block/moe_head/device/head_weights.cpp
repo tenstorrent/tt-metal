@@ -47,11 +47,7 @@ HeadDeviceWeights prepare_head_weights(
         router_candidates,
         hidden_dim);
     auto& mesh = *model.mesh;
-    const uint32_t banks = u32(mesh.dram_grid_size().x);
-    const uint32_t num_regions = sizing.engine_columns * sizing.engine_rows,
-                   regions_per_bank = (num_regions + banks - 1) / banks;
-    const bool paired = model.pack_paired_down() && banks == pair::banks;
-    const uint32_t bank_pages = regions_per_bank * u32(sizing.w_own_tiles) + (paired ? pair::weight_pages_per_bank : 0);
+    const uint32_t banks = model.weight_banks, bank_pages = model.weight_bank_pages();
     const uint32_t host_rows = bank_pages * 32, host_columns = banks * 32;
     const tt::tt_metal::MemoryConfig memory_config{
         TensorMemoryLayout::WIDTH_SHARDED,
@@ -127,7 +123,7 @@ HeadDeviceWeights prepare_head_weights(
             }
             for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
                 const uint32_t region = core_x * sizing.engine_rows + core_y, bank = region % banks,
-                               slot = region / banks;
+                               start = model.weight_region_offsets[region];
                 uint32_t tile = 0;  // tile in the region
                 for (size_t block_index = core_y; block_index < blocks.size(); block_index += sizing.engine_rows) {
                     const auto [block_source, first_k_tile, k_tiles, block_first_column] = blocks[block_index];
@@ -140,7 +136,7 @@ HeadDeviceWeights prepare_head_weights(
                             const uint32_t column_tile =
                                 latent_tile ? latent_first_column + w_tile - source_width : block_first_column + w_tile;
                             for (uint32_t tile_row = 0; tile_row < 32; ++tile_row) {
-                                const size_t row = size_t(slot * sizing.w_own_tiles + tile) * 32 + tile_row;
+                                const size_t row = size_t(start + tile) * 32 + tile_row;
                                 for (uint32_t tile_column = 0; tile_column < 32; ++tile_column) {
                                     const uint32_t k_row = (first_k_tile + k_tile) * 32 + tile_row,
                                                    w_column = column_tile * 32 + tile_column;
@@ -155,7 +151,7 @@ HeadDeviceWeights prepare_head_weights(
                 }
             }
         }
-        if (paired) {
+        if (model.pack_paired_down()) {
             // One contiguous read per panel. Rotate the panel's bank across
             // columns, ordering the input ranks as local, neighbors, opposite.
             for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
@@ -163,7 +159,7 @@ HeadDeviceWeights prepare_head_weights(
                 const auto width = pair::width(ring_position, x);
                 for (uint32_t panel = 0; panel < pair::panels; ++panel) {
                     const auto bank = (x + panel) % banks;
-                    const auto start = model.pair_weight_start() + first * pair::panel;
+                    const auto start = model.pair_weight_start + first * pair::panel;
                     const auto src = (ring_position + pair::rank_order[panel / 2]) % pair::ranks;
                     for (uint32_t k = 0; k < pair::panel; ++k) {
                         for (uint32_t col = 0; col < width; ++col) {
