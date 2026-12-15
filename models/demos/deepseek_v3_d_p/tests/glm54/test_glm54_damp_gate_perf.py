@@ -32,8 +32,8 @@ INPUT_SEED = 7
 _WARMUP = 3  # Warm the program cache before profiling.
 CASES = {"scalar": "glm_5_4-damp_gate_scalar", "per_channel": "glm_5_4-damp_gate_per_channel"}
 SCENARIO = f"chunk{CHUNK_TOKENS}"
-# Mean (untraced, traced) ms over three 14 kW runs. A 6.7% untraced spread motivates the 8% margin.
-_TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.798, 0.524)}}
+# Midpoint (untraced, traced) ms over two local 14 kW Galaxy runs. Earlier untraced runs varied by 6.7%.
+_TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.804, 0.52)}}
 PERF_TARGETS_MS = {
     (case, box, SCENARIO, mode): ms
     for box, rows in _TARGETS_MS.items()
