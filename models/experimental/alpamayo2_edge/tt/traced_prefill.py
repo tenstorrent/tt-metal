@@ -14,7 +14,7 @@ from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_INPUT_MEMORY_CONFIG, prefill_rows
 from models.experimental.alpamayo2_edge.tt.text.prefill import prefill_chunks
 from models.experimental.alpamayo2_edge.tt.text.rope import host_prefill_tables
-from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
+from models.experimental.alpamayo2_edge.tt.text.sampling import PendingToken, TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.trace import TtTrace, copy_to_device
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 
@@ -150,12 +150,15 @@ class TtTracedPrefill:
             self.prompt_embeddings(), self.chunks, self.inputs.last_token_selector, self.sampler
         )
 
-    def __call__(self, inputs: ModelInputs, *, seed: int, read_logits: bool = False) -> tuple[torch.Tensor | None, int]:
+    def __call__(
+        self, inputs: ModelInputs, *, seed: int, read_logits: bool = False, wait: bool = True
+    ) -> tuple[torch.Tensor | None, int | PendingToken]:
         """Writes the prompt and prefills it; returns the next token's logits ``[vocab]`` if ``read_logits``,
-        and the token drawn from them with ``seed``, which the next decode step reads."""
+        and the token drawn from them with ``seed``, which the next decode step reads. Without ``wait`` the
+        token is a ``PendingToken`` and the device keeps running."""
         self.write(inputs)
         self.sampler.set_seed(seed)
-        return self.trace(read_logits=read_logits)
+        return self.trace(read_logits=read_logits, wait=wait)
 
     def release(self):
         """Frees the trace and the inputs; the tower keeps its position embeddings and masks."""

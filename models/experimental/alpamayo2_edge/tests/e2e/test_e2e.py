@@ -13,11 +13,11 @@ import torch
 from loguru import logger
 from tokenizers import Tokenizer
 
-from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS, TEMPERATURE
+from models.experimental.alpamayo2_edge.common.sampling import TEMPERATURE
 from models.experimental.alpamayo2_edge.tests._util import pcc, traced_model
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
-from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
+from models.experimental.alpamayo2_edge.tt.model import COT_CAP, Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
 from models.tt_dit.utils.check import assert_quality
 
@@ -124,13 +124,15 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
 @traced_model
 @pytest.mark.timeout(1500)
 def test_e2e_free_running_smoke(device, cfg, sample_inputs):
-    """Seeded sampling on device gives a CoT that ends with the anchor within `MAX_NEW_TOKENS` tokens, or is cut
-    there and the anchor decoded after it, and a finite trajectory.
+    """Seeded sampling on device gives a CoT that ends with the anchor within `COT_CAP` tokens, or is cut
+    there and the anchor decoded after it, and a finite trajectory; with a cap of one token, the same seed's first
+    draw and then the anchor.
 
     The device draws from its own generator, so the CoT is not the one the official model samples with the same seed.
     """
     with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
         pred = model.infer(sample_inputs, seed=cases.SEED)
+        cut = model.infer(sample_inputs, seed=cases.SEED, max_new_tokens=1)
 
     tokens = pred.cot_tokens[0].tolist()
     tokenizer = Tokenizer.from_file(str(cfg.model_dir / "tokenizer.json"))
@@ -140,6 +142,8 @@ def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     )
     anchor = cfg.tokens.future_start
     assert tokens[-1] == anchor and anchor not in tokens[:-1]
-    assert len(tokens) <= MAX_NEW_TOKENS + 1
+    assert len(tokens) <= COT_CAP + 1
+    # Cut after one draw: the anchor is decoded in place of the second.
+    assert cut.cot_tokens[0].tolist() in ([tokens[0], anchor], [anchor])
     assert pred.xyz.shape == (1, cfg.action.n_waypoints, 3)
     _assert_finite(actions=pred.actions, xyz=pred.xyz, rot=pred.rot)

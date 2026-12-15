@@ -2,38 +2,26 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
-
 import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import flow_times
 from models.experimental.alpamayo2_edge.common.config import ActionConfig, TextConfig
-from models.experimental.alpamayo2_edge.tt.expert.inputs import host_expert_mask, host_expert_rotary
+from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.trace import TtTrace, copy_to_device
-
-
-@dataclass
-class ExpertInputs:
-    """The flow's per-prompt inputs: the starting ``noise`` ``[1, 1, n_waypoints, action_dim]`` fp32, the
-    action tokens' rotary ``cos`` and ``sin``, and the attention ``mask``. Their shapes do not depend on the
-    prompt, so one set of device tensors serves every prompt."""
-
-    noise: ttnn.Tensor
-    cos: ttnn.Tensor
-    sin: ttnn.Tensor
-    mask: ttnn.Tensor
-
-    def tensors(self) -> list[ttnn.Tensor]:
-        return [self.noise, self.cos, self.sin, self.mask]
+from models.experimental.alpamayo2_edge.tt.text.positions import TtDecodePositions
+from models.experimental.alpamayo2_edge.tt.trace import TtTrace
 
 
 class TtTracedFlow:
     """The expert's whole flow, ``action_config.steps`` Euler steps from noise to actions, replayed from one
-    trace (``TtTrace``) over the language model's caches."""
+    trace (``TtTrace``) over the language model's caches.
+
+    The flow attends over the chain of thought that ends where ``positions`` stand, which the decode leaves
+    there on device, so the only input the host writes is the starting noise (``set_noise``).
+    """
 
     def __init__(
         self,
@@ -42,42 +30,44 @@ class TtTracedFlow:
         expert_config: TextConfig,
         action_config: ActionConfig,
         caches: list[TtLayerKVCache],
+        positions: TtDecodePositions,
     ):
         self.expert = expert
-        self.expert_config = expert_config
-        self.action_config = action_config
         self.caches = caches
-        self.cache_len = caches[0].keys.shape[2]
+        self.positions = positions
+        n = action_config.n_waypoints
+        self.expert_inputs = TtExpertInputs(device, expert_config, caches[0].keys.shape[2], n)
         times = flow_times(action_config.steps)
         # fp32 step sizes, as upstream's: not exactly 1 / steps.
         self.step_sizes = [float(dt) for dt in times[1:] - times[:-1]]
-        noise = torch.zeros(action_config.n_waypoints, action_config.action_dim)
-        self.inputs = ExpertInputs(
-            *(ttnn.to_device(t, device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in self.host_inputs(noise, 0, 0))
+        self.noise = ttnn.to_device(
+            self._host_noise(torch.zeros(n, action_config.action_dim)), device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
         self.trace = TtTrace(device, self._flow, lambda actions: ttnn.to_torch(actions)[0, 0].float())
 
-    def host_inputs(self, noise: torch.Tensor, prefix_len: int, rope_delta: int) -> list[ttnn.Tensor]:
-        """``ExpertInputs`` fields on host for a chain of thought ending at cache row ``prefix_len``."""
-        n = self.action_config.n_waypoints
-        host_noise = ttnn.from_torch(noise[None, None], dtype=ACTION_DTYPE, layout=ttnn.TILE_LAYOUT)
-        cos, sin = host_expert_rotary(self.expert_config, prefix_len, rope_delta, n)
-        return [host_noise, cos, sin, host_expert_mask(prefix_len, self.cache_len, n)]
+    @staticmethod
+    def _host_noise(noise: torch.Tensor) -> ttnn.Tensor:
+        return ttnn.from_torch(noise[None, None], dtype=ACTION_DTYPE, layout=ttnn.TILE_LAYOUT)
+
+    def set_noise(self, noise: torch.Tensor):
+        """The next flow's start ``[n_waypoints, action_dim]``."""
+        ttnn.copy_host_to_device_tensor(self._host_noise(noise), self.noise)
 
     def _flow(self):
-        inputs = self.inputs
-        x = ttnn.to_memory_config(inputs.noise, EXPERT_MEMORY_CONFIG)
+        cos, sin, mask = self.expert_inputs(self.positions)
+        x = ttnn.to_memory_config(self.noise, EXPERT_MEMORY_CONFIG)
         for step, dt in enumerate(self.step_sizes):
-            v = self.expert.velocity(x, step, inputs.cos, inputs.sin, inputs.mask, self.caches)
+            v = self.expert.velocity(x, step, cos, sin, mask, self.caches)
             ttnn.multiply_(v, dt)
             ttnn.add_(x, v)
             ttnn.deallocate(v)
+        for t in (cos, sin, mask):
+            ttnn.deallocate(t)
         return x
 
-    def __call__(self, noise: torch.Tensor, prefix_len: int, rope_delta: int) -> torch.Tensor:
-        """Actions ``[n_waypoints, action_dim]`` from ``noise`` for the chain of thought in the caches' first
-        ``prefix_len`` rows, at the prompt's ``rope_delta``."""
-        copy_to_device(self.host_inputs(noise, prefix_len, rope_delta), self.inputs.tensors())
+    def __call__(self) -> torch.Tensor:
+        """Actions ``[n_waypoints, action_dim]`` from the set noise, over the cache rows before
+        ``positions.cache_index`` and at ``positions.expert_positions``."""
         return self.trace()
 
     def release(self):
