@@ -81,6 +81,21 @@ def test_register_matmul_configs_clears_the_cache(untabled_shape) -> None:
     assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == (1, 7, 5, 1, 1)
 
 
+def test_register_matmul_configs_refuses_an_unknown_grid_key_before_changing_a_table(
+    untabled_shape, expect_error
+) -> None:
+    grid = ttnn.CoreCoord(8, 8)
+    before = _blocks(matmul.get_matmul_config(*untabled_shape, grid))
+    row = {untabled_shape: (1, 7, 5, (1, 1))}
+
+    with expect_error(ValueError, "Unknown grid key 'bogus'"):
+        matmul.register_matmul_configs({"8x8": row, "bogus": {}})
+    assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == before
+
+    matmul.register_matmul_configs({"8x8": row})
+    assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == (1, 7, 5, 1, 1)
+
+
 _EXACT = (32 * 1003, 32 * 9, 32 * 11)
 
 
