@@ -23,6 +23,7 @@ in ``utils.py``; weight init + pretrained HF loading live in ``weights.py``.
 
 import math
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
 import torch
@@ -163,7 +164,29 @@ class RMSNorm(nn.Module):
 # ===== Indexer =====
 
 
-def _bfp_index_keys(keys: torch.Tensor, bits: int) -> torch.Tensor:
+class IndexerCacheDtype(Enum):
+    BF16 = "bf16"
+    BFP8 = "bfp8"
+    BFP4 = "bfp4"
+
+
+@dataclass(frozen=True)
+class IndexerPrecision:
+    """Projection precision and simulated key storage of the CPU indexer."""
+
+    compute_dtype: torch.dtype = torch.bfloat16
+    cache_dtype: IndexerCacheDtype = IndexerCacheDtype.BF16
+
+    def __post_init__(self) -> None:
+        if (self.compute_dtype, self.cache_dtype) not in (
+            (torch.bfloat16, IndexerCacheDtype.BF16),
+            (torch.float32, IndexerCacheDtype.BFP8),
+            (torch.float32, IndexerCacheDtype.BFP4),
+        ):
+            raise ValueError(f"Unsupported indexer precision: {self.compute_dtype}, {self.cache_dtype}")
+
+
+def _bfp_index_keys(keys: torch.Tensor, cache_dtype: IndexerCacheDtype) -> torch.Tensor:
     """Return natural-basis keys after native BFP storage in the Hadamard basis.
 
     A row of each 16-column face shares an exponent. Native packing drops the low BF16
@@ -176,7 +199,7 @@ def _bfp_index_keys(keys: torch.Tensor, bits: int) -> torch.Tensor:
     # torch.frexp(0) returns exponent 0, which must not dominate a sub-unit block.
     shared = exponent.masked_fill(groups == 0, -126).amax(dim=-1, keepdim=True)
     magnitude = torch.floor(torch.ldexp((fraction * 128).floor(), exponent - shared) + 0.5)
-    if bits == 4:
+    if cache_dtype is IndexerCacheDtype.BFP4:
         magnitude = (magnitude / 16).floor() * 16
     restored = torch.ldexp(magnitude * groups.sign(), shared - 7)
     return rotate_activation_cpu(restored.flatten(-2))
@@ -191,7 +214,7 @@ class IndexerCPU(nn.Module):
     attend to.
     """
 
-    def __init__(self, args: ModelArgs, use_fp8_path: bool = True):
+    def __init__(self, args: ModelArgs, use_fp8_path: bool = True, *, precision: IndexerPrecision = IndexerPrecision()):
         super().__init__()
         self.dim = args.dim
         self.n_heads = args.index_n_heads
@@ -205,20 +228,22 @@ class IndexerCPU(nn.Module):
         # quant/dequant and score directly in bf16/fp32:
         # both are precision-only (Hadamard is orthogonal, so it does not change
         # q·k), so this is the functional path the ttnn port matches.
+        if use_fp8_path and precision.cache_dtype is not IndexerCacheDtype.BF16:
+            raise ValueError("BFP keys require simulate_fp8 disabled")
         self.use_fp8_path = use_fp8_path
-        self.cache_bits = None
+        self.precision = precision
 
         # Projections (bias-free, matching the reference indexer)
-        self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim)
-        self.wk = Linear(self.dim, self.head_dim)
+        self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim, dtype=precision.compute_dtype)
+        self.wk = Linear(self.dim, self.head_dim, dtype=precision.compute_dtype)
         self.k_norm = LayerNorm(self.head_dim, args.index_k_norm_eps)
         self.weights_proj = Linear(self.dim, self.n_heads, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
-        # Buffers (using bfloat16 instead of FP8 for CPU compatibility)
+        # Store simulated BFP keys after dequantization at the compute precision.
         self.register_buffer(
             "k_cache",
-            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=torch.bfloat16),
+            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=precision.compute_dtype),
             persistent=False,
         )
         self.register_buffer(
@@ -255,9 +280,7 @@ class IndexerCPU(nn.Module):
 
         logger.info(f"Indexer forward: bsz={bsz}, seqlen={seqlen}, start_pos={start_pos}")
 
-        if self.cache_bits is not None:
-            # Hold computation fixed across FP32, BFP8 and BFP4 storage experiments.
-            x, qr = x.float(), qr.float()
+        x, qr = x.to(self.wk.weight.dtype), qr.to(self.wq_b.weight.dtype)
 
         # Query projection
         q = self.wq_b(qr)  # [B, L, n_heads * head_dim]
@@ -307,8 +330,8 @@ class IndexerCPU(nn.Module):
                 self.k_scale_cache[:bsz, :end_pos].squeeze(-1),  # [B, C]
             )
         else:
-            if self.cache_bits in (4, 8):
-                k = _bfp_index_keys(k, self.cache_bits)
+            if self.precision.cache_dtype is not IndexerCacheDtype.BF16:
+                k = _bfp_index_keys(k, self.precision.cache_dtype)
             # In the natural basis the dequant scales are
             # identity, so fold only weights_proj * Hi**-0.5 * softmax_scale into
             # the per-head weights and pass unit key scales.
@@ -358,7 +381,9 @@ class MLACPU(nn.Module):
     precision *simulation* applied identically on every write path.
     """
 
-    def __init__(self, args: ModelArgs, simulate_fp8: bool = True):
+    def __init__(
+        self, args: ModelArgs, simulate_fp8: bool = True, *, indexer_precision: IndexerPrecision = IndexerPrecision()
+    ):
         super().__init__()
         self.dim = args.dim
         self.n_heads = args.n_heads
@@ -395,7 +420,7 @@ class MLACPU(nn.Module):
             self.softmax_scale = self.softmax_scale * mscale * mscale
 
         # Nested sparse-attention selector (shares the same args instance).
-        self.indexer = IndexerCPU(args)
+        self.indexer = IndexerCPU(args, use_fp8_path=simulate_fp8, precision=indexer_precision)
 
         # Latent KV cache (the MLA memory win): stores latent kv (512) + k_pe (64).
         self.register_buffer(

@@ -10,7 +10,7 @@ Shaped after the device model ``ttMLA``: construct with ``(config, weights)`` pl
 dict (HF/checkpoint naming — the same one ``ttMLA`` consumes) initializes both backends; this module
 remaps it to the upstream CPU parameter names on load.
 
-See ``API_SPEC.md`` in this directory for the full design.
+See ``README.md`` for the supported indexer precisions.
 """
 
 from __future__ import annotations
@@ -20,7 +20,12 @@ from typing import Protocol, runtime_checkable
 
 import torch
 
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import MLACPU, ModelArgs
+from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import (
+    MLACPU,
+    IndexerCacheDtype,
+    IndexerPrecision,
+    ModelArgs,
+)
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import precompute_freqs_cis
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.weights import (
     CANONICAL_TO_CPU,
@@ -184,23 +189,15 @@ class SparseMLAReference:
         *,
         seq_len: int,
         simulate_fp8: bool = False,
-        indexer_cache_bits: int | None = None,
+        indexer_precision: IndexerPrecision = IndexerPrecision(),
     ) -> None:
-        """With indexer_cache_bits=32, 8 or 4, run the indexer in FP32 on the same
-        MLA inputs, storing FP32 or native BFP keys. None preserves the original BF16 path."""
-        if indexer_cache_bits is not None:
-            if indexer_cache_bits not in (32, 8, 4) or simulate_fp8:
-                raise ValueError("Expected 32, 8 or 4 indexer cache bits with simulate_fp8 disabled")
-            if not getattr(config, "index_hadamard", True):
-                raise ValueError("Indexer cache precision studies require a Hadamard indexer")
+        """By default the indexer uses BF16 projections and keys. BFP keys require FP32
+        projections and a Hadamard indexer. The MLA computation itself is unchanged."""
+        if indexer_precision.cache_dtype is not IndexerCacheDtype.BF16 and not getattr(config, "index_hadamard", True):
+            raise ValueError("BFP keys require a Hadamard indexer")
         self._seq_len = int(seq_len)
         self._args = _model_args_from_hf(config, seq_len)
-        # simulate_fp8=False (default) is the bf16 functional-parity path the ttnn port matches.
-        self._mla = MLACPU(self._args, simulate_fp8=simulate_fp8).eval()
-        self._mla.indexer.use_fp8_path = simulate_fp8
-        if indexer_cache_bits is not None:
-            self._mla.indexer.float()
-            self._mla.indexer.cache_bits = indexer_cache_bits
+        self._mla = MLACPU(self._args, simulate_fp8=simulate_fp8, indexer_precision=indexer_precision).eval()
 
         # The required key set follows the config: a gated (Kimi-K3) layer additionally needs g_proj.
         name_map = canonical_to_cpu(gated=_is_gated(config))
@@ -217,6 +214,11 @@ class SparseMLAReference:
         self._inject_topk: torch.Tensor | None = None
         # Capture the indexer's (topk, logits) from inside the single forward pass — no second run.
         self._mla.indexer.register_forward_hook(self._capture_indexer)
+
+    @staticmethod
+    def config_signature(config: SparseMLAConfig, seq_len: int) -> str:
+        """Cache identity of the model settings used by this CPU reference."""
+        return repr((_model_args_from_hf(config, seq_len), getattr(config, "index_hadamard", True)))
 
     def _capture_indexer(self, module, inputs, output):  # noqa: ANN001 (torch hook signature)
         topk, logits = output

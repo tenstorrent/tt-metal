@@ -15,6 +15,7 @@ mesh so the dense 128-head epilogue fits (TP=1 overflows L1).
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,10 +23,16 @@ from loguru import logger
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
+from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import (
+    IndexerCacheDtype,
+    IndexerPrecision,
+    SparseMLAReference,
+    random_mla_weights,
+)
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import run_cpu_reference_chunked
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
     IndexerSelectionState,
@@ -55,6 +62,47 @@ from tt_py_test_utils_common.utils_for_testing import comp_pcc
 CACHE_DIR = Path("/tmp/DS_PREFILL_sparse_mla")
 SEQ_LEN = 256
 SP_AXIS, TP_AXIS = 0, 1
+
+
+def test_indexer_precision_rejects_bf16_compute_with_bfp_keys(expect_error):
+    with expect_error(ValueError, "Unsupported indexer precision"):
+        IndexerPrecision(compute_dtype=torch.bfloat16, cache_dtype=IndexerCacheDtype.BFP4)
+
+
+def test_chunked_reference_cache(tmp_path):
+    """A warm oracle must match the input, key precision and requested selections."""
+    config = glm_5_3_hf_config(max_seq=5)
+    config.hidden_size = config.q_lora_rank = config.kv_lora_rank = 32
+    config.num_attention_heads = config.index_n_heads = 2
+    config.index_topk = 3
+    weights = random_mla_weights(config)
+    hidden = torch.randn(1, 5, 32, generator=torch.Generator().manual_seed(42), dtype=torch.bfloat16)
+
+    def run(precision, collect_topk):
+        return run_cpu_reference_chunked(
+            config,
+            weights,
+            hidden,
+            5,
+            2,
+            tmp_path,
+            "same_source",
+            indexer_precision=precision,
+            collect_topk=collect_topk,
+        )
+
+    bfp4 = IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP4)
+    bfp8 = IndexerPrecision(compute_dtype=torch.float32, cache_dtype=IndexerCacheDtype.BFP8)
+    assert run(bfp4, False).topk is None
+    selected = run(bfp4, True)
+    # First chunk has fewer than k keys. Later chunks must use absolute query positions.
+    assert selected.topk.shape == (5, 3)
+    assert selected.topk[:3].sort().values.tolist() == [[-1, -1, 0], [-1, 0, 1], [0, 1, 2]]
+    with patch.object(SparseMLAReference, "forward", side_effect=AssertionError("Expected a cache hit")):
+        assert torch.equal(run(bfp4, True).topk, selected.topk)
+    assert not torch.equal(run(bfp8, True).index, selected.index)
+    hidden.zero_()
+    assert torch.count_nonzero(run(bfp4, True).index) == 0
 
 
 # --------------------------------------------------------------------------------------------------
