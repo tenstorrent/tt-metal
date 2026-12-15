@@ -834,3 +834,24 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Gemma4-31B (P150x8) bounded sampler DP2"
+  model: google/gemma-4-31B-it
+  coherence-test: true
+  server-timeout: 32
+  benchmark-timeout: 5
+  mesh-device: P150x8
+  arch: arch-blackhole
+  tt-config: '{"sample_on_device_mode": "decode_only", "fabric_config": "FABRIC_1D", "trace_region_size": 512000000}'
+  server-default-top-k: 64
+  sampling-probe: bounded
+  extra-env: "GEMMA4_SAMPLING_TRACE=0 TT_CACHE_PATH=/tmp/pathb-gemma4-tp4"
+  additional-server-args: "--max_model_len 262144 --data_parallel_size 2 --max_num_seqs 16 --enable_chunked_prefill --max_num_batched_tokens 2048 --long_prefill_token_threshold 2048 --async-scheduling"
+  multimodal: false
+  skus:
+    bh_loudbox:
+      timeout: 52
+      tier: 3
+  owner_id: U08TJ70UFRT # Harry Andrews
+  team: models
+  budget_type: vllm
