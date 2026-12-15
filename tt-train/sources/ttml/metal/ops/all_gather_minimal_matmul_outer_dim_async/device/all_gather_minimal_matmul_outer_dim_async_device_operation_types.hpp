@@ -31,6 +31,7 @@ struct AllGatherMinimalMatmulOuterDimAsyncParams {
     uint32_t num_links = 1;
     std::vector<ttnn::GlobalSemaphore> semaphores;
     bool transpose_b = true;
+    bool gather_in0 = false;  // the gathered tensor is the matmul's first operand (in0), otherwise it's in1
 };
 
 struct AllGatherMinimalMatmulOuterDimAsyncInputs {

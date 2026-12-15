@@ -7,11 +7,39 @@ These do not import SFPU test modules. The comparer itself loads those, and
 that import needs a device stack this host does not have.
 """
 
+import os
 import sys
 from pathlib import Path
 
 import compare_test_and_perf as cmp
 import pytest
+
+
+def _fuser_modules() -> dict:
+    return {
+        n: m for n, m in sys.modules.items() if n == "fuser" or n.startswith("fuser.")
+    }
+
+
+@pytest.fixture(autouse=True)
+def _restore_comparer_arch_state():
+    """The comparer sets CHIP_ARCH and re-imports fuser for each side. Put both back, or a
+    later test on this worker imports fuser for the wrong arch, past the module it patched.
+    """
+    chip_arch = os.environ.get("CHIP_ARCH")
+    fuser = _fuser_modules()
+    chip = sys.modules.get("helpers.chip_architecture")
+    cached = getattr(chip, "_cached_chip_architecture", None)
+    yield
+    if chip_arch is None:
+        os.environ.pop("CHIP_ARCH", None)
+    else:
+        os.environ["CHIP_ARCH"] = chip_arch
+    for name in _fuser_modules():
+        del sys.modules[name]
+    sys.modules.update(fuser)
+    if chip is not None:
+        chip._cached_chip_architecture = cached
 
 
 def test_normalize_strips_prefix_and_quasar_suffix():
@@ -509,6 +537,33 @@ def test_strict_overlap_report_names_blockers_and_partial_keys(capsys):
     )
     assert "partial key" in out
     assert "blockers  : formats (1)" in out
+
+
+def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypatch):
+    # The F32 and Int32 rows stay unmatched even without the axis, so they must
+    # not be listed as values that dropping input_dimensions would unlock.
+    left = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[128, 64]"), ("F32", "[128, 64]")],
+    )
+    right = _sweep(
+        ["formats", "input_dimensions"],
+        [("F16b", "[64, 64]"), ("Int32", "[64, 64]")],
+    )
+    overlap = cmp.strict_overlap(left, right, frozenset())
+
+    assert overlap.unlocked_values("input_dimensions") == (
+        {"[128, 64]": 1},
+        {"[64, 64]": 1},
+    )
+
+    monkeypatch.setattr(cmp, "BLOCKER_DETAIL", True)
+    cmp.print_strict_overlap(overlap, False, cmp.arch_sides("blackhole", "quasar"))
+    out = capsys.readouterr().out
+
+    assert "detail input_dimensions (2):" in out
+    assert "B-only values: [128, 64] x1" in out
+    assert "Q-only values: [64, 64] x1" in out
 
 
 def test_tiny_matmul_pairs_with_wh_bh_math_matmul():

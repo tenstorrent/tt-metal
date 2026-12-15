@@ -1,7 +1,7 @@
 name: Setup Multihost Job
 description: >
   Shared exabox multihost setup: download build/wheel artifacts into GITHUB_WORKSPACE,
-  rsync the entire workspace to all workers, extract the build archive and install the
+  copy the entire workspace to all workers (tar over ssh), extract the build archive and install the
   wheel on every node via mpirun --pernode, run ttop-recovery (runner ConfigMap) to
   IPMI-reset + validate the cluster, and sanity-check ttnn (and optionally /mnt/models).
 
@@ -96,26 +96,6 @@ runs:
         name: ${{ inputs.wheel-artifact-name }}
         path: ${{ github.workspace }}
 
-    - name: Install rsync
-      shell: bash
-      run: |
-        set -euo pipefail
-        # Install only when missing. A mirror mid-sync makes apt-get update exit 100, so a failed
-        # refresh still tries the install, retried with a growing pause; only a failed install fails.
-        ensure_cmd() {
-          local cmd=$1 pkg=$2 attempt
-          for attempt in 1 2 3 4 5; do
-            command -v "$cmd" >/dev/null 2>&1 && return 0
-            if ((attempt > 1)); then sleep $(((attempt - 1) * 30)); fi
-            sudo apt-get -o Acquire::Retries=3 update || echo "apt-get update failed; trying the install anyway" >&2
-            sudo apt-get install -y --no-install-recommends "$pkg" && return 0
-            echo "installing $pkg failed (attempt $attempt of 5) on $(hostname)" >&2
-          done
-          return 1
-        }
-        ensure_cmd rsync rsync
-        mpirun --pernode bash -c "$(declare -f ensure_cmd); ensure_cmd rsync rsync"
-
     - name: Create /home/user/tt-metal symlink on runner and workers
       shell: bash
       run: |
@@ -130,16 +110,39 @@ runs:
           ln -sfn "$GITHUB_WORKSPACE" /home/user/tt-metal
         '
 
-    - name: Rsync GITHUB_WORKSPACE to workers
+    - name: Copy GITHUB_WORKSPACE to workers
       shell: bash
       run: |
         set -euo pipefail
 
-        mapfile -t workers < <(mpirun --pernode hostname | grep -v "$(hostname)" | sort -u)
-        echo "Syncing to workers: ${workers[*]}"
+        # Plain tar over ssh, one stream per worker in parallel. The worker workspace starts
+        # empty, and tar/ssh are already in the image, so nothing is installed at job time.
+        # mpirun is only used to discover the worker hostnames.
+        mapfile -t workers < <(mpirun --pernode hostname | grep -vxF "$(hostname)" | sort -u)
+        echo "Copying workspace to workers: ${workers[*]}"
 
-        printf '%s\n' "${workers[@]}" | xargs -P 0 -I{} \
-          rsync -rltW --omit-dir-times --inplace --partial --chmod=777 -e 'ssh -l user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' "$GITHUB_WORKSPACE/" "{}:${GITHUB_WORKSPACE}/"
+        ssh_opts=(-l user -T -o BatchMode=yes -o ConnectTimeout=30
+                  -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null)
+        remote_extract="tar -C $(printf '%q' "$GITHUB_WORKSPACE") -xpf -"
+
+        pids=()
+        for w in "${workers[@]}"; do
+          (
+            # --mode=777 leaves every copied file writable by any user on the worker. A
+            # per-side timeout keeps a stuck host from hanging the job, and the error names the host.
+            timeout -k 30 20m tar -C "$GITHUB_WORKSPACE" --mode=777 -cf - . \
+              | timeout -k 30 20m ssh "${ssh_opts[@]}" "$w" "$remote_extract" \
+              || { echo "::error::Copying the workspace to $w failed"; exit 1; }
+            echo "Copied workspace to $w"
+          ) &
+          pids+=("$!")
+        done
+
+        failed=0
+        for pid in "${pids[@]}"; do
+          wait "$pid" || failed=1
+        done
+        exit "$failed"
 
     - name: Update submodules on all workers
       shell: bash
@@ -157,7 +160,7 @@ runs:
         BUILD_ARCHIVE="$GITHUB_WORKSPACE/ttm_any.tar.zst"
         WHEEL=$(ls "$GITHUB_WORKSPACE"/ttnn-*.whl)
 
-        # Workspace (including artifacts) already on every node via rsync
+        # Workspace (including artifacts) already on every node via the copy step
         tar --zstd -xf "$BUILD_ARCHIVE" -C "$GITHUB_WORKSPACE"
         mpirun --pernode tar --zstd -xf "$BUILD_ARCHIVE" -C "$GITHUB_WORKSPACE"
         mpirun --pernode uv pip install "$WHEEL" ${EXTRA_PIP_PACKAGES}

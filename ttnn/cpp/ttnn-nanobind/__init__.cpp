@@ -101,7 +101,7 @@ void py_module(nb::module_& mod) {
     trace::py_module_types(m_trace);
     trace::py_module(m_trace);
 
-    auto m_command_list = mod.def_submodule("command_list", "command list operations (experimental)");
+    auto m_command_list = mod.def_submodule("command_list", "command list operations");
     command_list::py_module_types(m_command_list);
     command_list::py_module(m_command_list);
 
@@ -198,6 +198,7 @@ void py_module(nb::module_& mod) {
 
     auto m_experimental = mod.def_submodule("experimental", "experimental operations");
     experimental::py_module(m_experimental);
+    cluster::py_experimental_cluster_module(m_experimental);
 
     auto m_disaggregation =
         m_experimental.def_submodule("disaggregation", "Disaggregation APIs for KV cache management");

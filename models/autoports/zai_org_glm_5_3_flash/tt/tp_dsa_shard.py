@@ -23,6 +23,10 @@ TP8 on the 2x4 mesh (rank = 4 row + col; 4 stream instances, the design's link t
   Rev 76 (GLM53_DSA_SHARD_RS1_SPLIT, the 8x4): RS1 over both links -- rs1 (link 1) sends the blocks of source p for
   destination q with p + q even, a fifth lane rs1a (axis 0, link 0) the odd ones, opened after AG1's waiter (AG1 has
   closed link 0 by then) signalled it; the roots signal both lanes and land round 1 after both waiters.
+  Rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4's t 8 / 16 builds at 8 lanes): AG2 over both row links -- the ag2 stream
+  on two lanes (lane 1 = ag2a, its own core, row link 1, released by AR lane 1), rs2 opened by AG2's consumers' signal.
+  Rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, the same builds): the owners write AG1's key pages into this chip's y_ag block
+  before their AG1 increments; AG1's lane stages the q page + that key page and packs nothing (same pages, same gate).
 Token lanes (rev 60, W: t > 4 = native B=32 and widths 8 / 16; shard_tp8_design.md section 7): MkMla's att_lanes(t) = L
 lanes, one index core per lane (reserved here AFTER the stream lanes: the t <= 4 placement is unchanged): the AG waits
 for t (C / L + 1) + 1 producer increments and signals every lane index core (count-prefixed), the RS signals every lane
@@ -59,10 +63,16 @@ assert MK.SHARD_RS2_PPC == MK.SHARD_AG8_PPC
 
 
 _PREFILTER_LOGGED: list = []  # the TPMlaShard prefilter log line, once per process
+_REXIT_LOGGED: list = []  # rev 86 GLM53_DSA_SHARD_REXIT: the first engaged build's log line, once per process
 _MFAST_LOGGED: list = []  # the TPMlaShard MFAST log line, once per process
 _MSPLIT_LOGGED: list = []  # the TPMlaShard MSPLIT log line, once per process and KPH (the builds that take the define)
 _RS1S_LOGGED: list = []  # rev 76: the TPMlaShard RS1-split log line, once per process (the chains assert it)
 _RS1T_LOGGED: list = []  # GLM53_DSA_SHARD_RS1_TSPLIT: the halves-of-every-block log line, once per process
+_RS1P_LOGGED: list = []  # rev 82 GLM53_DSA_SHARD_RS1_PIPE: the log line of the first engaged build, once per process
+_AG2S_SKIP_LOGGED: list = []  # rev 83: why a layer reserved no ag2a lane core with the knob on, once per reason
+_AG2S_LOGGED: list = []  # rev 83 GLM53_DSA_SHARD_AG2_SPLIT: the log line of the first engaged build, once per process
+_AG1P_LOGGED: list = []  # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK: the first engaged build's log line, once per process
+_AG1P_SKIP_LOGGED: list = []  # rev 84: why a knob-on AG1P_SHAPES build was the knob-off one, once per reason
 
 
 class TPMlaShard(TPM.TPMla):
@@ -129,6 +139,39 @@ class TPMlaShard(TPM.TPMla):
                 logger.info(f"TPMlaShard: GLM53_DSA_SHARD_RS1_SPLIT active (RS1 over links 0 + 1, rs1a lane core {core}, "
                             f"MLA_REV {MK.mla_rev(dict(rs1_split=True, mfast=SP.shard_mfast(self.P, SP.shard_r8(self.P), SP.shard_agk(self.P), SP.shard_prefilter(self.P))))})")  # fmt: skip
                 _RS1S_LOGGED.append(True)
+        # rev 83 (GLM53_DSA_SHARD_AG2_SPLIT, the 8x4; shard_plan.shard_ag2_split): AG2's link-1 lane on its own
+        # core -- the last free core after rs1a's (the token lanes' index cores keep their placement), or a sharer's
+        self.ag2s_why = ""  # (ag2_split_reachable's reason when the knob is on and no ag2a core is reserved)
+        self.ag2s = SP.shard_ag2_split(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
+        if self.ag2s:  # reserved only where a build of this layer engages the split at the token lanes left once ag2a
+            # is taken (a sharee, e.g. the MTP layer: where the layer it shares with reserved its own, unless ag2a caps its
+            # token lanes); otherwise no ag2a core (the reason logged once per process), the knob-off cores and programs
+            helpers = self.n // MK.shard_kph_reserve(self.n, self.P)
+            taken = {tuple(e) for e in ex}
+            n_rest = sum(tuple(v) not in taken for v in free) - 1  # the token lanes' free cores, ag2a taken
+            shared = None if stream_share is None else SP.AG2S_NAME in stream_share.lane_core
+            self.ag2s, why = SP.ag2_split_reachable(
+                self.stream_ts, n_rest, helpers, self.mk.chunks, MK._dsa_lanes_at, shared=shared
+            )
+            self.ag2s_why = why
+            if why and why not in _AG2S_SKIP_LOGGED:
+                logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG2_SPLIT=1, no ag2a lane core on this layer: {why}")
+                _AG2S_SKIP_LOGGED.append(why)
+        if self.ag2s:
+            SP.ag2_split_header_check()  # fs_send / fs_read / fabric_stream.py's multi-lane protocol = the plan's
+            taken = {tuple(e) for e in ex}
+            spare = [tuple(v) for v in free if tuple(v) not in taken]
+            own = (stream_share.lane_core.get(SP.AG2S_NAME) if stream_share is not None else None) or None
+            core = tuple(own) if own is not None and tuple(own) in spare else (spare[-1] if spare else None)
+            assert core is not None, "GLM53_DSA_SHARD_AG2_SPLIT: one more free core for AG2's link-1 lane"
+            self.names.append(SP.AG2S_NAME)
+            ex.append(core)
+            self.lane_core[SP.AG2S_NAME] = core
+        # rev 84 (GLM53_DSA_SHARD_AG1_OWNERPACK, the 8x4; shard_plan.shard_ag1_ownerpack): the owners write AG1's
+        # key pages (att_dsa_shard_dm1.cpp), AG1's lane stages them (fs_read.cpp FS_KP_OWNER) -- no core, no L1
+        self.ag1p = SP.shard_ag1_ownerpack(self.P, SP.shard_agk(self.P), SP.shard_agb(self.P))
+        if self.ag1p:
+            SP.ag1_ownerpack_header_check()  # the owners' / fs_read's / fabric_stream.py's halves agree with the plan
         self.ag_lane, self.rs_lane = self.lane_core["ag1"], self.lane_core["rs1"]
         # rev 60: the token lanes' index cores (t > 4), after the stream lanes (t <= 4 builds: no lane cores, the same
         # placement as rev 59); every lane holds the 2 LINE merge helpers
@@ -143,8 +186,9 @@ class TPMlaShard(TPM.TPMla):
             # NCHIPS merge helpers per lane; rev 64 (GLM53_DSA_SHARD_KPH, the 8x4): NCHIPS / KPH -- KPH 4 (or "auto")
             # reserves up to 8 lane cores (GLM53_MLA_DSA_LANES, default 8; a cap by the free cores prints MK_SHARD_LANES)
             helpers = self.n // MK.shard_kph_reserve(self.n, self.P)
-            if self.rs1s:  # rev 76: rs1a took a core the knob-off build's token lanes may use -- never fewer lanes
-                SP.rs1_split_lane_check(len(rest), helpers, self.mk.chunks)
+            if self.rs1s or self.ag2s:  # rev 76's rs1a / rev 83's ag2a took cores the knob-off build's token lanes may
+                # use: never fewer lanes (one check over both cores: each alone misses the two together)
+                SP.lane_cores_check(len(rest), helpers, self.mk.chunks, self.rs1s, self.ag2s)
             self.ix_lane_cores = self.mk.reserve_lane_cores(rest, helpers)
         for t in self.stream_ts:
             self.mk.shard_lanes_check(t, self.L, self.n, self.kph(t))
@@ -157,9 +201,31 @@ class TPMlaShard(TPM.TPMla):
         self._sync_from = None
         # default ON (2026-11-05): the 45-layer stack sits at the L1 floor; the per-layer syncs put the shard 20 KB over
         if stream_share is not None and os.environ.get("GLM53_DSA_SHARD_SHARE_SYNC", "1") == "1":
-            assert stream_share.lane_core == self.lane_core, (stream_share.lane_core, self.lane_core)
+            if stream_share.lane_core != self.lane_core:  # (not an assert: python -O would drop it, and mismatched
+                # lane cores share counters with different per-launch counts -- a hang class)
+                raise ValueError(
+                    f"GLM53_DSA_SHARD_SHARE_SYNC=1: this layer's stream lane cores {self.lane_core} differ from those of "
+                    f"the layer whose sync words it shares {stream_share.lane_core} (GLM53_DSA_SHARD_AG2_SPLIT's ag2a / "
+                    f"GLM53_DSA_SHARD_RS1_SPLIT's rs1a reserved on one layer only, or other free cores) -- set "
+                    f"GLM53_DSA_SHARD_SHARE_SYNC=0 or GLM53_DSA_SHARD_AG2_SPLIT=0"
+                )
             self._sync_from = stream_share
         self.streams = {t: self._new_streams(t) for t in self.stream_ts}
+        if self._sync_from is not None:  # the shared counters: the same token lanes wherever a split protocol engages
+            for t, st in self.streams.items():
+                sh_st = self._sync_from.streams.get(t)
+                if sh_st is not None:
+                    engaged = {k: (bool(st.get(key)), bool(sh_st.get(key))) for k, key in SP.SHARE_SYNC_SPLITS}
+                    SP.share_sync_lanes_check(t, st["lanes"], sh_st["lanes"], engaged)
+
+    def _splits_engaged(self, t: int, nl: int) -> dict:
+        """the SHARE_SYNC_SPLITS protocols a t-row build at nl token lanes engages -> {stream dict key: bool}: the
+        expressions of _new_streams (ag2s, pipe; the 8x4 only), known before any stream exists"""
+        if self.P <= 2:
+            return {key: False for _, key in SP.SHARE_SYNC_SPLITS}
+        rs1t = SP.shard_rs1_tsplit(self.P, self.rs1s, SP.shard_rsnp(self.P))
+        pipe_on = SP.shard_rs1_pipe(self.P, SP.shard_rs1_early(self.P), self.rs1s, rs1t)
+        return dict(ag2_split=SP.ag2_split_engaged(t, nl, self.ag2s), rs1_pipe=SP.rs1_pipe_engaged(t, nl, pipe_on))
 
     def kph(self, t: int) -> int:
         """rev 64: chips per merge helper of the t-row build (GLM53_DSA_SHARD_KPH on the 8x4: 1 default, an int, or
@@ -193,6 +259,11 @@ class TPMlaShard(TPM.TPMla):
             (1, 1, rows, w), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DRAM
         )  # noqa: E731  # fmt: skip  (the same shape / address on every chip)
         nl = self.mk.att_lanes(t)  # rev 60: token lanes (1 at t <= 4)
+        sh_st = self._sync_from.streams.get(t) if self._sync_from is not None else None
+        if sh_st is not None:  # the shared counters, before any stream takes the sharer's sync words (re-checked on
+            # the built stream dicts in __init__)
+            mine = self._splits_engaged(t, nl)
+            SP.share_sync_lanes_check(t, nl, sh_st["lanes"], {k: (mine[key], bool(sh_st.get(key))) for k, key in SP.SHARE_SYNC_SPLITS})  # fmt: skip
         cl = self.mk.chunks // nl  # chunk cores per lane
         ix = [tuple(v) for v in self.mk._ix_nocs(t)]  # the index core / every lane's index core (the AG consumers)
         assert len(ix) == nl, (t, nl, ix)
@@ -268,12 +339,38 @@ class TPMlaShard(TPM.TPMla):
             # releases the link-0 RS1 lane: SEM_FSW += 1 there is that lane's after= (its producers' gate is SEM_FSA)
             rs1s = self.rs1s
             rs1a_noc = self._noc(self.lane_core[SP.RS1S_NAME]) if rs1s else None
-            ag1_cons = [ag2_noc] + ([rs1a_noc] if rs1s else [])
+            # rev 83 GLM53_DSA_SHARD_AG2_SPLIT (the builds of SP.ag2_split_engaged: t 8 / 16 at 8 lanes): the
+            # ag2 stream on two lanes -- lane k on row link k (fabric_stream.py link_base + h), the bundle chunks halved
+            # (SP.ag2_split_lanes), both lanes' counters on lane 0's sync words (the sync sharded over both cores: no
+            # L1 per bank); AG1's waiter releases both lanes' reads, AR lane 1 lane 1's link (SP.ar_release), and
+            # AG2's waiter -- past DONE >= 2 (lane 1 closed row link 1 before its DONE) -- the index cores and rs2's
+            # link (rs2's FS_AFTER_SEM = SEM_AGC: chained, as rs1a behind AG1)
+            ag2s = SP.ag2_split_engaged(t, nl, self.ag2s)
+            ag2a_noc = self._noc(self.lane_core[SP.AG2S_NAME]) if ag2s else None
+            ag1_cons = [ag2_noc] + ([ag2a_noc] if ag2s else []) + ([rs1a_noc] if rs1s else [])
+            # rev 84 GLM53_DSA_SHARD_AG1_OWNERPACK (the builds of SP.ag1_ownerpack_engaged: t 8 / 16 at 8 lanes):
+            # every group-0 owner writes its kept keys into the token's key page of this chip's y_ag block (the lane's
+            # last chunk core the zero tail) before its increment of AG1's gate (MkMla's MLA_DSA_SHARD_AG1_OWNERPACK), so
+            # AG1's lane stages the q page + that key page and packs nothing (fabric_stream.py kp_owner=); the gate
+            # count, the batches, the sends and the y_ag pages are unchanged. It rides on the AG2 split per layer: a
+            # build where this layer does not engage the split (the AG2 knob off, no ag2a lane core) is the knob-off
+            # one, the reason logged once (SP.ag1_ownerpack_skip)
+            ag1p = SP.ag1_ownerpack_engaged(t, nl, self.ag1p, ag2s)
+            why1 = SP.ag1_ownerpack_skip(t, nl, self.ag1p, ag2s, self.ag2s_why)
+            if why1 and why1 not in _AG1P_SKIP_LOGGED:
+                logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK=1, not engaged at t {t}, {nl} lanes: {why1}; "
+                            f"the knob-off build")  # fmt: skip
+                _AG1P_SKIP_LOGGED.append(why1)
+            kp1 = dict(kp, kp_owner=True) if ag1p else kp
             ag1 = FS.FabricStreamAG(mesh, rows1, WY, axis=geo.pair_axis, lanes=lane("ag1"), **sy("ag1"), local_copy=True,
-                                    wait=ag_wait, cons=(MK.SEM_FSW, ag1_cons), link_base=0, after=MK.SEM_FSA, **kp)  # fmt: skip
-            ag2 = FS.FabricStreamAG(mesh, chunks2, WY, axis=geo.line_axis, lanes=lane("ag2"), **sy("ag2"), bundle=True,
-                                    y=ag1.y, wait=(MK.SEM_FSW, 1), cons=(MK.SEM_AGC, ix), link_base=0, after=MK.SEM_FSA,
-                                    **nb2)  # fmt: skip
+                                    wait=ag_wait, cons=(MK.SEM_FSW, ag1_cons), link_base=0, after=MK.SEM_FSA, **kp1)  # fmt: skip
+            ag2_lanes = lane("ag2") + ([self.lane_core[SP.AG2S_NAME]] if ag2s else [])
+            rs2_noc = self._noc(self.lane_core["rs2"]) if ag2s else None
+            ag2_cons = (MK.SEM_AGC, ix + ([rs2_noc] if ag2s else []))
+            ag2x = dict(sync_cores=ag2_lanes) if ag2s else {}
+            ag2 = FS.FabricStreamAG(mesh, chunks2, WY, axis=geo.line_axis, lanes=ag2_lanes, **sy("ag2"), bundle=True,
+                                    y=ag1.y, wait=(MK.SEM_FSW, 1), cons=ag2_cons, link_base=0, after=MK.SEM_FSA,
+                                    **nb2, **ag2x)  # fmt: skip
             # rev 65 (GLM53_DSA_SHARD_RS1_EARLY, dsa_shard.hpp RS1 early): the roots signal after each pass; the lane
             # streams the other half's destinations (pass 0's slices) once t pass-0 signals landed, the own half's at t
             # pass-1 signals -- rev 67: in two fields of the count (pass 1 adds 1 << 16; shard_plan.rs1_early_gates).
@@ -286,6 +383,12 @@ class TPMlaShard(TPM.TPMla):
             # round marks): kernel defines only
             local_all, rmarks = SP.shard_local_all(self.P), SP.shard_round_marks(self.P, r8)
             sel2 = SP.shard_sel2(self.P, r8)  # rev 73: the local select's cheaper coordinator rounds (kernel define)
+            rexit = SP.shard_rexit(self.P, sel2)  # rev 86: the local select's early exit (kernel define)
+            if rexit and not _REXIT_LOGGED:  # one line per process: the chains assert the knob reached the build
+                logger.info(
+                    "TPMlaShard: GLM53_DSA_SHARD_REXIT active (MLA_DSA_SHARD_REXIT, rev 86 local-select early exit)"
+                )
+                _REXIT_LOGGED.append(True)
             prefilter = SP.shard_prefilter(self.P)  # rev 75: the exact merge pre-filter (kernel define)
             if (
                 prefilter and not _PREFILTER_LOGGED
@@ -331,20 +434,92 @@ class TPMlaShard(TPM.TPMla):
                     logger.info(f"TPMlaShard: GLM53_DSA_SHARD_RS1_TSPLIT active (RS1 lanes = the halves of every block: "
                                 f"spans {SP.rs1_tsplit_spans(t)} of {SP.rs_sent_pages(t, SP.RS1_DATA_PAGES)} pages at t {t})")  # fmt: skip
                     _RS1T_LOGGED.append(True)
+            # rev 82 GLM53_DSA_SHARD_RS1_PIPE (default 0; on in tt/galaxy_defaults.py; rides on RS1_EARLY + RS1_SPLIT +
+            # RS1_TSPLIT; the builds of SP.rs1_pipe_engaged: t 16 at 8 lanes, every other shape knob-off): each RS1 lane
+            # counts its own half's root signals (rs1 the tokens [0, t / 2): SP.rs1_pipe_waits) and rs1's waiter names
+            # every root twice (SEM_RSC weight 2) -- the roots land / combine half 0 while rs1a is in flight
+            # (dsa_shard.hpp RS1 PIPE)
+            pipe = SP.rs1_pipe_engaged(t, nl, SP.shard_rs1_pipe(self.P, early, rs1s, rs1t))
+            rs1_wait, rs1a_n, split1, split0, rs1_cons = rs_wait, rs_wait[1], split, split, (MK.SEM_RSC, roots)
+            if pipe:
+                pw = SP.rs1_pipe_waits(t, self.mk.groups)
+                rs1_wait, rs1a_n = (rs_wait[0], pw[1][0]), pw[0][0]
+                split1, split0 = dict(split, wait2=pw[1][1]), dict(split, wait2=pw[0][1])
+                rs1_cons = (MK.SEM_RSC, roots * SP.RS1_PIPE_W["rs1"])
+                if not _RS1P_LOGGED:  # one line per process: the chains assert the knob reached the build
+                    h0 = len(SP.rs1_pipe_halves(t)[1])
+                    logger.info(f"TPMlaShard: GLM53_DSA_SHARD_RS1_PIPE active (MLA_DSA_SHARD_RS1_PIPE, rev {MK.MLA_REV_RS1_PIPE}: "
+                                f"t {t}, {nl} lanes; rs1 = tokens [0, {h0}), rs1a = [{h0}, {t}), lane gates (wait, wait2) "
+                                f"{pw}; the roots land half 0 at SEM_RSC >= {SP.RS1_PIPE_WAITS[0]}, both halves at "
+                                f"{SP.RS1_PIPE_WAITS[1]}, round 2 at {SP.RS1_PIPE_WAITS[2]})")  # fmt: skip
+                    _RS1P_LOGGED.append(True)
             rs1e = {} if rs1t else dict(rsa["rs1"]["extra"])  # (RS1_TSPLIT: each half's nb / slots / sub span)
             rs1_sc = [self.lane_core["rs1"], self.lane_core[SP.RS1S_NAME]] if rs1s else None
             rs1x = dict(**half(1), sync_cores=rs1_sc) if rs1s else {}
             rs1 = FS.FabricStreamScatter(mesh, rsa["rs1"]["rows"], rsa["rs1"]["width"], axis=geo.pair_axis, lanes=lane("rs1"),
-                                         **sy("rs1"), wait=rs_wait, cons=(MK.SEM_RSC, roots), link_base=1, after=MK.SEM_FSA,
-                                         **split, **rs1e, **rs1x)  # fmt: skip
+                                         **sy("rs1"), wait=rs1_wait, cons=rs1_cons, link_base=1, after=MK.SEM_FSA,
+                                         **split1, **rs1e, **rs1x)  # fmt: skip
             # both scatters signal the roots' SEM_RSC and the root reads it ordinally (wait_min 1 = round 1 landed,
             # 2 = round 2 landed): sound because rs2's waiter is its own lane BRISC, which signals after that lane's
             # sends, and those sends wait on rs2_sem, which the root raises only past its round-1 wait -- the second
             # +1 cannot precede the first wait. A second rs2 lane core or a waiter off the sending RISC breaks this:
-            # give rs2 its own consumer semaphore then.
+            # give rs2 its own consumer semaphore then. RS1_PIPE (a root raises rs2_sem for its half-1 tokens only
+            # past its RS1_PIPE_BOTH wait) also needs rs2's gate to count every token, t x groups: a gate on fewer
+            # could open behind the half-0 scatters, and rs2's +1 then pass a root's RS1_PIPE_BOTH wait before rs1a
+            # landed (asserted below with the consumer weights).
+            # rev 83 (AG2 split): rs2 opens row link 1 on AG2's consumers' signal (SEM_AGC on its lane core) instead of
+            # AR lane 1's release -- AR lane 1 releases AG2's link-1 lane, which closes before AG2's waiter signals
             rs2 = FS.FabricStreamScatter(mesh, rsa["rs2"]["rows"], rsa["rs2"]["width"], axis=geo.line_axis, lanes=lane("rs2"),
-                                         **sy("rs2"), wait=rs_wait, cons=(MK.SEM_RSC, roots), link_base=1, after=MK.SEM_FSA,
-                                         **rsa["rs2"]["extra"])  # fmt: skip
+                                         **sy("rs2"), wait=rs_wait, cons=(MK.SEM_RSC, roots), link_base=1,
+                                         after=MK.SEM_AGC if ag2s else MK.SEM_FSA, **rsa["rs2"]["extra"])  # fmt: skip
+            ag2s_keys = {}
+            if ag2s:
+                rs2.released_by = SP.AG2S_RS2_RELEASED_BY
+                # the exact gate counts (SP.ag2_split_gates; fs_send.cpp: ARR + q lanes + k >= g per, DONE >= g lanes)
+                gt = SP.ag2_split_gates(ag2.chunks, geo.axis_len(geo.line_axis))
+                per = ag2.chunks // len(ag2.lanes)
+                assert len(ag2.lanes) == gt["lanes"] == 2 and ag2.link_base == 0 and per == gt["arr"], (ag2.lanes, gt)
+                assert SP.ag2_split_lanes(ag2.chunks) == [(h * per, per) for h in range(2)], (ag2.chunks, per)
+                assert len(ag2.lanes) * ag2.n <= 16 and gt["arr_words"] == (ag2.n - 1) * 2, (ag2.n, gt)
+                assert ag2.wait == (MK.SEM_FSW, gt["lane_wait"]) and ag2.after == MK.SEM_FSA, (ag2.wait, ag2.after)
+                assert ag1.cons == (MK.SEM_FSW, [ag2_noc, ag2a_noc] + ([rs1a_noc] if rs1s else [])), ag1.cons
+                assert ag2.lane_noc() == [ag2_noc, ag2a_noc], ag2.lane_noc()
+                assert len(set(ag1.cons[1])) == len(ag1.cons[1]), ag1.cons  # (each AG2 lane core released once)
+                assert ag2.cons == (MK.SEM_AGC, ix + [rs2_noc]) and rs2_noc not in ix, (ag2.cons, ix)
+                assert rs2.after == MK.SEM_AGC != rs2.wait[0] and len(rs2.lanes) == 1, (rs2.after, rs2.wait)
+                assert {tuple(v) for v in ag2.sync_cores} == {tuple(v) for v in ag2.lanes}, ag2.sync_cores
+                ag2s_keys = dict(ag2_split=True)
+                if not _AG2S_LOGGED:  # one line per process: the chains assert the knob reached the build
+                    logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG2_SPLIT active (AG2 over row links 0 + 1, rev "
+                                f"{MK.MLA_REV_AG2_SPLIT}: t {t}, {nl} lanes; lane 0 (link 0) bundle chunks [0, {per}), "
+                                f"{SP.AG2S_NAME} lane core {self.lane_core[SP.AG2S_NAME]} (link 1) [{per}, {ag2.chunks}); "
+                                f"waiter ARR >= {gt['arr']} per source and lane, DONE >= {gt['done']}; rs2 opens on "
+                                f"AG2's SEM_AGC)")  # fmt: skip
+                    _AG2S_LOGGED.append(True)
+            ag1p_keys = {}
+            if ag1p:  # the gate (SP.ag1_ownerpack_gates: no count changes -- every key word's writer is a producer of
+                # it, landed before its +1), the key pack's chunk, one lane; the per-chip key page base: _audits
+                g1 = SP.ag1_ownerpack_gates(t, self.mk.chunks, nl)
+                assert agk and agb and ag1.kp_owner and ag1.keypack == (SP.AG32_PPC, SP.AG32_QPAGES, t), (
+                    ag1.keypack,
+                    agk,
+                    agb,
+                )
+                assert ag1.wait == ag_wait == (MK.SEM_FSW, g1["wait"]) and (g1["per_token"], g1["key_writers"]) == (
+                    cl + 1,
+                    cl,
+                ), (
+                    ag1.wait,
+                    g1,
+                )
+                assert len(ag1.lanes) == 1 and ag1.chunks == 1 and ag1.local_copy, (ag1.lanes, ag1.chunks)
+                ag1p_keys = dict(ag1_ownerpack=True)
+                if not _AG1P_LOGGED:  # one line per process: the chains assert the knob reached the build
+                    logger.info(f"TPMlaShard: GLM53_DSA_SHARD_AG1_OWNERPACK active (the owners write AG1's key pages, rev "
+                                f"{MK.MLA_REV_AG1_OWNERPACK}: t {t}, {nl} lanes; {cl} key writers per token, the tail on "
+                                f"chunk core {g1['tail_core']}; AG1's gate SEM_FSW >= {g1['wait']} unchanged; the lane "
+                                f"stages q page + key page)")  # fmt: skip
+                    _AG1P_LOGGED.append(True)
             objs = dict(ag1=ag1, ag2=ag2, rs1=rs1, rs2=rs2)
             xs = dict(ag1=x_ag, ag2=ag1.y, rs1=x_rs1, rs2=x_rs2b)
             rs1s_keys = {}
@@ -356,8 +531,8 @@ class TPMlaShard(TPM.TPMla):
                 # past the round-1 wait for both)
                 rs1a = FS.FabricStreamScatter(mesh, rsa["rs1"]["rows"], rsa["rs1"]["width"], axis=geo.pair_axis,
                                               lanes=lane(SP.RS1S_NAME), sync=rs1.sync, sync_cores=rs1_sc, y=rs1.y,
-                                              wait=(MK.SEM_FSA, rs_wait[1]), cons=(MK.SEM_RSC, roots), link_base=0,
-                                              after=MK.SEM_FSW, **split, **rs1e, **half(0))  # fmt: skip
+                                              wait=(MK.SEM_FSA, rs1a_n), cons=(MK.SEM_RSC, roots), link_base=0,
+                                              after=MK.SEM_FSW, **split0, **rs1e, **half(0))  # fmt: skip
                 rs1a.released_by = SP.RS1S_RELEASED_BY
                 assert rs1a.y is rs1.y
                 if rs1t:  # the two spans cover each block chunk's staged pages exactly once: rs1 [0, h), rs1a [h, spc)
@@ -370,6 +545,28 @@ class TPMlaShard(TPM.TPMla):
                     assert rs1a.sub == rs1.sub, (rs1a.sub, rs1.sub)
                 objs[SP.RS1S_NAME], xs[SP.RS1S_NAME] = rs1a, x_rs1
                 rs1s_keys = dict(rs1_split=True, rs1_tsplit=rs1t, rs1a_lane=rs1a.lane_noc()[0], rs1a_sem=MK.SEM_FSA)
+                if pipe:  # rev 82: MkMla's MLA_DSA_SHARD_RS1_PIPE (mk_mla._shard_line_defs) and MLA_REV
+                    # the roots' SEM_RSC waits (dsa_shard.hpp RS1 PIPE) hold only for these streams: rs1's waiter
+                    # names every root twice, rs1a's and rs2's once; the halves' gates sum to the full count in both
+                    # fields; rs2 is one lane with one gate (no early destinations) on the full count t x groups
+                    n_all = t * self.mk.groups
+                    assert rs1.cons[0] == MK.SEM_RSC and set(rs1.cons[1]) == set(roots), (rs1.cons, roots)
+                    assert len(rs1.cons[1]) == SP.RS1_PIPE_W["rs1"] * len(roots) == 2 * len(roots), rs1.cons
+                    assert rs1a.cons == rs2.cons == (MK.SEM_RSC, roots), (rs1a.cons, rs2.cons)
+                    assert rs1.wait[1] + rs1a.wait[1] == rs1.wait2 + rs1a.wait2 == rs_wait[1] == n_all, (
+                        rs1.wait,
+                        rs1a.wait,
+                        rs1.wait2,
+                        rs1a.wait2,
+                        n_all,
+                    )
+                    assert rs2.wait == (MK.SEM_FSW, n_all) and len(rs2.lanes) == 1, (rs2.wait, rs2.lanes)
+                    assert rs2.first is None and rs2.wait2 is None, "rs2: one gate on the full count"
+                    # the AG2 split moves only rs2's link open (FS_AFTER_SEM SEM_AGC: AG2's consumers' signal on rs2's
+                    # lane core, no root among them), past the gate above: the roots' counts stay rs1 2, rs1a 1, rs2 1
+                    assert rs2.after == (MK.SEM_AGC if ag2s else MK.SEM_FSA) != MK.SEM_RSC, (rs2.after, ag2s)
+                    assert not ag2s or (ag2.cons[0] != MK.SEM_RSC and not set(ag2.cons[1]) & set(roots)), ag2.cons
+                    rs1s_keys["rs1_pipe"] = True
             assert int(ag1.y.shape[-2]) == geo.n * rows1
             pages = lambda ten: int(ten.shape[-2]) * int(ten.shape[-1]) // 1024  # noqa: E731
             # the scatters' x / y hold the knob-off pages (RSB: the same page ids in block chunks)
@@ -379,12 +576,12 @@ class TPMlaShard(TPM.TPMla):
             ypg = (SP.AGK_PPC if agk else SP.AG32_PPC) * t  # y_ag pages per block: AGB keeps AGK's page ids
             assert int(ag1.y.shape[-2]) * int(ag1.y.shape[-1]) == geo.n * ypg * 1024, (tuple(ag1.y.shape), ypg)
             return dict(C=self.n, line=self.L, pair=self.P, kph=kph, comb=comb, rs1_early=early, agk=agk, agb=agb, rsb=rsb, r8=r8,
-                        rsnp=rsnp, local_all=local_all, round_marks=rmarks, sel2=sel2, prefilter=prefilter, mfast=mfast, msplit=msplit, x_ag=x_ag, y_ag=ag1.y,
+                        rsnp=rsnp, local_all=local_all, round_marks=rmarks, sel2=sel2, rexit=rexit, prefilter=prefilter, mfast=mfast, msplit=msplit, x_ag=x_ag, y_ag=ag1.y,
                         x_rs=x_rs, y_rs=x_rs,
                         x_rs2=x_rs1, y_rs2=rs1.y, x_rs2b=x_rs2b, y_rs2b=rs2.y, q_asm=q_asm,
                         ag=ag1, rs=rs1, ag2=ag2, rs2=rs2, ag_lane=ag1.lane_noc()[0], rs_lane=rs1.lane_noc()[0],
                         ag2_lane=ag2_noc, rs2_lane=rs2.lane_noc()[0], t=t, lanes=nl, ag_wait=ag_wait[1],
-                        objs=objs, x=xs, **rs1s_keys)  # fmt: skip
+                        objs=objs, x=xs, **rs1s_keys, **ag2s_keys, **ag1p_keys)  # fmt: skip
         # TP8: AG1 (axis 0) -> AG2 (axis 1, the bundles) -> merge; RS1 (axis 0) -> combine -> RS2 (axis 1 scatter)
         x_ag = z(t * 32, W8)
         x_rs = z(2 * rs_rows, W_RS)
@@ -427,6 +624,7 @@ class TPMlaShard(TPM.TPMla):
             for d in ar_dirs:
                 holders.append((f"ar_lane{h}", h, d, "late", None))
         rs1s = bool(st.get("rs1_split"))  # rev 76: the plan with RS1's link-0 half
+        ag2s = bool(st.get("ag2_split"))  # rev 83: the plan with AG2 over both row links
         # rev 59 (review 5): every stream's block / destination offsets = the plan's (shard_plan.Geometry.block)
         for name, o in objs.items():
             p_, line = o._pos(r, c)
@@ -438,34 +636,46 @@ class TPMlaShard(TPM.TPMla):
                        dsts=list(o._dsts(p_)))  # fmt: skip
             if got != {k: want[k] for k in got}:
                 raise ValueError(f"chip {(r, c)} stream {name}: blocks {got} differ from the plan {want}")
-        plan = geo.holders(r, c, st["t"], rs1s=rs1s)
+        plan = geo.holders(r, c, st["t"], rs1s=rs1s, ag2s=ag2s)
         if sorted(holders) != sorted(plan):
             raise ValueError(f"chip {(r, c)}: link holders differ from the plan: {sorted(holders)} vs {sorted(plan)}")
         rel = {h: sorted(self._noc_names(late[h][1], st)) for h in late}
         for name, o in objs.items():  # every gated stream is released by the AR lane of its link
             if o.released_by is not None:  # rev 76 (chained): never by an AR lane (SEM_FSA is its producers' gate) --
-                # by its releaser's consumers' signal on its after= semaphore, on the same link and axis
+                # by its releaser's consumers' signal on its after= semaphore, on the same axis and a link of the
+                # releaser's lanes (rev 83: rs2 on row link 1 behind AG2's lane 1)
                 src_o = objs[o.released_by]
                 ok = (src_o.cons is not None and int(src_o.cons[0]) == int(o.after) and src_o.after is not None
-                      and tuple(o.lane_noc()[0]) in {tuple(v) for v in src_o.cons[1]}
-                      and (src_o.link_base, src_o.axis) == (o.link_base, o.axis))  # fmt: skip
+                      and tuple(o.lane_noc()[0]) in {tuple(v) for v in src_o.cons[1]} and src_o.axis == o.axis
+                      and src_o.link_base <= o.link_base < src_o.link_base + len(src_o.lanes))  # fmt: skip
                 if not ok or any(name in v for v in rel.values()):
                     raise ValueError(f"chip {(r, c)}: {name} on link {o.link_base} is not released by {o.released_by} "
                                      f"alone (its consumers {src_o.cons}, AR release lists {rel})")  # fmt: skip
                 continue
-            if name not in rel[o.link_base]:
-                raise ValueError(f"chip {(r, c)}: {name} on link {o.link_base} is not released by ar_lane{o.link_base}")
+            for k in range(len(o.lanes)):  # (lane k rides link link_base + k: rev 83's AG2 lane 1 = ag2a on link 1)
+                if SP.lane_name(name, k) not in rel[o.link_base + k]:
+                    raise ValueError(f"chip {(r, c)}: {SP.lane_name(name, k)} on link {o.link_base + k} is not released "
+                                     f"by ar_lane{o.link_base + k}")  # fmt: skip
         self.link_audit[f"{r},{c}"] = SP.audit_links(holders)
+        if st.get("ag1_ownerpack"):  # rev 84: AG1's lane stages x chunk b's key page from y page key0 + 2 b = the page
+            # the owners of chip `rank` write token b's keys to (dsa_shard.hpp agk_key_page(T, ag_blk(rank), b))
+            o1 = objs["ag1"]
+            p1, line1 = o1._pos(r, c)
+            _, row1, _, _, _ = o1._block(p1, line1)
+            k0, want = o1.kp_owner_page(row1, 0), SP.agk_key_page(st["t"], geo.ag_blk(rank), 0)
+            if not (k0 == want and o1.kp_owner_page(row1, 1) - k0 == SP.AGK_PPC):
+                raise ValueError(f"chip {(r, c)}: AG1's key pages from y page {k0} differ from the owners' {want}")
         # NoC targets: the patched shard blocks + every stream's consumer / lane list + the AR release lists
         extra = [(f"{n}.cons", tuple(xy)) for n, o in objs.items() for xy in (o.cons[1] if o.cons else [])]
         extra += [(f"{n}.lane", tuple(xy)) for n, o in objs.items() for xy in o.lane_noc()]
         extra += [(f"ar_lane{h}.release", tuple(xy)) for h in late for xy in late[h][1]]
         self.target_audit[f"{r},{c}"] = SP.audit_targets(entries, rank, (1 - geo.pair_pos(rank)) if self.P == 2 else 0,
                                                           self.valid_noc, extra)  # fmt: skip
-        # fabric packet headers per (core, RISC): fs_send NHDR per direction, lane_send 2 + 1 flag per direction
-        budget = {(n, "brisc"): o.headers(r, c) for n, o in objs.items()}
+        # fabric packet headers per (core, RISC): fs_send NHDR per direction (on every lane core), lane_send 2 + 1 flag
+        # per direction
+        budget = {(SP.lane_name(n, k), "brisc"): o.headers(r, c) for n, o in objs.items() for k in range(len(o.lanes))}
         budget.update({(f"ar_lane{h}", "brisc"): SP.FAR_NHDR * len(ar_dirs) for h in (0, 1)})
-        if budget != geo.header_budget(r, c, st["t"], rs1s=rs1s):
+        if budget != geo.header_budget(r, c, st["t"], rs1s=rs1s, ag2s=ag2s):
             raise ValueError(f"chip {(r, c)}: header budget differs from the plan: {budget}")
         self.header_audit[f"{r},{c}"] = SP.audit_headers(budget)
 
@@ -488,7 +698,8 @@ class TPMlaShard(TPM.TPMla):
                     ix_lane_cores={f"{c.x},{c.y}": per.get(xy(c), 0) for c in self.mk._ix_cores(st["t"])}
                     if st.get("lanes", 1) > 1 else {},
                     ar_lanes=[per.get(tuple(v), 0) for v in self.lanes],
-                    stream_lanes={n: per.get(tuple(self.lane_core[n]), 0) for n in st["objs"]})  # fmt: skip
+                    stream_lanes={SP.lane_name(n, k): per.get(tuple(v), 0) for n, o in st["objs"].items()
+                                  for k, v in enumerate(o.lanes)})  # fmt: skip
 
     def _cb_report(self, prog, st: dict, top: int = 12) -> None:
         """GLM53_MK_CB_REPORT: chip (0, 0)'s static CB bytes per buffer index on the `top` cores with the most CB bytes
@@ -573,7 +784,7 @@ class TPMlaShard(TPM.TPMla):
             print(f"MK_L1_CENSUS addr={addr} per_bank={sz} layout={lay} tensor={own.get(addr, '?')}", flush=True)
 
     def _noc_names(self, nocs: list, st: dict) -> list:
-        by = {tuple(o.lane_noc()[0]): n for n, o in st["objs"].items()}
+        by = {tuple(xy): SP.lane_name(n, k) for n, o in st["objs"].items() for k, xy in enumerate(o.lane_noc())}
         return [by.get(tuple(xy), str(xy)) for xy in nocs]
 
     def _hooked_shard(self, io, desc, t: int, st: dict):
@@ -643,17 +854,20 @@ class TPMlaShard(TPM.TPMla):
                         )
                 # the AR lanes hold their link only around their own round (FAR_LATE_OPEN): at launch start lane h
                 # closes and signals every stream lane borrowing link h (pair: AG / RS; TP8: AG1 + AG2 / RS1 + RS2);
-                # rev 76: never a chained lane (rs1a: released by AG1's consumers' signal; SEM_FSA is its producers')
-                late = {h: (MK.SEM_FSA, [tuple(o.lane_noc()[0]) for o in objs.values()
-                                         if o.link_base == h and o.released_by is None])
-                        for h in (0, 1)}  # fmt: skip
+                # rev 76: never a chained lane (rs1a: released by AG1's consumers' signal; SEM_FSA is its producers');
+                # rev 83: lane k of a stream on link link_base + k (SP.ar_release: AG2's lane 1 on AR lane 1's list,
+                # rs2 chained behind AG2 under the split)
+                rel_ = SP.ar_release([(nm, o.link_base, o.lane_noc() if o.released_by is None else [], o.released_by)
+                                      for nm, o in objs.items()])  # fmt: skip
+                late = {h: (MK.SEM_FSA, [xy for _, xy in rel_[h]]) for h in (0, 1)}
                 assert all(len(v[1]) == len(late[0][1]) for v in late.values()), late  # (same rt widths per lane)
                 lk, lcbs = fab.lane_parts(r, c, 1, n_readers, self.mk.owner_noc, cons_sem=MK.SEM_A, late_open=late)
                 sk, scbs, sems = [], [], list(desc.semaphores)
                 idx = {}
-                for nm in order:  # (rev 76's rs1a: row 240, past the four streams' 236..239)
-                    probe = (pa, SP.PROBE_LANE_ROW[nm]) if pa is not None and nm in SP.PROBE_LANE_ROW else None
-                    assert probe is None or SP.PROBE_LANE_ROW[nm] < MK.PROBE_ROWS, (nm, MK.PROBE_ROWS)
+                for nm in order:  # (rev 76's rs1a: row 240, past the four streams' 236..239; rev 83's ag2a: 241)
+                    probe = ((pa,) + SP.probe_lane_rows(nm, len(objs[nm].lanes))
+                             if pa is not None and nm in SP.PROBE_LANE_ROW else None)  # fmt: skip
+                    assert probe is None or max(probe[1:]) < MK.probe_rows(), (nm, probe, MK.probe_rows())
                     k_, cb_, _, _ = objs[nm].parts(st["x"][nm], r, c, probe=probe)
                     idx[nm] = len(kernels) + len(lk) + len(sk)
                     sk += k_

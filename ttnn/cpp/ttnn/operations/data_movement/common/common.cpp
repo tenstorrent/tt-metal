@@ -24,7 +24,7 @@
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
@@ -54,10 +54,10 @@ bool is_functionally_same_memory_config(
         return false;
     }
     // A genuinely ND layout is only described by its nd_shard_spec, which operator== already
-    // compared, so there is nothing left to relax. Not relaxed either: an ND-sharded *request*
-    // against a tensor whose ND spec normalized to 2D, which differs by memory_layout() above and
-    // so still reshards even though the distribution matches. Normalizing that equivalence is a
-    // wider change than a no-op gate warrants.
+    // compared, so there is nothing left to relax. operator== (top of this function) already accepts an
+    // ND-sharded request against an ND-created tensor whose layout normalized to 2D. Not relaxed: such a request
+    // against a tensor created from a 2D spec, which differs by memory_layout() above and so still
+    // reshards even though the distribution matches.
     if (is_nd_sharded_memory_config(config_a) || is_nd_sharded_memory_config(config_b)) {
         return false;
     }
@@ -693,7 +693,7 @@ ttnn::Tensor pad_to_tile_vol(
     auto padded_shape = tensor.padded_shape();
     auto rank = logical_shape.rank();
     if (padded_shape[-1] % tt::constants::TILE_WIDTH != 0 || padded_shape[-2] % tt::constants::TILE_HEIGHT != 0) {
-        TT_ASSERT(rank >= 2, "rank of tensor to pad to tile must be at least 2.");
+        TT_FATAL(rank >= 2, "rank of tensor to pad to tile must be at least 2 but is {}", rank);
 
         auto padded_height = tt::round_up(padded_shape[-2], tt::constants::TILE_HEIGHT);
         auto padded_width = tt::round_up(padded_shape[-1], tt::constants::TILE_WIDTH);
@@ -795,7 +795,7 @@ ttnn::Shape compute_padded_shape(
 ttnn::Shape pad_to_tile_shape(const ttnn::Shape& unpadded_shape) {
     using namespace tt::constants;
     auto rank = unpadded_shape.rank();
-    TT_ASSERT(rank >= 1, "rank of shape to pad to tile shape must be at least 1.");
+    TT_FATAL(rank >= 1, "rank of shape to pad to tile shape must be at least 1 but is {}", rank);
     ttsl::SmallVector<uint32_t> padded_shape_vec(rank);
 
     for (auto i = 0; i < rank; ++i) {
@@ -991,7 +991,10 @@ uint32_t per_shard_page_size_bytes(const ttnn::Tensor& t, uint32_t row_bytes) {
     return row_bytes;
 }
 
-bool has_subaligned_shard_row(const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size) {
+bool has_subaligned_shard_row(
+    const tt::tt_metal::distributed::MeshDevice& device,
+    const tt::tt_metal::MemoryConfig& memory_config,
+    uint32_t element_size) {
     if (!memory_config.shard_spec().has_value()) {
         return false;
     }
@@ -1000,10 +1003,15 @@ bool has_subaligned_shard_row(const tt::tt_metal::MemoryConfig& memory_config, u
         layout != tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED) {
         return false;
     }
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? tt::tt_metal::hal::get_dram_alignment()
-                                   : tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return (memory_config.shard_spec()->shape[1] * element_size) % alignment != 0;
+}
+
+bool has_subaligned_shard_row(
+    const ttnn::Tensor& tensor, const tt::tt_metal::MemoryConfig& memory_config, uint32_t element_size) {
+    const auto* device = tensor.device();
+    return device != nullptr && has_subaligned_shard_row(*device, memory_config, element_size);
 }
 
 namespace detail {
@@ -1016,7 +1024,8 @@ bool may_split_rows(const tt::tt_metal::MemoryConfig& memory_config) {
 
 }  // namespace detail
 
-bool has_subaligned_split_row(const tt::tt_metal::TensorSpec& spec) {
+bool has_subaligned_split_row(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec) {
     const auto& memory_config = spec.memory_config();
     if (spec.layout() != tt::tt_metal::Layout::ROW_MAJOR || !detail::may_split_rows(memory_config)) {
         return false;
@@ -1033,9 +1042,8 @@ bool has_subaligned_split_row(const tt::tt_metal::TensorSpec& spec) {
     if (shard_width >= spec.padded_shape()[-1]) {
         return false;
     }
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? tt::tt_metal::hal::get_dram_alignment()
-                                   : tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return spec.compute_page_size_bytes() % alignment != 0;
 }
 
@@ -1053,7 +1061,7 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec) {
         return false;
     }
     const uint32_t row_width = spec.padded_shape()[-1];
-    if (shard_width == 0 || shard_width >= row_width) {
+    if (shard_width == 0) {
         return false;
     }
     // The page grid the buffer builds (TensorLayout::compute_buffer_sharding_args): from the ND shard spec when the
@@ -1074,11 +1082,18 @@ bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec) {
     // The buffer squeezes its page grid; when a one-page-high shard dim is merged into the row's pages, the
     // innermost dim no longer holds one row's pages and the kernels can't recover the row-to-page stride.
     const auto squeezed = tt::tt_metal::detail::squeeze_shape_ranks(tensor_pages, shard_pages);
+    if (shard_width >= row_width) {
+        // One page per row, but when the rows' shard dim doesn't divide the tensor's, the squeeze leaves the row count
+        // as the innermost dim and the kernels derive pages-per-row from it. A rank-1 result is read as one page per
+        // row.
+        return squeezed.first.rank() > 1 && tt::div_up(squeezed.first[-1], squeezed.second[-1]) != 1;
+    }
     return squeezed.first[-1] != pages_per_row;
 }
 
-bool needs_interleaved_row_staging(const tt::tt_metal::TensorSpec& spec) {
-    return has_subaligned_split_row(spec) || has_folded_split_row(spec);
+bool needs_interleaved_row_staging(
+    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec) {
+    return has_subaligned_split_row(device, spec) || has_folded_split_row(spec);
 }
 
 namespace detail {
@@ -1218,7 +1233,8 @@ BlockSplitInputs block_split_inputs(
     // Fold the staging buffer (bytes/tile + fixed) into the limit or the region overruns L1. Only
     // the tilize direction has one, so untilize budgets the input/output pair alone.
     const uint32_t max_l1_size = get_max_l1_space(input_tensor);
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).dram_alignment();
     const uint32_t staging_bytes_per_tile = has_staging ? (input_single_tile_size / tile_height) : 0;
     const uint32_t fixed_staging_bytes = has_staging ? (2 * dram_alignment) : 0;
     const uint32_t budget_for_tiles = (max_l1_size > fixed_staging_bytes) ? (max_l1_size - fixed_staging_bytes) : 0;
@@ -1359,6 +1375,28 @@ const BlockBufferSet& buffer_set_for_core(const BlockPlan& plan, const tt::tt_me
         core.str(),
         (in_full && in_cliffrow) ? "both" : "neither");
     return in_cliffrow ? plan.cliffrow : plan.full;
+}
+
+void validate_sub_core_grids_not_empty(const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        !sub_core_grids.has_value() || sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
+}
+
+void validate_default_tile(const ttnn::Tensor& tensor, std::string_view op_name, std::string_view tensor_label) {
+    if (tensor.layout() != tt::tt_metal::Layout::TILE) {
+        return;
+    }
+    const auto tile_shape = tensor.tensor_spec().tile().get_tile_shape();
+    TT_FATAL(
+        tile_shape[0] == tt::constants::TILE_HEIGHT && tile_shape[1] == tt::constants::TILE_WIDTH,
+        "{} supports only {}x{} tiles, but {} has a {}x{} tile",
+        op_name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tensor_label,
+        tile_shape[0],
+        tile_shape[1]);
 }
 
 bool codegen_supported_on_arch(const ttnn::Tensor& input) {

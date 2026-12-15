@@ -39,6 +39,7 @@ read; later ones are undecoded. RETENTION_PATTERNS=2 adds the complement (seed 2
 holds both a 1 and a 0 and a miss can be classified stale.
 """
 
+import importlib.util
 import json
 import os
 import random
@@ -51,6 +52,11 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.chip_identity import ident_str, log_chip_identities
+
+_spec = importlib.util.spec_from_file_location("gddr_margins", Path(__file__).with_name("gddr_margins.py"))
+gddr = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(gddr)
 
 BANKS = 8
 PAGE_BYTES = 2048
@@ -532,7 +538,7 @@ def run_pattern(runs, label, seed, prev_seed, cfg, timings, pokes=None):
     )
 
 
-def write_results(cfg, timings, runs, name, started, completed):
+def write_results(cfg, timings, runs, name, started, completed, identity, margins=None):
     """Write the JSON report, also for a run an exception stopped (completed false), so the failures it saw are kept."""
     timings["total_s"] = time.monotonic() - started
     out_dir = Path(os.environ.get("RETENTION_OUT_DIR", REPO / "generated" / "dram_retention"))
@@ -541,7 +547,11 @@ def write_results(cfg, timings, runs, name, started, completed):
     # The host name keeps the reports of a multi-host job apart on a shared file system.
     parts = [name, socket.gethostname(), os.environ.get("SLURM_JOB_ID"), time.strftime("%Y%m%d_%H%M%S")]
     out_path = out_dir / f"{'_'.join(part for part in parts if part)}.json"
-    report = {"completed": completed, "config": cfg, "timings": timings, "results": results}
+    asics, host = identity
+    report = {"completed": completed, "host": host, "asics": asics, "config": cfg, "timings": timings}
+    report["results"] = results
+    if margins is not None:
+        report["gddr_margins"] = margins
     out_path.write_text(json.dumps(report, indent=1))
     logger.info(f"total {timings['total_s']:.1f}s; results: {out_path}")
     return results
@@ -554,7 +564,11 @@ def test_gddr_retention():
     logger.info(f"chips {chips}, config {cfg}")
     timings, runs, completed = {}, [], False
     devices = ttnn.CreateDevices(chips)
+    margins = {}
+    identity = ({}, None)
     try:
+        identity = log_chip_identities(chips)
+        margins["open"] = gddr.snapshot(chips, "open")
         for chip in chips:
             runs.append(ChipRun(chip, devices[chip], cfg))
         timings["setup_s"] = time.monotonic() - started
@@ -567,13 +581,14 @@ def test_gddr_retention():
         for _ in range(cfg["patterns"]):
             run_pattern(runs, f"seed{seed:#x}", seed, prev, cfg, timings)
             prev, seed = seed, seed + 1
+        margins["end"] = gddr.snapshot(chips, "end", margins["open"])
         for run in runs:
             ttnn.deallocate(run.dram)
         completed = True
     finally:
         # The report goes first, so it is on disk even if closing the chips fails.
         try:
-            results = write_results(cfg, timings, runs, "gddr_retention", started, completed)
+            results = write_results(cfg, timings, runs, "gddr_retention", started, completed, identity, margins)
         finally:
             ttnn.CloseDevices(devices)
     failed = [
@@ -581,7 +596,8 @@ def test_gddr_retention():
         for result in results
         for failure in result["failures"]
     ]
-    assert not failed, f"{len(failed)} failing words, first {failed[:10]}"
+    where = "; ".join(f"chip {c} = {ident_str(identity[0].get(c))}" for c in sorted({f[0] for f in failed}))
+    assert not failed, f"{len(failed)} failing words, first {failed[:10]}; {where}"
 
 
 # Negative test. A word flip XORs `mask` into one word. DIIM-751: bank 7 of a Galaxy chip lost bits 5 and 6 of the byte
@@ -692,7 +708,9 @@ def test_gddr_retention_detects_changes():
     logger.info(f"negative test on chips {chips}, seed {cfg['seed0']:#x}: the miscompares logged below are planted")
     timings, runs, completed = {}, [], False
     devices = ttnn.CreateDevices(chips)
+    identity = ({}, None)
     try:
+        identity = log_chip_identities(chips)
         for chip in chips:
             runs.append(ChipRun(chip, devices[chip], cfg, poke=True))
         seed = cfg["seed0"]
@@ -711,7 +729,7 @@ def test_gddr_retention_detects_changes():
         completed = True
     finally:
         try:
-            write_results(cfg, timings, runs, "gddr_retention_negative", started, completed)
+            write_results(cfg, timings, runs, "gddr_retention_negative", started, completed, identity)
         finally:
             ttnn.CloseDevices(devices)
     for run in runs:

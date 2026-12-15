@@ -80,7 +80,21 @@ inline void _llk_unpack_tilize_mop_config_(const std::uint32_t buf_desc_id, cons
         constexpr static std::uint32_t set_opposite_dvalid_instrn =
             TT_OP_UNPACR_NOP(OPPOSITE_UNP, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
 
-        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, set_opposite_dvalid_instrn, unpack_tile_instrn);
+        std::uint32_t clear_opposite_instrn = set_opposite_dvalid_instrn;
+        if constexpr (UNP_SEL == p_unpacr::UNP_A)
+        {
+            // Retag SrcB before each clear. An earlier op may have left it in a packed format.
+            const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
+            load_replay_buf<0, 2>(
+                [retag_srcb]
+                {
+                    TT_INSN(retag_srcb);
+                    TT_INSN(set_opposite_dvalid_instrn);
+                });
+            clear_opposite_instrn = TT_OP_REPLAY(0 /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        }
+
+        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, clear_opposite_instrn, unpack_tile_instrn);
         temp.set_last_outer_loop_instr(reset_src_reg_instrn);
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
@@ -190,7 +204,23 @@ inline void _llk_unpack_tilize_strided_mop_config_(
         constexpr std::uint32_t OPPOSITE_UNP = (UNP_SEL == p_unpacr::UNP_B) ? p_unpacr::UNP_A : p_unpacr::UNP_B;
         constexpr static std::uint32_t set_opposite_dvalid_instrn =
             TT_OP_UNPACR_NOP(OPPOSITE_UNP, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
-        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn, set_opposite_dvalid_instrn);
+        // UNP_A only (asserted above). Retag SrcB before each clear, an earlier op may have left it packed.
+        // The pair goes in the replay buffer right after the tile's unpacks.
+        const std::uint32_t retag_srcb = retag_insn_for_cleared_srcb(buf_desc_id);
+        load_replay_buf(
+            replay_buf_len /*start*/,
+            2 /*len*/,
+            false /*exec_while_loading*/,
+            0 /*set_mutex*/,
+            0 /*last*/,
+            [retag_srcb]
+            {
+                TT_INSN(retag_srcb);
+                TT_INSN(set_opposite_dvalid_instrn);
+            });
+        const std::uint32_t clear_opposite_instrn =
+            TT_OP_REPLAY(replay_buf_len /*start_idx*/, 2 /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn, clear_opposite_instrn);
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
     else
@@ -235,6 +265,9 @@ template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
 inline void _llk_unpack_tilize_init_(
     const std::uint32_t buf_desc_id, const std::uint32_t full_ct_dim, const std::uint32_t block_ct_dim, const TensorShape& tensor_shape)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     static_assert((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B), "UNP_SEL can only be set to p_unpacr::UNP_A/UNP_B");
     LLK_ASSERT(block_ct_dim >= 1 && full_ct_dim % block_ct_dim == 0, "block_ct_dim must divide full_ct_dim");
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Unsupported tile shape for unpack tilize");

@@ -101,40 +101,47 @@ TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateBiasedScorePayload) {
     for (const std::uint32_t selected : {4u, 12u}) {
         for (const bool normalize : {false, true}) {
             for (const bool scores_include_bias : {false, true}) {
-                SCOPED_TRACE(
-                    ::testing::Message() << "selected=" << selected << ", normalize=" << normalize
-                                         << ", scores_include_bias=" << scores_include_bias);
-                const auto packed = unit_tests::llk::single_core::run_binary(
-                    *devices_.at(0),
-                    pack_bfloat16_vec_into_uint32_vec(scores),
-                    pack_bfloat16_vec_into_uint32_vec(biases),
-                    /*num_tiles=*/1,
-                    "tests/tt_metal/tt_metal/test_kernels/compute/generic_moe_gate_compute.cpp",
-                    /*compute_defines=*/{},
-                    /*cb_depth_tiles=*/1,
-                    /*out_tiles=*/1,
-                    {selected, static_cast<std::uint32_t>(normalize), static_cast<std::uint32_t>(scores_include_bias)});
-                const auto result = unpack_uint32_vec_into_bfloat16_vec(packed);
-                ASSERT_EQ(result.size(), tt::constants::TILE_HW);
-                float denominator = 0.0f;
-                for (std::uint32_t rank = 0; rank < selected; ++rank) {
-                    denominator += scores_include_bias ? selection_score(experts - 1 - rank) : raw_score;
-                }
-                // The gate emits eight or sixteen rows, including the zeroed tail.
-                const std::uint32_t emitted_rows = selected <= 8 ? 8 : 16;
-                for (std::uint32_t rank = 0; rank < emitted_rows; ++rank) {
-                    // Winners occupy column zero in descending key order.
-                    const auto offset = rank * tt::constants::FACE_WIDTH;
-                    const float actual = static_cast<float>(result[offset]);
-                    if (rank >= selected) {
-                        EXPECT_EQ(actual, 0.0f) << "rank=" << rank;
-                    } else {
-                        const float payload = scores_include_bias ? selection_score(experts - 1 - rank) : raw_score;
-                        const float expected = normalize ? payload / denominator : payload;
-                        if (normalize) {
-                            EXPECT_NEAR(actual, expected, expected * normalized_relative_tolerance) << "rank=" << rank;
+                for (const bool bias_operand : {false, true}) {
+                    SCOPED_TRACE(
+                        ::testing::Message()
+                        << "selected=" << selected << ", normalize=" << normalize
+                        << ", scores_include_bias=" << scores_include_bias << ", bias_operand=" << bias_operand);
+                    const auto packed = unit_tests::llk::single_core::run_binary(
+                        *devices_.at(0),
+                        pack_bfloat16_vec_into_uint32_vec(scores),
+                        pack_bfloat16_vec_into_uint32_vec(biases),
+                        /*num_tiles=*/1,
+                        "tests/tt_metal/tt_metal/test_kernels/compute/generic_moe_gate_compute.cpp",
+                        bias_operand ? std::map<std::string, std::string>{{"GENERIC_MOE_GATE_BIAS_OPERAND", "1"}}
+                                     : std::map<std::string, std::string>{},
+                        /*cb_depth_tiles=*/1,
+                        /*out_tiles=*/1,
+                        {selected,
+                         static_cast<std::uint32_t>(normalize),
+                         static_cast<std::uint32_t>(scores_include_bias)});
+                    const auto result = unpack_uint32_vec_into_bfloat16_vec(packed);
+                    ASSERT_EQ(result.size(), tt::constants::TILE_HW);
+                    float denominator = 0.0f;
+                    for (std::uint32_t rank = 0; rank < selected; ++rank) {
+                        denominator += scores_include_bias ? selection_score(experts - 1 - rank) : raw_score;
+                    }
+                    // The gate emits eight or sixteen rows, including the zeroed tail.
+                    const std::uint32_t emitted_rows = selected <= 8 ? 8 : 16;
+                    for (std::uint32_t rank = 0; rank < emitted_rows; ++rank) {
+                        // Winners occupy column zero in descending key order.
+                        const auto offset = rank * tt::constants::FACE_WIDTH;
+                        const float actual = static_cast<float>(result[offset]);
+                        if (rank >= selected) {
+                            EXPECT_EQ(actual, 0.0f) << "rank=" << rank;
                         } else {
-                            EXPECT_EQ(actual, expected) << "rank=" << rank;
+                            const float payload = scores_include_bias ? selection_score(experts - 1 - rank) : raw_score;
+                            const float expected = normalize ? payload / denominator : payload;
+                            if (normalize) {
+                                EXPECT_NEAR(actual, expected, expected * normalized_relative_tolerance)
+                                    << "rank=" << rank;
+                            } else {
+                                EXPECT_EQ(actual, expected) << "rank=" << rank;
+                            }
                         }
                     }
                 }

@@ -6,13 +6,13 @@
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/math.hpp"
 #include "ttnn/distributed/types.hpp"
 
@@ -25,14 +25,35 @@ using namespace tt::tt_metal;
 
 namespace ttnn::experimental::prim {
 
-ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts PostAllGatherWelfordProgramFactory::create_program_artifacts(
     const DitLayernormPostAllGatherParams& operation_attributes,
     const DitLayernormPostAllGatherInputs& tensor_args,
     Tensor& output) {
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INP_DFB{"inp"};
+    const DFBSpecName STATS_DFB{"stats"};
+    const DFBSpecName GAMMA_DFB{"gamma"};
+    const DFBSpecName BETA_DFB{"beta"};
+    const DFBSpecName EPS_DFB{"eps"};
+    const DFBSpecName STATS_REDUCED_DFB{"stats_reduced"};
+    const DFBSpecName RECIP_SQRT_VAR_DFB{"recip_sqrt_var"};
+    const DFBSpecName INTERMEDIATE_DFB{"intermediate"};
+    const DFBSpecName OUT_DFB{"out"};
+    const TensorParamName INPUT_PARAM{"input"};
+    const TensorParamName STATS_PARAM{"stats"};
+    const TensorParamName GAMMA_PARAM{"gamma"};
+    const TensorParamName BETA_PARAM{"beta"};
+    const TensorParamName OUTPUT_PARAM{"output"};
+
     const auto& a = tensor_args.input;
     const auto& stats = tensor_args.stats;
     const auto& gamma = tensor_args.gamma;
     const auto& beta = tensor_args.beta;
+    const auto& input_mesh = a.mesh_tensor();
+    const auto& stats_mesh = stats.mesh_tensor();
+    const auto& output_mesh = output.mesh_tensor();
 
     const auto& shape = a.padded_shape();
     const uint32_t W = shape[-1], H = shape[-2];
@@ -74,15 +95,9 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
     uint32_t gamma_single_tile_size = tt::tile_size(gamma_cb_data_format);
     uint32_t beta_single_tile_size = tt::tile_size(beta_cb_data_format);
 
-    Buffer* a_buffer = a.buffer();
-    Buffer* stats_buffer = stats.buffer();
-    Buffer* gamma_buffer = gamma.has_value() ? gamma.value().buffer() : nullptr;
-    Buffer* beta_buffer = beta.has_value() ? beta.value().buffer() : nullptr;
-    Buffer* dst_buffer = output.buffer();
-
     uint32_t Wt_round_up_block_size = tt::round_up(Wt, block_size);
 
-    // Size circular buffers in terms of dst_reg_count (like fused rmsnorm)
+    // Size DFBs in terms of dst_reg_count (like fused rmsnorm)
     const uint32_t double_buffer = 2;
     const uint32_t in0_tiles = dst_reg_count * double_buffer;
     const uint32_t in1_tiles = stats_tiles_cols * double_buffer;
@@ -105,13 +120,6 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
          num_tile_rows_per_core_group_2] = tt::tt_metal::split_work_to_cores(grid_size, num_tile_rows, true);
 
     auto cores = corerange_to_cores(all_cores, std::nullopt);
-
-    ProgramDescriptor desc;
-
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)block_size,
-        (std::uint32_t)stats_tiles_cols,
-    };
 
     uint32_t gamma_page_size = 0;
     uint32_t gamma_is_row_major = 0;
@@ -160,72 +168,74 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
         }
     }
 
-    reader_compile_time_args.push_back((std::uint32_t)gamma_page_size);
-    reader_compile_time_args.push_back((std::uint32_t)beta_page_size);
-    reader_compile_time_args.push_back((std::uint32_t)gamma_is_row_major);
-    reader_compile_time_args.push_back((std::uint32_t)beta_is_row_major);
-    reader_compile_time_args.push_back((std::uint32_t)Wt);
-    reader_compile_time_args.push_back((std::uint32_t)gamma_element_size);
-    reader_compile_time_args.push_back((std::uint32_t)beta_element_size);
-    reader_compile_time_args.push_back((std::uint32_t)gamma_is_batched);
-    reader_compile_time_args.push_back((std::uint32_t)beta_is_batched);
-    reader_compile_time_args.push_back((std::uint32_t)gamma_batch_stride_tiles);
-    reader_compile_time_args.push_back((std::uint32_t)beta_batch_stride_tiles);
-    reader_compile_time_args.push_back((std::uint32_t)Ht);
-    reader_compile_time_args.push_back((std::uint32_t)a.padded_shape()[-3]);
-
-    TensorAccessorArgs(a_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(stats_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(gamma_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(beta_buffer).append_to(reader_compile_time_args);
-
-    std::vector<uint32_t> writer_compile_time_args = {(std::uint32_t)Wt, (std::uint32_t)block_size};
-    TensorAccessorArgs(dst_buffer).append_to(writer_compile_time_args);
-
-    std::map<std::string, std::string> reader_defines;
-    std::map<std::string, std::string> compute_defines;
+    // gamma/beta DFBs and tensors are bound only when present (FUSE_GAMMA / FUSE_BETA).
+    KernelSpec::CompilerOptions::Defines reader_defines;
+    KernelSpec::CompilerOptions::Defines compute_defines;
     if (gamma.has_value()) {
         reader_defines["FUSE_GAMMA"] = "1";
+        compute_defines["FUSE_GAMMA"] = "1";
     }
     if (beta.has_value()) {
         reader_defines["FUSE_BETA"] = "1";
+        compute_defines["FUSE_BETA"] = "1";
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/dataflow/"
-        "reader_layernorm_postallgather_dit.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.defines = {reader_defines.begin(), reader_defines.end()};
-    reader_desc.config = ReaderConfigDescriptor{};
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/dataflow/"
+            "reader_layernorm_postallgather_dit.cpp",
+        .compiler_options = {.defines = std::move(reader_defines)},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = INP_DFB, .accessor_name = "inp", .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = STATS_DFB, .accessor_name = "stats", .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{.dfb_spec_name = EPS_DFB, .accessor_name = "eps", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = INPUT_PARAM, .accessor_name = "src"},
+             TensorBinding{.tensor_parameter_name = STATS_PARAM, .accessor_name = "stats"}},
+        .compile_time_args =
+            {{"block_size", block_size},
+             {"stats_tiles_cols", stats_tiles_cols},
+             {"gamma_is_row_major", gamma_is_row_major},
+             {"beta_is_row_major", beta_is_row_major},
+             {"Wt", Wt},
+             {"gamma_element_size", gamma_element_size},
+             {"beta_element_size", beta_element_size},
+             {"gamma_is_batched", gamma_is_batched},
+             {"beta_is_batched", beta_is_batched},
+             {"gamma_batch_stride_tiles", gamma_batch_stride_tiles},
+             {"beta_batch_stride_tiles", beta_batch_stride_tiles},
+             {"Ht", Ht},
+             {"num_affine_batches", static_cast<uint32_t>(a.padded_shape()[-3])}},
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end", "eps"}},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/dataflow/"
-        "writer_layernorm_postallgather_dit.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/dataflow/"
+            "writer_layernorm_postallgather_dit.cpp",
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_PARAM, .accessor_name = "dst"}},
+        .compile_time_args = {{"Wt", Wt}, {"block_size", block_size}},
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_row_start", "tile_row_end"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
-    std::vector<uint32_t> compute_args = {
-        Wt,
-        W,
-        block_size,
-        num_devices,
-        gamma.has_value(),
-        beta.has_value(),
-        gamma_is_batched,
-        beta_is_batched,
-        Ht,
-        Wt_round_up_block_size};
-
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/compute/"
-        "layernorm_post_allgather_welford.cpp";
+    KernelSpec::CompileTimeArgs compute_args = {
+        {"Wt", Wt},
+        {"W", W},
+        {"block_size", block_size},
+        {"num_devices", num_devices},
+        {"do_gamma", static_cast<uint32_t>(gamma.has_value())},
+        {"do_beta", static_cast<uint32_t>(beta.has_value())},
+        {"gamma_is_batched", gamma_is_batched},
+        {"beta_is_batched", beta_is_batched},
+        {"Ht", Ht},
+        {"Wt_round_up_block_sizes", Wt_round_up_block_size}};
 
     // Float32 input on the welford path requires fp32_dest_acc_en=true as a prerequisite for
     // UnpackToDestFp32 (set below). UnpackToDestFp32 is what bypasses the unpacker's
@@ -238,139 +248,191 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
         "compute kernel config; otherwise precision is silently lost in the unpacker format "
         "conversion.");
 
-    // UnpackToDestFp32 only helps for CBs whose only consumer is an op that supports the
-    // unpack-to-DEST path (copy_tile or transpose_tile in fp32 mode). For those, setting
-    // the flag preserves the full 23-mantissa fp32 by bypassing SrcA.
-    // c_1 (stats) is consumed only by copy_tile inside combine_welford_partials.
-    // Set the flag so the per-row mean/M2 recombine reads full mantissa.
-    //
-    // Note that setting the flag on a CB consumed by any FPU op (mul_tiles, add_tiles,*_bcast_*, ...)
-    // is unsafe: per base_types.hpp the CB is "incompatible with unpacking to SRCA/B", and
-    // on Wormhole/Blackhole that combination produces garbage in SrcA (not silent TF32
-    // truncation as one might assume).
-    // c_0 (input) is consumed only by sub_tiles_bcast_cols (FPU), so we must not enable the flag on it.
-    std::vector<tt::tt_metal::UnpackToDestMode> unpack_to_dest_mode(
-        NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
-    if (fp32_dest_acc_en && stats_data_format == tt::DataFormat::Float32) {
-        unpack_to_dest_mode[static_cast<uint32_t>(tt::CBIndex::c_1)] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-    }
-
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = std::move(compute_args);
-    compute_desc.defines = {compute_defines.begin(), compute_defines.end()};
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .unpack_to_dest_mode = unpack_to_dest_mode,
-        .math_approx_mode = math_approx_mode,
+    // The legacy compute config never set dst_full_sync_en; DEST stays double-buffered.
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+        .enable_32_bit_dest = fp32_dest_acc_en,
     };
 
+    // UnpackToDest only helps for DFBs whose only consumer is an op that supports the
+    // unpack-to-DEST path (copy_tile or transpose_tile in fp32 mode). For those, setting
+    // the flag preserves the full 23-mantissa fp32 by bypassing SrcA.
+    // stats is consumed only by copy_tile inside combine_welford_partials.
+    // Set the flag so the per-row mean/M2 recombine reads full mantissa.
+    //
+    // Note that setting the flag on a DFB consumed by any FPU op (mul_tiles, add_tiles,*_bcast_*, ...)
+    // is unsafe: per base_types.hpp the DFB is "incompatible with unpacking to SRCA/B", and
+    // on Wormhole/Blackhole that combination produces garbage in SrcA (not silent TF32
+    // truncation as one might assume).
+    // inp (input) is consumed only by sub_tiles_bcast_cols (FPU), so we must not enable the flag on it.
+    if (fp32_dest_acc_en && stats_data_format == tt::DataFormat::Float32) {
+        compute_hw_config.unpack_modes.emplace(STATS_DFB, UnpackMode::UnpackToDest);
+    }
+    // Every other Float32 DFB the compute kernel consumes under fp32_dest_acc_en keeps the SrcA/B path.
+    if (fp32_dest_acc_en) {
+        if (in_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(INP_DFB, UnpackMode::UnpackToSrc);
+        }
+        if (gamma.has_value() && gamma_cb_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(GAMMA_DFB, UnpackMode::UnpackToSrc);
+        }
+        if (beta.has_value() && beta_cb_data_format == tt::DataFormat::Float32) {
+            compute_hw_config.unpack_modes.emplace(BETA_DFB, UnpackMode::UnpackToSrc);
+        }
+        compute_hw_config.unpack_modes.emplace(STATS_REDUCED_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(RECIP_SQRT_VAR_DFB, UnpackMode::UnpackToSrc);
+        compute_hw_config.unpack_modes.emplace(INTERMEDIATE_DFB, UnpackMode::UnpackToSrc);
+    }
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/transformer/dit_layernorm_post_all_gather/device/kernels/compute/"
+            "layernorm_post_allgather_welford.cpp",
+        .compiler_options = {.defines = std::move(compute_defines), .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{.dfb_spec_name = INP_DFB, .accessor_name = "inp", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = STATS_DFB, .accessor_name = "stats", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = EPS_DFB, .accessor_name = "eps", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = STATS_REDUCED_DFB,
+                 .accessor_name = "stats_reduced",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = STATS_REDUCED_DFB,
+                 .accessor_name = "stats_reduced",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = RECIP_SQRT_VAR_DFB,
+                 .accessor_name = "recip_sqrt_var",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = RECIP_SQRT_VAR_DFB,
+                 .accessor_name = "recip_sqrt_var",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = INTERMEDIATE_DFB,
+                 .accessor_name = "intermediate",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = INTERMEDIATE_DFB,
+                 .accessor_name = "intermediate",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args = std::move(compute_args),
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tile_rows", "tile_row_start"}},
+        .hw_config = std::move(compute_hw_config),
+    };
+
+    ProgramSpec spec{
+        .name = "dit_layernorm_post_all_gather_welford",
+    };
+    ProgramRunArgs run_args;
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT_PARAM, .spec = input_mesh.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = STATS_PARAM, .spec = stats_mesh.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT_PARAM, .spec = output_mesh.tensor_spec()});
+    run_args.tensor_args.emplace(INPUT_PARAM, input_mesh);
+    run_args.tensor_args.emplace(STATS_PARAM, stats_mesh);
+    run_args.tensor_args.emplace(OUTPUT_PARAM, output_mesh);
+
     /**
-     * c_0 -> a
-     * c_1 -> stats
-     * c_2 -> gamma
-     * c_3 -> beta
-     * c_4 -> epsilon
-     * c_5 -> [mean(x**2), mean(x)] stats reduced
-     * c_6 -> 1/sqrt(var + epsilon)
-     * c_7 -> a intermediate
-     * c_8 -> output
+     * inp -> a
+     * stats -> stats
+     * gamma -> gamma
+     * beta -> beta
+     * eps -> epsilon
+     * stats_reduced -> [mean(x**2), mean(x)] stats reduced
+     * recip_sqrt_var -> 1/sqrt(var + epsilon)
+     * intermediate -> a intermediate
+     * out -> output
      */
 
     // A input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in0_tiles * in_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_0),
-            .data_format = in_data_format,
-            .page_size = in_single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INP_DFB,
+        .entry_size = in_single_tile_size,
+        .num_entries = in0_tiles,
+        .data_format_metadata = in_data_format,
     });
     // Stats input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in1_tiles * stats_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_1),
-            .data_format = stats_data_format,
-            .page_size = stats_single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = STATS_DFB,
+        .entry_size = stats_single_tile_size,
+        .num_entries = in1_tiles,
+        .data_format_metadata = stats_data_format,
     });
     if (gamma.has_value()) {
         // Gamma input
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = in2_tiles * gamma_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_2),
-                .data_format = gamma_cb_data_format,
-                .page_size = gamma_single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = GAMMA_DFB,
+            .entry_size = gamma_single_tile_size,
+            .num_entries = in2_tiles,
+            .data_format_metadata = gamma_cb_data_format,
         });
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = GAMMA_DFB, .accessor_name = "gamma", .endpoint_type = DFBEndpointType::PRODUCER});
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = GAMMA_DFB, .accessor_name = "gamma", .endpoint_type = DFBEndpointType::CONSUMER});
+        const auto& gamma_mesh = gamma.value().mesh_tensor();
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = GAMMA_PARAM, .spec = gamma_mesh.tensor_spec()});
+        reader_spec.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = GAMMA_PARAM, .accessor_name = "gamma"});
+        run_args.tensor_args.emplace(GAMMA_PARAM, gamma_mesh);
     }
     if (beta.has_value()) {
         // Beta input
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = in3_tiles * beta_single_tile_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_3),
-                .data_format = beta_cb_data_format,
-                .page_size = beta_single_tile_size,
-            }}},
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = BETA_DFB,
+            .entry_size = beta_single_tile_size,
+            .num_entries = in3_tiles,
+            .data_format_metadata = beta_cb_data_format,
         });
+        reader_spec.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = BETA_DFB, .accessor_name = "beta", .endpoint_type = DFBEndpointType::PRODUCER});
+        compute_spec.dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = BETA_DFB, .accessor_name = "beta", .endpoint_type = DFBEndpointType::CONSUMER});
+        const auto& beta_mesh = beta.value().mesh_tensor();
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = BETA_PARAM, .spec = beta_mesh.tensor_spec()});
+        reader_spec.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = BETA_PARAM, .accessor_name = "beta"});
+        run_args.tensor_args.emplace(BETA_PARAM, beta_mesh);
     }
     // Epsilon input
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in4_tiles * bfloat16_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_4),
-            .data_format = tt::DataFormat::Float16_b,
-            .page_size = bfloat16_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = EPS_DFB,
+        .entry_size = bfloat16_tile_size,
+        .num_entries = in4_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
     });
     // stats reduced
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = intermed0_tiles * single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_5),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = STATS_REDUCED_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = intermed0_tiles,
+        .data_format_metadata = cb_data_format,
     });
     // recip_sqrt_var
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = intermed1_tiles * single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_6),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = RECIP_SQRT_VAR_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = intermed1_tiles,
+        .data_format_metadata = cb_data_format,
     });
     // a intermediate
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = intermed2_tiles * single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_7),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INTERMEDIATE_DFB,
+        .entry_size = single_tile_size,
+        .num_entries = intermed2_tiles,
+        .data_format_metadata = cb_data_format,
     });
     // output
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out0_tiles * out_single_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(tt::CBIndex::c_8),
-            .data_format = out_data_format,
-            .page_size = out_single_tile_size,
-        }}},
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_DFB,
+        .entry_size = out_single_tile_size,
+        .num_entries = out0_tiles,
+        .data_format_metadata = out_data_format,
     });
 
     union {
@@ -378,6 +440,10 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
         uint32_t u;
     } e{};
     e.f = operation_attributes.eps;  // epsilon
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     uint32_t curr_row = 0;
     for (const auto& core : cores) {
@@ -396,34 +462,26 @@ ProgramDescriptor PostAllGatherWelfordProgramFactory::create_descriptor(
         TT_FATAL(tile_row_start < tile_row_end, "Tile row start must be less than tile row end");
         TT_FATAL(tile_row_end <= num_tile_rows, "Tile row end must be less than or equal to number of tile rows");
 
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.reserve(7);
-        reader_args.push_back(a_buffer);
-        reader_args.push_back(stats_buffer);
-        if (gamma_buffer != nullptr) {
-            reader_args.push_back(gamma_buffer);
-        } else {
-            reader_args.push_back(uint32_t{0});
-        }
-        if (beta_buffer != nullptr) {
-            reader_args.push_back(beta_buffer);
-        } else {
-            reader_args.push_back(uint32_t{0});
-        }
-        reader_args.push_back(tile_row_start);
-        reader_args.push_back(tile_row_end);
-        reader_args.push_back(e.u);
-        reader_desc.emplace_runtime_args(core, reader_args);
-        compute_desc.emplace_runtime_args(core, {num_tile_rows_per_core, tile_row_start});
-        writer_desc.emplace_runtime_args(core, {dst_buffer, tile_row_start, tile_row_end});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}, {"eps", e.u}});
+        AddRuntimeArgsForNode(
+            compute_run_args.runtime_arg_values,
+            core,
+            {{"num_tile_rows", num_tile_rows_per_core}, {"tile_row_start", tile_row_start}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"tile_row_start", tile_row_start}, {"tile_row_end", tile_row_end}});
         curr_row += num_tile_rows_per_core;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    spec.kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)};
+    spec.work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}};
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
 
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim

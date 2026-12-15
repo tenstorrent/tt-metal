@@ -54,6 +54,8 @@ from ttsim_error import parse_ttsim_error
 # is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
 _SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
+# A --forked child tears the module fixtures down after its one test: name its CSVs apart from its siblings'.
+_WORKER_PID = os.getpid()
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
@@ -74,8 +76,10 @@ _TT_LLK_TOOLS_PYTHON = str(
 if _TT_LLK_TOOLS_PYTHON not in sys.path:
     sys.path.insert(0, _TT_LLK_TOOLS_PYTHON)
 
+import helpers.counters as counters
 import helpers.order_processing as order_processing
 import helpers.utils as utils_module
+import helpers.variant_collapse_check as variant_collapse_check
 import pytest
 import torch
 from helpers.chip_architecture import (
@@ -304,6 +308,15 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--check-variant-collapse",
+        action="store_true",
+        default=False,
+        help="With --compile-producer: build nothing, hash every id instead of one per compile "
+        "group, and fail if the ids of one group (ids that differ only in runtime() axes) "
+        "hash to different variant ids, which a consumer run would not find ELFs for.",
+    )
+
+    parser.addoption(
         "--detailed-artefacts",
         action="store_true",
         help="Insert few more compilation flags to produce binary artefacts suitable for debugging",
@@ -402,6 +415,34 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="Enable hardware performance counter collection during perf tests",
+    )
+
+    parser.addoption(
+        "--perf-riscv-pmc",
+        action="store",
+        default=None,
+        metavar="EV3[,EV4]",
+        help="Also capture the RISC-V performance monitor of every TRISC per zone (Blackhole, Quasar): mcycle, minstret and "
+        "the two programmable counters. Each event is a number or event names joined with '+' (see "
+        "tools/include/perf_counters/riscv_pmc_*.h). Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-noc-counters",
+        action="store",
+        default=None,
+        metavar="GROUPS",
+        help="Also capture the NoC interface counters of the tile per launch (Wormhole, Blackhole): a group mask or "
+        "MASTER, SLAVE, ATOMIC, ALL joined with '+'. Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-router-counters",
+        action="store",
+        default=None,
+        metavar="OPTION",
+        help="Also capture the NoC router counters of the tile per launch (Blackhole): an option mask (virtual channels "
+        "in bits 0-15, banks from bit 16, bit 24 keeps channels apart) or ALL[+PER_VC]. Implies --dump-perf-counters.",
     )
 
     parser.addoption(
@@ -507,9 +548,39 @@ def pytest_configure(config):
         raise pytest.UsageError(f"--bit-exact-runs must be >= 1, got {bit_exact_runs}")
     TestConfig.BIT_EXACT_RUNS = bit_exact_runs
 
+    family_options = {
+        name: config.getoption(name, default=None)
+        for name in (
+            "--perf-riscv-pmc",
+            "--perf-noc-counters",
+            "--perf-router-counters",
+        )
+    }
+    try:
+        if family_options["--perf-riscv-pmc"] is not None:
+            TestConfig.PERF_RISCV_EVENTS = counters.parse_riscv_events(
+                family_options["--perf-riscv-pmc"]
+            )
+        if family_options["--perf-noc-counters"] is not None:
+            TestConfig.PERF_NOC_GROUPS = counters.parse_noc_groups(
+                family_options["--perf-noc-counters"]
+            )
+        if family_options["--perf-router-counters"] is not None:
+            TestConfig.PERF_ROUTER_OPTION = counters.parse_router_option(
+                family_options["--perf-router-counters"]
+            )
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    for message in counters.family_warnings(
+        TestConfig.PERF_RISCV_EVENTS,
+        TestConfig.PERF_NOC_GROUPS,
+        TestConfig.PERF_ROUTER_OPTION,
+    ):
+        logger.warning(message)
+    # The families ride on the counter machinery and report through the raw counters CSV.
     TestConfig.DUMP_PERF_COUNTERS = config.getoption(
         "--dump-perf-counters", default=False
-    )
+    ) or any(value is not None for value in family_options.values())
     # --dump-perf-counters implies --enable-perf-counters
     TestConfig.ENABLE_PERF_COUNTERS = (
         config.getoption("--enable-perf-counters", default=False)
@@ -546,8 +617,26 @@ def pytest_configure(config):
         config.getoption("--compile-producer", default=False),
         config.getoption("--stimuli-only"),
         config.getoption("--use-stimuli"),
-        collect_only=bool(config.option.collectonly),
+        # A hash-only check builds nothing either, so it must keep the tree it inspects.
+        collect_only=bool(config.option.collectonly)
+        or config.getoption("--check-variant-collapse", default=False),
     )
+
+    if config.getoption("--check-variant-collapse", default=False):
+        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
+            raise pytest.UsageError("--check-variant-collapse needs --compile-producer")
+        if TestConfig.SPEED_OF_LIGHT:
+            raise pytest.UsageError(
+                "--check-variant-collapse does not apply to --speed-of-light, "
+                "which compiles every id"
+            )
+        if config.getoption("forked", default=False):
+            # A forked test records its ids in the child, which never hands them back.
+            raise pytest.UsageError(
+                "--check-variant-collapse does not support --forked"
+            )
+        TestConfig.HASH_ONLY = True
+        variant_collapse_check.ENABLED = True
 
     # Create directories from all processes - lock in create_directories handles race
     TestConfig.create_build_directories()
@@ -715,26 +804,44 @@ def pytest_generate_tests(metafunc):
         ]
 
 
-def _collapse_runtime_only_variants(config, items):
-    """Keep only one test per unique compile key, dropping runtime only duplicates.
+def _compile_group_key(item):
+    """The item's compile group: test function and the compile-time subset of its params.
 
     Tests decorated with ``@parametrize`` that use ``runtime()`` markers carry a
     ``compile_key_fn`` on their ``runtime_axes`` pytest mark.  That function extracts
-    the compile time subset of each item's params.  Items that share the same compile
-    key produce identical ELFs, so only the first is kept for the compile-producer pass.
+    the compile time subset of each item's params. None for an item without the mark.
     """
     from helpers.param_config import RUNTIME_AXES_MARK
 
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    if marker is None or not getattr(item, "callspec", None):
+        return None
+    compile_key_fn = marker.kwargs["compile_key_fn"]
+    return (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
+
+
+def _runtime_axes(item) -> tuple[str, ...]:
+    """Names of the item's ``runtime()`` axes, empty when it has none."""
+    from helpers.param_config import RUNTIME_AXES_MARK
+
+    marker = item.get_closest_marker(RUNTIME_AXES_MARK)
+    return tuple(marker.kwargs.get("runtime_axes", ())) if marker else ()
+
+
+def _collapse_runtime_only_variants(config, items):
+    """Keep only one test per unique compile key, dropping runtime only duplicates.
+
+    Items that share the same compile key (``_compile_group_key``) produce identical ELFs,
+    so only the first is kept for the compile-producer pass.
+    """
     seen = set()
     keep = []
     deselected = []
     for item in items:
-        marker = item.get_closest_marker(RUNTIME_AXES_MARK)
-        if marker is None or not getattr(item, "callspec", None):
+        key = _compile_group_key(item)
+        if key is None:
             keep.append(item)
             continue
-        compile_key_fn = marker.kwargs["compile_key_fn"]
-        key = (item.nodeid.split("[")[0], repr(compile_key_fn(item.callspec.params)))
         if key not in seen:
             seen.add(key)
             keep.append(item)
@@ -988,7 +1095,11 @@ def pytest_collection_modifyitems(config, items):
     _split_by_cost(config, items)
     _restore_test_order(config, items)
 
-    if TestConfig.BUILD_MODE == BuildMode.PRODUCE and not TestConfig.SPEED_OF_LIGHT:
+    if (
+        TestConfig.BUILD_MODE == BuildMode.PRODUCE
+        and not TestConfig.SPEED_OF_LIGHT
+        and not variant_collapse_check.ENABLED
+    ):
         _collapse_runtime_only_variants(config, items)
 
     return result
@@ -1004,6 +1115,11 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
     if TestConfig.CHIP_ARCH != ChipArchitecture.QUASAR:
         terminalreporter.short_test_summary = no_summary
     terminalreporter.showfspath = False
+
+    collapse_report = getattr(config, "_llk_variant_collapse_report", None)
+    if collapse_report:
+        terminalreporter.write_sep("=", "variant collapse check")
+        terminalreporter.write_line(collapse_report)
 
 
 def _stringify_params(params):
@@ -1100,6 +1216,14 @@ def pytest_runtest_makereport(item, call):
             },
         )
 
+    if variant_collapse_check.ENABLED and report.when == "call":
+        group = _compile_group_key(item)
+        if group is not None:
+            variant_collapse_check.record(
+                " ".join(group), item.nodeid, TestConfig.HASHED_VARIANT_IDS
+            )
+        TestConfig.HASHED_VARIANT_IDS.clear()
+
     if hasattr(item, "callspec") and item.callspec:
         report.test_params = _stringify_params(item.callspec.params)
     else:
@@ -1115,6 +1239,7 @@ def pytest_runtest_makereport(item, call):
         if (
             TestConfig.SKIP_JUST_FOR_COMPILE_MARKER in skip_reason
             or TestConfig.SKIP_JUST_FOR_STIMULI_MARKER in skip_reason
+            or TestConfig.SKIP_JUST_FOR_HASH_MARKER in skip_reason
         ):
             report.outcome = "passed"
 
@@ -1217,6 +1342,9 @@ def pytest_runtest_setup(item):
     """
     global _reset_simulator_pending
 
+    TestConfig.HASHED_VARIANT_IDS.clear()
+    TestConfig.CURRENT_RUNTIME_AXES = _runtime_axes(item)
+
     if item.config.getoption("forked", default=False):
         # a forked test shares the worker heap copy on write, so keep full collections off it
         gc.freeze()
@@ -1305,6 +1433,17 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     post.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.post.csv")
 
 
+_FORK_IDS: dict[int, str] = {}
+
+
+def _report_id(worker_id: str) -> str:
+    """A forked child's reports get their own name; pid and start time, as a pid can come back."""
+    pid = os.getpid()
+    if pid == _WORKER_PID:
+        return worker_id
+    return f"{worker_id}-{_FORK_IDS.setdefault(pid, f'{pid}{time.time_ns()}')}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def counter_report(request, worker_id):
     """Separate report for raw hardware counter CSV data (--dump-perf-counters)."""
@@ -1330,6 +1469,7 @@ def counter_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     merged = _module_report(
         f"{test_module}.{worker_id}.counters",
         temp_report,
@@ -1359,6 +1499,7 @@ def perf_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     _dump_perf_report(test_module, worker_id, temp_report)
     for shift, report in PerfConfig.SHIFT_REPORTS.items():
         with _shift_output(shift):
@@ -1382,12 +1523,37 @@ def _shift_output(shift):
 
 @pytest.hookimpl(optionalhook=True)
 def pytest_testnodedown(node, error):
-    """Merge an xdist worker's ``--ulp-emit`` measurements into the controller's."""
+    """Merge an xdist worker's ``--ulp-emit`` measurements and ``--check-variant-collapse``
+    records into the controller's."""
     from . import ulp_sweep
 
     ulp_sweep.merge_measured(
         getattr(node, "workeroutput", {}).get(ulp_sweep.WORKEROUTPUT_KEY)
     )
+    variant_collapse_check.merge(
+        getattr(node, "workeroutput", {}).get(variant_collapse_check.WORKEROUTPUT_KEY)
+    )
+
+
+def _finish_variant_collapse_check(session):
+    """Under ``--check-variant-collapse``, fail the session if a compile group split.
+
+    The verdict is printed by pytest_terminal_summary, which starts on a fresh line.
+    """
+    if not variant_collapse_check.ENABLED:
+        return
+    split = variant_collapse_check.split_groups(variant_collapse_check.RECORDS)
+    if not split:
+        session.config._llk_variant_collapse_report = (
+            f"--check-variant-collapse: {len(variant_collapse_check.RECORDS)} id(s) checked, "
+            "every compile group hashes to one variant id"
+        )
+        return
+    session.config._llk_variant_collapse_report = variant_collapse_check.format_report(
+        split
+    )
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 def _finish_ulp_emit(session):
@@ -1440,9 +1606,14 @@ def pytest_sessionfinish(session):
             session.config.workeroutput[ulp_sweep.WORKEROUTPUT_KEY] = (
                 ulp_sweep.export_measured()
             )
+        if variant_collapse_check.ENABLED:
+            session.config.workeroutput[variant_collapse_check.WORKEROUTPUT_KEY] = (
+                variant_collapse_check.export()
+            )
         return
 
     _finish_ulp_emit(session)
+    _finish_variant_collapse_check(session)
     _store_split_durations(session)
 
     if not _HARDWARE_FREE and TestConfig.BUILD_MODE != BuildMode.PRODUCE:

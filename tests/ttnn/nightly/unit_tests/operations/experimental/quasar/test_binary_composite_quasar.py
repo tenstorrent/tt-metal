@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_with_ulp
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 # Every test in this module takes the function-scoped `device` fixture without
 # parametrizing device_params, so the device is opened once per module rather than
@@ -83,3 +84,50 @@ def test_rank7_lhs_with_rank6_rhs(device):
     assert_with_ulp(
         expected_result=(a.float() + b.float()).bfloat16(), actual_result=ttnn.to_torch(out), ulp_threshold=1
     )
+
+
+# On Quasar, floor_div with an fp32 operand raises instead of returning wrong results: they depend on the kernels that
+# ran before it. nextafter raises in every format: it steps away from b by a fixed epsilon. bf16 floor_div, and fp32
+# floor_div with a scalar, still run.
+def _quotient_operands(device, dtype):
+    gen = torch.Generator().manual_seed(1234)
+    a = torch.rand((64, 64), generator=gen) * 8 - 4
+    sign = torch.where(torch.rand((64, 64), generator=gen) < 0.5, -1.0, 1.0)
+    b = sign * (torch.rand((64, 64), generator=gen) * 3.5 + 0.5)
+    return _to_device(a, device, dtype), _to_device(b, device, dtype)
+
+
+_COMPOSITE_REFUSALS = {
+    "floor_div-float32": ("floor_div", ttnn.float32, "floor_div: float32 is not supported on Quasar"),
+    "nextafter-float32": ("nextafter", ttnn.float32, "nextafter is not supported on Quasar"),
+    "nextafter-bfloat16": ("nextafter", ttnn.bfloat16, "nextafter is not supported on Quasar"),
+}
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Quasar only: Wormhole and Blackhole keep running these composites")
+@pytest.mark.parametrize("name", list(_COMPOSITE_REFUSALS))
+def test_composite_raises_on_quasar(device, name, expect_error):
+    op, dtype, message = _COMPOSITE_REFUSALS[name]
+    a, b = _quotient_operands(device, dtype)
+    with expect_error(RuntimeError, message):
+        getattr(ttnn.experimental.quasar, op)(a, b)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="the boundary of a Quasar-only refusal")
+def test_bf16_floor_div_runs_on_quasar(device):
+    a, b = _quotient_operands(device, ttnn.bfloat16)
+    got = ttnn.to_torch(ttnn.experimental.quasar.floor_div(a, b)).float()
+    # The bf16 divide is within 1 ULP of torch's quotient, so the result is the floor of that quotient in bf16 or of
+    # one of its two bf16 neighbours.
+    quotient = (ttnn.to_torch(a).double() / ttnn.to_torch(b).double()).to(torch.bfloat16)
+    bits = quotient.view(torch.int16)
+    neighbours = [quotient] + [(bits + step).view(torch.bfloat16) for step in (-1, 1)]
+    allowed = torch.stack([torch.floor(q.float()) for q in neighbours])
+    assert bool((allowed == got).any(dim=0).all()), "a floor_div result is not the floor of a quotient within 1 ULP"
+
+
+@pytest.mark.skipif(not is_quasar(), reason="the boundary of a Quasar-only refusal")
+def test_fp32_scalar_floor_div_runs_on_quasar(device):
+    a, _ = _quotient_operands(device, ttnn.float32)
+    got = ttnn.to_torch(ttnn.experimental.quasar.floor_div(a, 0.5))
+    assert torch.equal(got, torch.floor(ttnn.to_torch(a) * 2.0))

@@ -61,6 +61,7 @@
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/types/xy_pair.hpp>
@@ -69,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
@@ -347,7 +348,7 @@ void ConfigureProgramWithoutLaunch(
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] launch msgs written, done", device_id);
 }
 
-void DispatchCompiledProgram(
+bool StageCompiledProgram(
     IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     ZoneScoped;
 
@@ -364,7 +365,7 @@ void DispatchCompiledProgram(
         ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         emule::execute_program_emulated(device, program);
-        return;
+        return false;
     }
 #endif
 
@@ -395,6 +396,14 @@ void DispatchCompiledProgram(
 
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
+    return true;
+}
+
+void SendCompiledProgramGo(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    auto device_id = device->id();
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
@@ -424,6 +433,15 @@ void DispatchCompiledProgram(
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+}
+
+void DispatchCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    if (!StageCompiledProgram(device, program, kernel_config_buffer)) {
+        return;
+    }
+    host_capture::begin_program(MetalContext::instance(extract_context_id(device)), *device, program);
+    SendCompiledProgramGo(device, program, kernel_config_buffer);
 }
 
 }  // namespace slow_dispatch
@@ -821,7 +839,27 @@ static KernelHandle CreateDramKernel(
     TT_FATAL(metal_context.get_cluster().arch() == ARCH::BLACKHOLE, "DramKernel is only supported on Blackhole.");
     TT_FATAL(
         metal_context.hal().has_programmable_core_type(HalProgrammableCoreType::DRAM),
-        "DRAM programmable cores are not enabled; they auto-enable on Blackhole with firmware >= 19.12.0.0.");
+        "DRAM programmable cores are off: {}",
+        MetalEnvAccessor(metal_context.get_env()).impl().get_dram_cores_off_reason());
+    if (!metal_context.rtoptions().get_dram_kernel_seats().empty()) {
+        // Metal loaded firmware on its reserved seats only: a kernel on any other DRAM core would never start.
+        const Cluster& cluster = metal_context.get_cluster();
+        for (const ChipId chip : cluster.all_chip_ids()) {
+            const std::vector<CoreCoord> reserved =
+                cluster.get_soc_desc(chip).get_metal_dram_cores(CoordSystem::LOGICAL);
+            for (const CoreRange& range : core_range_set.ranges()) {
+                for (size_t y = range.start_coord.y; y <= range.end_coord.y; y++) {
+                    for (size_t x = range.start_coord.x; x <= range.end_coord.x; x++) {
+                        TT_FATAL(
+                            std::find(reserved.begin(), reserved.end(), CoreCoord{x, y}) != reserved.end(),
+                            "DRAM core {} of chip {} is not a seat TT_METAL_DRAM_KERNEL_SEATS reserves for metal",
+                            CoreCoord{x, y}.str(),
+                            chip);
+                    }
+                }
+            }
+        }
+    }
     std::shared_ptr<Kernel> kernel = std::make_shared<DramKernel>(context_id, kernel_src, core_range_set, config);
     return program.impl().add_kernel(kernel, HalProgrammableCoreType::DRAM);
 }
