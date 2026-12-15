@@ -257,24 +257,24 @@ struct dfb_hart_init_entry_t {
     uint32_t entry_size;  // raw bytes; device applies >> cb_addr_shift
     // Host precomputes the ready-to-copy stride_size per hart type:
     //   DM harts:    stride_size_precomp = entry_size_raw * stride_in_entries  (raw bytes)
-    //   TRISC harts: stride_size_precomp = (entry_size_raw >> cb_addr_shift) * stride_in_entries  (tile units)
+    //   TRISC harts: stride_size_precomp = (entry_size_raw >> cb_addr_shift) * stride_size_tiles  (tile units)
     uint32_t stride_size_precomp;
-    uint8_t stride_size_tiles;              // TRISC: stride in entries; DM: unused (see dm scalar pack below)
-    uint8_t num_txn_ids;                    // TRISC layout byte 13; DM pack uses byte 22 (see below)
-    uint8_t _reserved[3];                   // bytes 14-16. Compute TRISCs use no txn counts; a DM's, which are 16 bits,
-                                            // travel in the DM scalar pack below.
-    uint8_t producer_signal_bit;            // TRISC layout byte 17; DM pack byte 13 (transport)
-    uint8_t txn_ids[dfb::NUM_TXN_IDS];      // TRISC layout bytes 18-21; DM pack bytes 14-17
-    uint8_t remapper_pair_index;            // TRISC layout byte 22; DM pack remapper at byte 12
-    uint8_t intra_shadow_tc_id;             // TRISC byte 23: intra-tensix ClientR shadow TC id, 0xFF if unused.
-                                            // Intra-tensix never targets a DM hart, so a DM entry
-                                            // does not use this byte.
-    uint16_t num_entries;                   // bytes 24-25; ring entry count (main update_size path)
-    uint16_t capacity;                      // bytes 26-27; producer: TC capacity; consumer: 0
-    uint16_t block_size;                    // bytes 28-29; how many tiles exist in one block. 1 unless the ring is
-                                            // BLOCKED, otherwise block size.
-    uint16_t entries_to_jump;               // bytes 30-31; how many tiles the counter's cursor jumps on each
-                                            // rotation of tile counters.
+    uint8_t stride_size_tiles;          // TRISC: this hart's entry step; DM: unused (see dm scalar pack below)
+    uint8_t num_txn_ids;                // TRISC layout byte 13; DM pack uses byte 22 (see below)
+    uint8_t _reserved[3];               // bytes 14-16. Compute TRISCs use no txn counts; a DM's, which are 16 bits,
+                                        // travel in the DM scalar pack below.
+    uint8_t producer_signal_bit;        // TRISC layout byte 17; DM pack byte 13 (transport)
+    uint8_t txn_ids[dfb::NUM_TXN_IDS];  // TRISC layout bytes 18-21; DM pack bytes 14-17
+    uint8_t remapper_pair_index;        // TRISC layout byte 22; DM pack remapper at byte 12
+    uint8_t intra_shadow_tc_id;         // TRISC byte 23: intra-tensix ClientR shadow TC id, 0xFF if unused.
+                                        // Intra-tensix never targets a DM hart, so a DM entry
+                                        // does not use this byte.
+    uint16_t num_entries;               // bytes 24-25; ring entry count (main update_size path)
+    uint16_t capacity;                  // bytes 26-27; producer: TC capacity; consumer: 0
+    uint16_t block_size;                // bytes 28-29; how many tiles exist in one block. 1 unless the ring is
+                                        // BLOCKED, otherwise block size.
+    uint16_t entries_to_jump;           // bytes 30-31; how many tiles the counter's cursor jumps on each
+                                        // rotation of tile counters.
 } __attribute__((packed));
 static_assert(sizeof(dfb_hart_init_entry_t) == 32, "dfb_hart_init_entry_t must be 32B");
 static_assert(offsetof(dfb_hart_init_entry_t, capacity) == 26, "capacity must occupy former pad bytes 26-27");
