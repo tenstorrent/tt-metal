@@ -153,10 +153,13 @@ def select_rows(packed: torch.Tensor, c: int, n: int) -> torch.Tensor:
 ENV_PLE_BATCH = "QWEN4_WIDE_PLE_BATCH"
 
 
+PLE_BATCH_DEFAULT = True  # D-733 follow-up: measured on silicon (G1 v5: ids bit-identical, P(W=8) 3273 -> 482 us, loop wall -3.5 / -2.9 ms): the wide default; =0 is the escape hatch
+
+
 def ple_batch(env=None) -> bool:
-    """``QWEN4_WIDE_PLE_BATCH`` 0 | 1 (default 0): the W PLE calls of a verify round as ONE ``PleDevice.step`` over the W x B compact rows (row ``j B + u``), the conv taps / stash by row-gather matmuls (``wide_ple_batch.py``)."""
+    """``QWEN4_WIDE_PLE_BATCH`` 0 | 1 (unset = 1): the W PLE calls of a verify round as ONE ``PleDevice.step`` over the W x B compact rows (row ``j B + u``), the conv taps / stash by row-gather matmuls (``wide_ple_batch.py``).  ``0`` = the per-call ``ple_vk`` path."""
     raw = str((os.environ if env is None else env).get(ENV_PLE_BATCH, "")).strip().lower()
-    mode = {"": False, "0": False, "off": False, "1": True, "on": True}.get(raw)
+    mode = {"": PLE_BATCH_DEFAULT, "0": False, "off": False, "1": True, "on": True}.get(raw)
     if mode is None:
         raise ValueError(f"{ENV_PLE_BATCH} must be 0 or 1, got {raw!r}")
     return mode
@@ -231,3 +234,46 @@ def batched_stash(xn: torch.Tensor, c: int, n: int) -> torch.Tensor:
     if c == 0:
         return xn.float()
     return torch.einsum("rl,klh->krh", select_matrix(c, n).float().reshape(ROWS, ROWS), xn.float())
+
+
+# ---- QWEN4_WIDE_COMMIT_BATCH (D-734): the commit's ring write as ONE gather matmul + ONE where -------------------------------------------------------------------
+ENV_COMMIT_BATCH = "QWEN4_WIDE_COMMIT_BATCH"
+
+
+def commit_batch(env=None) -> bool:
+    """``QWEN4_WIDE_COMMIT_BATCH`` 0 | 1 (default 0; needs ``QWEN4_WIDE_PLE_BATCH=1``): the commit trace's W ``where(write_mask[c], stash_buf[c], ring)`` as ``ring = where(any, G @ xn, ring)`` (``wide_ple_batch.CommitBatch``)."""
+    raw = str((os.environ if env is None else env).get(ENV_COMMIT_BATCH, "")).strip().lower()
+    mode = {"": False, "0": False, "off": False, "1": True, "on": True}.get(raw)
+    if mode is None:
+        raise ValueError(f"{ENV_COMMIT_BATCH} must be 0 or 1, got {raw!r}")
+    return mode
+
+
+def bcast_t_matrix(n: int) -> torch.Tensor:
+    """[32, 32] bf16 ``BcT[l, r] = (r % n == l)`` for l < n: row l of the gather matrix picks the compact rows ``j n + l`` of lane l (the transpose of ``bcast_matrix``)."""
+    return bcast_matrix(n).t().contiguous()
+
+
+def commit_masks_host(pos, adv, w: int) -> tuple:
+    """The two per-round commit tensors of ``QWEN4_WIDE_COMMIT_BATCH`` (both from ``write_slots``: the slots the old write masks one-hot):
+    ``wrow`` [9, 1, 1, 32] bf16 ``wrow[s, 0, 0, j B + u] = 1`` iff call j writes the slot s of lane u (row layout: broadcast along the gather matrix's rows), ``anyc`` [9, 1, 32, 1] bf16 ``anyc[s, 0, u, 0] = 1`` iff ANY call
+    writes the slot s of lane u (the ``where`` condition; the slots of one lane are distinct: w <= 8 < 9)."""
+    slots = write_slots(w, pos, adv)  # [w, B]
+    n = slots.shape[1]
+    if w * n > ROWS:
+        raise ValueError(f"{n} users x {w} rows exceed the {ROWS} compact rows")
+    wrow = np.zeros((SLOTS, 1, 1, ROWS), dtype=np.float32)
+    anyc = np.zeros((SLOTS, 1, ROWS, 1), dtype=np.float32)
+    c, u = np.nonzero(slots >= 0)
+    wrow[slots[c, u], 0, 0, c * n + u] = 1
+    anyc[slots[c, u], 0, u, 0] = 1
+    return torch.from_numpy(wrow).bfloat16(), torch.from_numpy(anyc).bfloat16()
+
+
+def batched_commit(
+    ring: torch.Tensor, xn: torch.Tensor, wrow: torch.Tensor, anyc: torch.Tensor, n: int
+) -> torch.Tensor:
+    """numpy model of the device math: ``G[s, l, r] = BcT[l, r] * wrow[s, r]``, ``U[s, k, l] = sum_r G[s, l, r] xn[k, r]`` (one 1.0 product per element: exact), ``ring' = where(anyc, U, ring)``; ring [9, 4, 32, H], xn [4, 32, H]."""
+    g = bcast_t_matrix(n).float()[None] * wrow.float().reshape(SLOTS, 1, ROWS)
+    u = torch.einsum("slr,krh->sklh", g, xn.float())
+    return torch.where(anyc.float() > 0, u, ring.float())
