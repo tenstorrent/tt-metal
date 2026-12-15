@@ -105,9 +105,18 @@ public:
     //
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<scratchpad::token>)
+    //
+    // In LLK debug mode, the operand carries the scratchpad's size, so that LLK ops check that each tile they touch is
+    // inside the scratchpad.
     template <typename Operand>
     [[nodiscard]] Operand operand() const noexcept {
-        return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_)) >> 4) - 1};
+        const uint32_t l1_address =
+            (static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_)) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        return Operand{l1_address, size_in_bytes()};
+#else
+        return Operand{l1_address};
+#endif
     }
 #endif
 

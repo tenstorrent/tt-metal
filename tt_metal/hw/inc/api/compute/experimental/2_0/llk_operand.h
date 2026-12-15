@@ -55,16 +55,23 @@ struct LtaPages {
     std::uint32_t page_size_bytes;
 };
 
+// An operand on an L1 region of `size_bytes` bytes from its base, all of which hold data.
+struct RegionBytes {
+    std::uint32_t size_bytes;
+};
+
 // What an operand knows about which of its pages hold data. Plain data, copied with the operand.
-using PageCheck = std::variant<UncheckedPages, LtaPages>;
+using PageCheck = std::variant<UncheckedPages, LtaPages, RegionBytes>;
 
 // Returns whether the `num_bytes` bytes at `byte_offset` from the operand's base hold data, or no value when the
 // operand does not say which of its pages hold data. On a LocalTensorAccessor region, the range holds data when its
 // first byte is in a page that holds data.
 inline std::optional<bool> holds_data_at(const PageCheck& check, std::uint32_t byte_offset, std::uint32_t num_bytes) {
-    (void)num_bytes;
     if (const LtaPages* lta = std::get_if<LtaPages>(&check)) {
         return tensor_accessor::is_local_page_valid(lta->layout, byte_offset / lta->page_size_bytes);
+    }
+    if (const RegionBytes* region = std::get_if<RegionBytes>(&check)) {
+        return num_bytes <= region->size_bytes && byte_offset <= region->size_bytes - num_bytes;
     }
     return std::nullopt;
 }
@@ -98,6 +105,10 @@ struct LLKOperand {
     // laid out as `layout`.
     LLKOperand(std::uint32_t addr, const tensor_accessor::LtaLayout& layout, std::uint32_t page_size_bytes) :
         l1_address(addr), page_check(detail::LtaPages{layout, page_size_bytes}) {}
+
+    // Construct an operand on an L1 region of `region_size_bytes` bytes, all of which hold data (e.g. a Scratchpad).
+    LLKOperand(std::uint32_t addr, std::uint32_t region_size_bytes) :
+        l1_address(addr), page_check(detail::RegionBytes{region_size_bytes}) {}
 #endif
 
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
@@ -106,6 +117,7 @@ struct LLKOperand {
     /** @brief Whether tile `tile_index` of `op` is in a page that holds data, as LLK ops check in LLK debug mode.
      *
      * Found by argument-dependent lookup: call it unqualified, as is_access_valid(op, tile_index).
+     * For an operand that a Scratchpad makes, it returns whether the whole tile is inside the scratchpad.
      * Returns no value outside LLK debug mode, and for an operand that does not say which of its pages hold data
      * (an operand made from a raw L1 address). Unlike an LLK op, it does not assert.
      *
