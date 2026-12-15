@@ -1196,3 +1196,23 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
   for Flash too; the #1916 comment/naming fix at pipeline_minimax_h3.py:5396 and transformer_block TILE_SIZE vs
   WRITE_SLOTS, needs a tell-first note). If s1 hung with the fix in: stop, send nothing, write what the broker
   shows, no reset, hand off.
+
+## Run 7555, update of 17:03 PST 12-14 (turn 7561.8) — binding, read with the section above
+
+1. Chat was told 17:00 PST: 5b8e5dee0004 landed 16:56, job 391 18 of 18, serve line moves after s1, then the preset
+   commit; Flash stays off.
+2/3. ltx-rt-mac (note 682c711ffde8f8c3; reply with `ttp note --reply 682c711ffde8f8c3`) asks for one immutable
+   packet of the EXISTING Flash evidence (no new device job): dump folders fA/dump-boff, fB/dump-off, fC/dump-on
+   with arrays, metadata, source manifests; job rows (Flash class, audio_t_shard/key, payload/topology, terminal
+   receipts) of jobs 367, 378, 380; loaded build, weight, cache and input identities; a finite-value count over the
+   arrays, computed on the host; per-clip receipts of jobs 382 and 391; one line tying 5b8e5dee0004 to the tested
+   heads (halo helper + its unit test byte-identical between 07f7fdc43340 and 95f258fedcf1). Put it where the
+   thread names (the existing flashpacket directory has only the note and send/time text), each file with its
+   sha256, no credentials, no user prompts; then ONE reply in that thread with path + manifest hash. Order: after
+   s1 and the serve line note. Do not wait for ltx-rt-mac's yes.
+   The preset commit (tmp/land2) is in this task but must never turn the split on for Flash.
+4. The folded #1916 comment/naming fix is NOT mine (a separate task started 17:00 PST). I had drafted it before
+   the update: branch ...-light-land3, head 33bc5f91d41f over 5b8e5dee0004 (18+/15-, 11 host tests pass, review
+   PASS; nit: transformer_minimax_h3.py:782 still chunks by ttnn.TILE_SIZE). NOT pushed, never push it. My
+   tell-first note c1f65f8bba4f8480 to ltx-rt-mac said I would push about 17:30: correct it (done? see below).
+5. Notes under 900 characters; a moved time goes in a note starting `ROWS hang fix, times:`.
