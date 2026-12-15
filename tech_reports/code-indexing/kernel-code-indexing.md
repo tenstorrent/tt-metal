@@ -18,11 +18,13 @@ Kernels are compiled and linked in runtime with `riscv-tt-elf-g++` (SFPI), and t
 Add `--enable-fake-kernels-target` to `build_metal.sh` (or use `cmake --preset clangd`).
 
 - This exports clang-compatible `riscv32-unknown-elf` compile commands (using the active SFPI sysroot and headers) for compute kernels, dataflow kernels, and all three `tt-llk` architectures (`tt_llk_wormhole_b0`, `tt_llk_blackhole`, `tt_llk_quasar`).
-- Limitations for device kernels:
-  - Many kernels depend on per-op runtime defines and compile-time arguments
-  - Compute kernels are split into unpacker/packer/math roles at JIT time (indexed as `TRISC_MATH` by default)
-  - JIT builds generate per-kernel descriptor headers at runtime
-- Still, go-to-definition, hover, and completion work cleanly across `tt-llk` headers and most kernel sources without running hardware tests.
+- Device-kernel classification is a path heuristic for IDE indexing, not the processor role used at JIT time:
+  - A source is dataflow when its path contains `dataflow/`, `dm/`, `dispatch/kernels/`, or `fabric/impl/kernels/`, or when it sits outside `compute/` and its filename contains `reader`, `writer`, or `datamovement`. Anything else (for example a dataflow kernel named `copy_tiles.cpp`) is indexed as compute.
+  - Dataflow kernels are indexed as `COMPILE_FOR_BRISC`, so NCRISC-only paths stay inactive.
+  - Compute kernels are indexed as `TRISC_MATH`, so unpack and pack paths stay inactive. JIT builds split one kernel into unpacker, math, and packer roles; only the math view is indexed.
+  - Many kernels depend on per-op runtime defines and compile-time arguments, and JIT builds generate per-kernel descriptor headers at runtime. Those are absent from this database.
+- `tt-llk/common/*.h` is indexed only by `tt_llk_wormhole_index` (`ARCH_WORMHOLE` and Wormhole includes). clangd binds each header to one compile command, so Blackhole and Quasar `ARCH_*` branches in `common/` stay inactive. Per-architecture trees (`tt_llk_blackhole`, `tt_llk_quasar`) have their own targets.
+- Go-to-definition, hover, and completion still work across `tt-llk` headers and most kernel sources without running hardware tests.
 
 
 ## 2. Generate kernel `compile_commands.json` with `bear` utility

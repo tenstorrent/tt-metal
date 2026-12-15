@@ -41,6 +41,12 @@ SFPI-GCC invocation is translated into an equivalent clang one:
     `int`. sfpi.h static_asserts int32_t == long (see the comment there about
     misconfigured analysis tools), so __INT32_TYPE__ et al are overridden.
 
+The RISC-V target, SFPI `-nostdinc++`/`-isystem` layout, and `__INT32_TYPE__`
+overrides are also applied by `_tt_apply_riscv_clangd_flags` in
+`tt_metal/jit_build/fake_kernels_target/CMakeLists.txt` for IDE indexing.
+Update both when the SFPI or clang translation changes. That function always
+passes `-march=rv32im`; the `*-vector` marches in `MCPU_MAP` are clang-tidy-only.
+
 No mock/stub SFPI headers are needed: SFPI >= 7.x ships an analysis-tool
 fallback (include/tensix_builtins.h detects a non-SFPI compiler, defines the
 __xtt_vector types and pulls machine-generated __builtin_rvtt_* declarations
@@ -114,6 +120,9 @@ DROP_PREFIX = (
 DROP_WITH_ARG = {"-MF", "-o"}
 
 # -mcpu=<tt cpu> -> (clang --target, -march, -mabi, sfpi libstdc++ multilib dir)
+# Keep the non-vector rows, INT32_OVERRIDES, and sfpi_isystem_flags aligned
+# with _tt_apply_riscv_clangd_flags (see the module docstring). Vector marches
+# are intentionally not copied into the IDE index targets.
 MCPU_MAP = {
     "tt-wh": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),
     "tt-wh-tensix": ("riscv32-unknown-elf", "rv32im", "ilp32", "wh-ilp32"),

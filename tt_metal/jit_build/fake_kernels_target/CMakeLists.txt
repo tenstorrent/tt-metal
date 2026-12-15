@@ -19,6 +19,8 @@ if(EXISTS "${_SFPI_DIR}/compiler/bin/riscv-tt-elf-g++")
         OUTPUT_VARIABLE _SFPI_GCC_VERSION
         OUTPUT_STRIP_TRAILING_WHITESPACE
     )
+else()
+    message(WARNING "SFPI not found at ${_SFPI_DIR}; clangd kernel/tt-llk indexing will be incomplete")
 endif()
 
 # Generate a clangd-compatible sfpi.h overlay in the build directory:
@@ -59,6 +61,11 @@ if(EXISTS "${_SFPI_DIR}/include/sfpi.h")
         string(SUBSTRING "${_sfpi_h_content}" 0 ${_insert_pos} _head)
         string(SUBSTRING "${_sfpi_h_content}" ${_insert_pos} -1 _tail)
         set(_sfpi_h_content "${_head}\n${_vint_block}${_tail}")
+    else()
+        message(
+            WARNING
+            "sfpi.h at ${_SFPI_DIR}/include/sfpi.h does not match the clangd compat anchors; the vInt operator overlay was not applied"
+        )
     endif()
 
     set(_SFPI_CLANGD_COMPAT_DIR "${CMAKE_CURRENT_BINARY_DIR}/sfpi_clangd_compat")
@@ -76,6 +83,13 @@ if(EXISTS "${_SFPI_DIR}/include/sfpi.h")
     endif()
 endif()
 
+# RISC-V/SFPI flags for clangd. scripts/build_kernel_clang_tidy_commands.py
+# (MCPU_MAP, INT32_OVERRIDES, sfpi_isystem_flags, NOISE_SUPPRESSIONS) is the
+# other copy of this translation; update both when SFPI or clang changes.
+# Intentional differences: index targets always pass -march=rv32im, while the
+# script maps captured *-vector CPUs to rv32imf_zve32f / rv32imf_zve32f_zvl128b,
+# and this -Wno list is wider than NOISE_SUPPRESSIONS (clang-tidy keeps those
+# diagnostics).
 function(_tt_apply_riscv_clangd_flags target multilib)
     set_target_properties(
         ${target}
@@ -197,6 +211,18 @@ list(
 )
 list(REMOVE_DUPLICATES ALL_KERNEL_FILES)
 
+# IDE-only heuristic, not the JIT processor role. Dataflow when the path
+# contains dataflow/, dm/, dispatch/kernels/, or fabric/impl/kernels/, or when
+# the file is outside compute/ and its name contains reader, writer, or
+# datamovement. Everything else is compute.
+#
+# Limits (also in tech_reports/code-indexing/kernel-code-indexing.md):
+# - A dataflow kernel that does not match (for example copy_tiles.cpp) is
+#   indexed as COMPILE_FOR_TRISC.
+# - Every dataflow kernel is indexed as COMPILE_FOR_BRISC, so NCRISC-only
+#   paths stay inactive.
+# - Every compute kernel is indexed as TRISC_MATH, so unpack and pack paths
+#   stay inactive.
 set(COMPUTE_KERNEL_FILES "")
 set(DATAFLOW_KERNEL_FILES "")
 foreach(file ${ALL_KERNEL_FILES})
@@ -380,6 +406,9 @@ function(_tt_add_llk_index_target target multilib)
 endfunction()
 
 file(GLOB_RECURSE _LLK_WH_FILES "${_LLK_ROOT}/tt_llk_wormhole_b0/*.h")
+# common/*.h is indexed only on the Wormhole target. clangd binds a header to
+# one compile command, so Blackhole/Quasar ARCH_* branches in tt-llk/common
+# stay inactive. Per-arch trees have their own targets below.
 file(GLOB_RECURSE _LLK_COMMON_FILES "${_LLK_ROOT}/common/*.h")
 file(GLOB_RECURSE _LLK_BH_FILES "${_LLK_ROOT}/tt_llk_blackhole/*.h")
 file(GLOB_RECURSE _LLK_QSR_FILES "${_LLK_ROOT}/tt_llk_quasar/*.h")
