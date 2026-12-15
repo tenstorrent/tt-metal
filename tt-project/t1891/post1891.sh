@@ -1,5 +1,5 @@
 #!/bin/bash
-# t1891 after-landing notes (run 7542). Model-free: runs as the wait's on_pass_cmd once land1891.sh ended.
+# t1891 after-landing notes (run 7542). Model-free: postwait.sh (detached, run 7552) runs it once land1891.sh ended.
 # Sends no device job, pushes nothing, leaves the serve file alone (a run moves its line 1).
 # If land1891.sh landed the fix: the ROWS note to the serving project (reply 7879e336769ab439), the landed
 # note to ltx-rt-mac (reply aeee52ee9f426306) and p1's box hours. Each goes once (markers in tmp/land1891).
