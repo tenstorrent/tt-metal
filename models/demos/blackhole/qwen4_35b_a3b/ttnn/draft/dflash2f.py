@@ -29,12 +29,19 @@ class FusedOpts:
     d5: bool = True  # D5 context append of all layers at once: batched kv matmuls, ONE norm / rope chain, ONE ring program (needs ring)
     attn: bool = True  # D6 attention on the attention layout: head_shuffle split / merge, norm + rope on [B, 1, nh * 8, hd], stock SDPA over the ring (needs ring)
     mlp: bool = True  # silu fused into the gate * up multiply (validated on ttsim: draft_sim_check --fused all)
+    # core-count caps of the custom ops (None = one unit per core over the whole grid): a program with per-core unique runtime args pays dispatch per core (G-E2: the traced round is 24.5 us per program, not 12)
+    conv_cores: int | None = None
+    ring_cores: int | None = None
+    shuf_cores: int | None = None
 
 
 class DraftFused(DraftTT):
     def __init__(self, *a, opts: FusedOpts | None = None, **kw):
         super().__init__(*a, **kw)
         self.o = opts or FusedOpts()
+        self.run_layers = (
+            self.cfg.layers
+        )  # profiling knob (draft_prof.py): block_steps runs the first n layers only (the hidden is then meaningless)
         cfg, h = self.cfg, self.cfg.hidden
         if (self.o.d5 or self.o.attn) and not self.o.ring:
             raise ValueError("FusedOpts.d5 / attn need ring")
@@ -44,7 +51,7 @@ class DraftFused(DraftTT):
             self._persistent_tables()
         if self.o.attn:
             qd = self.qd
-            self.shuf = HeadShuffle(self.dev, self.lanes, self.s.q_heads, cfg.hd)
+            self.shuf = HeadShuffle(self.dev, self.lanes, self.s.q_heads, cfg.hd, cores=self.o.shuf_cores)
             rs = cfg.ring_slots
             kc = max(c for c in range(32, min(rs, 416) + 1, 32) if rs % c == 0)
             g = self.dev.compute_with_storage_grid_size()
@@ -75,8 +82,8 @@ class DraftFused(DraftTT):
                     ),  # q | v of ONE matmul (k has its own: norm + rope)
                     a_kp=self._t(ls.a_kp),
                     m_kp=self._t(ls.m_kp),
-                    a_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.a_base)),
-                    m_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.m_base)),
+                    a_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.a_base), cores=self.o.conv_cores),
+                    m_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.m_base), cores=self.o.conv_cores),
                 )
             )
 
@@ -203,6 +210,7 @@ class DraftFused(DraftTT):
             self.ringV[l],
             self.pos_ctx if ctx else self.pos_blk,
             row_layout=1 if ctx else 0,
+            cores=self.o.ring_cores,
         ).write(k, v)
 
     def append(self, taps_cat, T: RoundTables | None, dev_tables=None):
@@ -253,6 +261,7 @@ class DraftFused(DraftTT):
             self.pos_ctx,
             row_layout=row_layout,
             lane=lane,
+            cores=self.o.ring_cores,
         ).write(k, v5)
         for t in (ctxh, k5, v5, kn, k):
             ttnn.deallocate(t)
@@ -295,7 +304,7 @@ class DraftFused(DraftTT):
             ttnn.embedding(idt, self.embed, layout=ttnn.TILE_LAYOUT, dtype=BF16), (1, 1, self.n, cfg.hidden)
         )
         h = None
-        for l in range(cfg.layers):
+        for l in range(self.run_layers):
             W, F = self.L[l], self.F[l]
             if h is not None:
                 res = ttnn.add(h, res, memory_config=DRAM)
@@ -333,7 +342,15 @@ class DraftFused(DraftTT):
         q4 = self._rope(q4, T["cosq"], T["sinq"])
         k = self._rope(self.rms(kk, W["k_norm"]), T["cosk"], T["sink"])
         DraftRingWrite(
-            self.dev, B, cfg.ring_slots, cfg.hd, self.ringK[l], self.ringV[l], self.pos_blk, row_layout=0
+            self.dev,
+            B,
+            cfg.ring_slots,
+            cfg.hd,
+            self.ringK[l],
+            self.ringV[l],
+            self.pos_blk,
+            row_layout=0,
+            cores=self.o.ring_cores,
         ).write(k, qv, 0, self.qd // 32)
         o4 = ttnn.transformer.scaled_dot_product_attention(
             q4,
