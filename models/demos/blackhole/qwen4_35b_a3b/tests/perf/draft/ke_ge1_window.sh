@@ -5,7 +5,7 @@
 #   bin/chips.sh run ke_ge1 -- bash <this file> [label]                             # label default ke_ge1_<date>
 #   bin/chips.sh release ke_ge1
 # Order (a failing step stops the window): (1) walk op on silicon, 40 tables + 2 mutants (draft_walk_sim.py is device-agnostic); (2) tiny tp-4 lockstep vs the torch mirror (draft_sim_check.py
-# --tp 4); (3) G-E1 with REAL weights and taps: 4 users x 40 rounds teacher-forced on the CPU trajectory, gates: proposals equal >= 95 %, AL within 0.05 of the CPU AL.
+# --tp 4); (3) G-E1 with REAL weights and taps: 16 users (4 groups of 4, ~1137 anchors) teacher-forced on the CPU trajectory, gates: proposals equal at the bf16 floor (>= 0.886; 95 % is unreachable even in exact fp32: 0.916), AL within 0.05 of the CPU AL.
 # Run from the worktree that holds the code (default wt/qwen4_dfl_ke) on the MERGED build env (bin/ke_env.sh: ke_tree_env); cores: the caller pins (taskset 0-3 for timing cells; this window takes no timing).
 set -u
 TREE=${TREE:-/home/ttuser/ssinghal/wt/qwen4_dfl_ke}
@@ -18,5 +18,5 @@ timeout -s TERM 600 "$PY" $T/draft_walk_sim.py 2>&1 | grep -E "SUMMARY|Error|FAT
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "K-E window STOP: draft_walk on silicon failed"; exit 3; }
 timeout -s TERM 900 "$PY" $T/draft_sim_check.py --tp 4 --rounds 3 2>&1 | grep -E "round|SUMMARY|Error|FATAL" | cut -c1-300
 [ "${PIPESTATUS[0]}" = 0 ] || { echo "K-E window STOP: tiny tp-4 lockstep failed"; exit 4; }
-timeout -s TERM 2400 "$PY" $T/perf/draft/draft_ge1.py --label "$L" --users 0,1,2,3 --rounds 40 2>&1 | grep -E "round|SUMMARY|Error|FATAL" | cut -c1-300
+timeout -s TERM 2400 "$PY" $T/perf/draft/draft_ge1.py --label "$L" --groups "0,1,2,3;4,5,6,7;8,9,10,11;12,13,14,15" --rounds 1000 2>&1 | grep -E "round|SUMMARY|Error|FATAL" | cut -c1-300
 exit "${PIPESTATUS[0]}"

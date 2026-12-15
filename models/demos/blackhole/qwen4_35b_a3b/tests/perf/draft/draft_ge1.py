@@ -9,10 +9,10 @@ TEACHER-FORCED on the CPU trajectory of ``g0/al_<set>_tap<T>.json``, so every ro
   * ring warm-up: the window [p0 - 2048, p0) of each lane is computed by the torch mirror (verified equal to the CPU reference in fp32) and bulk-loaded (``DraftTT.load_ring``);
     every later append is the DEVICE D5 with the verify rows' real taps (rows beyond ADV carry random GARBAGE, as rejected drafts do);
   * per round: block (4 ranks in lockstep, all-reduce = sum of partials) -> batched selector (per-rank top-16, host merge, batched edges) -> ONE single-core walk -> 7 proposals per lane;
-  * compares with the CPU ``d`` of the same anchor: exact-equal lane-rounds (gate >= 95 %), per-position agreement, and the AL the device proposals give on the CPU trajectory
+  * compares with the CPU ``d`` of the same anchor: exact-equal lane-rounds (gate: at the bf16 floor, 0.886; the plan's 95 % is unreachable even in exact fp32 (0.916), see FLOOR_EQ), per-position agreement, and the AL the device proposals give on the CPU trajectory
     (a_dev = accepted prefix of the device proposals against the true continuation) next to the CPU AL (gate: within 0.05).
 Prints a SUMMARY line and writes g0/ke_ge1_<label>.json. Not a timing run (non-traced stock ops are dispatch-bound; G-E2 needs the persistent-table variant + fused ops, K-E phase 2).
-Exit 0 iff the gates hold (the plan's 1000 anchors = about three groups of 4 lanes x 96 rounds)."""
+Exit 0 iff the gates hold (all 16 set A users = 1137 anchors: --groups "0,1,2,3;4,5,6,7;8,9,10,11;12,13,14,15" --rounds 1000)."""
 
 import argparse
 import json
@@ -108,12 +108,14 @@ for g, grp in enumerate(args.groups.split(";")):
             rk.load_ring(mir.rings[r])
     say(f"group {g} users {users}: rings warm at p0={p0}")
     p = list(p0)
-    n_rounds = min(args.rounds, min(len(d[2]["rounds"]) for d in data[:live]))
+    nr = [
+        min(args.rounds, len(data[l][2]["rounds"])) if l < live else 0 for l in range(B)
+    ]  # lanes finish at different rounds
+    n_rounds = max(nr)
     for rnd in range(n_rounds):
+        act = [l for l in range(B) if rnd < nr[l]]
         anchors = [int(data[l][0][p[l]]) for l in range(B)]
-        assert all(
-            p[l] == p0[l] + data[l][2]["rounds"][rnd]["off"] for l in range(live)
-        ), "trajectory drifted from the CPU one"
+        assert all(p[l] == p0[l] + data[l][2]["rounds"][rnd]["off"] for l in act), "trajectory drifted from the CPU one"
         if args.cpu:
             props = mir.propose(mir.block(anchors, p), anchors, K)
         else:
@@ -122,7 +124,7 @@ for g, grp in enumerate(args.groups.split(";")):
             blk[:, 0] = torch.tensor(anchors)
             hid = run_lockstep(ranks, blk.reshape(-1), T)
             props = selector_lockstep(ranks, hid, anchors, K)
-        for l in range(live):
+        for l in act:
             c = data[l][2]["rounds"][rnd]
             mine = [int(x) for x in props[l]]
             res.append(
@@ -136,9 +138,9 @@ for g, grp in enumerate(args.groups.split(";")):
                     a_cpu=c["a"],
                 )
             )
-        adv = [data[l][2]["rounds"][rnd]["a"] + 1 for l in range(live)] + [1] * (
-            B - live
-        )  # accepted rows + the bonus; dead lanes advance 1
+        adv = [
+            data[l][2]["rounds"][rnd]["a"] + 1 if l in act else 0 for l in range(B)
+        ]  # accepted rows + the bonus; a finished / dead lane idles (p fixed, all 8 rows garbage)
         rows = torch.zeros(cfg.ntaps, B * LANE_ROWS, cfg.hidden, dtype=DT)
         for l in range(B):
             for j in range(LANE_ROWS):
@@ -164,7 +166,11 @@ if not args.cpu:
 eq = float(np.mean([r["eq"] for r in res]))
 pos = np.mean([r["pos_eq"] for r in res], 0).round(3).tolist()
 al_dev, al_cpu = float(np.mean([r["a_dev"] + 1 for r in res])), float(np.mean([r["a_cpu"] + 1 for r in res]))
-ok = eq >= 0.95 and abs(al_dev - al_cpu) <= 0.05
+# The plan's 95 % cannot be met by ANY implementation: the exact fp32 math (== eval_al --fp32) agrees with the bf16 CPU records on only FLOOR_EQ of the lane-rounds
+# (cpu_dry_all16_fp32, set A tap A, all 16 users, 1137 lane-rounds: 0.916, AL 3.536; the bf16 mirror, i.e. the device algebra, 0.913, AL 3.531; CPU records AL 3.547).
+# Gate = at the floor (floor - 0.03) AND the AL within 0.05.
+FLOOR_EQ, SLACK = 0.916, 0.03
+ok = eq >= FLOOR_EQ - SLACK and abs(al_dev - al_cpu) <= 0.05
 out = dict(
     label=args.label,
     cpu_dry_run=args.cpu,
@@ -172,6 +178,7 @@ out = dict(
     groups=args.groups,
     lane_rounds=len(res),
     equal_frac=eq,
+    floor_eq=FLOOR_EQ,
     pos_agree=pos,
     al_device_on_cpu_trajectory=al_dev,
     al_cpu=al_cpu,
@@ -180,7 +187,7 @@ out = dict(
 )
 json.dump(out, open(f"{G0}/ke_ge1_{args.label}.json", "w"))
 print(
-    f"SUMMARY ke_ge1 {args.label} cpu_dry_run={int(args.cpu)} lane_rounds={len(res)} proposals_equal={eq:.3f} (gate >= 0.95) "
+    f"SUMMARY ke_ge1 {args.label} cpu_dry_run={int(args.cpu)} lane_rounds={len(res)} proposals_equal={eq:.3f} (gate >= {FLOOR_EQ - SLACK:.3f}; fp32 floor {FLOOR_EQ}; plan 0.95 unreachable) "
     f"AL device {al_dev:.3f} vs CPU {al_cpu:.3f} (gate |d| <= 0.05) pos_agree={pos} {'PASS' if ok else 'FAIL'}"
 )
 sys.exit(0 if ok else 1)
