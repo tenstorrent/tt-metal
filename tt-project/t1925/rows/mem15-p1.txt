@@ -1,0 +1,10 @@
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "load_s": 27.8}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "traces", "at_s": 175.5}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 2599, "pc_after": 2600, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 15.3}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "warm_stop", "after_s": 234.8}
+job1925 tree 1f1a3ed0714e build build-91b739f8f40b arms first req voice mesh serving model lx left 540 s load 14.15
+=== arm first rc 0 after 261 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1925/out/mem15-p1/run-first-1214-184809.log
+2026-12-15 02:51:43.615 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1616 - adaLN tables: wrote 48 rows, 1 schedule(s) resident
+JIT cache stats first: 4781/4790 hits (99.8%) [4781 cached, 85657 build-once dedup, 0 merged artifacts, 0 merged genfile
+job1925: arm first stopped itself at its limit; later arms not started
+job1925 ends after 261 s load 30.20

@@ -1,0 +1,9 @@
+{"arm_job": "tip", "setup": "first", "req": "fl", "t": 1797301908.2, "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "load_s": 263.2, "quiet": true, "dit_fsdp": true}
+{"arm_job": "tip", "setup": "first", "req": "fl", "t": 1797301991.0, "kind": "traces", "at_s": 346.0}
+{"arm_job": "tip", "setup": "first", "req": "fl", "t": 1797301991.0, "kind": "plan_cut", "done": 0, "left_s": -83.0}
+job1925 trees tip 5b8e5dee0004 tab 1f1a3ed0714e build build-a29b7b89691c arms tip,tab req fl mesh serving model lx left 539 s load 16.18
+=== arm tip rc 0 after 366 s (share 299 s) log /mnt/raid/smarton/fasth3-d30u08/t1925/out/secf-p1/run-tip-1214-182714.log
+JIT cache stats tip: 3420/3420 hits (100.0%) [3420 cached, 81549 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+jobt1925: arm tab has only 173 s of 185; not started
+job1925 ends after 366 s load 4.89
+QUIET tag=t1925-secf-p1 box=bh-glx-803-d30u08 load_start=7.39 load_end=4.89 aiclk=1350-1350MHz/x32 aiclk_end=800-800MHz/x32 wait_s=274 clips=0 clean_clips=0 per_clip=none paused=2 pids=123752,123853 window=18:27:14-18:33:20 PST by=trap clean: yes

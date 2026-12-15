@@ -1,0 +1,3 @@
+CLIP mem15 p3 arm first sha f68f5b522a46d7ad sound cf9d87dce82799b0 wall_s 67.7 kernels compiled 442 RAN | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+LEFT first
+VERDICT ok

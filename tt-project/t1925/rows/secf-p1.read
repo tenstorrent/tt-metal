@@ -1,0 +1,4 @@
+ARM secf p1 tip rc 0 timed 0 median_s None walls [] kernels compiled 0 fsdp True shas [] | no adaLN tables line
+ARM secf p1 tab rc - timed 0 median_s None walls [] kernels compiled ? fsdp None shas [] | no adaLN tables line
+Q QUIET tag=t1925-secf-p1 box=bh-glx-803-d30u08 load_start=7.39 load_end=4.89 aiclk=1350-1350MHz/x32 aiclk_end=800-800MHz/x32 wait_s=274 clips=0 clean_clips=0 per_clip=none paused=2 pids=123752,123853 w
+VERDICT again

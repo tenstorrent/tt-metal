@@ -1,0 +1,9 @@
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "load_s": 24.2}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "traces", "at_s": 316.3}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 2599, "pc_after": 2600, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 14.0}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "clip", "wall_s": 67.7, "frames": [362, 1152, 1344], "sha": "f68f5b522a46d7ad", "sound": [1, 2, 482400], "sound_sha": "cf9d87dce82799b0", "adaln_precompute_end": true, "steps": 5, "reqenv": {}, "calls": {}, "pc_end": 2716, "read_s": 14.0}
+job1925 tree 1f1a3ed0714e build build-91b739f8f40b arms first req voice mesh serving model lx left 540 s load 33.57
+=== arm first rc 0 after 412 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1925/out/mem15-p3/run-first-1214-191523.log
+2026-12-15 03:21:19.422 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1616 - adaLN tables: wrote 48 rows, 1 schedule(s) resident
+JIT cache stats first: 4567/5009 hits (91.2%) [4567 cached, 86585 build-once dedup, 0 merged artifacts, 0 merged genfile
+job1925 ends after 412 s load 28.99

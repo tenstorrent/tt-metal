@@ -1,0 +1,4 @@
+CLIP lxvs p2 arm lazy sha cb3e5994dbb07653 sound 6de36759eb4e705f wall_s 42.7 kernels compiled 0 EQUAL | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+CLIP lxvs p2 arm first sha cb3e5994dbb07653 sound 6de36759eb4e705f wall_s 53.1 kernels compiled 0 EQUAL | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+LEFT -
+VERDICT ok

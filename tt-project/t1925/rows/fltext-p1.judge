@@ -1,0 +1,4 @@
+CLIP fltext p1 arm lazy sha 004e7d66061566a2 sound 3a4914c03fc0b7ce wall_s 46.4 kernels compiled 0 EQUAL | adaLN tables: wrote 54 rows, 1 schedule(s) resident
+CLIP fltext p1 arm first sha 004e7d66061566a2 sound 3a4914c03fc0b7ce wall_s 30.5 kernels compiled 0 EQUAL | adaLN tables: wrote 54 rows, 1 schedule(s) resident
+LEFT -
+VERDICT ok

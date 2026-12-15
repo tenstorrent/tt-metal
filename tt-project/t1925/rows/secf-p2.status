@@ -1,0 +1,25 @@
+RUNNING
+  (none)
+
+QUEUED
+  (none)
+
+RECENT (last 15)
+Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND
+14 18:27:13 438    👤 smarton          374.1s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run secf-p1 570 /mnt
+14 18:19:58 437    👤 smarton          403.2s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run sec-p1 570 /mnt/
+14 18:14:01 436    👤 smarton          334.0s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run fltext-p1 570 /m
+14 18:07:56 435    👤 smarton          350.0s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run eros-p1 570 /mnt
+14 18:01:42 434    👤 smarton          344.9s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run lxtext-p1 570 /m
+14 17:55:26 433    👤 smarton          350.0s    0.2s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run lxfl-p1 570 /mnt
+14 17:49:00 432    👤 smarton          358.0s    0.3s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run lxvs-p2 570 /mnt
+14 17:41:25 431    👤 smarton          445.2s    0.3s completed      0  bash /mnt/raid/smarton/fasth3-d30u08/t1925/job.sh run lxvs-p1 570 /mnt
+14 17:39:51 430    🔧 hold             743.9s       - ended          0  device RECOVERED, hold ended: ready for tenants
+14 17:39:24 429    🔧 fabric-check      24.2s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+14 17:38:40 428    🔧 health-gate       33.0s       - completed      0  tt-smi -glx_reset
+14 17:38:39 427    🔧 hold               0.0s       - started        0  device HELD, refused to tenants: device unverified: gate/post-job: unh
+14 17:37:31 414    👤 smarton           65.5s  900.6s failed         6  bash /mnt/raid/smarton/t11139/fgjob.sh c138 b4 570 wnex4s-n243-f6-e-s4
+14 17:37:31 426    🔧 hold             603.9s       - ended          0  device RECOVERED, hold ended: ready for tenants
+14 17:37:06 425    🔧 fabric-check      24.3s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+
+Last power cycle: 2026-12-14T22:07:44Z  idle escalation: 0/32 chip(s) off the bus, 0 ARC not ready after the reset ladder  [confirmed]

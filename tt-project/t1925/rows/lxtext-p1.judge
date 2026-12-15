@@ -1,0 +1,4 @@
+CLIP lxtext p1 arm lazy sha 4f22a1784540ba04 sound 4fc783f6b12a6f5a wall_s 42.8 kernels compiled 0 EQUAL | adaLN tables: wrote 36 rows, 1 schedule(s) resident
+CLIP lxtext p1 arm first sha 4f22a1784540ba04 sound 4fc783f6b12a6f5a wall_s 32.2 kernels compiled 0 EQUAL | adaLN tables: wrote 36 rows, 1 schedule(s) resident
+LEFT -
+VERDICT ok

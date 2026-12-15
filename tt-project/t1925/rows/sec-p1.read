@@ -1,0 +1,11 @@
+TIMED sec p1 tip n2 wall_s 12.311 steps [2.996, 2.622, 2.609, 2.607] prep_s 0.152 sections {'encoder': 0.02, 'vae_encode': 0.005, 'denoising': 10.701, 'audio': 0.057, 'vae': 1.397} load1 8.8 aiclk [1350, 1350, 32] load_end 8.0
+TIMED sec p1 tip n3 wall_s 12.379 steps [3.038, 2.619, 2.628, 2.618] prep_s 0.153 sections {'encoder': 0.018, 'vae_encode': 0.005, 'denoising': 10.756, 'audio': 0.057, 'vae': 1.395} load1 8.0 aiclk [1350, 1350, 32] load_end 7.2
+TIMED sec p1 tip n4 wall_s 12.399 steps [3.053, 2.623, 2.626, 2.619] prep_s 0.153 sections {'encoder': 0.018, 'vae_encode': 0.005, 'denoising': 10.769, 'audio': 0.057, 'vae': 1.397} load1 7.2 aiclk [1350, 1350, 32] load_end 6.7
+ARM sec p1 tip rc 0 timed 3 median_s 12.379 walls [12.311, 12.379, 12.399] kernels compiled 0 fsdp False shas [('7af952b15179b38c', 'f57fadb103cc8f24')] | adaLN tables not allocated: a trace is already live, and a buffer allocated afte
+TIMED sec p1 tab n2 wall_s 12.179 steps [2.843, 2.621, 2.617, 2.62] prep_s 0 sections {'encoder': 0.019, 'vae_encode': 0.005, 'denoising': 10.569, 'audio': 0.057, 'vae': 1.398} load1 4.5 aiclk [1350, 1350, 32] load_end 4.3
+TIMED sec p1 tab n3 wall_s 12.209 steps [2.86, 2.619, 2.631, 2.621] prep_s 0 sections {'encoder': 0.019, 'vae_encode': 0.005, 'denoising': 10.6, 'audio': 0.057, 'vae': 1.397} load1 4.3 aiclk [1350, 1350, 32] load_end 4.1
+TIMED sec p1 tab n4 wall_s 12.194 steps [2.847, 2.621, 2.626, 2.624] prep_s 0 sections {'encoder': 0.018, 'vae_encode': 0.005, 'denoising': 10.588, 'audio': 0.056, 'vae': 1.397} load1 4.1 aiclk [1350, 1350, 32] load_end 4.0
+ARM sec p1 tab rc 0 timed 3 median_s 12.194 walls [12.179, 12.209, 12.194] kernels compiled 0 fsdp False shas [('7af952b15179b38c', 'f57fadb103cc8f24')] | adaLN tables: wrote 36 rows, 1 schedule(s) resident
+PAIR sec p1 tab - tip -0.185 s a clip (medians 12.194 against 12.379)
+Q QUIET tag=t1925-sec-p1 box=bh-glx-803-d30u08 load_start=7.79 load_end=4.01 aiclk=1343-1350MHz/x32 aiclk_end=1225-1350MHz/x32 wait_s=113 clips=6 clean_clips=5 per_clip=1=no(8.81>7.99),2=yes(7.99>7.24),
+VERDICT ok

@@ -1,0 +1,4 @@
+CLIP lxvs p1 arm lazy sha cb3e5994dbb07653 sound 6de36759eb4e705f wall_s 58.5 kernels compiled 42 EQUAL | adaLN tables: wrote 48 rows, 1 schedule(s) resident
+WARM lxvs p1 arm first stopped itself after 314.8 s, kernels compiled 395
+LEFT lazy,first
+VERDICT ok
