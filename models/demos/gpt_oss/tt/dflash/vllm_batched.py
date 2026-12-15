@@ -455,17 +455,17 @@ def _install_fastadd():
     from vllm_tt_plugin.input_batch import InputBatch
 
     orig = InputBatch.add_request
-    if getattr(orig, "_jw_fastadd", False):
+    if getattr(orig, "_dflash_fastadd", False):
         return
 
     def add_request(self, request, *a, **k):
         ids = request.prompt_token_ids
         if ids is None or isinstance(ids, np.ndarray) or len(ids) < 4096:
             return orig(self, request, *a, **k)
-        c = request.__dict__.get("_jw_np")
+        c = request.__dict__.get("_dflash_np")
         if c is None or c[0] is not ids:
             c = (ids, np.asarray(ids, dtype=self.token_ids_cpu.dtype))
-            request.__dict__["_jw_np"] = c
+            request.__dict__["_dflash_np"] = c
         request.prompt_token_ids = c[1]
         try:
             return orig(self, request, *a, **k)
@@ -475,7 +475,7 @@ def _install_fastadd():
             if b.added and b.added[-1][2] is c[1]:
                 b.added[-1] = (b.added[-1][0], b.added[-1][1], ids) + tuple(b.added[-1][3:])
 
-    add_request._jw_fastadd = True
+    add_request._dflash_fastadd = True
     InputBatch.add_request = add_request
     logger.info("DFLASH_FASTADD installed")
 
@@ -552,116 +552,11 @@ ROUND_TIMING = (
 )  # synchronize each batch-1 round (diagnosis only)  # longest backward match measured
 
 
-def _jw_memwalk(root, path):
-    """(diagnosis, DFLASH_MEMDUMP=1) device tensors reachable from root, bytes per device grouped by attribute path."""
-    import collections
-
-    seen, acc, cnt = set(), collections.Counter(), collections.Counter()
-    es = {
-        ttnn.bfloat16: 2.0,
-        ttnn.float32: 4.0,
-        ttnn.uint32: 4.0,
-        ttnn.int32: 4.0,
-        ttnn.bfloat8_b: 1088 / 1024,
-        ttnn.bfloat4_b: 576 / 1024,
-        ttnn.uint16: 2.0,
-        ttnn.uint8: 1.0,
-    }
-    stack = [(root, "self", 0)]
-    while stack:
-        o, p, d = stack.pop()
-        if id(o) in seen or d > 12:
-            continue
-        seen.add(id(o))
-        if isinstance(o, ttnn.Tensor):
-            try:
-                if o.storage_type() != ttnn.StorageType.DEVICE or not o.is_allocated():
-                    continue
-                if o.memory_config().buffer_type != ttnn.BufferType.DRAM:
-                    continue
-                try:
-                    ba = o.buffer_address()
-                except Exception:
-                    ba = None
-                if ba is not None:
-                    if ("b", ba) in seen:
-                        continue
-                    seen.add(("b", ba))
-                n = 1
-                for x in o.padded_shape:
-                    n *= int(x)
-                key = ".".join(k for k in p.split(".")[:9])
-                acc[key] += n * es.get(o.dtype, 2.0)
-                cnt[key] += 1
-            except Exception:
-                pass
-            continue
-        if isinstance(o, (str, bytes, int, float, bool, type(None), torch.Tensor)):
-            continue
-        if isinstance(o, dict):
-            for k, x in list(o.items())[:5000]:
-                stack.append((x, f"{p}.{k if isinstance(k, str) else '[]'}", d + 1))
-        elif isinstance(o, (list, tuple, set)):
-            for x in list(o)[:5000]:
-                stack.append((x, f"{p}.[]", d + 1))
-        elif hasattr(o, "__dict__") and type(o).__module__.split(".")[0] in ("models", "__main__"):
-            for k, x in vars(o).items():
-                stack.append((x, f"{p}.{k}", d + 1))
-    with open(path, "w") as f:
-        tot = sum(acc.values())
-        f.write(f"total DRAM reachable {tot / 1e9:.2f} GB per device (shapes as stored)\n")
-        for k, b in acc.most_common(60):
-            f.write(f"{b / 1e9:8.3f} GB {cnt[k]:6d} tensors  {k}\n")
-
-
 SWR = os.environ.get("DFLASH_SWR", "0") == "1"  # sliding-window layers: per-request rings + window snapshots
 SWR_R = int(os.environ.get("DFLASH_SWR_RING", "8"))  # ring blocks per drafter cache (64 positions each)
 SWR_SCR = int(os.environ.get("DFLASH_SWR_SCRATCH", "2050"))  # scratch blocks: a resumed prompt's suffix (<= 128K)
 SWR_POOL = int(os.environ.get("DFLASH_SWR_POOL", "2048"))  # snapshot blocks (2 per snapshot: the window before x)
 SWR_SNAP = int(os.environ.get("DFLASH_SWR_SNAP", "4096"))  # snapshot spacing (positions)
-
-
-def _jw_pyprof_start():
-    """(diagnosis, DFLASH_PYPROF=1) sample the main thread's Python stack every 2 ms; every 60 s write the most
-    frequent frames (self and inclusive) to /opt/tt-metal/models/pyprof_<pid>.txt."""
-    import collections
-    import sys
-    import threading
-
-    main = threading.main_thread().ident
-    incl, self_, n = collections.Counter(), collections.Counter(), [0]
-
-    def loop():
-        t_dump = time.time() + 60
-        while True:
-            time.sleep(0.002)
-            f = sys._current_frames().get(main)
-            if f is None:
-                continue
-            n[0] += 1
-            seen = set()
-            top = True
-            while f is not None:
-                c = f.f_code
-                key = f"{c.co_filename.split('site-packages/')[-1].split('models/')[-1]}:{c.co_name}"
-                if top:
-                    self_[key + f":{f.f_lineno}"] += 1
-                    top = False
-                if key not in seen:
-                    incl[key] += 1
-                    seen.add(key)
-                f = f.f_back
-            if time.time() > t_dump:
-                t_dump = time.time() + 60
-                with open(f"/opt/tt-metal/models/pyprof_{os.getpid()}.txt", "w") as o:
-                    o.write(f"{n[0]} samples\n-- inclusive\n")
-                    for k, v in incl.most_common(70):
-                        o.write(f"{100 * v / n[0]:6.1f}% {k}\n")
-                    o.write("-- self\n")
-                    for k, v in self_.most_common(50):
-                        o.write(f"{100 * v / n[0]:6.1f}% {k}\n")
-
-    threading.Thread(target=loop, daemon=True).start()
 
 
 _PF_SPLIT = (
@@ -1753,18 +1648,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             logger.info(f"gpt-oss batched DFlash: round traces captured (lanes {sorted(self._lanes)})")
             if PFT and getattr(self, "_pft", None):
                 self._pft_record()
-            if os.environ.get("DFLASH_PYPROF", "0") == "1" and not getattr(self, "_pyprof", False):
-                self._pyprof = True
-                _jw_pyprof_start()
-            if os.environ.get("DFLASH_MEMDUMP", "0") == "1":
-                try:
-                    _jw_memwalk(self, f"/opt/tt-metal/models/memwalk_{os.getpid()}.txt")
-                    mv = ttnn.get_memory_view(self._dflash.mesh, ttnn.BufferType.DRAM)
-                    logger.info(
-                        f"DFLASH_MEMDUMP DRAM per bank: banks {mv.num_banks} total {mv.total_bytes_per_bank/1e9:.3f} GB alloc {mv.total_bytes_allocated_per_bank/1e9:.3f} free {mv.total_bytes_free_per_bank/1e9:.3f} largest free {mv.largest_contiguous_bytes_free_per_bank/1e9:.3f}"
-                    )
-                except Exception as e:
-                    logger.info(f"DFLASH_MEMDUMP failed {e!r}")
         return out
 
     # -- rounds ------------------------------------------------------------------------------------------------------
