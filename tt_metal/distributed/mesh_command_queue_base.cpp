@@ -7,6 +7,7 @@
 
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
+#include <api/tt-metalium/experimental/shard_data_transfer.hpp>
 #include <algorithm>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
@@ -129,6 +130,12 @@ tt::TargetDevice MeshCommandQueueBase::get_target_device_type() const {
     return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())
         .get_cluster()
         .get_target_device_type();
+}
+
+bool MeshCommandQueueBase::runs_dispatch_firmware() const {
+    return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())
+        .get_cluster()
+        .runs_dispatch_firmware();
 }
 
 void MeshCommandQueueBase::write_sharded_buffer(const MeshBuffer& buffer, const void* src) {
@@ -369,7 +376,8 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
                 shard_data_transfer.region(),
                 {},
                 experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer),
-                logical_core_filter);
+                logical_core_filter,
+                experimental::ShardDataTransferGetHostPageStride(shard_data_transfer));
             if (pinned_used) {
                 any_pinned_used.store(true, std::memory_order_relaxed);
             }
@@ -470,6 +478,9 @@ void MeshCommandQueueBase::enqueue_read_shards_nolock(
     std::vector<uint32_t> device_ids;
     for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
         const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        TT_FATAL(
+            experimental::ShardDataTransferGetHostPageStride(shard_data_transfer) == 0,
+            "A host page stride is supported for writes only");
         if (mesh_device_->impl().is_local(shard_data_transfer.shard_coord())) {
             has_pinned_memory =
                 has_pinned_memory || experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer) != nullptr;

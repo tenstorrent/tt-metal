@@ -54,10 +54,10 @@ bool is_functionally_same_memory_config(
         return false;
     }
     // A genuinely ND layout is only described by its nd_shard_spec, which operator== already
-    // compared, so there is nothing left to relax. Not relaxed either: an ND-sharded *request*
-    // against a tensor whose ND spec normalized to 2D, which differs by memory_layout() above and
-    // so still reshards even though the distribution matches. Normalizing that equivalence is a
-    // wider change than a no-op gate warrants.
+    // compared, so there is nothing left to relax. operator== (top of this function) already accepts an
+    // ND-sharded request against an ND-created tensor whose layout normalized to 2D. Not relaxed: such a request
+    // against a tensor created from a 2D spec, which differs by memory_layout() above and so still
+    // reshards even though the distribution matches.
     if (is_nd_sharded_memory_config(config_a) || is_nd_sharded_memory_config(config_b)) {
         return false;
     }
@@ -1003,10 +1003,8 @@ bool has_subaligned_shard_row(
         layout != tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED) {
         return false;
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(device);
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return (memory_config.shard_spec()->shape[1] * element_size) % alignment != 0;
 }
 
@@ -1044,10 +1042,8 @@ bool has_subaligned_split_row(
     if (shard_width >= spec.padded_shape()[-1]) {
         return false;
     }
-    const auto props = tt::tt_metal::experimental::get_device_properties(device);
-    const uint32_t alignment = (memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM)
-                                   ? props.dram_alignment()
-                                   : props.node_local_mem_alignment();
+    const uint32_t alignment =
+        tt::tt_metal::experimental::get_device_properties(device).alignment(memory_config.buffer_type());
     return spec.compute_page_size_bytes() % alignment != 0;
 }
 
