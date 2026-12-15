@@ -116,8 +116,9 @@ def test_typecast_mx_row_major_output_rejected(device, expect_error):
 # Converting to or from MX needs the packer and stays out of ttnn.copy, which the last test pins.
 ALL_MX_DTYPES = DTYPES + [ttnn.mxfp8_e5m2, ttnn.mxfp6_e2m3, ttnn.mxfp6_e3m2, ttnn.mxfp4, ttnn.mxint2]
 
-# 6 tiles spans one work-split block, 34 spans several cores: an MX tile is 1056 B, which the buffer alignment
-# rounds to 1088 B, so a program that moved the padded entry per page corrupted every page after the first.
+# Cover one work-split block (6 tiles) and a multi-core block (34 tiles). Past 33 tiles an MX copy crosses core
+# boundaries, and an MX tile's 1056 B stride is not a multiple of the 64 B buffer alignment, so that span is where a
+# page stride taken from the padded entry size would shift data instead of failing loudly.
 MX_COPY_SHAPES = [(1, 1, 64, 96), (1, 1, 544, 64)]
 
 
@@ -140,8 +141,7 @@ def test_to_memory_config_mx_interleaved(device, dtype, shape, dst):
 
 @pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
 def test_to_memory_config_mx_sharded(device, dtype):
-    # DRAM interleaved -> HEIGHT_SHARDED L1 goes through interleaved_to_sharded rather than the copy fallback;
-    # the sharded -> interleaved direction then reads the shards back through ttnn.copy.
+    # DRAM interleaved -> HEIGHT_SHARDED L1 and back; ttnn.to_memory_config routes both legs to the sharding ops.
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, 96)
     shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
@@ -156,6 +156,24 @@ def test_to_memory_config_mx_sharded(device, dtype):
 
     back = ttnn.to_memory_config(on_device, ttnn.DRAM_MEMORY_CONFIG)
     assert torch.equal(ttnn.to_torch(back), ttnn.to_torch(mx))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
+def test_copy_mx_sharded_to_interleaved(device, dtype):
+    # ttnn.assign calls ttnn.copy directly, so a sharded input reaches the copy kernels instead of the
+    # sharded_to_interleaved op that ttnn.to_memory_config would pick for this same-dtype move.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    spec = ttnn.ShardSpec(shard_grid, [32, 96], ttnn.ShardOrientation.ROW_MAJOR)
+    sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+    mx = to_device(device, x, dtype)
+    on_device = ttnn.to_memory_config(mx, sharded)
+    interleaved = ttnn.assign(on_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert interleaved.dtype == dtype
+    assert not interleaved.memory_config().is_sharded()
+    assert torch.equal(ttnn.to_torch(interleaved), ttnn.to_torch(mx))
 
 
 @pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp4])
