@@ -163,6 +163,7 @@ ARGS="--prompt-file $PROMPT --model $T/model --weights $WL --seed $SEED --height
 [ $FRAMES -lt 120 ] && ARGS="$ARGS --lift-min-duration"
 [ $REQ = lxr ] && [ $SEED = 44 ] && [ $FRAMES = 243 ] && [ -e $T/in/arm.json ] && ARGS="$ARGS --arm-json $T/in/arm.json"
 [ $REQ = fl ] && [ -n "${NOISE_DIR:-}" ] && ARGS="$ARGS --noise-dir $NOISE_DIR"
+[ -n "${STOP_AFTER:-}" ] && ARGS="$ARGS --stop-after-forward $STOP_AFTER"  # e.g. 1: forward 1 only (fl243); the run then ends with no DONE (exit 10)
 CH=""
 trap '[ -n "$CH" ] && kill -TERM $CH 2>/dev/null' TERM INT
 py() {  # the python runs as a child so that its end is seen here; a TERM of this script is passed on to it
