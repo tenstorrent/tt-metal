@@ -3,7 +3,7 @@
 Arms `lazy` and `first` run with MINIMAX_H3_AUDIO_T_SHARD=0, `lazyd` and `firstd` with the key unset (the preset's
 default), `enctest` is the tree's own device test. A clip arm is proven by a pass in which it gave its clip with the
 expected hashes and the expected split and compiled no kernel; `enctest` by its `1 passed`. Prints one line an arm,
-`LEFT <arms still to prove or ->` and `VERDICT ok|unequal|wrongsplit`.
+`LEFT <arms still to prove or ->` and `VERDICT ok|unequal|wrongsplit|testnotpassed`.
 """
 
 import hashlib
@@ -11,6 +11,7 @@ import json
 import re
 import statistics
 import sys
+from pathlib import Path
 
 path, cell, npass, want, want_sound, sent = sys.argv[1:7]
 rc, secs, misses, tf, passed, perf, clips, stops, tries, quiet = {}, {}, {}, {}, set(), {}, {}, {}, {}, []
@@ -59,7 +60,10 @@ for a in sent.split(","):
     if a == "enctest":
         ok = rc.get(a) == 0 and a in passed
         left += [] if ok else [a]
+        stopped = "arm enctest stopped itself" in Path(sys.argv[1]).read_text(errors="replace")
         state = "1 passed" if ok else ("stopped itself or did not run" if rc.get(a, 0) == 0 else f"rc {rc[a]}")
+        if not ok and a in rc and not stopped:  # it ran to its end and did not pass (a skip too): no further pass helps
+            verdict, state = "testnotpassed", state + ", ran to its end without `1 passed`"
         print(f"TEST {head} {state} after {secs.get(a, '?')} s, kernels compiled {comp} | {'; '.join(perf.get(a, []))}")
         continue
     if a not in clips:
