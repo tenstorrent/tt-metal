@@ -90,13 +90,13 @@ def _run(
             test_name="sources/sfpu_zero_pad_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 ZERO_PAD_ROWS(
                     zero_pad_valid_rows=valid_rows,
                     zero_pad_total_rows=total_rows,
                 ),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(
