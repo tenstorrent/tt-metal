@@ -25,7 +25,16 @@ LOWRES_UPSCALE=learned, raw yuv420 frames saved, sharpen applied after.
   c   euler 3+2 n=4, REFINE_COLOR=off
   d   lcm   3+2 n=4 (fh3p2 as served)
   e   lcm   2+2 n=3 (fh2p2 as served)
-Per arm a block: first clip untimed, next clips timed. Job 1: seeds 42, 43; job 2: seeds 44, 42 (sha check).
+Order (decided 17:20 PST, replaces the per-arm blocks): one job, one process, seed-major: seed 42 for all six arms
+(each arm's first clip, saved, untimed), then seed 43 for all, then 44 (timed). Alternating is allowed: the three step
+schedules need 36 + 45 + 36 = 117 AdaLN rows <= 128. Checkpoint a clip (row json + frames npy); resend with the same tag
+on rc 7 skips saved clips, re-renders each arm's first planned clip as a warm clip (sha against the saved one).
+Quiet kit: send with BROKER_BOX_QUIET=1; job script passes QUIET_SH, QUIET_DIR, QUIET_TAG through env -i; driver calls
+`bash $QUIET_SH gate --dir $QUIET_DIR --tag $QUIET_TAG` once before the first timed clip and `mark start` / `mark end`
+around each timed clip (pattern: tt-project/t1913/drive1891.py:_quiet). Stage job.env (TT_METAL_HOME=build) in the
+t1923 folder on the box. Serving's load keys for ErosMax checked equal to job1916.sh's (SOL_ATTN=0, hifi2/balanced/
+lofi/lofi, VAE overlap 32, yuv420, task t2va). Not checked: SOL_DENSE_JOB, chroma ramp trim, serving's deployed tree.
+Patterns to adapt: /tmp/t1923-drive1908.py (driver), /tmp/t1923-job1916.sh (job script) (copies of our own box files).
 Keys an arm leaves unset must be removed from os.environ between arms.
 Box has no ffmpeg; its PyAV (17.1.0) has unsharp + libx264 but no hqdn3d -> numpy hqdn3d (temporal only in effect),
 validate against ffmpeg on the project host, export on the box at nice 19, fetch mp4s with `ttp copy -- rsync`.
