@@ -4304,7 +4304,9 @@ class EltwiseBinaryGolden(FidelityMasking):
 
         def flush(t):
             f = t.to(torch.float32)
-            return torch.where(f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f)
+            return torch.where(
+                f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f
+            )
 
         return (flush(t1) / flush(t2)).to(t1.dtype)
 
