@@ -238,6 +238,26 @@ class MeshDrafter(LockstepDrafter):
         """The verify model's own post-capture buffers the tracker flagged (K-H's by-design ``_cand`` / ``R_head`` / ``_traces[..]``): report only."""
         return trackernotes.NOTES.known()
 
+    def words_dev(self, k: int | None = None):
+        """D-749 R4 (K-H contract, default off): trace B's proposal words as a DEVICE tensor, replicated [1, 1, 1, 32] uint32 at a FIXED address (the persistent ``words[k]`` the traced stage B writes in place; word ``j B + u`` = proposal
+        ``j + 1`` of lane u): the verify trace gathers its next ids from it, so the words never have to visit the host first. Traced drafters only (an eager round allocates a fresh tensor).
+        """
+        if not self.words:
+            raise RuntimeError(
+                "words_dev: no persistent words (build the MeshDrafter with trace=True: the eager walk returns a fresh tensor every round)"
+            )
+        if k is None:
+            if len(self.words) != 1:
+                raise ValueError(f"words_dev(k): the drafter serves {sorted(self.words)}")
+            k = next(iter(self.words))
+        return self.words[k]
+
+    def words_async(self):
+        """D-749 R4: the last ``step``'s words as ``(host tensor, event)``: the D2H of device 0's copy (128 B) enqueued right behind trace B's replay, no wait; the same output's ``read()`` consumes it (waits on the event only)."""
+        if getattr(self, "_last_out", None) is None:
+            raise RuntimeError("words_async: no round yet")
+        return self._last_out.start()
+
     def prof_summary(self, skip: int = 5):
         """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage (= read_ms + cpu_ms + stage_ms), enqueue of B."""
         rows = self.prof[skip:] or self.prof

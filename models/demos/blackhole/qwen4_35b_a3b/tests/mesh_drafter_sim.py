@@ -46,6 +46,11 @@ def main(argv=None):
     )
     ap.add_argument("--fused", default="v3")
     ap.add_argument(
+        "--async-words",
+        action="store_true",
+        help="D-749 R4: every mesh round reads its words through ``words_async()`` (device-0 D2H + event) instead of the blocking read",
+    )
+    ap.add_argument(
         "--pcc",
         action="store_true",
         help="D-749 R2: the hidden is judged by PCC >= 0.999 and the proposals by an equal fraction >= 0.75 instead of bit-equal (a numerically different but correct variant, e.g. --fused v3,attn_decode --ref-fused v3)",
@@ -178,6 +183,8 @@ def main(argv=None):
         rows_r = ref.ranks[0].place.read(ref.ranks[0].select_rows(ref.last_hid, k)) if a.mode == "mesh4" else None
         r_out = ref.last_hid = None
         m_out = mesh.step(tap_dev, rin, k)
+        if a.async_words:  # D-749 R4: the non-blocking D2H + event first, ``read`` then consumes it
+            mesh.words_async()
         dm_, nv_m = m_out.read()
         h_m = mesh.ranks[0].place.read(mesh.last_hid) if mesh.last_hid is not None else None
         extra = ""

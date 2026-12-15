@@ -91,14 +91,33 @@ class DraftOutput:
     """The proposals of one round, still on device: ``words`` uint32 [1, 1, 1, 32] (word ``j B + u`` = proposal ``j + 1`` of lane u, compact layout of the D2H buffer); ``read()`` syncs and returns
     ``(draft_token_ids [B, K] int32, num_valid [B] int32)`` after ``iface.check_draft_output``."""
 
-    def __init__(self, words, B: int, k: int, live, rd=None):
+    def __init__(self, words, B: int, k: int, live, rd=None, ra=None, rf=None):
         self.words, self.B, self.k, self.live, self.rd = words, B, k, np.asarray(live, bool), rd or ttnn.to_torch
+        self.ra, self.rf, self.pending = (
+            ra,
+            rf,
+            None,
+        )  # D-749 R4: ``ra(words)`` -> (host, event) enqueued, ``rf(pending)`` -> the host words after the event
         self.num_valid = np.where(self.live, k, 0).astype(
             np.int32
         )  # a live lane's K proposals are always valid (the walk always emits K ids); a dead lane's are dummies
 
+    def start(self):
+        """D-749 R4 (K-H contract): enqueue the non-blocking D2H of the words behind the work already on the queue (trace B's replay) + one event; returns ``(host tensor, event)``. ``read`` then waits on the event only
+        (the host is free in between: the PLE lookup, the uploads). Needs a drafter whose placement has ``read_async``.
+        """
+        if self.ra is None:
+            raise RuntimeError("DraftOutput.start: this drafter has no async read")
+        if self.pending is None:
+            self.pending = self.ra(self.words)
+        return self.pending
+
     def read(self):
-        w = self.rd(self.words).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+        if self.pending is not None:
+            raw, self.pending = self.rf(self.pending), None
+        else:
+            raw = self.rd(self.words)
+        w = raw.reshape(-1).to(torch.int64) & 0xFFFFFFFF
         d = w[: self.k * self.B].reshape(self.k, self.B).t().contiguous().numpy().astype(np.int32)
         iface.check_draft_output(iface.Cfg(self.B, self.k), d, self.num_valid)
         return d, self.num_valid.copy()
@@ -245,7 +264,11 @@ class LockstepDrafter(Drafter):
             (r.stage_round_packed if getattr(r.o, "stage_pack", False) else r.stage_round)(T, ids.reshape(-1))
         words = self._round(taps, x, k)
         self.dlen += adv
-        return DraftOutput(words, B, k, live, self.ranks[0].place.read)
+        pl = self.ranks[0].place
+        self._last_out = DraftOutput(
+            words, B, k, live, pl.read, getattr(pl, "read_async", None), getattr(pl, "read_finish", None)
+        )
+        return self._last_out
 
     def _round(self, taps, x, k):
         """The device part of a round after ``stage_round``: block + selector -> the device words of the walk (the seam ``MeshDrafter`` replaces: all-reduce, merge, traces)."""
