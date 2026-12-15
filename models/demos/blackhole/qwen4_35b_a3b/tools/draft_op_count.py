@@ -4,7 +4,9 @@
 depend on the shapes). Writes JSON for ``draft_cost_table.py``:
 
     cd /home/ttuser/ssinghal/wt/qwen4_dfl_ke && source /home/ttuser/ssinghal/qwen4_program/bin/ke_env.sh && ke_tree_env
-    /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run ke_count -t 1200 -- $PY models/demos/blackhole/qwen4_35b_a3b/tools/draft_op_count.py OUT.json
+    /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run ke_count -t 1200 -- $PY models/demos/blackhole/qwen4_35b_a3b/tools/draft_op_count.py OUT.json [LAYERS [FUSED]]
+
+FUSED = comma list of ``dflash2f.FusedOpts`` fields or ``all``: counts ``DraftFused`` instead (each fused-op launch counts as one program, ``fused_*`` names).
 """
 
 import collections
@@ -36,6 +38,8 @@ LAUNCH = (
     "embedding",
     "topk",
     "to_layout",
+    "fused_dyn_conv",
+    "fused_draft_ring",
 )
 VIEW = ("reshape",)
 
@@ -59,7 +63,22 @@ class Counting:
         return obj
 
 
-def main(out, layers=2):
+def count_fused_ops(cnt):
+    """Count the launches of the fused ops (one generic_op program each) under the calling method, like the ttnn proxy does."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import DraftRingWrite
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv
+
+    for cls, meth, name in ((DynConv, "apply", "fused_dyn_conv"), (DraftRingWrite, "write", "fused_draft_ring")):
+        orig = getattr(cls, meth)
+
+        def w(self, *a, _o=orig, _n=name, **k):
+            cnt.counts[(sys._getframe(1).f_code.co_name, _n)] += 1
+            return _o(self, *a, **k)
+
+        setattr(cls, meth, w)
+
+
+def main(out, layers=2, fused=""):
     import dataclasses
 
     CFG = dataclasses.replace(CFG0, layers=int(layers))
@@ -69,8 +88,18 @@ def main(out, layers=2):
     embed = (torch.randn(CFG.vocab, CFG.hidden, generator=g) * 0.5).to(torch.bfloat16)
     head = (torch.randn(CFG.vocab, CFG.hidden, generator=g) * 0.5).to(torch.bfloat16)
     dev = ttnn.open_device(device_id=0)
-    tt = D.DraftTT(dev, shard_weights(load_raw(d), CFG, 1, 0), CFG, lanes=B, embed=embed, lm_head_shard=head)
     cnt = Counting(ttnn)
+    mk, kw = D.DraftTT, {}
+    if fused:
+        import models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f as F
+
+        fields = F.FusedOpts.__dataclass_fields__
+        want = set(fields) if fused == "all" else set(fused.split(","))
+        assert want <= set(fields), f"unknown fused ops {want - set(fields)}"
+        mk, kw = F.DraftFused, dict(opts=F.FusedOpts(**{f: f in want for f in fields}))
+        F.ttnn = cnt
+        count_fused_ops(cnt)
+    tt = mk(dev, shard_weights(load_raw(d), CFG, 1, 0), CFG, lanes=B, embed=embed, lm_head_shard=head, **kw)
     D.ttnn = cnt  # the module's ttnn name only; the proxy forwards everything else
     p = [20, 50, 100, 140]
     T = D.build_tables(CFG, B, p, p, 4)
@@ -86,7 +115,11 @@ def main(out, layers=2):
     sel = dict(cnt.counts)
     ttnn.close_device(dev)
     fmt = lambda c: {f"{k[0]}.{k[1]}": v for k, v in sorted(c.items())}
-    json.dump(dict(layers=CFG.layers, append=fmt(app), block=fmt(blkc), selector=fmt(sel)), open(out, "w"), indent=1)
+    json.dump(
+        dict(layers=CFG.layers, fused=fused, append=fmt(app), block=fmt(blkc), selector=fmt(sel)),
+        open(out, "w"),
+        indent=1,
+    )
     for name, c in (("append", app), ("block", blkc), ("selector", sel)):
         print(
             name,
@@ -99,4 +132,4 @@ def main(out, layers=2):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], *(sys.argv[2:3]))
+    main(sys.argv[1], *sys.argv[2:4])

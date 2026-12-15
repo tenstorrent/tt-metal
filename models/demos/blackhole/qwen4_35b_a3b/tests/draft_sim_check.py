@@ -80,6 +80,11 @@ def main(argv=None):
     ap.add_argument("--no-selector", action="store_true")
     ap.add_argument("--k", type=int, default=7)
     ap.add_argument(
+        "--fused",
+        default="",
+        help="phase 2: run ttnn/draft/dflash2f.DraftFused with these fused ops (comma list of FusedOpts fields, or 'all'); default = the stock phase 1 program",
+    )
+    ap.add_argument(
         "--bench-path",
         action="store_true",
         help="the G-E1 bench's setup: ONE shared device embed table, rings bulk-loaded from the host mirror after the warm-up (DraftTT.load_ring)",
@@ -124,14 +129,25 @@ def main(argv=None):
         embed = ttnn.from_torch(
             embed, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
+    mk = DraftTT
+    kw = {}
+    if a.fused:
+        from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import DraftFused, FusedOpts
+
+        fields = FusedOpts.__dataclass_fields__
+        want = set(fields) if a.fused == "all" else set(a.fused.split(","))
+        assert want <= set(fields), f"unknown fused ops {want - set(fields)}"
+        mk, kw = DraftFused, dict(opts=FusedOpts(**{f: f in want for f in fields}))
+        print("fused ops:", sorted(want), flush=True)
     ranks = [
-        DraftTT(
+        mk(
             dev,
             shard_weights(raw, CFG, a.tp, r),
             CFG,
             lanes=B,
             embed=embed,
             lm_head_shard=head[r * per : (r + 1) * per],
+            **kw,
         )
         for r in range(a.tp)
     ]

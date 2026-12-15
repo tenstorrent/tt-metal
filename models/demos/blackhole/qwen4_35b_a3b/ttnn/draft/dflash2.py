@@ -54,6 +54,8 @@ class RoundTables:
     blk_hit: torch.Tensor
     blk_keep: torch.Tensor
     mask: torch.Tensor  # [lanes, 1, 4 heads * 8, RS] additive
+    p_ctx: tuple = ()  # [lanes] anchor positions of the D5 append / of the draft block: the device ring op builds its slots from them (``fused/draft_ring``)
+    p_blk: tuple = ()
 
 
 def _hit_keep(rows_lane, rows_slot, lanes, rs, dt=torch.bfloat16):
@@ -74,7 +76,7 @@ def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=to
     ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
     bh, bk = _hit_keep([r // LANE_ROWS for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
     mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt).unsqueeze(1)
-    return RoundTables(cc, cs, ch, ck, bc, bs, bh, bk, mask)
+    return RoundTables(cc, cs, ch, ck, bc, bs, bh, bk, mask, tuple(int(x) for x in p_ctx), tuple(int(x) for x in p_blk))
 
 
 class DraftTT:
@@ -215,6 +217,11 @@ class DraftTT:
         ttnn.deallocate(placed)
         ttnn.deallocate(kept)
 
+    def ring_rows(self, l, k, v, T):
+        """The ring write of layer l's K / V rows (the stock hit / keep chain; ``DraftFused`` overrides it with the one-program op): ``T`` = the block tables (dict) or the D5 tables (dict)."""
+        self.ring_write(self.ringK[l], k, T["hit"], T["keep"])
+        self.ring_write(self.ringV[l], v, T["hit"], T["keep"])
+
     def conv(self, x, kps, bases, which):
         """Dynamic grouped 2-tap conv (``mirror.conv``, conv_exact): x [1,1,32,h] bf16 -> (out bf16, [delta0, delta1] of the OTHER conv, fp32 [1,1,32,G])."""
         d = [self.mm(x, kp, FP32) for kp in kps]  # pre0, pre1, post0, post1 [1,1,32,G] fp32
@@ -241,8 +248,7 @@ class DraftTT:
         v = self.mm(xs, W["wv"])
         q = self.rope(q, T["cosq"], T["sinq"], self.rot_q)
         k = self.rope(k, T["cosk"], T["sink"], self.rot_k)
-        self.ring_write(self.ringK[l], k, T["hit"], T["keep"])
-        self.ring_write(self.ringV[l], v, T["hit"], T["keep"])
+        self.ring_rows(l, k, v, T)
         # Q [32 lane-major rows, qh*hd] -> [lanes, 1, qh * 8 (head, row), hd]
         q4 = ttnn.to_layout(q, RM)
         q4 = ttnn.reshape(q4, (B, LANE_ROWS, qh, hd))
@@ -290,8 +296,7 @@ class DraftTT:
             k = ttnn.to_layout(ttnn.slice(kv, (0, 0, 0, 0), (1, 1, self.n, hd)), TILE)
             v = ttnn.to_layout(ttnn.slice(kv, (0, 0, 0, hd), (1, 1, self.n, 2 * hd)), TILE)
             k = self.rope(self.rms(k, self.L[l]["k_norm"]), d["cos"], d["sin"], self.rot_k)
-            self.ring_write(self.ringK[l], k, d["hit"], d["keep"])
-            self.ring_write(self.ringV[l], v, d["hit"], d["keep"])
+            self.ring_rows(l, k, v, d)
             for t in (kv, k, v):
                 ttnn.deallocate(t)
         ttnn.deallocate(ctxh)

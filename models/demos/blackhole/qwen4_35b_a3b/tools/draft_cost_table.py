@@ -4,7 +4,9 @@
 per-layer = difference) and the real shapes. Modelled microseconds are [E]: 12 us per program (the plan's dispatch-bound convention for tiny tensors: ~250-300 programs = 3-4 ms) plus the
 DRAM-bound excess of the big weight reads (460 GB/s per chip, the measured lm_head rate: 127 MB bf8 in 276 us). Fused-op scenarios replace measured stock programs by one program each.
 
-    python tools/draft_cost_table.py OPCOUNT_L1.json OPCOUNT_L2.json > DRAFT_COST.md
+    python tools/draft_cost_table.py OPCOUNT_L1.json OPCOUNT_L2.json [FUSED_L1.json FUSED_L2.json] > DRAFT_COST.md
+
+The optional pair is ``draft_op_count.py ... LAYERS all`` (``DraftFused``): its MEASURED programs replace the modelled S2 row.
 """
 
 import json
@@ -36,6 +38,8 @@ LAUNCH = (
     "embedding",
     "topk",
     "to_layout",
+    "fused_dyn_conv",
+    "fused_draft_ring",
 )
 
 
@@ -43,7 +47,18 @@ def progs(c):
     return sum(v for k, v in c.items() if k.split(".")[1] in LAUNCH)
 
 
-def main(f1, f2):
+def measured(f1, f2):
+    """Programs of one 5-layer round from two layer-count runs (per layer = difference), stage by stage."""
+    a, b = json.load(open(f1)), json.load(open(f2))
+    out = {}
+    for st in ("append", "block"):
+        per = progs(b[st]) - progs(a[st])
+        out[st] = (progs(a[st]) - per, per)
+    out["selector"] = (progs(a["selector"]), 0)
+    return out, a, b
+
+
+def main(f1, f2, g1=None, g2=None):
     a, b = json.load(open(f1)), json.load(open(f2))
     out = []
     P = out.append
@@ -103,6 +118,12 @@ def main(f1, f2):
     ):
         ms = t(n, extra)
         P(f"| {name} | {n} | {ms:.2f} ms | {'STOP (> 6.0)' if ms > 6 else 'above gate' if ms > 4 else 'inside gate'} |")
+    if g1:
+        m, ga, gb = measured(g1, g2)
+        n = sum(pre + LAYERS * per for pre, per in m.values()) + walk
+        P(
+            f"| S2m MEASURED `DraftFused` conv + ring (draft_op_count on ttsim: D5 {m['append'][0]} + {LAYERS} x {m['append'][1]}, D6 {m['block'][0]} + {LAYERS} x {m['block'][1]}, selector {m['selector'][0]}, walk 1) | {n} | {t(n, base_ex):.2f} ms | {'inside gate' if t(n, base_ex) <= 4 else 'above gate'} |"
+        )
     sel_ms = t(sel + walk, ex(135.5))
     serial = (
         sel + 6 * 7
@@ -120,4 +141,4 @@ def main(f1, f2):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main(*sys.argv[1:5])
