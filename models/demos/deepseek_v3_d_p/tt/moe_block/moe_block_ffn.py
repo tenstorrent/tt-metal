@@ -356,7 +356,8 @@ class TtMoEBlockFfn:
         the block's plans, so two blocks may need differently packed weights:
         * the head's (prepare_moe_head_weights): its planned layout's GX x GY matmul cores (the regions, GY K blocks
           dealt round-robin over a column's cores), MT (the gate / up and down pass widths) and K step KB (the blocks'
-          K rows), and the shared expert's weight dtype - not NCH or NIT (row chunks / router iterations);
+          K rows), whether a latent model may mix latent tiles into gate/up passes, and the shared weight dtype.
+          HeadSizing allows mixed passes only with multiple row chunks, which changes the packed weight stream;
         * the routed experts' (flat_gather): the flat plan's _ROUTED_PACKING fields.
         The tail's W' (prepare_moe_tail_weights) is laid out by the engine's columns and K ranges, from the grid and
         the model's dims - the same at every chunk."""
@@ -368,6 +369,7 @@ class TtMoEBlockFfn:
             lay.engine_rows,
             lay.row_tiles_per_core,
             lay.k_step_tiles,
+            self.dims.latent_dim is not None and lay.row_chunks > 1,
             str(block.dtypes.shared_weights),
         )
         return head, self._routed_key(self._routed_layout(block))
