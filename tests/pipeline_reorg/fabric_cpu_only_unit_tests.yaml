@@ -35,7 +35,7 @@
   cmd: ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --group fabric-builder-inter-domain
   skus:
     cpu_medium:
-      timeout: 6  # two mock Galaxy-half fabric builds, ~1.5 min each
+      timeout: 10  # four mock Galaxy-half fabric builds (host RDMA off and on per half), ~2 min each
   team: scaleout
   budget_type: unit
   arch: wormhole_b0
