@@ -9,26 +9,22 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_log.h"
+#include "ckernel_sfpu_sqrt_custom.h"
 
 #include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// 1/sqrt(v): sfpu_sqrt_custom's 0x5f37 seed and two Newton steps, without its guard. HALF_FIRST multiplies
-// approx * (-v/2) before * approx, so v = 0 stays finite instead of overflowing approx * approx to inf.
-template <bool HALF_FIRST>
+// 1/sqrt(v): sfpu_sqrt_custom's 0x5f37 seed and two Newton steps, without its guard.
 sfpi_inline sfpi::vFloat erfinv_rsqrt(sfpi::vFloat v) {
     sfpi::vUInt magic = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::sFloat16b(0x5f37)));
     sfpi::vFloat approx = sfpi::as<sfpi::vFloat>(magic - (sfpi::as<sfpi::vUInt>(v) >> 1));
     sfpi::vFloat neg_half_val = v * -0.5f;
 #pragma GCC unroll 2
     for (int i = 0; i < 2; i++) {
-        if constexpr (HALF_FIRST) {
-            approx = ((approx * neg_half_val) * approx + 1.5f) * approx;
-        } else {
-            approx = ((approx * approx) * neg_half_val + 1.5f) * approx;
-        }
+        approx = ((approx * approx) * neg_half_val + 1.5f) * approx;
     }
     return approx;
 }
@@ -41,25 +37,31 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     // Where a is a polynomial coefficient used in the approximation of the error function (and reused in inverse error
     // function)
 
-    // log(a), a = 1 - x^2: calculate_log_body's reduction (a = 2^k * m, m in [0.75, 1.5)) without its normalisation
-    // and its a < +inf test, as a is never -0, subnormal or +inf here. +NaN compares above 0 on Quasar, so m = a * 2^-k
-    // carries it to the result.
-    // log1p(m - 1) uses minimax coefficients for [-0.25, 0.5) (max error 8.8e-5, the bf16 log's are 8.9e-4).
-    sfpi::vFloat a = 1.0f - x * x;
-    sfpi::vInt e = sfpi::as<sfpi::vInt>(a) - sfpi::as<sfpi::vInt>(sfpi::vFloat(0.75f));
-    e = sfpi::as<sfpi::vInt>(sfpi::setman(sfpi::as<sfpi::vFloat>(e), 0));
-    sfpi::vFloat e_float = sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(e), sfpi::RoundMode::Nearest);
-    sfpi::vFloat m = a * sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(sfpi::vFloat(1.0f)) - e) - 1.0f;
-    sfpi::vFloat log_value = std::numeric_limits<float>::quiet_NaN();  // |x| > 1
-    v_if(a >= 0.0f) {
-        log_value = a - sfpi::approx_recip(a);  // a = +0 (x = +/-1): -inf
-        v_and(a > 0.0f);
-        sfpi::vFloat r = sfpi::vFloat(-0.1796875f) * m + sfpi::vConstFloatPrgm1;
-        r = r * m + sfpi::vConstFloatPrgm2;
-        r = r * (m * m) + m;
-        log_value = e_float * sfpi::vConstFloatPrgm0 + r;
+    sfpi::vFloat log_value;
+    if constexpr (is_fp32_dest_acc_en) {
+        // Compute log(1 - x^2)
+        log_value = calculate_log_body<false, false, false>(1.0f - x * x, 0);
+    } else {
+        // log(a), a = 1 - x^2: calculate_log_body's reduction (a = 2^k * m, m in [0.75, 1.5)) without its
+        // normalisation and its a < +inf test, as a is never -0, subnormal or +inf here. +NaN compares above 0 on
+        // Quasar, so m = a * 2^-k carries it to the result.
+        // log1p(m - 1) uses minimax coefficients for [-0.25, 0.5) (max error 8.8e-5, the bf16 log's are 8.9e-4).
+        sfpi::vFloat a = 1.0f - x * x;
+        sfpi::vInt e = sfpi::as<sfpi::vInt>(a) - sfpi::as<sfpi::vInt>(sfpi::vFloat(0.75f));
+        e = sfpi::as<sfpi::vInt>(sfpi::setman(sfpi::as<sfpi::vFloat>(e), 0));
+        sfpi::vFloat e_float = sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(e), sfpi::RoundMode::Nearest);
+        sfpi::vFloat m = a * sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(sfpi::vFloat(1.0f)) - e) - 1.0f;
+        log_value = std::numeric_limits<float>::quiet_NaN();  // |x| > 1
+        v_if(a >= 0.0f) {
+            log_value = a - sfpi::approx_recip(a);  // a = +0 (x = +/-1): -inf
+            v_and(a > 0.0f);
+            sfpi::vFloat r = sfpi::vFloat(-0.1796875f) * m + sfpi::vConstFloatPrgm1;
+            r = r * m + sfpi::vConstFloatPrgm2;
+            r = r * (m * m) + m;
+            log_value = e_float * sfpi::vConstFloatPrgm0 + r;
+        }
+        v_endif;
     }
-    v_endif;
 
     // Paper sets a constant a = 0.147.
     // This constant is used to compute two constant expressions:
@@ -70,21 +72,25 @@ sfpi_inline sfpi::vFloat calculate_erfinv_body(sfpi::vFloat x) {
     sfpi::vFloat tmp = TwoPiA + -0.5f * log_value;
 
     // calculated_value = temp + sqrt( temp^2 - log_value / a)
-    // sfpu_sqrt_custom: calculated_value >= 18.75 on finite lanes, so only +inf (x = +/-1) and +NaN skip it;
-    // -NaN runs the Newton steps and stays NaN.
     sfpi::vFloat calculated_value = tmp * tmp - log_value * OneDivA;
-    sfpi::vFloat intermediate_result = calculated_value;
-    v_if(calculated_value < std::numeric_limits<float>::infinity()) {
-        intermediate_result = erfinv_rsqrt<false /*HALF_FIRST*/>(calculated_value) * calculated_value;
+    sfpi::vFloat intermediate_result;
+    if constexpr (is_fp32_dest_acc_en) {
+        intermediate_result = sfpu_sqrt_custom<false>(calculated_value);
+    } else {
+        // sfpu_sqrt_custom: calculated_value >= 18.75 on finite lanes, so only +inf (x = +/-1) and +NaN skip it;
+        // -NaN runs the Newton steps and stays NaN.
+        intermediate_result = calculated_value;
+        v_if(calculated_value < std::numeric_limits<float>::infinity()) {
+            intermediate_result = erfinv_rsqrt(calculated_value) * calculated_value;
+        }
+        v_endif;
     }
-    v_endif;
     calculated_value = tmp + intermediate_result;
 
+    // result = sqrt(calculated_value)
     sfpi::vFloat result;
     if constexpr (is_fp32_dest_acc_en) {
-        // result = sqrt(calculated_value) with no guard: HALF_FIRST keeps v = 0 at 0 (inf * -0 would be NaN) and
-        // gives +inf for v = +inf (x = +/-1); NaN stays NaN.
-        result = erfinv_rsqrt<true /*HALF_FIRST*/>(calculated_value) * calculated_value;
+        result = sfpu_sqrt_custom<false>(calculated_value);
     } else {
         // 16-bit Dest: hardware sqrt plus one Newton step.
         result = sfpi::approx_sqrt(calculated_value);
@@ -110,12 +116,16 @@ inline void calculate_erfinv() {
     }
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = true>
 void erfinv_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 0.693147182f * 1.19209290e-7f;  // ln(2) * 2^-23: the exponent arrives as k << 23
-    sfpi::vConstFloatPrgm1 = 0.34233272f;
-    sfpi::vConstFloatPrgm2 = -0.50469192f;
+    if constexpr (is_fp32_dest_acc_en) {
+        log_init<false, false, false>();
+    } else {
+        sfpi::vConstFloatPrgm0 = 0.693147182f * 1.19209290e-7f;  // ln(2) * 2^-23: the exponent arrives as k << 23
+        sfpi::vConstFloatPrgm1 = 0.34233272f;
+        sfpi::vConstFloatPrgm2 = -0.50469192f;
+    }
 }
 
 }  // namespace sfpu

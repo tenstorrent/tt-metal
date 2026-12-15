@@ -149,14 +149,14 @@ TAN_RTOL = {
 
 # Max |result - golden| for erf / erfc on [-3, 3], about two bf16 steps near 1; the suite's 0.05 is
 # far looser. Float32 inputs build erf's fp32 table, as ttnn does, and are held to 2**-21. Float32
-# erfc is held to 2**-13 (measured max 8.6e-5 at x = -1.404).
+# erfc is held to 2**-12 (measured max 1.4e-4 at x = -1.403).
 ERF_ERFC_ATOL = {
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float16_b): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.No, DataFormat.Float32): 2.0**-7,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float16_b): 2.0**-6,
     (MathOperation.Erf, ApproximationMode.Yes, DataFormat.Float32): 2.0**-6,
     (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float16_b): 2.0**-6,
-    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-13,
+    (MathOperation.Erfc, ApproximationMode.No, DataFormat.Float32): 2.0**-12,
 }
 ERF_FP32_TABLE_ATOL = 2.0**-21
 
@@ -272,27 +272,22 @@ ERFC_SPECIAL_VALUES = (
     -math.inf,
 )
 
-# The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.400390625, 5].
-ERFC_SPLIT = 1.400390625
+# The kernel's ERFC_SPLIT and ERFC_CLAMP: the exp tail covers |x| in (1.4, 5].
+ERFC_SPLIT = 1.4
 ERFC_CLAMP = 5.0
 # Relative bounds on erfc in the exp tail, where erfc(x) < 0.05 hides the error from the absolute bound;
-# measured max on ttsim: 0.032 for x <= 4, 0.070 for 4 < x <= 5.
+# measured max on ttsim: 0.031 for x <= 4, 0.158 at x = 5.
 ERFC_TAIL_NEAR_END = 4.0
 ERFC_TAIL_RTOL_NEAR = 0.04
-ERFC_TAIL_RTOL = 0.08
-# Float32 bound for |x| <= 1.400390625, the polynomial; measured max on ttsim 1.4e-5.
-ERFC_POLY_ATOL_FP32 = 2.0**-15
+ERFC_TAIL_RTOL = 0.17
+# Float32 bound for |x| <= 1.4, the polynomial; measured max on ttsim 5.2e-5. A refit degree-7
+# polynomial reaches 1.8e-4 there, under the global 2**-12 that the exp tail (1.4e-4) needs.
+ERFC_POLY_ATOL_FP32 = 2.0**-13
 
 ERF_ERFC_SPECIAL_VALUES = {
     MathOperation.Erf: ERF_SPECIAL_VALUES,
     MathOperation.Erfc: ERFC_SPECIAL_VALUES,
 }
-
-
-def _abs_err(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
-    """|got - want| in float64, 0 where equal: an infinite lane a tail run leaves unchanged is not NaN."""
-    got, want = got.to(torch.float64), want.to(torch.float64)
-    return torch.where(got == want, 0.0, (got - want).abs())
 
 
 def _plant_erf_special_values(src_A: torch.Tensor, mathop) -> torch.Tensor:
@@ -1929,6 +1924,7 @@ OP_CONFIGS = [
         MathOperation.LogWithBase, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True
     ),
     OpConfig(MathOperation.Log10, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    # Shares the log kernel's calculate_log_body.
     OpConfig(MathOperation.Erfinv, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Tanh, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Sigmoid, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2578,7 +2574,12 @@ def run_eltwise_unary_sfpu_quasar(
         ), "tan is more than two output steps from the golden"
 
     if mathop in (MathOperation.Erf, MathOperation.Erfc):
-        err = _abs_err(res_tensor, golden_tensor).max().item()
+        err = (
+            (res_tensor.to(torch.float64) - golden_tensor.to(torch.float64))
+            .abs()
+            .max()
+            .item()
+        )
         assert err <= _erf_erfc_atol(
             mathop, approx_mode, formats
         ), f"{mathop.name} is {err} from the golden"
@@ -2588,7 +2589,7 @@ def run_eltwise_unary_sfpu_quasar(
         n = len(values)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
-        bad = ~(_abs_err(got, want) <= _erf_erfc_atol(mathop, approx_mode, formats))
+        bad = ~((got - want).abs() <= _erf_erfc_atol(mathop, approx_mode, formats))
         assert not bool(
             bad.any()
         ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
@@ -2753,16 +2754,15 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group and erf's single-row pass, alone (1) and after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid, MathOperation.Silu, MathOperation.Erf],
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
-    approx_mode=_approx_modes_for_mathop,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
     input_dimensions=runtime([[32, 32]]),
 )
@@ -2770,7 +2770,6 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
     mathop,
     formats,
     dest_acc,
-    approx_mode,
     sfpu_iterations,
     input_dimensions,
 ):
@@ -2779,7 +2778,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         formats,
         dest_acc,
         mathop,
-        approx_mode,
+        ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
     )

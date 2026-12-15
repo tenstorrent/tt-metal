@@ -37,5 +37,11 @@ ALWI void erfinv_tile(uint32_t idst) {
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void erfinv_tile_init() { MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX))); }
+ALWI void erfinv_tile_init() {
+#ifdef ARCH_QUASAR
+    MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX, DST_ACCUM_MODE)));
+#else
+    MATH(SFPU_UNARY_INIT_FN(erfinv, sfpu::erfinv_init, (APPROX)));
+#endif
+}
 }  // namespace ckernel
