@@ -657,3 +657,4 @@ RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_
 - 22:13 AB.2 PASS -> 958c89644f5: shipped rule faster in all 22 differing cell-kinds (mean -1.2 / -1.3 ms, max -2.6), no loss; controls +-0.3 ms; cutoffs stay. Trace page updated (MI.1 running).
 - 22:38 MI.1 PASS -> 447f9a44a25 (MoE combine: 29 % of the call is the slowest chip's excess rows; ranked options all need the owner's MoE word). Trace page updated; MB.1 running.
 - 23:17 MB.1 PASS -> 0693d6c5197 (MoE balance: per-chip ~2x, costs 5.3-6.1 ms; static placement -2.4 / -1.6 ms best; replicas net ~0; replica branch 5621 commits behind, not applicable). Trace page updated; IX.5 running.
+- 23:42 IX.5 PASS -> 33da8a33062 (indexer score: ~80 % of a 1M call is per-(tile, head) overhead; option 1 trim it, exact, -2.4..-4.7 ms at 1M). All four investigations done; queue empty. Trace page updated.
