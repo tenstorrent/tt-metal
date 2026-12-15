@@ -3,15 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -438,56 +434,66 @@ ttnn::device_operation::ProgramArtifacts NlpCreateHeadsBoltzDeviceOperation::Int
 
 namespace {
 
-// Address runtime-arg slots of the Sharded reader/writer: the input shard bases, which the kernels read the heads from
-// by shard id and byte offset.  They are re-applied on every cache hit by override_runtime_arguments().
-constexpr uint32_t kShardedReaderKernelIdx = 0;  // reader is pushed first in create_descriptor()
-constexpr uint32_t kShardedWriterKernelIdx = 1;  // writer is pushed second
-constexpr uint32_t kQAddrIdx = 5;                // input Q base
-constexpr uint32_t kKVAddrIdx = 12;              // input KV base (the fused input's base without a KV input)
-
-struct ShardedCoreArgs {
-    CoreCoord core;
-    std::vector<uint32_t> reader_args;
-    std::vector<uint32_t> writer_args;
-};
-
-// Single source of truth for the Sharded per-core reader/writer runtime args.  create_descriptor() emplaces these on
-// a cache miss; override_runtime_arguments() re-derives them and patches only the address slots on every cache hit.
-std::vector<ShardedCoreArgs> build_sharded_core_args(
-    const NlpCreateHeadsBoltzDeviceOperation::operation_attributes_t& operation_attributes,
+// The five tensor bindings of both factories (the KV input when present), re-supplied on every cache hit.
+decltype(ProgramRunArgs::tensor_args) qkv_tensor_run_args(
     const NlpCreateHeadsBoltzDeviceOperation::tensor_args_t& tensor_args,
     NlpCreateHeadsBoltzDeviceOperation::tensor_return_value_t& output) {
+    decltype(ProgramRunArgs::tensor_args) run_tensor_args = {
+        {TensorParamName{"input_q"}, tensor_args.input_tensor_q.mesh_tensor()},
+        {TensorParamName{"q"}, std::get<0>(output).mesh_tensor()},
+        {TensorParamName{"k"}, std::get<1>(output).mesh_tensor()},
+        {TensorParamName{"v"}, std::get<2>(output).mesh_tensor()},
+    };
+    if (tensor_args.input_tensor_kv.has_value()) {
+        run_tensor_args.emplace(TensorParamName{"input_kv"}, tensor_args.input_tensor_kv->mesh_tensor());
+    }
+    return run_tensor_args;
+}
+
+}  // namespace
+
+ttnn::device_operation::ProgramArtifacts NlpCreateHeadsBoltzDeviceOperation::Sharded::create_program_artifacts(
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
+    // One kernel source, four specs: the reader-config and writer-config instances, each once for the cores that also
+    // hold a K/V output shard and once for the cores that hold a Q output shard only.
+    const KernelSpecName READER_KV{"reader_kv"};
+    const KernelSpecName WRITER_KV{"writer_kv"};
+    const KernelSpecName READER_Q{"reader_q"};
+    const KernelSpecName WRITER_Q{"writer_q"};
+    const TensorParamName INPUT_Q{"input_q"};
+    const TensorParamName INPUT_KV{"input_kv"};
+    const TensorParamName Q{"q"};
+    const TensorParamName K{"k"};
+    const TensorParamName V{"v"};
+
     const auto& input_tensor = tensor_args.input_tensor_q;
     const auto& input_tensor_kv = tensor_args.input_tensor_kv;
+    const bool read_from_input_tensor_kv = input_tensor_kv.has_value();
+    auto& output = tensor_return_value;
     auto head_dim = operation_attributes.head_dim;
     auto num_q_heads = operation_attributes.num_q_heads;
     auto num_kv_heads = operation_attributes.num_kv_heads;
 
     tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-    const bool read_from_input_tensor_kv = input_tensor_kv.has_value();
     uint32_t single_tile_size = tt::tile_size(cb_data_format);
     uint32_t head_tiles = head_dim / TILE_WIDTH;
     uint32_t head_size = head_tiles * single_tile_size;
 
-    auto q_shard_spec = std::get<0>(output).shard_spec().value();
-    auto q_cores = q_shard_spec.grid;
+    auto q_cores = std::get<0>(output).shard_spec().value().grid;
+    auto k_cores = std::get<1>(output).shard_spec().value().grid;
 
     uint32_t per_core_out_q_heads = num_q_heads / q_cores.num_cores();
     uint32_t per_risc0_out_q_heads = div_up(per_core_out_q_heads, 2);
     uint32_t per_risc1_out_q_heads = per_core_out_q_heads / 2;
     uint32_t per_core_in_q_heads = num_q_heads / input_tensor.shard_spec().value().num_cores();
 
-    auto k_shard_spec = std::get<1>(output).shard_spec().value();
-    auto k_cores = k_shard_spec.grid;
-    auto k_num_tiles = k_shard_spec.shape[0] * k_shard_spec.shape[1] / TILE_HW;
-
     uint32_t per_core_out_kv_heads = num_kv_heads / k_cores.num_cores();
     uint32_t per_core_in_kv_heads =
         num_kv_heads / (read_from_input_tensor_kv ? input_tensor_kv.value().shard_spec().value().num_cores()
                                                   : input_tensor.shard_spec().value().num_cores());
 
-    uint32_t q_addr = input_tensor.mesh_buffer().address();
-    uint32_t kv_addr = read_from_input_tensor_kv ? input_tensor_kv.value().mesh_buffer().address() : q_addr;
     // Byte offsets of the K and V sections in a source shard: after the Q heads in a fused shard.
     uint32_t k_section_offset = read_from_input_tensor_kv ? 0 : per_core_in_q_heads * head_size;
     uint32_t v_section_offset = k_section_offset + per_core_in_kv_heads * head_size;
@@ -502,6 +508,99 @@ std::vector<ShardedCoreArgs> build_sharded_core_args(
         num_cores,
         cores.size());
 
+    Group<TensorParameter> tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_Q, .spec = input_tensor.tensor_spec()},
+        TensorParameter{.unique_id = Q, .spec = std::get<0>(output).tensor_spec()},
+        TensorParameter{.unique_id = K, .spec = std::get<1>(output).tensor_spec()},
+        TensorParameter{.unique_id = V, .spec = std::get<2>(output).tensor_spec()},
+    };
+    if (read_from_input_tensor_kv) {
+        tensor_parameters.push_back(TensorParameter{.unique_id = INPUT_KV, .spec = input_tensor_kv->tensor_spec()});
+    }
+
+    // Each kernel instance reads its heads straight into this core's output shards, through the output tensors'
+    // node-local bindings. The K/V output shards exist on k_cores only (a prefix of q_cores in row-major order), so
+    // the K/V outputs are bound from kernel specs placed on k_cores alone; the remaining Q cores bind the Q output
+    // only.
+    const CoreRangeSet q_only_cores = q_cores.subtract(k_cores);
+    const bool has_q_only_cores = q_only_cores.num_cores() > 0;
+
+    auto make_instance = [&](const KernelSpecName& unique_id, bool is_reader_instance, bool reads_kv_heads) {
+        KernelSpec instance{
+            .unique_id = unique_id,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
+                "reader_tm_tile_layout_nlp_create_qkv_heads_boltz_sharded.cpp",
+            // Both instances write disjoint head ranges of the Q output shard.
+            .tensor_bindings =
+                {
+                    TensorBinding{
+                        .tensor_parameter_name = INPUT_Q,
+                        .accessor_name = "input_q",
+                    },
+                    TensorBinding{
+                        .tensor_parameter_name = Q,
+                        .accessor_name = "q_out",
+                    },
+                },
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names = {"remote_q_head_start_idx", "start_q_shard_id"},
+                    .common_runtime_arg_names = {"head_size", "num_q_heads", "num_q_heads_per_core", "q_offset"},
+                },
+            .hw_config = is_reader_instance ? ttnn::create_reader_datamovement_config()
+                                            : ttnn::create_writer_datamovement_config(),
+        };
+        if (reads_kv_heads) {
+            instance.compiler_options.defines.emplace("READ_KV_HEADS", "1");
+            // The reader instance fills the K output shard, the writer instance the V output shard.
+            instance.tensor_bindings.push_back(TensorBinding{
+                .tensor_parameter_name = is_reader_instance ? K : V,
+                .accessor_name = "kv_out",
+            });
+            if (read_from_input_tensor_kv) {
+                instance.compiler_options.defines.emplace("READ_FROM_INPUT_TENSOR_KV", "1");
+                instance.tensor_bindings.push_back(TensorBinding{
+                    .tensor_parameter_name = INPUT_KV,
+                    .accessor_name = "input_kv",
+                });
+            }
+            for (const char* name : {"remote_kv_head_start_idx", "start_kv_shard_id"}) {
+                instance.runtime_arg_schema.runtime_arg_names.push_back(name);
+            }
+            for (const char* name : {"num_kv_heads", "num_kv_heads_per_core", "kv_section_offset"}) {
+                instance.runtime_arg_schema.common_runtime_arg_names.push_back(name);
+            }
+        }
+        return instance;
+    };
+
+    Group<KernelSpec> kernels = {
+        make_instance(READER_KV, /*is_reader_instance=*/true, /*reads_kv_heads=*/true),
+        make_instance(WRITER_KV, /*is_reader_instance=*/false, /*reads_kv_heads=*/true),
+    };
+    Group<WorkUnitSpec> work_units = {
+        WorkUnitSpec{
+            .name = "kv_cores",
+            .kernels = {READER_KV, WRITER_KV},
+            .target_nodes = k_cores,
+        },
+    };
+    if (has_q_only_cores) {
+        kernels.push_back(make_instance(READER_Q, /*is_reader_instance=*/true, /*reads_kv_heads=*/false));
+        kernels.push_back(make_instance(WRITER_Q, /*is_reader_instance=*/false, /*reads_kv_heads=*/false));
+        work_units.push_back(WorkUnitSpec{
+            .name = "q_only_cores",
+            .kernels = {READER_Q, WRITER_Q},
+            .target_nodes = q_only_cores,
+        });
+    }
+
+    KernelRunArgs reader_kv_run_args{.kernel = READER_KV};
+    KernelRunArgs writer_kv_run_args{.kernel = WRITER_KV};
+    KernelRunArgs reader_q_run_args{.kernel = READER_Q};
+    KernelRunArgs writer_q_run_args{.kernel = WRITER_Q};
+
     uint32_t remote_q_head_start_idx = 0;
     uint32_t remote_kv_head_start_idx = 0;
     uint32_t q_shard_id = 0, kv_shard_id = 0;
@@ -509,42 +608,27 @@ std::vector<ShardedCoreArgs> build_sharded_core_args(
     uint32_t remote_q_read = 0;
     uint32_t remote_kv_read = 0;
 
-    std::vector<ShardedCoreArgs> result;
-    result.reserve(num_cores);
     for (uint32_t i = 0; i < num_cores; ++i) {
         const auto& core = cores[i];
         bool read_kv_heads = i < k_cores.num_cores();
-        std::vector<uint32_t> reader_runtime_args = {
-            head_size,
-            per_risc0_out_q_heads,
-            per_core_in_q_heads,
-            remote_q_head_start_idx,
-            q_shard_id,
-            q_addr,
-            0,
-            read_kv_heads,
-            per_core_out_kv_heads,
-            per_core_in_kv_heads,
-            remote_kv_head_start_idx,
-            kv_shard_id,
-            kv_addr,
-            k_section_offset,
-            k_num_tiles,
-        };
+        KernelRunArgs& reader_run_args = read_kv_heads ? reader_kv_run_args : reader_q_run_args;
+        KernelRunArgs& writer_run_args = read_kv_heads ? writer_kv_run_args : writer_q_run_args;
+
+        // Reader instance: the first per_risc0 heads of this core's Q output shard.
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
+            core,
+            {{"remote_q_head_start_idx", remote_q_head_start_idx}, {"start_q_shard_id", q_shard_id}});
 
         remote_q_read += per_risc0_out_q_heads;
         q_shard_id = remote_q_read / per_core_in_q_heads;
         remote_q_head_start_idx = (remote_q_head_start_idx + per_risc0_out_q_heads) % per_core_in_q_heads;
 
-        // Reader gets the args as built above (risc0 values); writer gets the same vector with the risc1 q values and
-        // the V section offset.
-        std::vector<uint32_t> writer_runtime_args = reader_runtime_args;
-
-        writer_runtime_args[1] = per_risc1_out_q_heads;
-        writer_runtime_args[3] = remote_q_head_start_idx;
-        writer_runtime_args[4] = q_shard_id;
-        writer_runtime_args[6] = per_risc0_out_q_heads * head_size;
-        writer_runtime_args[13] = v_section_offset;
+        // Writer instance: the remaining heads, written after the reader instance's.
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"remote_q_head_start_idx", remote_q_head_start_idx}, {"start_q_shard_id", q_shard_id}});
 
         if (per_risc1_out_q_heads > 0) {
             remote_q_read += per_risc1_out_q_heads;
@@ -553,158 +637,79 @@ std::vector<ShardedCoreArgs> build_sharded_core_args(
         }
 
         if (read_kv_heads) {
+            // Both instances start at the same K/V head: the reader reads it from the K section, the writer from V.
+            for (KernelRunArgs* run_args : {&reader_run_args, &writer_run_args}) {
+                AddRuntimeArgsForNode(
+                    run_args->runtime_arg_values,
+                    core,
+                    {{"remote_kv_head_start_idx", remote_kv_head_start_idx}, {"start_kv_shard_id", kv_shard_id}});
+            }
             remote_kv_read += per_core_out_kv_heads;
             kv_shard_id = remote_kv_read / per_core_in_kv_heads;
             remote_kv_head_start_idx = (remote_kv_head_start_idx + per_core_out_kv_heads) % per_core_in_kv_heads;
         }
-
-        result.push_back({core, std::move(reader_runtime_args), std::move(writer_runtime_args)});
     }
 
-    return result;
+    reader_kv_run_args.common_runtime_arg_values = {
+        {"head_size", head_size},
+        {"num_q_heads", per_risc0_out_q_heads},
+        {"num_q_heads_per_core", per_core_in_q_heads},
+        {"q_offset", 0u},
+        {"num_kv_heads", per_core_out_kv_heads},
+        {"num_kv_heads_per_core", per_core_in_kv_heads},
+        {"kv_section_offset", k_section_offset},
+    };
+    writer_kv_run_args.common_runtime_arg_values = {
+        {"head_size", head_size},
+        {"num_q_heads", per_risc1_out_q_heads},
+        {"num_q_heads_per_core", per_core_in_q_heads},
+        {"q_offset", per_risc0_out_q_heads * head_size},
+        {"num_kv_heads", per_core_out_kv_heads},
+        {"num_kv_heads_per_core", per_core_in_kv_heads},
+        {"kv_section_offset", v_section_offset},
+    };
+
+    ProgramSpec spec{
+        .name = "nlp_create_qkv_heads_boltz_sharded",
+        .kernels = std::move(kernels),
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units = std::move(work_units),
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_kv_run_args), std::move(writer_kv_run_args)};
+    if (has_q_only_cores) {
+        reader_q_run_args.common_runtime_arg_values = {
+            {"head_size", head_size},
+            {"num_q_heads", per_risc0_out_q_heads},
+            {"num_q_heads_per_core", per_core_in_q_heads},
+            {"q_offset", 0u},
+        };
+        writer_q_run_args.common_runtime_arg_values = {
+            {"head_size", head_size},
+            {"num_q_heads", per_risc1_out_q_heads},
+            {"num_q_heads_per_core", per_core_in_q_heads},
+            {"q_offset", per_risc0_out_q_heads * head_size},
+        };
+        run_args.kernel_run_args.push_back(std::move(reader_q_run_args));
+        run_args.kernel_run_args.push_back(std::move(writer_q_run_args));
+    }
+    run_args.tensor_args = qkv_tensor_run_args(tensor_args, output);
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
-}  // namespace
-
-ProgramDescriptor NlpCreateHeadsBoltzDeviceOperation::Sharded::create_descriptor(
-    const operation_attributes_t& operation_attributes,
-    const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    const auto& input_tensor = tensor_args.input_tensor_q;
-    auto& output = tensor_return_value;
-
-    ProgramDescriptor desc;
-
-    tt::DataFormat cb_data_format = tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
-
-    uint32_t single_tile_size = tt::tile_size(cb_data_format);
-
-    auto q_shard_spec = std::get<0>(output).shard_spec().value();
-    auto q_cores = q_shard_spec.grid;
-    auto q_num_tiles = q_shard_spec.shape[0] * q_shard_spec.shape[1] / TILE_HW;
-
-    uint32_t q_output_cb_index = CBIndex::c_16;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = q_num_tiles * single_tile_size,
-        .core_ranges = q_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(q_output_cb_index),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
-        .tensor = &std::get<0>(output).mesh_tensor(),
-    });
-
-    auto k_shard_spec = std::get<1>(output).shard_spec().value();
-    auto k_cores = k_shard_spec.grid;
-    auto k_num_tiles = k_shard_spec.shape[0] * k_shard_spec.shape[1] / TILE_HW;
-
-    uint32_t k_output_cb_index = CBIndex::c_17;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = k_num_tiles * single_tile_size,
-        .core_ranges = k_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(k_output_cb_index),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
-        .tensor = &std::get<1>(output).mesh_tensor(),
-    });
-
-    auto v_shard_spec = std::get<2>(output).shard_spec().value();
-    auto v_cores = v_shard_spec.grid;
-    auto v_num_tiles = v_shard_spec.shape[0] * v_shard_spec.shape[1] / TILE_HW;
-
-    uint32_t v_output_cb_index = CBIndex::c_18;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = v_num_tiles * single_tile_size,
-        .core_ranges = v_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(v_output_cb_index),
-            .data_format = cb_data_format,
-            .page_size = single_tile_size,
-        }}},
-        .tensor = &std::get<2>(output).mesh_tensor(),
-    });
-
-    std::vector<uint32_t> reader_compile_time_args = {q_output_cb_index, k_output_cb_index};
-    std::vector<uint32_t> writer_compile_time_args = {q_output_cb_index, v_output_cb_index};
-    const auto& kv_source = tensor_args.input_tensor_kv.has_value() ? *tensor_args.input_tensor_kv : input_tensor;
-    for (auto* compile_time_args : {&reader_compile_time_args, &writer_compile_time_args}) {
-        TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(*compile_time_args);
-        TensorAccessorArgs(kv_source.mesh_tensor()).append_to(*compile_time_args);
-    }
-
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_create_qkv_heads_boltz_sharded.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = q_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/nlp_create_qkv_heads_boltz/device/kernels/dataflow/"
-        "reader_tm_tile_layout_nlp_create_qkv_heads_boltz_sharded.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = q_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    writer_desc.config = WriterConfigDescriptor{};
-
-    // Build the per-core reader/writer runtime args via the shared builder.  The input base slots are patched in place
-    // on every cache hit by override_runtime_arguments(), which re-runs this same builder.
-    auto per_core_args = build_sharded_core_args(operation_attributes, tensor_args, tensor_return_value);
-    for (auto& e : per_core_args) {
-        reader_desc.runtime_args.emplace_back(e.core, std::move(e.reader_args));
-        writer_desc.runtime_args.emplace_back(e.core, std::move(e.writer_args));
-    }
-
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-
-    return desc;
-}
-
-// This override runs on EVERY program-cache hit, so it patches the cached program in place instead of
-// rebuilding the descriptor (a rebuild would pay the cache-MISS host cost — work split, kernel sources,
-// TensorAccessorArgs, a fresh per-core arg vector for every core — on every hit).
-//
-// There is no custom compute_program_hash, so shapes/dtypes/layouts/memory configs and all
-// operation_attributes are part of the cache key: buffer addresses are the ONLY per-dispatch state.
-// This hook supersedes resolve_bindings, so every Buffer* runtime-arg slot AND every tensor-pinned
-// CB address is ours to re-apply.
-void NlpCreateHeadsBoltzDeviceOperation::Sharded::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const operation_attributes_t& operation_attributes,
+// Only per-dispatch state is re-applied: the tensor bindings, which carry the input and output shard bases.  Every
+// other runtime arg derives from the operation attributes or the input/output TensorSpecs, which the program hash
+// covers.
+ProgramRunArgs NlpCreateHeadsBoltzDeviceOperation::Sharded::override_runtime_arguments(
+    const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
     const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
-    // The Sharded reader/writer bake the input shard bases; re-run the shared builder so the patched values are, by
-    // construction, identical to the baked ones.  The active core set is fixed by the (hashed) output shard specs, so
-    // it never shifts across hits: every core the miss path emplaced args for is here.
-    const auto per_core_args = build_sharded_core_args(operation_attributes, tensor_args, tensor_return_value);
-    for (const auto& e : per_core_args) {
-        auto& reader_args = tt::tt_metal::GetRuntimeArgs(program, kShardedReaderKernelIdx, e.core);
-        reader_args[kQAddrIdx] = e.reader_args[kQAddrIdx];
-        reader_args[kKVAddrIdx] = e.reader_args[kKVAddrIdx];
-
-        auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, kShardedWriterKernelIdx, e.core);
-        writer_args[kQAddrIdx] = e.writer_args[kQAddrIdx];
-        writer_args[kKVAddrIdx] = e.writer_args[kKVAddrIdx];
-    }
-
-    // The q/k/v output tensors ride on globally-allocated CBs, so their addresses live on the CBs
-    // rather than in runtime args.  Missing one is a silent stale-address bug.  Positional mapping
-    // into desc.cbs (push order q, k, v), the same one resolve_bindings uses.
-    const auto cbs = program.circular_buffers();
-    tt::tt_metal::UpdateDynamicCircularBufferAddress(
-        program, cbs[0]->id(), std::get<0>(tensor_return_value).mesh_tensor());
-    tt::tt_metal::UpdateDynamicCircularBufferAddress(
-        program, cbs[1]->id(), std::get<1>(tensor_return_value).mesh_tensor());
-    tt::tt_metal::UpdateDynamicCircularBufferAddress(
-        program, cbs[2]->id(), std::get<2>(tensor_return_value).mesh_tensor());
+    ProgramRunArgs params;
+    params.tensor_args = qkv_tensor_run_args(tensor_args, tensor_return_value);
+    return params;
 }
 
 // The input/output addresses ride the tensor bindings; every runtime arg derives from hashed shapes and the work
