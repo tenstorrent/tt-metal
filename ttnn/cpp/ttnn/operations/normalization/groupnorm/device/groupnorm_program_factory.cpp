@@ -1016,6 +1016,11 @@ ProgramRunArgs GroupNormProgramFactory::override_runtime_arguments(
     run_args = hit_run_args(plan);
     for (auto& run : run_args.kernel_run_args) {
         for (auto& [name, per_node] : run.runtime_arg_values) {
+            TT_FATAL(
+                name == "in_addr" || name == "out_addr" || name == "gamma_addr" || name == "beta_addr" ||
+                    name == "eps_bits",
+                "group_norm: no cache-hit value for runtime argument {}",
+                name);
             const uint32_t value = name == "in_addr"      ? addrs.in
                                    : name == "out_addr"   ? addrs.out
                                    : name == "gamma_addr" ? addrs.gamma
