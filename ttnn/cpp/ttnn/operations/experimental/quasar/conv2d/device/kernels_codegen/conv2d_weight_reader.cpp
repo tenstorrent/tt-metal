@@ -134,7 +134,7 @@
 // (kPlanesHeadRamp, conv2d_codegen_plan.cpp).
 //
 // The bias's rows alone from DRAM (CONV2D_WMC_BIAS_ROWS, the head-first wave). Of a prepared bias tile only row 0 is
-// real, and the NEOs' preload (unary_bcast<ROW>) uses that row alone: the first row of the tile's first two faces,
+// real, and the NEOs' bias broadcast uses that row alone: the first row of the tile's first two faces,
 // 2 x 16 values of the tile's 1,024. Injector 0 holds share 0 until the bias has landed at itself, and the group's
 // N_b whole pages come at a DRAM stream's rate. So the bias injector reads, of each tile, only the bytes from its
 // start through row 0 of its second face (544 B of a bf16 tile's 2,048), ONE read a tile on the stateful one-packet
