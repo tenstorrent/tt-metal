@@ -326,7 +326,7 @@ TEST_F(MeshDeviceFixture, TensixDirectedStreamRegWriteRead) {
     const uint32_t stream_reg = 4;
 
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -408,7 +408,7 @@ TEST_F(MeshDeviceFixture, TensixIncrementStreamRegWrite) {
     const uint32_t stream_id = 1;
 
     for (const std::shared_ptr<distributed::MeshDevice>& mesh_device : this->devices_) {
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -497,7 +497,7 @@ TEST_F(MeshDeviceFixture, TensixInlineWrite4BAlignment) {
         const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
         SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
         const CoreCoord receiver_core = *receiver_core_opt;
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -538,7 +538,7 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNoc) {
         const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
         SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
         const CoreCoord receiver_core = *receiver_core_opt;
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -589,7 +589,7 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNocMisaligned) {
         const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
         SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
         const CoreCoord receiver_core = *receiver_core_opt;
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -639,7 +639,7 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDynamicNoc) {
         const auto receiver_core_opt = unit_tests::basic::test_noc::pick_inline_write_receiver_core(mesh_device);
         SKIP_IF_NO_INLINE_WRITE_RECEIVER_CORE(receiver_core_opt, mesh_device);
         const CoreCoord receiver_core = *receiver_core_opt;
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
         distributed::MeshWorkload workload;
@@ -693,7 +693,7 @@ void run_local_noc_stream_reg_inc(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const CoreCoord& core,
     const HalProgrammableCoreType& hal_programmable_core_type) {
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     // Set up program and command queue
     distributed::MeshWorkload workload;
@@ -912,8 +912,8 @@ TEST_F(BlackholeSingleCardFixture, DramKernelTensixWritesDriscStreamReg) {
 
     distributed::MeshWorkload workload;
     workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
+    distributed::Finish(mesh_device->mesh_command_queue(0));
 
     std::vector<uint32_t> result;
     slow_dispatch::ReadFromL1(
@@ -961,8 +961,8 @@ TEST_F(BlackholeSingleCardFixture, DramKernelDriscWritesTensixStreamReg) {
 
     distributed::MeshWorkload workload;
     workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
+    distributed::Finish(mesh_device->mesh_command_queue(0));
 
     uint64_t read_addr = hal.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::UNRESERVED);
     std::vector<uint32_t> result(1, 0);

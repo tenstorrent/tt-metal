@@ -177,7 +177,7 @@ void clear_report(distributed::MeshDevice& mesh_device, uint32_t result_addr) {
 }
 
 void run_program(distributed::MeshDevice& mesh_device, Program program) {
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -373,7 +373,7 @@ void verify_explicit_page_size(
     std::shared_ptr<distributed::MeshBuffer> input_buffer) {
     constexpr uint32_t slot_size = 256;
     static_assert(slot_size >= RM_PAGE_SIZE);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     std::vector<uint16_t> input(RM_NUM_ROWS * RM_NUM_COLS);
     for (uint32_t i = 0; i < input.size(); i++) {

@@ -770,7 +770,10 @@ def test_send_async_d2h_external_config(
     core_coord = ttnn.CoreCoord(0, 0)
     socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
     l1, address = _reserve_l1(
-        mesh_device, core_coord, ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment()), per_core
+        mesh_device,
+        core_coord,
+        ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment(mesh_device)),
+        per_core,
     )
 
     d2h_socket = ttnn.D2HSocket(mesh_device, socket_core, fifo_size_bytes, l1)
@@ -790,7 +793,7 @@ def test_send_recv_async_hd_shared_l1(
     core_coord = ttnn.CoreCoord(0, 0)
     socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
     h2d_mode = ttnn.H2DMode.HOST_PUSH
-    h2d_offset = ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment())
+    h2d_offset = ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment(mesh_device))
     size = h2d_offset + ttnn.H2DSocket.required_l1_size(mesh_device, fifo_size_bytes, h2d_mode)
     l1, address = _reserve_l1(mesh_device, core_coord, size, per_core)
 
@@ -810,13 +813,13 @@ def test_host_sockets_reject_invalid_l1_tensors(mesh_device, expect_error):
     socket_core = ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0), core_coord)
     fifo_size_bytes = 256
     h2d_size = ttnn.H2DSocket.required_l1_size(mesh_device, fifo_size_bytes)
-    d2h_size = ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment())
+    d2h_size = ttnn.D2HSocket.required_config_buffer_size(ttnn.get_l1_alignment(mesh_device))
     dram = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, h2d_size // 4]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh_device, ttnn.DRAM_MEMORY_CONFIG
     )
     other_core, _ = _reserve_l1(mesh_device, ttnn.CoreCoord(1, 1), h2d_size)
-    small_h2d, _ = _reserve_l1(mesh_device, core_coord, h2d_size - ttnn.get_l1_alignment())
-    small_d2h, _ = _reserve_l1(mesh_device, core_coord, d2h_size - ttnn.get_l1_alignment())
+    small_h2d, _ = _reserve_l1(mesh_device, core_coord, h2d_size - ttnn.get_l1_alignment(mesh_device))
+    small_d2h, _ = _reserve_l1(mesh_device, core_coord, d2h_size - ttnn.get_l1_alignment(mesh_device))
     in_l1, on_core, fits = "must be in L1", "with a shard on the socket's core", "does not fit the"
     for tensor, message in ((dram, in_l1), (other_core, on_core), (small_h2d, fits)):
         with expect_error(RuntimeError, message):

@@ -33,7 +33,7 @@ using CompileTimeArgsTest = MeshDevice1x1Fixture;
 TEST_F(MeshDeviceFixture, TensixTestTwentyThousandCompileTimeArgs) {
     for (const auto& mesh_device : this->devices_) {
         CoreCoord core = {0, 0};
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord);
 
@@ -133,7 +133,7 @@ void run_and_check_sentinel_args(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const KernelSpec::CompileTimeArgs& named_compile_time_args) {
     CoreCoord core = {0, 0};
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
     const uint32_t write_addr = mesh_device->allocator()->get_base_allocator_addr(tt_metal::HalMemType::L1);
 

@@ -25,7 +25,7 @@
 #include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -43,7 +43,7 @@ constexpr const char* kBlazeNamedArgsAreGen1Only = "Blaze named kernel args are 
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core0 = {0, 0};
@@ -88,7 +88,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
 TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -140,7 +140,7 @@ TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
 TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -182,7 +182,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
 TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core0 = {0, 0};
@@ -241,7 +241,7 @@ TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
 TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -285,7 +285,7 @@ TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
 TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -334,7 +334,7 @@ TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
 TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
