@@ -4,14 +4,23 @@
 
 #include "serialization/safetensors.hpp"
 
+#include <fmt/format.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include "autograd/auto_context.hpp"
+#include "core/tt_tensor_utils.hpp"
+#include "serialization/serialization.hpp"
+#include "test_utils/program_cache.hpp"
 
 std::string get_test_data_dir() {
     const char* env_var = std::getenv("TEST_LOCAL_DATA_DIR");
@@ -130,4 +139,17 @@ TEST(SafeTensorsTest, F16DecodeSubnormals) {
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(out[i], expected[i]);
     }
+}
+
+// serialization::assign_from_floats() installs float values in the dtype a tensor is stored in, bf16 or fp32.
+class SafetensorsLoaderTest : public ttml::test_utils::DeviceSuiteTest {};
+
+TEST_F(SafetensorsLoaderTest, AssignFromFloatsRejectsNonFloatTensors) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    auto tensor = ttml::autograd::create_tensor(ttml::core::from_vector<uint32_t, ttnn::DataType::UINT32>(
+        std::vector<uint32_t>(32 * 32, 1U), ttnn::Shape({1, 1, 32, 32}), device));
+    EXPECT_THAT(
+        [&] { ttml::serialization::assign_from_floats(tensor, std::vector<float>(32 * 32, 0.5F)); },
+        ::testing::ThrowsMessage<std::invalid_argument>(
+            ::testing::HasSubstr("assign_from_floats loads into bf16 or fp32 tensors")));
 }

@@ -7,12 +7,12 @@
 #include <enchantum/enchantum.hpp>
 #include <cstdlib>
 #include <sys/types.h>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "allocator/allocator.hpp"
-#include "dispatch/system_memory_manager.hpp"
-#include <tt-metalium/tt_metal.hpp>
+#include "dispatch/host_cq.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -24,28 +24,26 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <string_view>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "impl/dispatch/command_queue_common.hpp"
 #include "command_queue_fixture.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/dispatch_core_common.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "dispatch_test_utils.hpp"
 #include "impl/dispatch/dispatch_settings.hpp"
 #include "impl/dispatch/slow_dispatch.hpp"
 #include "gtest/gtest.h"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "multi_command_queue_fixture.hpp"
-#include <tt-metalium/shape2d.hpp>
+#include <tt-metalium/vocabulary/shape2d.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-umd/types/arch.hpp>
 
@@ -67,6 +65,7 @@ struct BufferStressTestConfig {
 
     // Used for wrap test
     uint32_t num_iterations;
+    uint32_t num_issue_queue_wraps;  // stop early once the writes fill the issue queue this many times
     uint32_t num_unique_vectors;
 };
 
@@ -147,6 +146,70 @@ void clear_buffer(distributed::MeshCommandQueue& cq, const std::shared_ptr<distr
     TT_FATAL(buffer->size() % sizeof(uint32_t) == 0, "Error");
     vector<uint32_t> zeroes(buffer->size() / sizeof(uint32_t), 0);
     distributed::WriteShard(cq, buffer, zeroes, distributed::MeshCoordinate(0, 0));
+}
+
+// Pages of page_size that fit in the largest free block of one bank of buffer_type.
+uint32_t max_pages_per_bank(const distributed::MeshDevice& mesh_device, BufferType buffer_type, uint32_t page_size) {
+    const std::unique_ptr<Allocator>& allocator = mesh_device.allocator();
+    const DeviceAddr aligned_page_size = tt::align(page_size, allocator->get_alignment(buffer_type));
+    return static_cast<uint32_t>(allocator->get_statistics(buffer_type).largest_free_block_bytes / aligned_page_size);
+}
+
+// Pages of page_size that fit in an interleaved buffer of buffer_type.
+uint32_t max_interleaved_pages(const distributed::MeshDevice& mesh_device, BufferType buffer_type, uint32_t page_size) {
+    return max_pages_per_bank(mesh_device, buffer_type, page_size) *
+           mesh_device.allocator()->get_num_banks(buffer_type);
+}
+
+// Sharding args with tile-sized shards over cores (0,0)..end_core. When end_core lies outside grid_size, the cores are
+// clamped to the grid and the shards grow so the fewer shards still cover every page of the tensor: the legacy shard
+// spec places one shard per core and leaves pages beyond the last shard unmapped.
+BufferShardingArgs sharding_args_within_grid(
+    const CoreCoord& end_core,
+    const CoreCoord& grid_size,
+    ShardOrientation orientation,
+    const std::array<uint32_t, 2>& page_shape,
+    const std::array<uint32_t, 2>& tensor2d_shape_in_pages,
+    TensorMemoryLayout layout) {
+    const std::array<uint32_t, 2> tile_shape = {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH};
+    if (end_core.x < grid_size.x && end_core.y < grid_size.y) {
+        return BufferShardingArgs(
+            ShardSpecBuffer(
+                CoreRangeSet(CoreRange(CoreCoord(0, 0), end_core)),
+                tile_shape,
+                orientation,
+                page_shape,
+                tensor2d_shape_in_pages),
+            layout);
+    }
+    const CoreRange cores(
+        CoreCoord(0, 0), CoreCoord(std::min(end_core.x, grid_size.x - 1), std::min(end_core.y, grid_size.y - 1)));
+    const uint32_t num_cores = cores.size();
+    const uint32_t tensor_height_in_pages = tensor2d_shape_in_pages[0];
+    const uint32_t tensor_width_in_pages = tensor2d_shape_in_pages[1];
+    const uint32_t tile_width_in_pages = tile_shape[1] / page_shape[1];
+    std::array<uint32_t, 2> shard_shape_in_pages{};
+    if (layout == TensorMemoryLayout::HEIGHT_SHARDED) {
+        shard_shape_in_pages = {
+            tt::div_up(tt::div_up(tensor_height_in_pages * tensor_width_in_pages, num_cores), tile_width_in_pages),
+            tile_width_in_pages};
+    } else {
+        const uint32_t num_shard_columns = tt::div_up(tensor_width_in_pages, tile_width_in_pages);
+        if (num_shard_columns <= num_cores) {
+            shard_shape_in_pages = {
+                tt::div_up(tensor_height_in_pages, num_cores / num_shard_columns), tile_width_in_pages};
+        } else {
+            shard_shape_in_pages = {tensor_height_in_pages, tt::div_up(tensor_width_in_pages, num_cores)};
+        }
+    }
+    return BufferShardingArgs(
+        ShardSpecBuffer(
+            CoreRangeSet(cores),
+            {shard_shape_in_pages[0] * page_shape[0], shard_shape_in_pages[1] * page_shape[1]},
+            orientation,
+            page_shape,
+            tensor2d_shape_in_pages),
+        layout);
 }
 
 vector<ShardedSubBufferStressTestConfig> generate_sharded_sub_buffer_test_configs(uint32_t max_buffer_size) {
@@ -279,31 +342,16 @@ void test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
     // Clear out command queue
     uint16_t channel =
         tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device->id());
-    ChipId mmio_device_id =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(device->id());
-    uint32_t cq_size = device->sysmem_manager().get_cq_size();
+    const CqBacking& backing = cq_backing(*device);
+    uint32_t cq_size = backing.cq_size();
     uint32_t cq_start =
         MetalContext::instance().dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
     auto device_coord = distributed::MeshCoordinate(0, 0);
     std::vector<uint32_t> cq_zeros((cq_size - cq_start) / sizeof(uint32_t), 0);
-    if (device->sysmem_manager().is_dram_backed()) {
-        const uint32_t dram_channel =
-            device->allocator_impl()->get_dram_channel_from_bank_id(device->sysmem_manager().get_dram_region_bank_id());
-        tt::tt_metal::MetalContext::instance().get_cluster().write_dram_vec(
-            cq_zeros.data(),
-            (cq_size - cq_start),
-            device->id(),
-            dram_channel,
-            device->sysmem_manager().get_dram_region_base_addr() + get_absolute_cq_offset(channel, 0, cq_size) +
-                cq_start);
-    } else {
-        tt::tt_metal::MetalContext::instance().get_cluster().write_sysmem(
-            cq_zeros.data(),
-            (cq_size - cq_start),
-            get_absolute_cq_offset(channel, 0, cq_size) + cq_start,
-            mmio_device_id,
-            channel);
-    }
+    // Work queued earlier (e.g. at device open) may not have been fetched yet; zeroing would erase its commands.
+    distributed::Finish(cq);
+    backing.write_cq_memory(
+        device->id(), channel, cq_zeros.data(), cq_size - cq_start, backing.cq_base_addr(0, channel) + cq_start);
 
     for (const bool cq_write : {true, false}) {
         for (const bool cq_read : {true, false}) {
@@ -566,8 +614,13 @@ bool stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
 
     vector<std::shared_ptr<distributed::MeshBuffer>> bufs;
     uint32_t start = 0;
+    const uint32_t issue_queue_size =
+        host_cq(*mesh_device->impl().get_devices()[0], static_cast<uint8_t>(cq.id())).issue_queue_size();
+    const uint64_t bytes_to_wrap = uint64_t{config.num_issue_queue_wraps} * issue_queue_size;
+    uint64_t bytes_written = 0;
+    uint32_t num_writes = 0;
 
-    for (uint32_t i = 0; i < config.num_iterations; i++) {
+    for (uint32_t i = 0; i < config.num_iterations && bytes_written < bytes_to_wrap; i++) {
         size_t buf_size = unique_vectors[i % unique_vectors.size()].size() * sizeof(uint32_t);
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = config.page_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
@@ -586,7 +639,16 @@ bool stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
             unique_vectors[i % unique_vectors.size()],
             distributed::MeshCoordinate(0, 0),
             false);
+        bytes_written += buf_size;
+        num_writes++;
     }
+    log_info(
+        tt::LogTest,
+        "Wrote {} B in {} writes, {:.1f}x the {} B issue queue",
+        bytes_written,
+        num_writes,
+        static_cast<double>(bytes_written) / issue_queue_size,
+        issue_queue_size);
 
     log_info(tt::LogTest, "Comparing {} buffers", bufs.size());
     bool pass = true;
@@ -708,7 +770,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileToDramBank0) {
     TestBufferConfig config = {.num_pages = 1, .page_size = 2048, .buftype = BufferType::DRAM};
     for (const auto& mesh_device : devices_) {
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -720,7 +782,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileToAllDramBanks) {
             .buftype = BufferType::DRAM};
 
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -732,7 +794,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileAcrossAllDramBanksTw
             .page_size = 2048,
             .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -740,7 +802,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, Sending131072Pages) {
     for (const auto& mesh_device : devices_) {
         TestBufferConfig config = {.num_pages = 131072, .page_size = 128, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -754,7 +816,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiPacketPagesStreamedThro
     for (const auto& mesh_device : devices_) {
         TestBufferConfig config = {.num_pages = 32, .page_size = 32 * 1024, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -766,7 +828,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestPageLargerThanAndUnalignedTo
             .page_size = DispatchSettings::TRANSFER_PAGE_SIZE + 32,
             .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -777,7 +839,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestSinglePageLargerThanMaxPrefe
         TestBufferConfig config = {
             .num_pages = 1, .page_size = max_prefetch_command_size + 2048, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -785,10 +847,12 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPr
     for (const auto& mesh_device : devices_) {
         const uint32_t max_prefetch_command_size =
             MetalContext::instance().dispatch_mem_map().max_prefetch_command_size();
-        TestBufferConfig config = {
-            .num_pages = 1024, .page_size = max_prefetch_command_size + 2048, .buftype = BufferType::DRAM};
+        const uint32_t page_size = max_prefetch_command_size + 2048;
+        const uint32_t num_pages =
+            std::min(1024u, local_test_functions::max_interleaved_pages(*mesh_device, BufferType::DRAM, page_size));
+        TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -834,7 +898,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestPagesAtRelayPagedScratchThre
         for (const uint32_t page_size : relay_paged_scratch_threshold_page_sizes()) {
             TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
             local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-                mesh_device, mesh_device->mesh_command_queue(), config);
+                mesh_device, mesh_device->mesh_command_queue(0), config);
         }
     }
 }
@@ -857,29 +921,26 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestSinglePageLargerThanMaxPrefe
             .buftype = BufferType::DRAM,
             .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED)};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
 TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPrefetchCommandSizeShardedBuffer) {
     const uint32_t page_size = MetalContext::instance().dispatch_mem_map().max_prefetch_command_size() + 2048;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(3, 0);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::ROW_MAJOR,
-            {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
-            {4, 8});
         TestBufferConfig config = {
             .num_pages = 32,
             .page_size = page_size,
             .buftype = BufferType::DRAM,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED)};
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(3, 0),
+                mesh_device->dram_grid_size(),
+                ShardOrientation::ROW_MAJOR,
+                {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
+                {4, 8},
+                TensorMemoryLayout::BLOCK_SHARDED)};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -887,22 +948,19 @@ TEST_F(
     UnitMeshCQSingleCardSharedBufferFixture, TestMultipleUnalignedPagesLargerThanMaxPrefetchCommandSizeShardedBuffer) {
     const uint32_t page_size = MetalContext::instance().dispatch_mem_map().max_prefetch_command_size() + 4;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(3, 0);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::COL_MAJOR,
-            {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
-            {4, 8});
         TestBufferConfig config = {
             .num_pages = 32,
             .page_size = page_size,
             .buftype = BufferType::DRAM,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::WIDTH_SHARDED)};
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(3, 0),
+                mesh_device->dram_grid_size(),
+                ShardOrientation::COL_MAJOR,
+                {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
+                {4, 8},
+                TensorMemoryLayout::WIDTH_SHARDED)};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -922,9 +980,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPr
         const BufferRegion region(region_offset, region_size);
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         std::vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         EXPECT_EQ(src, result);
     }
 }
@@ -936,7 +995,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestSingleUnalignedPageLargerTha
         uint32_t unaligned_page_size = max_prefetch_command_size + 4;
         TestBufferConfig config = {.num_pages = 1, .page_size = unaligned_page_size, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -944,10 +1003,12 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleUnalignedPagesLarger
     for (const auto& mesh_device : devices_) {
         const uint32_t max_prefetch_command_size =
             MetalContext::instance().dispatch_mem_map().max_prefetch_command_size();
-        TestBufferConfig config = {
-            .num_pages = 1024, .page_size = max_prefetch_command_size + 4, .buftype = BufferType::DRAM};
+        const uint32_t page_size = max_prefetch_command_size + 4;
+        const uint32_t num_pages =
+            std::min(1024u, local_test_functions::max_interleaved_pages(*mesh_device, BufferType::DRAM, page_size));
+        TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -967,9 +1028,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleUnalignedPagesLarger
         const BufferRegion region(region_offset, region_size);
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         EXPECT_EQ(src, result);
     }
 }
@@ -980,36 +1042,32 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPr
     const uint32_t region_size = 5 * page_size;
     const uint32_t region_offset = 9 * page_size;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(4, 0);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::ROW_MAJOR,
-            {tt::constants::TILE_HEIGHT / 2, tt::constants::TILE_WIDTH / 2},
-            {5, 4});
-
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = page_size,
             .buffer_type = BufferType::DRAM,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::WIDTH_SHARDED),
-            .bottom_up = false
-            };
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(4, 0),
+                mesh_device->dram_grid_size(),
+                ShardOrientation::ROW_MAJOR,
+                {tt::constants::TILE_HEIGHT / 2, tt::constants::TILE_WIDTH / 2},
+                {5, 4},
+                TensorMemoryLayout::WIDTH_SHARDED),
+            .bottom_up = false};
 
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
 
         auto buffer = distributed::MeshBuffer::create(
             buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         const BufferRegion region(region_offset, region_size);
         auto src = local_test_functions::generate_arange_vector(region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
 
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1023,34 +1081,31 @@ TEST_F(
     const uint32_t region_size = 5 * page_size;
     const uint32_t region_offset = 9 * page_size;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(4, 0);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::COL_MAJOR,
-            {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH},
-            {4, 5});
-
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = page_size,
             .buffer_type = BufferType::DRAM,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::WIDTH_SHARDED),
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(4, 0),
+                mesh_device->dram_grid_size(),
+                ShardOrientation::COL_MAJOR,
+                {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH},
+                {4, 5},
+                TensorMemoryLayout::WIDTH_SHARDED),
             .bottom_up = false};
 
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         const BufferRegion region(region_offset, region_size);
         auto src = local_test_functions::generate_arange_vector(region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
 
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1061,7 +1116,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestNon32BAlignedPageSizeForDram
 
     for (const auto& mesh_device : devices_) {
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1071,7 +1126,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestNon32BAlignedPageSizeForDram
 
     for (const auto& mesh_device : devices_) {
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1080,7 +1135,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapHostHugepageOnEnqueueRea
     for (const auto& mesh_device : devices_) {
         auto* device = mesh_device->impl().get_devices()[0];
         uint32_t page_size = 2048;
-        uint32_t command_issue_region_size = device->sysmem_manager().get_issue_queue_size(0);
+        uint32_t command_issue_region_size = host_cq(*device, 0).issue_queue_size();
         uint32_t cq_start = MetalContext::instance().dispatch_mem_map().get_host_command_queue_addr(
             CommandQueueHostAddrType::UNRESERVED);
 
@@ -1091,7 +1146,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapHostHugepageOnEnqueueRea
 
         TestBufferConfig buf_config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
         local_test_functions::test_EnqueueWrap_on_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), buf_config);
+            mesh_device, mesh_device->mesh_command_queue(0), buf_config);
     }
 }
 
@@ -1099,13 +1154,13 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestIssueMultipleReadWriteComman
     for (const auto& mesh_device : devices_) {
         auto* device = mesh_device->impl().get_devices()[0];
         uint32_t page_size = 2048;
-        uint32_t command_queue_size = device->sysmem_manager().get_cq_size();
+        uint32_t command_queue_size = cq_backing(*device).cq_size();
         uint32_t num_pages = command_queue_size / page_size;
 
         TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
 
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer<true>(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1116,7 +1171,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
 
     for (const auto& mesh_device : devices_) {
         auto* device = mesh_device->impl().get_devices()[0];
-        uint32_t command_completion_region_size = device->sysmem_manager().get_completion_queue_size(0);
+        uint32_t command_completion_region_size = host_cq(*device, 0).completion_queue_size();
 
         uint32_t first_buffer_size =
             tt::round_up(static_cast<uint32_t>(command_completion_region_size * 0.95), large_page_size);
@@ -1133,10 +1188,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
 
         auto src_1 = local_test_functions::generate_arange_vector(buff_1->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buff_1, src_1, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), buff_1, src_1, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result_1(first_buffer_size / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_1, buff_1, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_1, buff_1, distributed::MeshCoordinate(0, 0), true);
         EXPECT_EQ(src_1, result_1);
 
         distributed::DeviceLocalBufferConfig dram_config2{
@@ -1147,10 +1202,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
         auto src_2 = local_test_functions::generate_arange_vector(buff_2->size());
 
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buff_2, src_2, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), buff_2, src_2, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result_2(num_pages_second_buffer * small_page_size / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_2, buff_2, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_2, buff_2, distributed::MeshCoordinate(0, 0), true);
         EXPECT_EQ(src_2, result_2);
 
         distributed::DeviceLocalBufferConfig dram_config3{
@@ -1161,10 +1216,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
         auto src_3 = local_test_functions::generate_arange_vector(buff_3->size());
 
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buff_3, src_3, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), buff_3, src_3, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result_3(32 * large_page_size / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_3, buff_3, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_3, buff_3, distributed::MeshCoordinate(0, 0), true);
         EXPECT_EQ(src_3, result_3);
     }
 }
@@ -1174,33 +1229,30 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteShardedSubBuffer) {
     const uint32_t buffer_size = 64 * page_size;
     const BufferRegion region(256, 512);
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(5, 0);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::ROW_MAJOR,
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            {8, 8});
-
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = page_size,
             .buffer_type = BufferType::DRAM,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED),
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(5, 0),
+                mesh_device->dram_grid_size(),
+                ShardOrientation::ROW_MAJOR,
+                {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+                {8, 8},
+                TensorMemoryLayout::BLOCK_SHARDED),
             .bottom_up = false};
 
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         vector<uint32_t> src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
 
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1217,13 +1269,14 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteSubBuffer) {
 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         vector<uint32_t> src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
 
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1240,12 +1293,13 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteSubBufferLargeOffse
 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         vector<uint32_t> src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1264,13 +1318,13 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadBufferWriteSubBuffer) {
 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         auto src = local_test_functions::generate_arange_vector(buffer_region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> read_buf_result(buffer_region_size / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), read_buf_result, buffer, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), read_buf_result, buffer, distributed::MeshCoordinate(0, 0), true);
         vector<uint32_t> result;
         for (uint32_t i = buffer_region_offset / sizeof(uint32_t);
              i < (buffer_region_offset + buffer_region_size) / sizeof(uint32_t);
@@ -1295,9 +1349,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadSubBufferWriteBuffer) {
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(buffer_size);
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buffer, src, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), buffer, src, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result(buffer_region_size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         vector<uint32_t> expected_result;
         for (uint32_t i = buffer_region_offset / sizeof(uint32_t);
              i < (buffer_region_offset + buffer_region_size) / sizeof(uint32_t);
@@ -1321,7 +1376,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadSubBufferInvalidRegion) 
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
         vector<uint32_t> result(buffer_region_size / sizeof(uint32_t));
         EXPECT_ANY_THROW(local_test_functions::EnqueueReadMeshSubBuffer(
-            mesh_device->mesh_command_queue(), result, buffer, region, true));
+            mesh_device->mesh_command_queue(0), result, buffer, region, true));
     }
 }
 
@@ -1338,7 +1393,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWriteSubBufferInvalidRegion)
         auto buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(buffer_region_size);
         EXPECT_ANY_THROW(local_test_functions::EnqueueWriteMeshSubBuffer(
-            mesh_device->mesh_command_queue(), buffer, src, region, true));
+            mesh_device->mesh_command_queue(0), buffer, src, region, true));
     }
 }
 
@@ -1348,7 +1403,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
     // Using default 75-25 issue and completion queue split
     for (const auto& mesh_device : devices_) {
         auto* device = mesh_device->impl().get_devices()[0];
-        uint32_t command_completion_region_size = device->sysmem_manager().get_completion_queue_size(0);
+        uint32_t command_completion_region_size = host_cq(*device, 0).completion_queue_size();
 
         uint32_t num_pages_buff_1 = 9;
         uint32_t page_size_buff_1 = 2048;
@@ -1365,10 +1420,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
 
         auto src_1 = local_test_functions::generate_arange_vector(buff_1->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buff_1, src_1, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), buff_1, src_1, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result_1(buff_1->size() / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_1, buff_1, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_1, buff_1, distributed::MeshCoordinate(0, 0), true);
         EXPECT_EQ(src_1, result_1);
 
         distributed::DeviceLocalBufferConfig dram_config2{
@@ -1378,10 +1433,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestWrapCompletionQOnInsufficien
         auto wrap_buff = distributed::MeshBuffer::create(buffer_config2, dram_config2, mesh_device.get());
         auto src_2 = local_test_functions::generate_arange_vector(wrap_buff->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), wrap_buff, src_2, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), wrap_buff, src_2, distributed::MeshCoordinate(0, 0), false);
         vector<uint32_t> result_2(wrap_buff->size() / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_2, wrap_buff, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_2, wrap_buff, distributed::MeshCoordinate(0, 0), true);
         EXPECT_EQ(src_2, result_2);
     }
 }
@@ -1487,7 +1542,7 @@ TEST_F(UnitMeshMultiCQMultiDeviceBufferFixture, TestIssueMultipleReadWriteComman
         auto* device = mesh_device->impl().get_devices()[0];
         log_info(tt::LogTest, "Running On Device {}", device_id);
         uint32_t page_size = 2048;
-        uint32_t command_queue_size = device->sysmem_manager().get_cq_size();
+        uint32_t command_queue_size = cq_backing(*device).cq_size();
         uint32_t num_pages = command_queue_size / page_size;
 
         TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
@@ -1635,8 +1690,11 @@ TEST_F(UnitMeshMultiCQSingleDeviceBufferFixture, TestIssueMultipleReadWriteComma
     uint32_t page_size = 2048;
     const auto device_id = mesh_device->get_device_ids()[0];
     uint16_t channel = tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device_id);
+    const CqBacking& backing = cq_backing(*mesh_device->impl().get_devices()[0]);
     uint32_t command_queue_size =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_host_channel_size(device_id, channel);
+        backing.is_dram_backed()
+            ? backing.cq_size()
+            : tt::tt_metal::MetalContext::instance().get_cluster().get_host_channel_size(device_id, channel);
     uint32_t num_pages = command_queue_size / page_size;
 
     TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::DRAM};
@@ -1717,8 +1775,20 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteShardedSubBufferFor
     const uint32_t max_buffer_size = 152;
     const std::vector<ShardedSubBufferStressTestConfig>& configs =
         local_test_functions::generate_sharded_sub_buffer_test_configs(max_buffer_size);
+    // ~250k configs: run every 127th config of each buffer and page size. 127 is prime, so the sample still covers
+    // every core grid, layout and orientation.
+    constexpr size_t config_stride = 127;
     for (const auto& mesh_device : devices_) {
-        for (const ShardedSubBufferStressTestConfig& config : configs) {
+        size_t index_in_sizes = 0;
+        for (size_t config_idx = 0; config_idx < configs.size(); config_idx++) {
+            const ShardedSubBufferStressTestConfig& config = configs[config_idx];
+            if (config_idx > 0 && (config.buffer_size != configs[config_idx - 1].buffer_size ||
+                                   config.page_size != configs[config_idx - 1].page_size)) {
+                index_in_sizes = 0;
+            }
+            if (index_in_sizes++ % config_stride != 0) {
+                continue;
+            }
             log_debug(
                 tt::LogTest,
                 "buffer_size: {} page_size: {} region_offset: {} region_size: {} shard_shape: [{}, {}] "
@@ -1749,15 +1819,15 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteShardedSubBufferFor
             const distributed::ReplicatedBufferConfig buffer_config{.size = config.buffer_size};
             auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
 
-            local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+            local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
             const BufferRegion region(config.region_offset, config.region_size);
             vector<uint32_t> src = local_test_functions::generate_arange_vector(config.region_size);
             local_test_functions::EnqueueWriteMeshSubBuffer(
-                mesh_device->mesh_command_queue(), buffer, src, region, false);
+                mesh_device->mesh_command_queue(0), buffer, src, region, false);
             vector<uint32_t> result(region.size / sizeof(uint32_t));
             local_test_functions::EnqueueReadMeshSubBuffer(
-                mesh_device->mesh_command_queue(), result, buffer, region, true);
+                mesh_device->mesh_command_queue(0), result, buffer, region, true);
             EXPECT_EQ(src, result);
         }
     }
@@ -1768,43 +1838,41 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleNonOverlappingWrites
     const uint32_t buffer_size = 16 * page_size;
     const uint32_t buffer_region_size = 4 * page_size;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start_coord = {0, 0};
-        CoreCoord end_coord = {5, 5};
-        CoreRange cores(start_coord, end_coord);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::ROW_MAJOR,
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            {16, 1});
-
         distributed::DeviceLocalBufferConfig l1_config{
             .page_size = page_size,
             .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::WIDTH_SHARDED),
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(5, 5),
+                mesh_device->compute_with_storage_grid_size(),
+                ShardOrientation::ROW_MAJOR,
+                {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+                {16, 1},
+                TensorMemoryLayout::WIDTH_SHARDED),
             .bottom_up = false};
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         vector<uint32_t> ones(buffer_region_size / sizeof(uint32_t), 1);
         BufferRegion region(0, buffer_region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, ones, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), buffer, ones, region, false);
 
         vector<uint32_t> twos(buffer_region_size / sizeof(uint32_t), 2);
         region = BufferRegion(buffer_region_size, buffer_region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, twos, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), buffer, twos, region, false);
 
         vector<uint32_t> threes(buffer_region_size / sizeof(uint32_t), 3);
         region = BufferRegion(buffer_region_size * 2, buffer_region_size);
         local_test_functions::EnqueueWriteMeshSubBuffer(
-            mesh_device->mesh_command_queue(), buffer, threes, region, false);
+            mesh_device->mesh_command_queue(0), buffer, threes, region, false);
 
         vector<uint32_t> fours(buffer_region_size / sizeof(uint32_t), 4);
         region = BufferRegion(buffer_region_size * 3, buffer_region_size);
         local_test_functions::EnqueueWriteMeshSubBuffer(
-            mesh_device->mesh_command_queue(), buffer, fours, region, false);
+            mesh_device->mesh_command_queue(0), buffer, fours, region, false);
 
         vector<uint32_t> expected;
         expected.reserve(buffer_size / sizeof(uint32_t));
@@ -1816,7 +1884,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleNonOverlappingWrites
 
         vector<uint32_t> result(buffer_size / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result, buffer, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result, buffer, distributed::MeshCoordinate(0, 0), true);
 
         EXPECT_EQ(expected, result);
     }
@@ -1826,32 +1894,33 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPr
     for (const auto& mesh_device : devices_) {
         const uint32_t max_prefetch_command_size =
             MetalContext::instance().dispatch_mem_map().max_prefetch_command_size();
-        TestBufferConfig config = {
-            .num_pages = 30, .page_size = max_prefetch_command_size + 2048, .buftype = BufferType::L1};
+        const uint32_t page_size = max_prefetch_command_size + 2048;
+        const uint32_t num_pages =
+            std::min(30u, local_test_functions::max_interleaved_pages(*mesh_device, BufferType::L1, page_size));
+        TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::L1};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
 TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultiplePagesLargerThanMaxPrefetchCommandSizeForL1ShardedBuffer) {
     const uint32_t page_size = MetalContext::instance().dispatch_mem_map().max_prefetch_command_size() + 2048;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(4, 4);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+        const BufferShardingArgs sharding_args = local_test_functions::sharding_args_within_grid(
+            CoreCoord(4, 4),
+            mesh_device->compute_with_storage_grid_size(),
             ShardOrientation::COL_MAJOR,
             {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            {5, 5});
+            {5, 5},
+            TensorMemoryLayout::BLOCK_SHARDED);
+        if (sharding_args.shard_spec()->num_pages() >
+            local_test_functions::max_pages_per_bank(*mesh_device, BufferType::L1, page_size)) {
+            GTEST_SKIP() << "a shard does not fit in one L1 bank";
+        }
         TestBufferConfig config = {
-            .num_pages = 25,
-            .page_size = page_size,
-            .buftype = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED)};
+            .num_pages = 25, .page_size = page_size, .buftype = BufferType::L1, .sharding_args = sharding_args};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1862,7 +1931,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestSingleUnalignedPageLargerTha
         TestBufferConfig config = {
             .num_pages = 1, .page_size = max_prefetch_command_size + 4, .buftype = BufferType::L1};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1870,10 +1939,12 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleUnalignedPagesLarger
     for (const auto& mesh_device : devices_) {
         const uint32_t max_prefetch_command_size =
             MetalContext::instance().dispatch_mem_map().max_prefetch_command_size();
-        TestBufferConfig config = {
-            .num_pages = 30, .page_size = max_prefetch_command_size + 4, .buftype = BufferType::L1};
+        const uint32_t page_size = max_prefetch_command_size + 4;
+        const uint32_t num_pages =
+            std::min(30u, local_test_functions::max_interleaved_pages(*mesh_device, BufferType::L1, page_size));
+        TestBufferConfig config = {.num_pages = num_pages, .page_size = page_size, .buftype = BufferType::L1};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1882,22 +1953,21 @@ TEST_F(
     TestMultipleUnalignedPagesLargerThanMaxPrefetchCommandSizeForL1ShardedBuffer) {
     const uint32_t page_size = MetalContext::instance().dispatch_mem_map().max_prefetch_command_size() + 4;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(3, 3);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+        const BufferShardingArgs sharding_args = local_test_functions::sharding_args_within_grid(
+            CoreCoord(3, 3),
+            mesh_device->compute_with_storage_grid_size(),
             ShardOrientation::ROW_MAJOR,
             {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH / 2},
-            {8, 4});
+            {8, 4},
+            TensorMemoryLayout::WIDTH_SHARDED);
+        if (sharding_args.shard_spec()->num_pages() >
+            local_test_functions::max_pages_per_bank(*mesh_device, BufferType::L1, page_size)) {
+            GTEST_SKIP() << "a shard does not fit in one L1 bank";
+        }
         TestBufferConfig config = {
-            .num_pages = 32,
-            .page_size = page_size,
-            .buftype = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::WIDTH_SHARDED)};
+            .num_pages = 32, .page_size = page_size, .buftype = BufferType::L1, .sharding_args = sharding_args};
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -1909,32 +1979,32 @@ TEST_F(
     const uint32_t region_offset = 16 * page_size;
     const uint32_t region_size = 16 * page_size;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start(0, 0);
-        CoreCoord end(3, 3);
-        CoreRange cores(start, end);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+        const BufferShardingArgs sharding_args = local_test_functions::sharding_args_within_grid(
+            CoreCoord(3, 3),
+            mesh_device->compute_with_storage_grid_size(),
             ShardOrientation::ROW_MAJOR,
             {tt::constants::TILE_HEIGHT / 2, tt::constants::TILE_WIDTH},
-            {16, 2});
+            {16, 2},
+            TensorMemoryLayout::HEIGHT_SHARDED);
+        if (sharding_args.shard_spec()->num_pages() >
+            local_test_functions::max_pages_per_bank(*mesh_device, BufferType::L1, page_size)) {
+            GTEST_SKIP() << "a shard does not fit in one L1 bank";
+        }
 
         distributed::DeviceLocalBufferConfig l1_config{
-            .page_size = page_size,
-            .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED),
-            .bottom_up = false};
+            .page_size = page_size, .buffer_type = BufferType::L1, .sharding_args = sharding_args, .bottom_up = false};
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
 
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
 
         const BufferRegion region(region_offset, region_size);
         auto src = local_test_functions::generate_arange_vector(region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
 
         vector<uint32_t> result(region_size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
 
         EXPECT_EQ(src, result);
     }
@@ -1945,49 +2015,45 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestMultipleNonOverlappingReadsS
     const uint32_t buffer_size = 16 * page_size;
     const uint32_t buffer_region_size = buffer_size / 4;
     for (const auto& mesh_device : devices_) {
-        CoreCoord start_coord = {0, 0};
-        CoreCoord end_coord = {5, 5};
-        CoreRange cores(start_coord, end_coord);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::ROW_MAJOR,
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            {8, 2});
-
         distributed::DeviceLocalBufferConfig l1_config{
             .page_size = page_size,
             .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED),
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(5, 5),
+                mesh_device->compute_with_storage_grid_size(),
+                ShardOrientation::ROW_MAJOR,
+                {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
+                {8, 2},
+                TensorMemoryLayout::BLOCK_SHARDED),
             .bottom_up = false};
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
 
         vector<uint32_t> expected = local_test_functions::generate_arange_vector(buffer_size);
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), buffer, expected, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), buffer, expected, distributed::MeshCoordinate(0, 0), true);
 
         vector<uint32_t> first_read(buffer_region_size / sizeof(uint32_t));
         BufferRegion region(0, buffer_region_size);
         local_test_functions::EnqueueReadMeshSubBuffer(
-            mesh_device->mesh_command_queue(), first_read, buffer, region, false);
+            mesh_device->mesh_command_queue(0), first_read, buffer, region, false);
 
         vector<uint32_t> second_read(buffer_region_size / sizeof(uint32_t));
         region = BufferRegion(buffer_region_size, buffer_region_size);
         local_test_functions::EnqueueReadMeshSubBuffer(
-            mesh_device->mesh_command_queue(), second_read, buffer, region, false);
+            mesh_device->mesh_command_queue(0), second_read, buffer, region, false);
 
         vector<uint32_t> third_read(buffer_region_size / sizeof(uint32_t));
         region = BufferRegion(buffer_region_size * 2, buffer_region_size);
         local_test_functions::EnqueueReadMeshSubBuffer(
-            mesh_device->mesh_command_queue(), third_read, buffer, region, false);
+            mesh_device->mesh_command_queue(0), third_read, buffer, region, false);
 
         vector<uint32_t> fourth_read(buffer_region_size / sizeof(uint32_t));
         region = BufferRegion(buffer_region_size * 3, buffer_region_size);
         local_test_functions::EnqueueReadMeshSubBuffer(
-            mesh_device->mesh_command_queue(), fourth_read, buffer, region, false);
+            mesh_device->mesh_command_queue(0), fourth_read, buffer, region, false);
 
-        mesh_device->mesh_command_queue().finish();
+        mesh_device->mesh_command_queue(0).finish();
 
         vector<uint32_t> result;
         result.reserve(buffer_size / sizeof(uint32_t));
@@ -2008,28 +2074,25 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteShardedSubBufferMul
     const uint32_t buffer_region_size = page_size * 7;
     vector<uint32_t> src = local_test_functions::generate_arange_vector(buffer_region_size);
     for (const auto& mesh_device : devices_) {
-        CoreCoord start_coord = {0, 0};
-        CoreCoord end_coord = {3, 3};
-        CoreRange cores(start_coord, end_coord);
-        ShardSpecBuffer shard_spec = ShardSpecBuffer(
-            CoreRangeSet(cores),
-            {tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH},
-            ShardOrientation::COL_MAJOR,
-            {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
-            {8, 2});
-
         distributed::DeviceLocalBufferConfig l1_config{
             .page_size = page_size,
             .buffer_type = BufferType::L1,
-            .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::BLOCK_SHARDED),
+            .sharding_args = local_test_functions::sharding_args_within_grid(
+                CoreCoord(3, 3),
+                mesh_device->compute_with_storage_grid_size(),
+                ShardOrientation::COL_MAJOR,
+                {tt::constants::TILE_HEIGHT / 4, tt::constants::TILE_WIDTH / 2},
+                {8, 2},
+                TensorMemoryLayout::BLOCK_SHARDED),
             .bottom_up = false};
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
-        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(), buffer);
+        local_test_functions::clear_buffer(mesh_device->mesh_command_queue(0), buffer);
         const BufferRegion region(buffer_region_offset, buffer_region_size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> result(buffer_region_size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         EXPECT_EQ(src, result);
     }
 }
@@ -2044,9 +2107,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteSubBufferForL1) {
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         EXPECT_EQ(src, result);
     }
 }
@@ -2061,9 +2125,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteSubBufferLargeOffse
         const distributed::ReplicatedBufferConfig buffer_config{.size = buffer_size};
         auto buffer = distributed::MeshBuffer::create(buffer_config, l1_config, mesh_device.get());
         auto src = local_test_functions::generate_arange_vector(region.size);
-        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(), buffer, src, region, false);
+        local_test_functions::EnqueueWriteMeshSubBuffer(mesh_device->mesh_command_queue(0), buffer, src, region, false);
         vector<uint32_t> result(region.size / sizeof(uint32_t));
-        local_test_functions::EnqueueReadMeshSubBuffer(mesh_device->mesh_command_queue(), result, buffer, region, true);
+        local_test_functions::EnqueueReadMeshSubBuffer(
+            mesh_device->mesh_command_queue(0), result, buffer, region, true);
         EXPECT_EQ(src, result);
     }
 }
@@ -2072,7 +2137,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileToL1Bank0) {
     TestBufferConfig config = {.num_pages = 1, .page_size = 2048, .buftype = BufferType::L1};
     for (const auto& mesh_device : devices_) {
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -2085,7 +2150,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileToAllL1Banks) {
             .buftype = BufferType::L1};
 
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -2098,7 +2163,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WriteOneTileToAllL1BanksTwiceRou
             .buftype = BufferType::L1};
 
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -2111,7 +2176,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestNon32BAlignedPageSizeForL1) 
             continue;
         }
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -2124,22 +2189,22 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestBackToBackNon32BAlignedPageS
         auto bufa = distributed::MeshBuffer::create(buffer_config1, l1_config1, mesh_device.get());
         auto src_a = local_test_functions::generate_arange_vector(bufa->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), bufa, src_a, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), bufa, src_a, distributed::MeshCoordinate(0, 0), false);
 
         distributed::DeviceLocalBufferConfig l1_config2{.page_size = 152, .buffer_type = buff_type, .bottom_up = false};
         const distributed::ReplicatedBufferConfig buffer_config2{.size = 152000};
         auto bufb = distributed::MeshBuffer::create(buffer_config2, l1_config2, mesh_device.get());
         auto src_b = local_test_functions::generate_arange_vector(bufb->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), bufb, src_b, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), bufb, src_b, distributed::MeshCoordinate(0, 0), false);
 
         vector<uint32_t> result_a(bufa->size() / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_a, bufa, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_a, bufa, distributed::MeshCoordinate(0, 0), true);
 
         vector<uint32_t> result_b(bufb->size() / sizeof(uint32_t));
         distributed::ReadShard(
-            mesh_device->mesh_command_queue(), result_b, bufb, distributed::MeshCoordinate(0, 0), true);
+            mesh_device->mesh_command_queue(0), result_b, bufb, distributed::MeshCoordinate(0, 0), true);
 
         EXPECT_EQ(src_a, result_a);
         EXPECT_EQ(src_b, result_b);
@@ -2152,7 +2217,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestLargeBuffer4096BPageSize) {
         TestBufferConfig config = {.num_pages = 512, .page_size = 4096, .buftype = BufferType::L1};
 
         local_test_functions::test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
-            mesh_device, mesh_device->mesh_command_queue(), config);
+            mesh_device, mesh_device->mesh_command_queue(0), config);
     }
 }
 
@@ -2279,7 +2344,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestNonblockingReads) {
         auto bufa = distributed::MeshBuffer::create(buffer_config1, l1_config1, mesh_device.get());
         auto src_a = local_test_functions::generate_arange_vector(bufa->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), bufa, src_a, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), bufa, src_a, distributed::MeshCoordinate(0, 0), false);
 
         distributed::DeviceLocalBufferConfig l1_config2{
             .page_size = 2048, .buffer_type = buff_type, .bottom_up = false};
@@ -2288,14 +2353,14 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestNonblockingReads) {
 
         auto src_b = local_test_functions::generate_arange_vector(bufb->size());
         distributed::WriteShard(
-            mesh_device->mesh_command_queue(), bufb, src_b, distributed::MeshCoordinate(0, 0), false);
+            mesh_device->mesh_command_queue(0), bufb, src_b, distributed::MeshCoordinate(0, 0), false);
 
         vector<uint32_t> result_a(bufa->size() / sizeof(uint32_t));
-        distributed::ReadShard(mesh_device->mesh_command_queue(), result_a, bufa, distributed::MeshCoordinate(0, 0));
+        distributed::ReadShard(mesh_device->mesh_command_queue(0), result_a, bufa, distributed::MeshCoordinate(0, 0));
 
         vector<uint32_t> result_b(bufb->size() / sizeof(uint32_t));
-        distributed::ReadShard(mesh_device->mesh_command_queue(), result_b, bufb, distributed::MeshCoordinate(0, 0));
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::ReadShard(mesh_device->mesh_command_queue(0), result_b, bufb, distributed::MeshCoordinate(0, 0));
+        distributed::Finish(mesh_device->mesh_command_queue(0));
 
         EXPECT_EQ(src_a, result_a);
         EXPECT_EQ(src_b, result_b);
@@ -2322,10 +2387,10 @@ TEST_F(UnitMeshCQSingleCardBufferFixture, EnqueueBufferVariousDims) {
             auto buf = distributed::MeshBuffer::create(buffer_config, local_config, mesh_device.get());
             auto src = local_test_functions::generate_arange_vector(buf->size());
 
-            EXPECT_NO_THROW(distributed::EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(), buf, src, false));
+            EXPECT_NO_THROW(distributed::EnqueueWriteMeshBuffer(mesh_device->mesh_command_queue(0), buf, src, false));
 
             std::vector<uint32_t> dst;
-            EXPECT_NO_THROW(distributed::EnqueueReadMeshBuffer(mesh_device->mesh_command_queue(), dst, buf, true));
+            EXPECT_NO_THROW(distributed::EnqueueReadMeshBuffer(mesh_device->mesh_command_queue(0), dst, buf, true));
 
             EXPECT_EQ(src, dst);
         }
@@ -2347,7 +2412,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WritesToRandomBufferTypeAndThenR
 
     for (const auto& mesh_device : devices_) {
         EXPECT_TRUE(local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer<true>(
-            mesh_device, mesh_device->mesh_command_queue(), config));
+            mesh_device, mesh_device->mesh_command_queue(0), config));
     }
 }
 
@@ -2360,7 +2425,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, WritesToRandomBufferTypeAndThenR
             continue;
         }
         EXPECT_TRUE(local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer<true>(
-            mesh_device, mesh_device->mesh_command_queue(), config));
+            mesh_device, mesh_device->mesh_command_queue(0), config));
     }
 }
 
@@ -2369,32 +2434,23 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferL1ReadWrites) {
     std::map<std::string, std::vector<std::array<uint32_t, 2>>> test_params;
 
     for (const auto& mesh_device : devices_) {
-        // This test hangs on Blackhole A0 when using static VCs through static TLBs and there are large number of
-        // reads/writes issued
-        //  workaround is to use dynamic VC (implemented in UMD)
-        if (tt::tt_metal::MetalContext::instance().get_cluster().is_galaxy_cluster()) {
-            test_params = {
-                {"cores",
-                 {{1, 1},
-                  {static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().x),
-                   static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().y)}}},
-                {"num_pages", {{3, 65}}},
-                {"page_shape", {{32, 32}}}};
-        } else {
-            test_params = {
-                {"cores",
-                 {{1, 1},
-                  {5, 1},
-                  {1, 5},
-                  {5, 3},
-                  {3, 5},
-                  {5, 5},
-                  {static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().x),
-                   static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().y)}}},
-                {"num_pages", {{1, 1}, {2, 1}, {1, 2}, {2, 2}, {7, 11}, {3, 65}, {67, 4}, {3, 137}}},
-                {"page_shape", {{32, 32}, {1, 4}, {1, 120}, {1, 1024}, {1, 2048}}}};
-        }
+        test_params = {
+            {"cores",
+             {{1, 1},
+              {5, 1},
+              {1, 5},
+              {5, 3},
+              {3, 5},
+              {5, 5},
+              {static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().x),
+               static_cast<uint32_t>(mesh_device->compute_with_storage_grid_size().y)}}},
+            {"num_pages", {{1, 1}, {2, 1}, {1, 2}, {2, 2}, {7, 11}, {3, 65}, {67, 4}, {3, 137}}},
+            {"page_shape", {{32, 32}, {1, 4}, {1, 120}, {1, 1024}, {1, 2048}}}};
+        const CoreCoord compute_grid_size = mesh_device->compute_with_storage_grid_size();
         for (const std::array<uint32_t, 2> cores : test_params.at("cores")) {
+            if (cores[0] > compute_grid_size.x || cores[1] > compute_grid_size.y) {
+                continue;
+            }
             for (const std::array<uint32_t, 2> num_pages : test_params.at("num_pages")) {
                 for (const std::array<uint32_t, 2> page_shape : test_params.at("page_shape")) {
                     for (const TensorMemoryLayout shard_strategy :
@@ -2409,6 +2465,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferL1ReadWrites) {
                             config.num_iterations = num_iterations;
                             config.mem_config = shard_strategy;
                             config.page_shape = page_shape;
+                            if (config.num_pages() > local_test_functions::max_interleaved_pages(
+                                                         *mesh_device, BufferType::L1, config.page_size())) {
+                                continue;
+                            }
                             log_info(
                                 tt::LogTest,
                                 "Device: {} cores: [{},{}] num_pages: [{},{}] page_shape: [{},{}], shard_strategy: {}, "
@@ -2423,7 +2483,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferL1ReadWrites) {
                                 enchantum::to_string(shard_strategy).data(),
                                 num_iterations);
                             local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_sharded(
-                                mesh_device, mesh_device->mesh_command_queue(), config, BufferType::L1, false);
+                                mesh_device, mesh_device->mesh_command_queue(0), config, BufferType::L1, false);
                         }
                     }
                 }
@@ -2483,7 +2543,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferDRAMReadWrites) {
                                 enchantum::to_string(shard_strategy).data(),
                                 num_iterations);
                             local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_sharded(
-                                mesh_device, mesh_device->mesh_command_queue(), config, BufferType::DRAM, false);
+                                mesh_device, mesh_device->mesh_command_queue(0), config, BufferType::DRAM, false);
                         }
                     }
                 }
@@ -2521,6 +2581,10 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferLargeL1ReadWrites) 
                             config.num_iterations = num_iterations;
                             config.mem_config = shard_strategy;
                             config.page_shape = page_shape;
+                            if (config.num_pages() > local_test_functions::max_interleaved_pages(
+                                                         *mesh_device, BufferType::L1, config.page_size())) {
+                                continue;
+                            }
                             log_info(
                                 tt::LogTest,
                                 "Device: {} cores: [{},{}] num_pages: [{},{}] page_shape: [{},{}], shard_strategy: {}, "
@@ -2535,7 +2599,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferLargeL1ReadWrites) 
                                 enchantum::to_string(shard_strategy).data(),
                                 num_iterations);
                             local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_sharded(
-                                mesh_device, mesh_device->mesh_command_queue(), config, BufferType::L1, true);
+                                mesh_device, mesh_device->mesh_command_queue(0), config, BufferType::L1, true);
                         }
                     }
                 }
@@ -2587,7 +2651,7 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, ShardedBufferLargeDRAMReadWrites
                                 enchantum::to_string(shard_strategy).data(),
                                 num_iterations);
                             local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_sharded(
-                                mesh_device, mesh_device->mesh_command_queue(), config, BufferType::DRAM, true);
+                                mesh_device, mesh_device->mesh_command_queue(0), config, BufferType::DRAM, true);
                         }
                     }
                 }
@@ -2603,11 +2667,17 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, StressWrapTest) {
         return;  // skip for WH B0
     }
 
+    // 10000 writes of ~4 MB wrap a 768 MB hugepage issue queue ~50 times; a smaller issue queue (e.g. a 12 MB
+    // DRAM-backed one) stops at 64 wraps instead of thousands.
     BufferStressTestConfig config = {
-        .page_size = 4096, .max_num_pages_per_buffer = 2000, .num_iterations = 10000, .num_unique_vectors = 20};
+        .page_size = 4096,
+        .max_num_pages_per_buffer = 2000,
+        .num_iterations = 10000,
+        .num_issue_queue_wraps = 64,
+        .num_unique_vectors = 20};
     for (const auto& mesh_device : devices_) {
         EXPECT_TRUE(local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
-            mesh_device, mesh_device->mesh_command_queue(), config));
+            mesh_device, mesh_device->mesh_command_queue(0), config));
     }
 }
 

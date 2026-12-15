@@ -16,6 +16,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::per_token_cast_to_fp
 inline constexpr uint32_t BLOCK_W = 128;
 inline constexpr float E4M3_MAX_NORMAL = 448.0f;
 inline constexpr float SCALE_CLAMP_MIN = 1.0e-4f;  // DeepEP clamps amax to >= 1e-4 before /448
+inline constexpr float SCALE_CLAMP_MAX = 3.0e38f;  // finite upper bound for clamp_tile (no-op in practice)
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> per_token_cast_to_fp8(
     const ttnn::Tensor& input_tensor,

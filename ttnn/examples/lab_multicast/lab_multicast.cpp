@@ -17,13 +17,13 @@
 #include <random>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 #include "ttnn/tensor/layout/tensor_layout.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -91,7 +91,7 @@ ProgramState init_program() {
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_device =
         tt::tt_metal::distributed::MeshDevice::create_unit_mesh(device_id);
     // Ordering of operations in the mesh is managed by a command queue.
-    tt::tt_metal::distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    tt::tt_metal::distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // MeshWorkload represents a collection of programs to be executed across the mesh.
     tt::tt_metal::distributed::MeshWorkload workload;
     // Each program in the workload is associated with a range of devices where it should run.
@@ -100,7 +100,7 @@ ProgramState init_program() {
         tt::tt_metal::distributed::MeshCoordinateRange(mesh_device->shape());
     // Create a program object. A program is a collection of kernels that are executed on the device.
     // Kernels will be specified later.
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device);
 
     return ProgramState(std::move(mesh_device), std::move(program), std::move(workload), std::move(device_range), cq);
 }
