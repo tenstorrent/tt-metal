@@ -2535,7 +2535,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         // underflows.
         const float c = *args.program_config->score_bound;
         TT_FATAL(
-            device->arch() == tt::ARCH::BLACKHOLE && use_streaming_compute && !args.is_causal && !args.is_cross &&
+            device->arch() == tt::ARCH::BLACKHOLE && !fp32_dest_acc_en && !args.is_causal && !args.is_cross &&
                 !kernel_chunked && !v_shares_k_buffer && !kt_inplace_v && !gqa_grouped_kv && !has_sliding_window &&
                 grouped_sources == 1 && ksplit_count == 1 && !seg_accum,
             "score_bound needs the non-causal self-attention MHA streaming path on Blackhole (fp32_dest_acc_en=false, "
