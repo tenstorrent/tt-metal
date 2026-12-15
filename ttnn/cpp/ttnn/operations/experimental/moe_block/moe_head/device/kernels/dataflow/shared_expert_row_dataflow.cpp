@@ -69,9 +69,6 @@ constexpr uint32_t live_chunks_flag_id = get_named_compile_time_arg_val(names::k
 constexpr auto x_args = TensorAccessorArgs<0>();
 // Circular buffers
 constexpr uint32_t cb_x = 0, cb_h_local = 2, cb_h_gathered = 3;
-// (steps a family a pass; per owner column of the family)
-constexpr uint32_t family_steps = gate_up_k_steps / 2, family_0_steps_per_owner = family_steps / family_0_columns,
-                   family_1_steps_per_owner = family_steps / family_1_columns;
 // x position j (the j-th K step this chip processes: its own shard's first, then each shard as it lands): family j % 2,
 // owner = the family's subset[(j / 2) % family columns], its local index (j / 2) / family columns; a receiver names the
 // round by position (j / 2), so every position has one owner whatever the order rounds run in
@@ -86,23 +83,16 @@ struct RowDataflowArgs {
     uint32_t phase_words_address;  // common [0]: the router-phase words (ewords)
     uint32_t column;               // [0] my column
     uint32_t row;                  // [1] my row
-    uint32_t family_0_index;       // [2] my index in x family 0 (engine_columns: not in it)
-    uint32_t family_1_index;       // [3] my index in x family 1 (engine_columns: not in it)
-    uint32_t row_noc_y;            // [4] my row's NoC y
-    uint32_t x_address;            // [5] x (row block 0's)
-    uint32_t x_k_tiles;            // [6] x's K tiles (the chip's slice)
-    uint32_t x_first_k_tile;       // [7] its first K tile
-    uint32_t x_own_address;        // [8] x own: my steps of every chunk
-    uint32_t x_in_address;         // [9] CB 0 (x steps)
-    uint32_t row_first_noc_x;      // [10] the row's first core's NoC x
-    uint32_t row_last_noc_x;       // [11] its last core's
-    // [12 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
+    uint32_t row_noc_y;            // [2] my row's NoC y
+    uint32_t x_address;            // [3] x (row block 0's)
+    uint32_t x_own_address;        // [4] x own: my steps of every chunk
+    uint32_t x_in_address;         // [5] CB 0 (x steps)
+    uint32_t row_first_noc_x;      // [6] the row's first core's NoC x
+    uint32_t row_last_noc_x;       // [7] its last core's
+    // [8 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
     // family-1 base slot); then the row's NoC x [engine_columns]
     ArgTable family_table;
     ArgTable column_pairs;  // Number of H tiles per row from each column [engine_columns]
-    // then the segment order (K segment ids: my own shard's, then each arrival
-    // wave's shards a segment at a time - HeadModel::segment_order) [segments]
-    ArgTable shard_order_table;
     // then the gather's ports: their count, their "x loaded" word, (NoC x, y) a port, my x-loaded semaphore id
     uint32_t ports;
     uint32_t x_loaded_word;
@@ -132,7 +122,6 @@ struct RowDataflowArgs {
     uint32_t column_noc_x(uint32_t column_index) const {
         return family_table[family_0_columns + family_1_columns + 2 * engine_columns + column_index];
     }
-    uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
     uint32_t port_noc_x(uint32_t port) const { return port_table[2 * port]; }
     uint32_t port_noc_y(uint32_t port) const { return port_table[2 * port + 1]; }
     uint32_t handoff_noc_x(uint32_t handoff) const { return handoff_table[2 * handoff]; }
@@ -145,23 +134,17 @@ RowDataflowArgs read_row_dataflow_args() {
     args.phase_words_address = moe_block_args::common(0);
     args.column = moe_block_args::arg(0);
     args.row = moe_block_args::arg(1);
-    args.family_0_index = moe_block_args::arg(2);
-    args.family_1_index = moe_block_args::arg(3);
-    args.row_noc_y = moe_block_args::arg(4);
-    args.x_address = moe_block_args::arg(5);
-    args.x_k_tiles = moe_block_args::arg(6);
-    args.x_first_k_tile = moe_block_args::arg(7);
-    args.x_own_address = moe_block_args::arg(8);
-    args.x_in_address = moe_block_args::arg(9);
-    args.row_first_noc_x = moe_block_args::arg(10);
-    args.row_last_noc_x = moe_block_args::arg(11);
-    constexpr uint32_t family_table_at = 12;
+    args.row_noc_y = moe_block_args::arg(2);
+    args.x_address = moe_block_args::arg(3);
+    args.x_own_address = moe_block_args::arg(4);
+    args.x_in_address = moe_block_args::arg(5);
+    args.row_first_noc_x = moe_block_args::arg(6);
+    args.row_last_noc_x = moe_block_args::arg(7);
+    constexpr uint32_t family_table_at = 8;
     args.family_table = moe_block_args::arg_pointer(family_table_at);
     constexpr uint32_t pairs_at = family_table_at + family_0_columns + family_1_columns + 3 * engine_columns;
     args.column_pairs = moe_block_args::arg_pointer(pairs_at);
-    constexpr uint32_t shard_order_at = pairs_at + engine_columns;
-    args.shard_order_table = moe_block_args::arg_pointer(shard_order_at);
-    const uint32_t ports_at = shard_order_at + shards;
+    constexpr uint32_t ports_at = pairs_at + engine_columns;
     args.ports = moe_block_args::arg(ports_at);
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
@@ -203,22 +186,10 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& remote_groups) {
     const uint32_t x_address = args.x_address + block * row_block::kXStrideBytes;  // (block b's x)
-    // (position j's K step: its segment's K segment id in the order, its step there)
-    auto step_of = [&](uint32_t position) {
-        return args.shard_order(position / steps_per_shard) * steps_per_shard + position % steps_per_shard;
-    };
-    // (my steps a chunk)
-    const uint32_t owned_steps_per_chunk = (args.family_0_index < engine_columns ? family_0_steps_per_owner : 0) +
-                                           (args.family_1_index < engine_columns ? family_1_steps_per_owner : 0);
-    auto is_mine = [&](uint32_t position) {
-        return (position & 1) ? ((position / 2) % family_1_columns == args.family_1_index)
-                              : ((position / 2) % family_0_columns == args.family_0_index);
-    };
-    // my steps' x-own slot: [chunk][family 0 slots, then family 1][row_tiles_per_core][k_step_tiles]
-    auto own_address = [&](uint32_t chunk, uint32_t position) {  // (every row chunk's x own resident)
-        const uint32_t slot = (position & 1) ? (args.family_0_index < engine_columns ? family_0_steps_per_owner : 0) +
-                                                   owner_slot(position)
-                                             : owner_slot(position);
+    const uint32_t owned_steps_per_chunk = args.column_owned_steps(args.column);
+    const uint32_t family_1_base = args.column_family_1_base(args.column);
+    auto own_address = [&](uint32_t chunk, uint32_t position) {
+        const uint32_t slot = owner_slot(position) + ((position & 1) ? family_1_base : 0);
         return args.x_own_address + ((chunk * owned_steps_per_chunk + slot) * row_tiles_per_core) * k_step_tiles *
                                         moe_block_tiles::kBf16TileBytes;
     };
@@ -256,11 +227,14 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
             *count = 0;
         }
     };
-    auto owner_column = [&](uint32_t position) {
+    // Resolve the senders once for router input and every gate/up pass.
+    static_assert(engine_columns - 1 <= UINT8_MAX);
+    uint8_t owners[gate_up_k_steps];
+    for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
         const uint32_t step = position / 2;
-        return (position & 1) ? args.family_1_column(step % family_1_columns)
-                              : args.family_0_column(step % family_0_columns);
-    };
+        owners[position] = (position & 1) ? args.family_1_column(step % family_1_columns)
+                                          : args.family_0_column(step % family_0_columns);
+    }
     constexpr bool x_by_step = get_named_compile_time_arg_val(names::kRouterXByStep);
     constexpr bool reuse_x = get_named_compile_time_arg_val(names::kReuseRouterX);
     constexpr uint32_t router_k_chunks = router_k_tiles / router_k_chunk_tiles;
@@ -276,7 +250,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
         constexpr uint32_t bytes = pages * moe_block_tiles::kBf16TileBytes;
         for (uint32_t round = first; round < end; ++round) {
             const uint32_t k_chunk = round % router_k_chunks, iteration = round / router_k_chunks;
-            const uint32_t sender = x_by_step ? owner_column(k_chunk) : 0;
+            const uint32_t sender = x_by_step ? owners[k_chunk] : 0;
             const bool cached = round < cached_rounds;
             const uint32_t input_cb = cached ? cb_x : router_x_cb;
             const uint32_t slot = cached ? round : cached_rounds + (round - cached_rounds) % stream_slots;
@@ -298,7 +272,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
                             const uint32_t k_tile = k_chunk * router_k_chunk_tiles + k;
                             const uint32_t position = k_tile / k_step_tiles;
-                            const uint32_t owner = owner_column(position);
+                            const uint32_t owner = owners[position];
                             const uint32_t local =
                                 owner_slot(position) + ((position & 1) ? args.column_family_1_base(owner) : 0);
                             const uint32_t step =
@@ -327,11 +301,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
     // buffers. After the final H exchange, use one per X family for the next block's first chunk.
     constexpr bool prefetch_x = row_block::BLOCKS > 1 && row_chunks > 1 && x_steps_cached >= stream_slots;
     constexpr uint32_t step_bytes = row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
-    // (one owned step of chunk `chunk` from DRAM x [rows, x_k_tiles])
+    // HeadModel::segment_order puts our shard first in K order. Only these steps
+    // come from local DRAM. Gather ports deliver all later steps directly to their owners.
+    constexpr uint32_t local_steps = x_segments_per_shard * steps_per_shard;
+    constexpr uint32_t local_tiles = local_steps * k_step_tiles;
     auto load_owned_step = [&](const auto& x_accessor, uint32_t chunk, uint32_t position, bool ahead) {
-        const uint32_t step = step_of(position);
-        if (!(is_mine(position) && step * k_step_tiles >= args.x_first_k_tile &&
-              step * k_step_tiles < args.x_first_k_tile + args.x_k_tiles)) {
+        if (owners[position] != args.column) {
             return;
         }
         uint32_t destination = own_address(chunk, position);
@@ -354,8 +329,8 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
             for (uint32_t k_tile = 0; k_tile < k_step_tiles; ++k_tile) {
                 noc_async_read(
                     x_accessor.get_noc_addr(
-                        global_row_tile(chunk, args.row * row_tiles_per_core + row_tile) * args.x_k_tiles +
-                        step * k_step_tiles + k_tile - args.x_first_k_tile),
+                        global_row_tile(chunk, args.row * row_tiles_per_core + row_tile) * local_tiles +
+                        position * k_step_tiles + k_tile),
                     destination + (row_tile * k_step_tiles + k_tile) * moe_block_tiles::kBf16TileBytes,
                     moe_block_tiles::kBf16TileBytes);
             }
@@ -372,10 +347,8 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
         DeviceZoneScopedN("SE-XLOAD");
         const auto x_accessor = TensorAccessor(x_args, x_address, moe_block_tiles::kBf16TileBytes);
         for (uint32_t chunk = 0; chunk < row_chunks; ++chunk) {
-            if (args.x_k_tiles) {
-                for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
-                    load_owned_step(x_accessor, chunk, position, /*ahead=*/false);
-                }
+            for (uint32_t position = 0; position < local_steps; ++position) {
+                load_owned_step(x_accessor, chunk, position, /*ahead=*/false);
             }
             if constexpr (row_chunks > 1) {
                 if (chunk == 0) {
@@ -385,7 +358,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         // All owners must finish copying the prefetched steps out of
                         // the tail of cb_x before the first shard can overwrite it.
                         if (reuse_x && prefetch_x && block > 0) {
-                            credit_row(owner_column(0));
+                            credit_row(owners[0]);
                         }
                         send_router_x(0, early_rounds);
                     }
@@ -465,7 +438,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
-                        const uint32_t sender = owner_column(position);
+                        const uint32_t sender = owners[position];
                         const uint32_t slot = position % stream_slots;
                         credit_row(sender);
                         if (args.column == sender) {
@@ -533,10 +506,10 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 send_latent();
             }
             if constexpr (prefetch_x) {
-                if (chunk + 1 == live_chunks && block + 1 < row_block::BLOCKS && args.x_k_tiles) {
+                if (chunk + 1 == live_chunks && block + 1 < row_block::BLOCKS) {
                     const auto next_x =
                         TensorAccessor(x_args, x_address + row_block::kXStrideBytes, moe_block_tiles::kBf16TileBytes);
-                    for (uint32_t position = 0; position < gate_up_k_steps; ++position) {
+                    for (uint32_t position = 0; position < local_steps; ++position) {
                         load_owned_step(next_x, 0, position, /*ahead=*/true);
                     }
                 }

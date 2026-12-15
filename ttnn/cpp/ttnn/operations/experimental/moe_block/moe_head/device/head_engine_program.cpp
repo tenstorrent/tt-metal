@@ -441,11 +441,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const auto logits_destinations = engine_destinations();
     const uint32_t num_dram_banks = u32(model.mesh->dram_grid_size().x);
     std::vector<std::pair<CoreCoord, Args>> row_args, column_args;
-    // (core_x's index in a family's columns; engine_columns when it is not one of them)
-    const auto family_index = [&](const std::vector<uint32_t>& columns, uint32_t core_x) {
-        const auto it = std::find(columns.begin(), columns.end(), core_x);
-        return it != columns.end() ? u32(it - columns.begin()) : engine_columns;
-    };
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
         const auto down_passes = reduce_scatter.column_passes(position, core_x);
         // Concurrent weight reads on NoC 1 return along the reader's row.
@@ -453,16 +448,11 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         // One row per column would put adjacent router weight leads on the same row.
         constexpr uint32_t weight_row_stride = 2;
         const uint32_t shift = weight_row_stride * core_x % engine_rows;
-        const uint32_t family0_index = family_index(sizing.family0_columns, core_x),
-                       family1_index = family_index(sizing.family1_columns, core_x);
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-            Args brisc_args = {
-                core_x, core_y, family0_index, family1_index, u32(model.engine_virtual_core(core_x, core_y).y)};
+            Args brisc_args = {core_x, core_y, u32(model.engine_virtual_core(core_x, core_y).y)};
             add(brisc_args, x_address);
             add(brisc_args,
                 Args{
-                    model.k_shard_tiles,
-                    position * model.k_shard_tiles,
                     arena_arg("xown"),
                     arena_base + x_offset,
                     u32(model.engine_virtual_core(0, core_y).x),
@@ -472,7 +462,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 add(brisc_args, u32(model.engine_virtual_core(column, core_y).x));
             }
             add(brisc_args, sizing.column_pairs);
-            add(brisc_args, shard_order);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
