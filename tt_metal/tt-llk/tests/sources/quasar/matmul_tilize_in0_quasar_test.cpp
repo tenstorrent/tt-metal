@@ -13,6 +13,12 @@
 // (_llk_math_matmul_reuse_tile_: SrcA along a row, SrcB at a row change, both at the end of the K step), and every A
 // tile is loaded at its L1 row.
 // The output equals the ordinary matmul of A and B, so the golden is MatmulGolden.
+//
+// With MATMUL_TILIZE_IN0_BCAST_ROW a Dest section's accumulators do not start from zero: the first row of buffer C's
+// tile c (C, 1 x CT_DIM tiles, tiled) is copied down every row of the section's tiles of output column c before its
+// products, by the row broadcast that runs under the matmul's set-up (_llk_unpack_matmul_tilize_in0_load_bcast_row_
+// and _llk_math_matmul_reuse_bcast_row_: one load of the tile for all of the column's tiles, and no matmul init after
+// it). The output is then the matmul plus that row in every output row.
 
 #include <cstdint>
 
@@ -54,6 +60,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t KT_DIM = params.KT_DIM;
     const Operand& buffer_A    = params.buffer_A;
     const Operand& buffer_B    = params.buffer_B;
+#ifdef MATMUL_TILIZE_IN0_BCAST_ROW
+    const Operand& buffer_C = params.buffer_C;
+#endif
 
     const std::uint32_t IN0_ROW_PITCH_FACES = params.IN0_ROW_PITCH_FACES;
     const std::uint32_t IN0_TILE_ROW_ROWS   = params.IN0_TILE_ROW_ROWS;
@@ -81,6 +90,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     for (std::uint32_t block = 0; block < num_blocks; block++)
     {
         const std::uint32_t r0 = block * rt_block;
+#ifdef MATMUL_TILIZE_IN0_BCAST_ROW
+        // The section's rows: UNPACKER1 reads C's tiles, one load an output column, then A again.
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(shape, L1_ADDRESS(buffer_C[0]), formats.unpack_A_src);
+        for (std::uint32_t c = 0; c < CT_DIM; c++)
+        {
+            _llk_unpack_matmul_tilize_in0_load_bcast_row_<is_fp32_dest_acc_en>(bfd_in0, c);
+        }
+        _llk_unpack_matmul_tilize_in0_bcast_row_done_();
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
+#endif
         for (std::uint32_t k = 0; k < KT_DIM; k++)
         {
             for (std::uint32_t p = 0; p < num_products; p++)
@@ -127,9 +146,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
 
     _llk_math_matmul_reuse_init_<(ckernel::MathFidelity)MATH_FIDELITY>(src_format, src_format);
+#ifdef MATMUL_TILIZE_IN0_BCAST_ROW
+    _llk_math_matmul_reuse_bcast_row_init_<is_fp32_dest_acc_en>();
+#endif
     const std::uint32_t num_products = rt_block * CT_DIM;
     for (std::uint32_t block = 0; block < num_blocks; block++)
     {
+#ifdef MATMUL_TILIZE_IN0_BCAST_ROW
+        // C's row of output column c into the section's tiles of that column: c, c + CT_DIM, ...
+        for (std::uint32_t c = 0; c < CT_DIM; c++)
+        {
+            _llk_math_matmul_reuse_bcast_row_<is_fp32_dest_acc_en>(c, CT_DIM, rt_block);
+        }
+#endif
         for (std::uint32_t k = 0; k < KT_DIM; k++)
         {
             for (std::uint32_t p = 0; p < num_products; p++)

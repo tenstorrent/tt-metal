@@ -28,6 +28,12 @@
 // The operands are loaded one tile at a time, in any order the math consumes them: _llk_unpack_matmul_tilize_in0_load_in0_
 // and _llk_unpack_matmul_tilize_in0_load_in1_. The math side is _llk_math_matmul_reuse_tile_, which releases one source
 // register a product, so each operand is loaded only when it changes.
+//
+// UNP_B also loads the row of a row broadcast into Dest (_llk_unpack_matmul_tilize_in0_load_bcast_row_, with
+// _llk_math_matmul_reuse_bcast_row_ on the math thread): the first row of a tile of a tiled buffer, e.g. a bias, between
+// two blocks of products. Such a load leaves the configuration of the init as it is, so input 0's loads follow it
+// with no init, once UNP_B's buffer descriptor is input 0's again and _llk_unpack_matmul_tilize_in0_bcast_row_done_ has
+// cleared its counters.
 
 /**
  * @brief Configures UNP_B to tilize input 0 from row-major L1 into SrcB and UNP_A to unpack input 1 tiles into SrcA.
@@ -100,4 +106,49 @@ inline void _llk_unpack_matmul_tilize_in0_load_in1_(const std::uint32_t in1_buf_
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, in1_tile);
     TT_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 0 /*Src_Tile_Idx_Inc*/, in1_buf_desc_id, 1 /*SetDatValid*/);
+}
+
+/**
+ * @brief Loads the first row of a tile of a tiled buffer into SrcB, for the row broadcast into Dest of
+ * @ref _llk_math_matmul_reuse_bcast_row_.
+ *
+ * Unpacks the tile's two top faces, whose first rows are the tile's first row, into SrcB's faces 0 and 1 and sets
+ * SrcB's dvalid once: one load serves every Dest tile the math copies the row into. With a 32-bit Dest the math adds
+ * the row onto SrcA, so SrcA is zeroed and its dvalid set first.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode
+ * @param buf_desc_id: Buffer descriptor of the tiled buffer (UNP_B), values = 0 - 16
+ * @param l1_tile_idx: Index of the tile from the buffer descriptor's base.
+ * @note Call @ref _llk_unpack_matmul_tilize_in0_init_ first. 32x32 tiles only, in the register format of input 0.
+ * @note Both source registers must be free: issue it where the last product released both. Before the next input 0
+ *       load, call @ref _llk_unpack_matmul_tilize_in0_bcast_row_done_ and program input 0's buffer descriptor again
+ *       if this load's is another one.
+ */
+template <bool EN_32BIT_DEST>
+inline void _llk_unpack_matmul_tilize_in0_load_bcast_row_(const std::uint32_t buf_desc_id, const std::uint32_t l1_tile_idx)
+{
+    if constexpr (EN_32BIT_DEST)
+    {
+        // ELWADD takes both source registers: SrcA zeroed, with its dvalid (nop_insn_for_unused_unpacker_engine).
+        TTI_UNPACR_NOP(
+            ckernel::p_unpacr::UNP_A,
+            1 /*Set_Dvalid*/,
+            0 /*Stall_Cntrl*/,
+            0 /*Bank_Clr_Ctrl*/,
+            ckernel::p_unpacr::UNP_CLRSRC_ZERO,
+            ckernel::p_unpacr::UNP_CLRSRC);
+    }
+    TT_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, l1_tile_idx);
+    TT_UNPACR1_FACE(0 /*Dst_Face_Idx*/, 0 /*Src_Face_Idx*/, 0 /*Dst_Tile_Offset_Idx_Inc*/, 0 /*Src_Tile_Offset_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
+    TT_UNPACR1_FACE(1 /*Dst_Face_Idx*/, 1 /*Src_Face_Idx*/, 0 /*Dst_Tile_Offset_Idx_Inc*/, 0 /*Src_Tile_Offset_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+}
+
+/**
+ * @brief Clears UNP_B's tile, face and row counters after the loads of @ref _llk_unpack_matmul_tilize_in0_load_bcast_row_,
+ * as @ref _llk_unpack_matmul_tilize_in0_init_ leaves them for the loads of input 0.
+ */
+inline void _llk_unpack_matmul_tilize_in0_bcast_row_done_()
+{
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
 }
