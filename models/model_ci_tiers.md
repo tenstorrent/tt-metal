@@ -110,7 +110,6 @@ it is classified differently on different systems.
 |-------|---------|
 | Gemma-4-E2B | WH N150, BH P150 |
 | Gemma-4-E4B | BH P300, BH QuietBox 2 |
-| Janus-Pro-7B | BH P150 |
 | Panoptic-DeepLab | BH P150 |
 | BEVFormer | BH P150 |
 | Mochi-1-preview | WH LLMBox, WH Galaxy |
@@ -123,7 +122,6 @@ it is classified differently on different systems.
 | SSD512 | WH N150 |
 | VAD | WH N150 |
 | OpenPDN-MNIST | WH N150 |
-| YuNet | WH N150 |
 | Qwen2.5-32B | WH LLMBox, BH QuietBox 2 |
 | Qwen2.5-Coder-32B | WH LLMBox, BH QuietBox 2 |
 | Qwen2.5-VL-72B | WH LLMBox, BH QuietBox 2 |
@@ -166,6 +164,8 @@ These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage). Th
 | VibeVoice-1.5B | BH P150 |
 | ESM2-650M | BH P150 |
 | VoxCPM2 | BH P150 |
+| Janus-Pro-7B | BH P150 |
+| YuNet | WH N150 |
 
 # Pipelines
 

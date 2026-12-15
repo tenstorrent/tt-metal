@@ -8,7 +8,7 @@ To bring a model back, set its SKU entries to a numbered tier and move it back i
 
 ## Summary
 
-27 models, 27 e2e legs and 21 unit legs: about 43.6 runner-hours per week (49.8 hours measured in the 7 days, including one cancelled 6-hour job).
+29 models, 28 e2e legs and 23 unit legs: about 45.3 runner-hours per week (51.3 hours measured in the 7 days, including one cancelled 6-hour job).
 
 | Model | Owner | E2E SKUs | Unit SKUs | Passes (7 days) | CI hours/week |
 |---|---|---|---|---|---|
@@ -31,12 +31,14 @@ To bring a model back, set its SKU entries to a numbered tier and move it back i
 | Llama 3.2-3B | Miguel Tairum Cruz | wh_n150 | wh_n150 | 13/14 | 1.4 |
 | Llama 3.2-1B | Miguel Tairum Cruz | wh_n150 | wh_n150 | 9/14 | 1.3 |
 | DiffusionDrive | Mark O'Connor | — | wh_n300 | 7/7 | 1.3 |
+| YuNet | Teja Priya Vardhineni | wh_n150 | wh_n150 | 7/14 | 1.2 |
 | Qwen2.5-72B | Mark O'Connor | — | wh_llmbox_perf | 6/7 | 0.8 |
 | VGGNet | Borys Bradel | wh_n150 | — | 5/7 | 0.8 |
 | ESM2-650M | Miguel Tairum Cruz | — | bh_p150 | 6/7 | 0.7 |
 | DistilBERT | Austin Ho | wh_n150 | — | 5/7 | 0.6 |
 | BERT-Tiny | Brian Liu | wh_n150 | — | 3/7 | 0.6 |
 | SqueezeBERT | Joseph Chu | wh_n150 | — | 5/7 | 0.6 |
+| Janus-Pro-7B | Milos Micic | — | bh_p150 | 6/7 | 0.5 |
 | VoxCPM2 | Miguel Tairum Cruz | — | bh_p150 | 6/7 | 0.5 |
 | Mamba-2.8B | Miguel Tairum Cruz | wh_n150 | — | 3/7 | 0.4 |
 
@@ -389,6 +391,16 @@ Passes: 5/7. Latest run: [2026-12-14](https://github.com/tenstorrent/tt-metal/ac
 
 No perf or accuracy report in the last 7 days.
 
+### YuNet — `wh_n150`
+
+Passes: 4/7. Latest run: [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49217341814/job/151414757843) `success`. Last pass: [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49217341814/job/151414757843).
+
+Report from [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49217341814/job/151414757843) (`success`, commit `4c605266058`):
+
+| Model | Batch | Seq | Metric | Measured | Target | Unit |
+|---|---|---|---|---|---|---|
+| yunet | 1 | - | fps | 78.0201 | 76.0 | fps |
+
 ### VibeVoice-1.5B — `bh_p150b_civ2`
 
 Passes: 7/7. Latest run: [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49217341814/job/151414757833) `success`. Last pass: [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49217341814/job/151414757833).
@@ -425,7 +437,9 @@ Unit legs report PCC pass or fail only. The test counts come from the pytest sum
 | Qwen2.5-VL-32B | `wh_llmbox_perf` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425801) | `success` | 2 passed, 4 skipped | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425801) |
 | Qwen2.5-VL-7B | `wh_llmbox_perf` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425856) | `success` | 56 passed, 12 skipped | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425856) |
 | Phi-3-mini | `wh_n150` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426129) | `success` | 2 passed | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426129) |
+| YuNet | `wh_n150` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426015) | `failure` | no pytest summary | 3/7 | [2026-12-11](https://github.com/tenstorrent/tt-metal/actions/runs/48726891798/job/149790941826) |
 | DiffusionDrive | `wh_n300` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426122) | `success` | 49 passed | 7/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426122) |
 | VibeVoice-1.5B | `bh_p150b_civ2` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426007) | `success` | 10 passed | 7/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426007) |
 | esm2 | `bh_p150` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426264) | `success` | 19 passed | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426264) |
 | VoxCPM2 component accuracy tests | `bh_p150` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426003) | `success` | 42 passed, 16 skipped | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444426003) |
+| Janus Pro-7B | `bh_p150` | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425780) | `success` | 3 passed | 6/7 | [2026-12-14](https://github.com/tenstorrent/tt-metal/actions/runs/49226250503/job/151444425780) |

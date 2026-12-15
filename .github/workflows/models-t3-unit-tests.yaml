@@ -13,7 +13,6 @@ on:
         type: choice
         options:
           - all
-          - janus-pro-7b
           # phi-4-mini: disabled — assert freqs.shape[-1] == ext_factors.shape[-1]
           - gemma-4-e2b
           - gemma-4-e4b
@@ -28,7 +27,6 @@ on:
           - ssd512
           - vad
           - openpdn-mnist
-          - yunet
           - xtts-v2
           - gemma-3-4b
           - gemma-3-27b

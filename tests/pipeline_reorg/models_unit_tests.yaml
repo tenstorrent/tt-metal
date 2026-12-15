@@ -448,7 +448,7 @@
   skus:
     bh_p150:
       timeout: 2
-      tier: 3
+      tier: deprecated
   owner_id: U0B25UFEEAX # Milos Micic
   team: shield
   budget_type: unit
@@ -2213,7 +2213,7 @@
   skus:
     wh_n150:
       timeout: 3
-      tier: 3
+      tier: deprecated
   owner_id: U0978501V8B # CODEOWNERS @tvardhineniTT
   team: models
   budget_type: unit
