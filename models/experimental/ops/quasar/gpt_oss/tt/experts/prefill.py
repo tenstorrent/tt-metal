@@ -66,6 +66,7 @@ def resolve_expert_prefill_chunk_size(
     program_config: ProgramConfig,
     quasar: bool | None = None,
     *,
+    prefill_chunk_tokens: int | None = None,
     num_experts: int | None = None,
     intermediate_per_device: int | None = None,
     hidden_size: int | None = None,
@@ -75,8 +76,9 @@ def resolve_expert_prefill_chunk_size(
     """Resolve the MoE prefill sub-chunk size (positive multiple of 32).
 
     On Quasar, when layer dimensions and tile bytes are supplied, caps the default to the largest
-    multiple of 32 (at least 32) whose simultaneous gate/SwiGLU intermediates and minimum-split
-    down-projection intermediates stay within ``budget_bytes`` (Saturn's 37 MiB L1+L3 cap).
+    multiple of 32 (at least 32) whose retained outer chunk buffers + simultaneous gate/SwiGLU
+    intermediates and minimum-split down-projection intermediates stay within ``budget_bytes``
+    (Saturn's 37 MiB L1+L3 cap).
     """
     raw = os.getenv(EXPERT_PREFILL_CHUNK_ENV, "").strip()
     if raw:
@@ -89,15 +91,16 @@ def resolve_expert_prefill_chunk_size(
         return program_config.sequence_chunk_size
 
     max_chunk = min(program_config.sequence_chunk_size, _QUASAR_DEFAULT_EXPERT_CHUNK_SIZE)
+    outer_tokens = prefill_chunk_tokens if prefill_chunk_tokens is not None else max_chunk
     if (
         num_experts is not None
         and intermediate_per_device is not None
         and hidden_size is not None
         and activation_tile_bytes is not None
     ):
-        for candidate in range(max_chunk, 0, -32):
+        for candidate in range(min(max_chunk, outer_tokens), 0, -32):
             est = estimate_prefill_peak_intermediate_bytes(
-                prefill_chunk_tokens=candidate,
+                prefill_chunk_tokens=outer_tokens,
                 expert_chunk_tokens=candidate,
                 down_split_tokens=32,
                 num_experts=num_experts,
@@ -117,6 +120,7 @@ def resolve_expert_down_split_size(
     seq_len: int,
     *,
     quasar: bool | None = None,
+    prefill_chunk_tokens: int | None = None,
     num_experts: int | None = None,
     intermediate_per_device: int | None = None,
     hidden_size: int | None = None,
@@ -126,8 +130,8 @@ def resolve_expert_down_split_size(
     """Resolve the MoE prefill down-projection split size (positive multiple of 32).
 
     On Quasar, when layer dimensions and tile bytes are supplied, caps the default to the largest
-    multiple of 32 (at least 32) whose live down-input splits + active down output stay within
-    ``budget_bytes``.
+    multiple of 32 (at least 32) whose retained outer chunk buffers + live down-input splits +
+    active down output stay within ``budget_bytes``.
     """
     raw = os.getenv(EXPERT_DOWN_SPLIT_ENV, "").strip()
     if raw:
@@ -144,11 +148,12 @@ def resolve_expert_down_split_size(
         and hidden_size is not None
         and activation_tile_bytes is not None
     ):
+        outer_tokens = prefill_chunk_tokens if prefill_chunk_tokens is not None else seq_len
         max_split = min(default_split, seq_len)
         max_split = max(32, (max_split // 32) * 32)
         for candidate in range(max_split, 0, -32):
             est = estimate_prefill_peak_intermediate_bytes(
-                prefill_chunk_tokens=seq_len,
+                prefill_chunk_tokens=outer_tokens,
                 expert_chunk_tokens=seq_len,
                 down_split_tokens=candidate,
                 num_experts=num_experts,
@@ -176,32 +181,45 @@ def estimate_prefill_peak_intermediate_bytes(
 ) -> dict[str, int]:
     """Estimate peak prefill intermediate tensor bytes for attention and MoE stages.
 
-    Accounts for simultaneously live buffers in ``_process_prefill_chunk``:
-    - Attention: ``hidden_states`` + ``xqkv`` + split ``(q, k, v)`` before K/V cache fill.
-    - MoE gate/SwiGLU: ``hidden_states_4D`` + ``gate``, ``gate_alpha``, and ``gate_sigmoid``
-      coexist during SwiGLU part 1 (3 expanded ``[E, chunk, I]`` buffers; strictly >= ``glu + up``
+    Accounts for simultaneously live buffers across ``DecoderLayer`` + ``prefill_forward`` +
+    ``_process_prefill_chunk``:
+    - Attention: layer residual + ``hidden_states`` + ``xqkv`` + split ``(q, k, v)`` before K/V fill.
+    - Retained outer MoE buffers: layer residual (``[prefill_chunk, H]``) + unprocessed
+      ``hidden_states_chunks`` and accumulated ``next_states_acc`` (sum is constant
+      ``[prefill_chunk, H]`` across iterations) + ``routing_weights`` (``[prefill_chunk, E]``).
+    - MoE gate/SwiGLU: retained outer buffers + ``gate``, ``gate_alpha``, and ``gate_sigmoid``
+      coexisting during SwiGLU part 1 (3 expanded ``[E, chunk, I]`` buffers; strictly >= ``glu + up``
       and >= ``down_input + down_input_list`` split overlap).
-    - MoE down: all ``down_input_list`` splits remain allocated when the first ``down`` projection
-      runs (``[E, chunk, I]`` + ``[E, eff_split, H]``).
+    - MoE down: retained outer buffers + all ``down_input_list`` splits (``[E, chunk, I]``) +
+      active ``down`` output (``[E, eff_split, H]``) + ``next_states_reduced_acc`` when multiple
+      down splits are concatenated.
     """
-    # Attention peak: input hidden_states + xqkv + split (q, k, v) before K/V fill.
+    outer_tokens = max(prefill_chunk_tokens, expert_chunk_tokens)
+
+    # Attention peak: layer residual + input hidden_states + xqkv + split (q, k, v) before K/V fill.
     attn_bytes = (
-        _tiles(prefill_chunk_tokens, hidden_size) + 2 * _tiles(prefill_chunk_tokens, local_qkv_dim)
+        2 * _tiles(outer_tokens, hidden_size) + 2 * _tiles(outer_tokens, local_qkv_dim)
     ) * activation_tile_bytes
 
-    # MoE gate+SwiGLU peak: hidden_states_4D + gate + gate_alpha + gate_sigmoid live together.
+    # Outer buffers live throughout _process_prefill_chunk:
+    # residual ([outer, H]) + unprocessed hidden_states_chunks + next_states_acc ([outer, H])
+    # + routing_weights_chunks ([outer, E]).
+    retained_outer_tiles = 2 * _tiles(outer_tokens, hidden_size) + _tiles(outer_tokens, num_experts)
+
+    # MoE gate+SwiGLU peak: retained outer buffers + gate + gate_alpha + gate_sigmoid live together.
     moe_gate_up_bytes = (
-        _tiles(expert_chunk_tokens, hidden_size)
-        + 3 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device)
+        retained_outer_tiles + 3 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device)
     ) * activation_tile_bytes
 
-    # MoE down peak: all down_input_list splits remain live during the first down projection.
+    # MoE down peak: retained outer buffers + all down_input_list splits + active down output
+    # (+ reduced accumulator when expert_chunk_tokens > eff_split).
     eff_split = min(expert_chunk_tokens, down_split_tokens)
+    down_acc_tiles = _tiles(expert_chunk_tokens, hidden_size) if expert_chunk_tokens > eff_split else 0
     moe_down_bytes = (
-        num_experts
-        * (_tiles(expert_chunk_tokens, intermediate_per_device) + _tiles(eff_split, hidden_size))
-        * activation_tile_bytes
-    )
+        retained_outer_tiles
+        + down_acc_tiles
+        + num_experts * (_tiles(expert_chunk_tokens, intermediate_per_device) + _tiles(eff_split, hidden_size))
+    ) * activation_tile_bytes
 
     return {
         "attention_bytes": attn_bytes,
@@ -290,6 +308,7 @@ def _process_prefill_chunk(
     program_config: ProgramConfig,
     ep,
     tp,
+    prefill_chunk_tokens: int | None = None,
 ):
     """Process a single chunk of the sequence in prefill mode."""
     _, batch_size, seq_len, hidden_size = hidden_states.shape
@@ -403,6 +422,7 @@ def _process_prefill_chunk(
     split_size = resolve_expert_down_split_size(
         program_config,
         seq_len,
+        prefill_chunk_tokens=prefill_chunk_tokens if prefill_chunk_tokens is not None else seq_len,
         num_experts=config.num_experts,
         intermediate_per_device=weights.intermediate_size_per_device,
         hidden_size=config.hidden_size,
@@ -537,14 +557,16 @@ def prefill_forward(
         )
 
     # Chunk processing for very long sequences
+    outer_seq_len = hidden_states.shape[seq_dim]
     chunk_size = resolve_expert_prefill_chunk_size(
         program_config,
+        prefill_chunk_tokens=outer_seq_len,
         num_experts=config.num_experts,
         intermediate_per_device=weights.intermediate_size_per_device,
         hidden_size=config.hidden_size,
         activation_tile_bytes=_activation_tile_bytes(activation_dtype),
     )
-    if hidden_states.shape[seq_dim] > chunk_size:
+    if outer_seq_len > chunk_size:
         hidden_states_chunks = ttnn.split(hidden_states, chunk_size, dim=seq_dim)
         hidden_states.deallocate(True)
         routing_weights_chunks = ttnn.split(routing_weights, chunk_size, dim=0)
@@ -565,6 +587,7 @@ def prefill_forward(
             program_config,
             ep,
             tp,
+            prefill_chunk_tokens=outer_seq_len,
         )
         if next_states_acc is None:
             next_states_acc = next_states

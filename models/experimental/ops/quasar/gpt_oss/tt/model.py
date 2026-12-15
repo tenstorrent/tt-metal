@@ -1147,15 +1147,21 @@ class Model:
             self._prefill_rope_slices[rope_key] = rot_mats_global
         rot_mats_local = None
 
-        # Prepare page tables if provided (both full and chunk tables share identical
-        # users_row_sharded masking so single-user chunk fills never overwrite inactive rows).
-        def _to_device_page_table(table):
+        # Prepare page tables if provided:
+        # - Write tables (tt_chunk_page_table for chunked prefill, or tt_page_table for unchunked prefill)
+        #   preserve -1 sentinels on padded prompt tails and inactive users_row_sharded mesh rows so
+        #   paged_fill_cache suppresses those writes.
+        # - SDPA read tables (tt_page_table when chunked prefill is active) clamp negative sentinels to 0
+        #   because Quasar chunked SDPA casts page_table entries directly to unsigned physical block IDs;
+        #   padded tails and inactive rows are ignored by causal masking / row selection.
+        def _to_device_page_table(table, *, sanitize_for_sdpa_read: bool = False):
             if table is None:
                 return None
-            if self.users_row_sharded and table.shape[0] > 1:
+            clean_table = torch.clamp(table, min=0) if sanitize_for_sdpa_read else table
+            if self.users_row_sharded and clean_table.shape[0] > 1:
                 # Multi-user prefill: shard page table across rows
                 return ttnn.from_torch(
-                    table,
+                    clean_table,
                     device=device,
                     mesh_mapper=ttnn.ShardTensor2dMesh(
                         self.mesh_device, dims=(0, None), mesh_shape=self.mesh_device.shape
@@ -1163,9 +1169,10 @@ class Model:
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
-            if self.users_row_sharded and table.shape[0] == 1:
-                # Single-user prefill with row-sharding: create page table with valid entries
-                # only on the target row to prevent KV cache corruption on other rows
+            if self.users_row_sharded and clean_table.shape[0] == 1:
+                # Single-user prefill with row-sharding: write tables mask inactive rows to -1 to prevent
+                # KV cache corruption; SDPA read tables fill inactive rows with 0 (valid physical block ID)
+                # so unsigned block-ID lookups never read out of bounds.
                 assert (
                     global_user_id is not None
                 ), "global_user_id is required for single-user row-sharded prefill to target the correct mesh row"
@@ -1173,9 +1180,9 @@ class Model:
                 users_per_row = getattr(self.args, "max_local_batch_size", self.args.max_batch_size // num_rows)
                 target_row = global_user_id // users_per_row
 
-                # Create page table with -1 (invalid) for all rows except target
-                full_table = torch.full((num_rows, table.shape[1]), -1, dtype=table.dtype)
-                full_table[target_row] = table[0]
+                fill_val = 0 if sanitize_for_sdpa_read else -1
+                full_table = torch.full((num_rows, clean_table.shape[1]), fill_val, dtype=clean_table.dtype)
+                full_table[target_row] = clean_table[0]
 
                 return ttnn.from_torch(
                     full_table,
@@ -1188,15 +1195,17 @@ class Model:
                 )
             # Single-user prefill or non-row-sharded: replicate page table
             return ttnn.from_torch(
-                table,
+                clean_table,
                 device=device,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
 
-        tt_page_table = _to_device_page_table(page_table)
-        tt_chunk_page_table = _to_device_page_table(chunk_page_table)
+        is_chunked = chunk_page_table is not None or chunk_start_idx is not None
+        tt_page_table = _to_device_page_table(page_table, sanitize_for_sdpa_read=is_chunked)
+        write_chunk_table = chunk_page_table if chunk_page_table is not None else (page_table if is_chunked else None)
+        tt_chunk_page_table = _to_device_page_table(write_chunk_table, sanitize_for_sdpa_read=False)
 
         if chunk_start_idx is not None:
             tt_chunk_start_idx = ttnn.from_torch(

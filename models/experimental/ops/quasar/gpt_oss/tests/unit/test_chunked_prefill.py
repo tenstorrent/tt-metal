@@ -490,3 +490,109 @@ def test_quasar_decoder_chunked_prefill_matches_unchunked(mesh_device, monkeypat
     pcc = _pcc(out_chunked, out_unchunked)
     logger.info(f"[decoder_chunked_prefill] layer={layer_idx} S={S} chunk={chunk_size}: pcc={pcc:.6f}")
     assert pcc >= 0.995, f"DecoderLayer chunked vs unchunked PCC {pcc:.6f} < 0.995"
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_quasar_chunked_sdpa_with_padded_tail_page_table(mesh_device):
+    """Verify padded -1 tail blocks stay masked during cache fill while sanitized SDPA read tables avoid OOB reads."""
+    if not is_quasar():
+        pytest.skip("Quasar-only chunked SDPA padded-tail verification")
+
+    torch.manual_seed(7)
+    B, nq, nkv, D = 1, 8, 1, 64
+    block_size = 32
+    chunk_size = 64
+    num_chunks = 2
+    total_seq_len = chunk_size * num_chunks  # 128 padded tokens; 96 valid + 32 padded (-1 tail block)
+    valid_tokens = 96
+    num_cache_blocks = 4
+
+    q_pt = torch.randn(B, nq, total_seq_len, D, dtype=torch.float32) * 0.5
+    k_pt = torch.randn(B, nkv, total_seq_len, D, dtype=torch.float32) * 0.5
+    v_pt = torch.randn(B, nkv, total_seq_len, D, dtype=torch.float32) * 0.5
+    ref = _reference_sdpa(q_pt[:, :, :valid_tokens, :], k_pt[:, :, :valid_tokens, :], v_pt[:, :, :valid_tokens, :])
+
+    sdpa_cfg = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=get_compute_grid_size(mesh_device),
+        exp_approx_mode=False,
+        q_chunk_size=32,
+        k_chunk_size=32,
+    )
+    compute_cfg = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    # Pre-fill physical block 3 with a sentinel so we verify -1 tail blocks do not touch unowned pages.
+    k_init = torch.zeros(num_cache_blocks, nkv, block_size, D, dtype=torch.bfloat16)
+    k_init[3].fill_(7.0)
+    k_cache = ttnn.from_torch(
+        k_init, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    v_cache = ttnn.from_torch(
+        torch.zeros(num_cache_blocks, nkv, block_size, D, dtype=torch.bfloat16),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    # Write table retains -1 for the padded tail block; SDPA read table clamps <0 to 0 (matching model.py).
+    write_pt = torch.tensor([[2, 1, 0, -1]], dtype=torch.int32)
+    read_pt = torch.clamp(write_pt, min=0)
+    tt_read_pt = ttnn.from_torch(read_pt, device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    chunk_outputs = []
+    for c in range(num_chunks):
+        start = c * chunk_size
+        end = start + chunk_size
+        b_start = start // block_size
+        b_end = end // block_size
+        tt_chunk_pt = ttnn.from_torch(
+            write_pt[:, b_start:b_end].contiguous(),
+            device=mesh_device,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+        )
+        tt_q = ttnn.from_torch(
+            q_pt[:, :, start:end, :].contiguous().to(torch.bfloat16),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        tt_k = ttnn.from_torch(
+            k_pt[:, :, start:end, :].contiguous().to(torch.bfloat16),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        tt_v = ttnn.from_torch(
+            v_pt[:, :, start:end, :].contiguous().to(torch.bfloat16),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
+        ttnn.experimental.paged_fill_cache(k_cache, tt_k, tt_chunk_pt, batch_idx=0)
+        ttnn.experimental.paged_fill_cache(v_cache, tt_v, tt_chunk_pt, batch_idx=0)
+        out_c = ttnn.transformer.chunked_scaled_dot_product_attention(
+            tt_q,
+            k_cache,
+            v_cache,
+            tt_read_pt,
+            chunk_start_idx=start,
+            program_config=sdpa_cfg,
+            compute_kernel_config=compute_cfg,
+        )
+        chunk_outputs.append(ttnn.to_torch(ttnn.get_device_tensors(out_c)[0]).float())
+
+    got = torch.cat(chunk_outputs, dim=2)
+    assert torch.isfinite(got).all(), "Non-finite values in chunked SDPA output with padded -1 tail"
+    pcc = _pcc(got[:, :, :valid_tokens, :], ref)
+    logger.info(f"[chunked_sdpa_padded_tail] valid={valid_tokens}/{total_seq_len}: pcc={pcc:.6f}")
+    assert pcc >= 0.999, f"Padded-tail chunked SDPA PCC {pcc:.6f} < 0.999"
+
+    # Sentinel block 3 must remain completely untouched by the -1 tail fill.
+    k_after = ttnn.to_torch(ttnn.get_device_tensors(k_cache)[0]).float()
+    assert torch.all(k_after[3] == 7.0), "Unowned cache block 3 was modified during padded-tail fill"

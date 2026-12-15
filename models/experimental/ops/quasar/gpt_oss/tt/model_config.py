@@ -9,6 +9,7 @@ GPT-OSS ModelArgs class that's compatible with tt_transformers interface
 import gc
 import json
 import os
+from math import gcd
 from pathlib import Path
 
 import torch
@@ -45,6 +46,11 @@ def resolve_max_prefill_chunk_size(quasar: bool | None = None) -> int:
         return chunk
     on_quasar = is_quasar() if quasar is None else quasar
     return _QUASAR_DEFAULT_PREFILL_CHUNK_SIZE if on_quasar else 128 * 1024
+
+
+def resolve_min_prefill_chunk_size(max_prefill_chunk_size: int) -> int:
+    """Derive Generator chunk alignment shared with 2048-padded prompt lengths."""
+    return gcd(2048, max_prefill_chunk_size)
 
 
 class ModelArgs:
@@ -118,7 +124,7 @@ class ModelArgs:
 
         # Add missing attributes that Generator expects
         self.max_prefill_chunk_size = resolve_max_prefill_chunk_size()
-        self.min_prefill_chunk_size = min(2048, self.max_prefill_chunk_size)
+        self.min_prefill_chunk_size = resolve_min_prefill_chunk_size(self.max_prefill_chunk_size)
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",
