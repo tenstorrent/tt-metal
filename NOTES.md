@@ -1104,3 +1104,31 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
 - The wake after the landing: serve file line 1 by rename (check line 1, 91b739f8f40b needs a rebuild, 866e64f2e43c's
   own clip check), `ttp obligation receipt o932`, the Flash packet to ltx-rt-mac (`--reply aeee52ee9f426306`), then
   the second commit `tmp/land2` 7a44eab446a7 with its tell-first note (`--reply e507442db34a726d`) or a `continue:`.
+
+## State at 16:20 PST (run 7542, after the 5th compaction) — READ THIS ONE FIRST (it replaces the 16:15 section's names)
+
+- p1 (job 377) ran 15 of 18 clips, rc 0, 494 s: cut by the clip-start rule after 566 kernel compiles, no hang.
+  It goes again as **p1r2 = broker job 382** (T1891_DL_SLACK=0), sent by the detached chain
+  `state/runs/7542/t1891-p1r2b.{log,rc}` (chainpost.sh with CHAINPOST_SKIP=p1 CHAINPOST_SLACK=0).
+- The detached land driver `state/runs/7542/t1891-land3.{log,rc}` (land1891.sh, T1891_LAND_CH=.../t1891-p1r2b,
+  T1891_LAND_WAIT_S=7200) waits for that chain, checks the gates (18 of 18, sum1891.py SAME with 18 places and
+  at least 95 clips, tip 866e64f2e43c, head 95f258fedcf1 clean, at most 400 lines), lands tmp/land with
+  `ttp push --detach` and sends the `landed:` note. rc 0 landed; 3 a gate failed; 5 push; 6 a wait ran out.
+- Stopped leftovers (started without `--step none`, they sent nothing): t1891-p1r2.*, t1891-land2.* (rc 137).
+- After the landing `tt-project/t1891/post1891.sh` (the wait's on_pass_cmd) sends the ROWS note to the serving
+  project (reply 7879e336769ab439), the landed note to ltx-rt-mac (reply aeee52ee9f426306) and p1r2's box hours.
+- **Flash row passed** (chain t1891-flash9 of run 7523: fA job 367 rc 0 160 s, fB job 378 rc 0 155 s, fC job 380
+  rc 0 156 s). One Flash first + last + voice clip, seed 51, 243 frames 1152x1344, sound [1, 2, 324000], line
+  fabric, 4352 B, 4x8, build a29b7b89691c. fA = base tree c1386094baad split off, fB = fix tree 07f7fdc43340 split
+  off, fC = fix tree split on (audio_t_shard true, key "1"). fB against fA, fC against fA, fC against fB: 26 of 26
+  arrays equal, unequal {}; voice mean/log-variance (enc_mean, enc_logs, [2, 32, 255], 8160 valid values) 0
+  unequal, sha256 54a4821ee0a910fc / 025afd8db9b486f4; frames sha256 8621f6f09422638d; sound sha256
+  b84c4dd40c76a6fd; 28 plain values equal. Clip seconds 38.4 / 33.3 / 34.2 (host load 5.8 / 9.2 / 10.0).
+  audio_ops.py of 07f7fdc43340 is byte-equal to the land head's (git diff: 0 lines).
+- Box hours recorded: p1 494, fB 152 (chain says 155), fC 156; fA was entered twice, a -160 line corrects it.
+- o932: progress recorded 16:16 PST, next due about 18:16 PST. Receipt only after the landing and the notes.
+- The wake after the landing (a model run): (1) serve file line 1 by rename after checking it and the two
+  in-between commits 91b739f8f40b (C++, rebuild) and 866e64f2e43c; (2) the notes if post1891.sh did not send them;
+  (3) `ttp obligation receipt o932`; (4) the second commit tmp/land2 (7a44eab446a7: 4x8 preset split on again,
+  Flash kept off) rebased on the new tip, CPU test, review lane, checks, its tell-first note
+  (`--reply e507442db34a726d`) and the commit to the serving project, or a `continue:` follow-up.
