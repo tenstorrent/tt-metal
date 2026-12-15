@@ -95,17 +95,20 @@
     python3 tests/tt_metal/tt_fabric/utils/generate_rank_bindings.py
     # j06glx02 debug: repeat the sanity -> test_multi_mesh pair (the order in which the mismatch was seen)
     # and keep going after a failure. Every iteration's result is printed as an MMDBG_RESULT line.
+    # Odd iterations use the original sender->receiver mapping, even ones shift receivers one column
+    # (M0D0 -> M1D1, M0D3 -> M1D0) to tell a sender-chip, receiver-chip or route fault apart.
     MMDBG_FAILS=0
-    for MMDBG_ITER in $(seq 1 15); do
+    for MMDBG_ITER in $(seq 1 20); do
       export TT_MMDBG_ITER=$MMDBG_ITER
+      if [ $((MMDBG_ITER % 2)) -eq 1 ]; then export TT_MMDBG_MAPPING=identity; else export TT_MMDBG_MAPPING=shift; fi
       sanity_rc=0
       timeout -k 30 300 tt-run --mpi-args "--allow-run-as-root" --rank-binding 4x4_multi_big_mesh_rank_binding.yaml ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_sanity_no_torus.yaml || sanity_rc=$?
       mm_rc=0
       timeout -k 30 300 tt-run --rank-binding 4x4_multi_mesh_rank_binding.yaml --mpi-args "--allow-run-as-root" python3 tests/ttnn/distributed/test_multi_mesh.py || mm_rc=$?
       if [ "$mm_rc" -ne 0 ]; then MMDBG_FAILS=$((MMDBG_FAILS + 1)); fi
-      echo "MMDBG_RESULT iter=$MMDBG_ITER sanity_rc=$sanity_rc multi_mesh_rc=$mm_rc"
+      echo "MMDBG_RESULT iter=$MMDBG_ITER mapping=$TT_MMDBG_MAPPING sanity_rc=$sanity_rc multi_mesh_rc=$mm_rc"
     done
-    echo "MMDBG_TOTAL iterations=15 multi_mesh_failures=$MMDBG_FAILS"
+    echo "MMDBG_TOTAL iterations=20 multi_mesh_failures=$MMDBG_FAILS"
     test "$MMDBG_FAILS" -eq 0
   skus:
     wh_galaxy:

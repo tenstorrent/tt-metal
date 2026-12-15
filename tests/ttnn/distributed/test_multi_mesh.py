@@ -43,20 +43,113 @@ def split_into_shards(full_tensor):
     }
 
 
-def describe_connection(device, socket, row, col):
-    """Name the chips at both ends of the socket connection for mesh coordinate (row, col)."""
-    coord = ttnn.MeshCoordinate(row, col)
-    parts = []
+# Which receiver coordinate each sender coordinate sends to. "identity" is the original test.
+# "shift" moves every receiver one column over, so M0D0 sends to M1D1 and M0D3 sends to M1D0:
+# a fault that follows the receiver chip, the sender chip, or neither tells them apart.
+MAPPING = os.environ.get("TT_MMDBG_MAPPING", "identity")
+
+
+def receiver_coord_of(sender_row, sender_col):
+    if MAPPING == "shift":
+        return sender_row, (sender_col + 1) % MESH_COLS
+    return sender_row, sender_col
+
+
+def sender_coord_of(receiver_row, receiver_col):
+    if MAPPING == "shift":
+        return receiver_row, (receiver_col - 1) % MESH_COLS
+    return receiver_row, receiver_col
+
+
+def describe_connection(device, socket, sender, receiver):
+    """Name the chips at both ends of the socket connection sender coord -> receiver coord."""
+    parts = [f"sender_coord={sender} receiver_coord={receiver}"]
     try:
-        parts.append(f"sender={socket.get_fabric_node_id(ttnn.SocketEndpoint.SENDER, coord)}")
-        parts.append(f"receiver={socket.get_fabric_node_id(ttnn.SocketEndpoint.RECEIVER, coord)}")
+        parts.append(f"sender={socket.get_fabric_node_id(ttnn.SocketEndpoint.SENDER, ttnn.MeshCoordinate(*sender))}")
+        parts.append(
+            f"receiver={socket.get_fabric_node_id(ttnn.SocketEndpoint.RECEIVER, ttnn.MeshCoordinate(*receiver))}"
+        )
     except Exception as error:  # report what we can, never fail the test on bookkeeping
         parts.append(f"fabric_node_lookup_failed={error!r}")
-    try:
-        parts.append(f"local_physical_chip={device.get_device_id(coord)}")
-    except Exception as error:
-        parts.append(f"physical_chip_lookup_failed={error!r}")
     return " ".join(parts)
+
+
+def find_routing_module():
+    """The distributed experimental module that holds get_forwarding_direction / get_chip_neighbors."""
+    candidates = [getattr(ttnn, "experimental", None)]
+    native = getattr(ttnn, "_ttnn", None)
+    for name in ("multi_device", "distributed"):
+        submodule = getattr(native, name, None) if native else None
+        candidates.append(getattr(submodule, "experimental", None) if submodule else None)
+    for module in candidates:
+        if module is not None and hasattr(module, "get_forwarding_direction") and hasattr(module, "get_chip_neighbors"):
+            return module
+    return None
+
+
+def log_routes(rank, device, socket):
+    """Walk each connection's route hop by hop as far as this rank's control plane can see it.
+
+    Rank 0 sees mesh 0 and the hop out of it; rank 1 logs, for every chip of mesh 1, its next hop toward
+    each receiver plus its links into mesh 0, so the two halves can be joined offline.
+    """
+    routing = find_routing_module()
+    if routing is None:
+        log(rank, "route lookup unavailable: no get_forwarding_direction binding found")
+        return
+    directions = [routing.RoutingDirection.N, routing.RoutingDirection.E, routing.RoutingDirection.S,
+                  routing.RoutingDirection.W, routing.RoutingDirection.Z]
+
+    def node_of(endpoint, coord):
+        return socket.get_fabric_node_id(endpoint, ttnn.MeshCoordinate(*coord))
+
+    def next_hops(node, destination):
+        direction = routing.get_forwarding_direction(device, node, destination)
+        if direction is None or direction in (routing.RoutingDirection.C, routing.RoutingDirection.NONE):
+            return direction, {}
+        return direction, routing.get_chip_neighbors(device, node, direction)
+
+    for sender_row in range(MESH_ROWS):
+        for sender_col in range(MESH_COLS):
+            sender = (sender_row, sender_col)
+            receiver = receiver_coord_of(*sender)
+            try:
+                source = node_of(ttnn.SocketEndpoint.SENDER, sender)
+                destination = node_of(ttnn.SocketEndpoint.RECEIVER, receiver)
+                if rank == 0:
+                    hops = []
+                    node = source
+                    for _ in range(16):
+                        direction, neighbors = next_hops(node, destination)
+                        hops.append(f"{node} -{direction}-> {dict(neighbors)}")
+                        same_mesh = [chip for mesh, chips in neighbors.items() if mesh == int(node.mesh_id)
+                                     for chip in chips]
+                        if not neighbors or len(same_mesh) != 1:
+                            break  # left the mesh, reached the destination, or ambiguous
+                        node = ttnn.FabricNodeId(node.mesh_id, same_mesh[0])
+                    log(rank, f"route {source} -> {destination}: " + " | ".join(hops))
+            except Exception as error:
+                log(rank, f"route lookup failed for sender_coord={sender}: {error!r}")
+
+    if rank == 1:
+        receivers = {receiver_coord_of(r, c) for r in range(MESH_ROWS) for c in range(MESH_COLS)}
+        for row in range(MESH_ROWS):
+            for col in range(MESH_COLS):
+                try:
+                    node = node_of(ttnn.SocketEndpoint.RECEIVER, (row, col))
+                    links = {}
+                    for direction in directions:
+                        neighbors = routing.get_chip_neighbors(device, node, direction)
+                        if neighbors:
+                            links[str(direction)] = dict(neighbors)
+                    toward = {}
+                    for receiver in sorted(receivers):
+                        destination = node_of(ttnn.SocketEndpoint.RECEIVER, receiver)
+                        direction, neighbors = next_hops(node, destination)
+                        toward[f"{destination}"] = f"{direction}->{dict(neighbors)}"
+                    log(rank, f"mesh1_node {node} links={links} next_hop_toward={toward}")
+                except Exception as error:
+                    log(rank, f"mesh1 node lookup failed at ({row},{col}): {error!r}")
 
 
 def find_tile_source(tile, expected_tiles):
@@ -127,8 +220,27 @@ def index_expected_tiles(expected_shards):
     return tiles
 
 
-def compare_shards(rank, label, received_full, expected_full, device, socket):
-    """Compare per device; log every mismatching connection. Returns the number of bad shards."""
+def assemble_from_shards(shards, like):
+    """Inverse of split_into_shards."""
+    full = torch.empty_like(like)
+    shard_h, shard_w = like.shape[-2] // MESH_ROWS, like.shape[-1] // MESH_COLS
+    for (row, col), shard in shards.items():
+        full[0, 0, row * shard_h : (row + 1) * shard_h, col * shard_w : (col + 1) * shard_w] = shard
+    return full
+
+
+def as_received(full_tensor):
+    """Where each sender's shard lands on the receiver mesh under MAPPING."""
+    sender_shards = split_into_shards(full_tensor)
+    return assemble_from_shards(
+        {receiver_coord_of(*sender): shard for sender, shard in sender_shards.items()}, full_tensor
+    )
+
+
+def compare_shards(rank, label, received_full, expected_full, describe):
+    """Compare per device; log every mismatching connection. Returns the number of bad shards.
+
+    describe(row, col) names the connection that delivered the shard at (row, col)."""
     received_shards = split_into_shards(received_full)
     expected_shards = split_into_shards(expected_full)
     expected_tiles = None
@@ -140,7 +252,7 @@ def compare_shards(rank, label, received_full, expected_full, device, socket):
         if mismatch is None:
             continue
         bad_shards += 1
-        log(rank, f"{label} MISMATCH coord=({row},{col}) {describe_connection(device, socket, row, col)}")
+        log(rank, f"{label} MISMATCH coord=({row},{col}) {describe(row, col)}")
         for line in mismatch:
             log(rank, f"{label}   coord=({row},{col}) {line}")
     log(rank, f"{label} summary bad_shards={bad_shards}/{MESH_ROWS * MESH_COLS}")
@@ -179,12 +291,17 @@ def run_multiprocess_workload():
     sender_logical_coord = ttnn.CoreCoord(0, 0)
     recv_logical_coord = ttnn.CoreCoord(0, 0)
     socket_connections = []
-    for coord in ttnn.MeshCoordinateRange(mesh_shape):
-        socket_connections.append(
-            ttnn.SocketConnection(
-                ttnn.MeshCoreCoord(coord, sender_logical_coord), ttnn.MeshCoreCoord(coord, recv_logical_coord)
+    for sender_row in range(MESH_ROWS):
+        for sender_col in range(MESH_COLS):
+            sender_coord = ttnn.MeshCoordinate(sender_row, sender_col)
+            receiver_coord = ttnn.MeshCoordinate(*receiver_coord_of(sender_row, sender_col))
+            socket_connections.append(
+                ttnn.SocketConnection(
+                    ttnn.MeshCoreCoord(sender_coord, sender_logical_coord),
+                    ttnn.MeshCoreCoord(receiver_coord, recv_logical_coord),
+                )
             )
-        )
+    log(rank, f"mapping={MAPPING}")
     # Setup the socket intermediate buffer in L1 and initialize its size to 4KB
     socket_mem_config = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 4096)
     # Process 0 is the sender and process 1 is the receiver. Reflect this in the socket config
@@ -211,29 +328,46 @@ def run_multiprocess_workload():
             send_socket = ttnn.MeshSocket(device, socket_config)
             for row in range(MESH_ROWS):
                 for col in range(MESH_COLS):
-                    log(rank, f"connection coord=({row},{col}) {describe_connection(device, send_socket, row, col)}")
+                    log(
+                        rank,
+                        f"connection {describe_connection(device, send_socket, (row, col), receiver_coord_of(row, col))}"
+                        f" sender_local_chip={device.get_device_id(ttnn.MeshCoordinate(row, col))}",
+                    )
+            if ITERATION in ("0", "1", "2"):
+                log_routes(rank, device, send_socket)
             sent = ttnn.relu(ttnn_input)
             ttnn.experimental.send_async(sent, send_socket)
-            # The data that went into the socket, read back locally (no fabric involved).
+            # The data that went into the socket, read back locally (no fabric involved). Labeled by sender coord.
             sent_torch = to_full_torch(sent, device, mesh_shape)
             compare_shards(
-                rank, "sender_relu_vs_torch", sent_torch, torch.nn.functional.relu(torch_input), device, send_socket
+                rank,
+                "sender_relu_vs_torch",
+                sent_torch,
+                torch.nn.functional.relu(torch_input),
+                lambda row, col: describe_connection(device, send_socket, (row, col), receiver_coord_of(row, col)),
             )
         else:
             # Create the recv socket and allocate a tensor on the device to receive the result from the sender
             recv_socket = ttnn.MeshSocket(device, socket_config)
+            if ITERATION in ("0", "1", "2"):
+                log_routes(rank, device, recv_socket)
             upstream_input = ttnn.allocate_tensor_on_device(ttnn_input.spec, device)
             ttnn.experimental.recv_async(upstream_input, recv_socket)
 
+            def describe_received(row, col):
+                return describe_connection(device, recv_socket, sender_coord_of(row, col), (row, col)) + (
+                    f" receiver_local_chip={device.get_device_id(ttnn.MeshCoordinate(row, col))}"
+                )
+
             # Raw socket payload vs. the same relu computed on this mesh: isolates the transfer itself.
             received_raw = to_full_torch(upstream_input, device, mesh_shape)
-            local_relu = to_full_torch(ttnn.relu(ttnn_input), device, mesh_shape)
-            raw_bad = compare_shards(rank, "received_vs_local_relu", received_raw, local_relu, device, recv_socket)
+            local_relu = as_received(to_full_torch(ttnn.relu(ttnn_input), device, mesh_shape))
+            raw_bad = compare_shards(rank, "received_vs_local_relu", received_raw, local_relu, describe_received)
 
             # Run the second op on the received tensor and convert it to a torch tensor
             torch_tensor = to_full_torch(ttnn.exp(upstream_input), device, mesh_shape)
             # Compare the result with the expected result (the original pass/fail criterion)
-            end_to_end_ok = torch.allclose(torch_tensor, torch_op_chain(torch_input))
+            end_to_end_ok = torch.allclose(torch_tensor, as_received(torch_op_chain(torch_input)))
             log(rank, f"end_to_end_allclose={end_to_end_ok} raw_bad_shards={raw_bad}")
             if end_to_end_ok and raw_bad == 0:
                 print("Test passed: Output tensor matches expected tensor")
