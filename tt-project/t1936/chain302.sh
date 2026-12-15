@@ -11,8 +11,8 @@ SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 # The arms of this box (update of 13:35 PST 12-15): the two sampler-per-pass arms first, then the third full-size
 # forward and the full clip, then the speed defaults off. noise-lo, noise-hi and upscale-plain are exabox's
 # (tt-project/t1936/exa1936.sh): never the same arm on two boxes.
-STEPS=${T1936_STEPS:-"w|build,warm|t1936b.env|t1936|6
-a|base,samp-euler-lcm,samp-lcm-euler|t1936.env|t1936|8
+STEPS=${T1936_STEPS:-"a|base,samp-euler-lcm,samp-lcm-euler|t1936.env|t1936|8
+c|base,noise-lo,noise-hi,upscale-plain|t1936.env|t1936|8
 b|base,refine3,full|t1936.env|t1936|8
 s|base|t1936so.env|t1936so|6"}
 GEN=${T1936_GEN:-g}
@@ -47,20 +47,24 @@ collect() {  # the records, then per finished clip its three small files (the fr
   nice -n 19 timeout 2400 rsync -a -e "$SSH" --files-from=$D/chain/$label.list $BOX:$T/out/$label/ $D/out/$label/ 2>&1 | tail -n 2
   box "grep -aE 'job1599 |T1205 |T1936 ROW|T1936 POST|RESULT|Error|Traceback|OutOfTime' $T/jobs/$tag/flash.log 2> /dev/null | tail -n 60 | cut -c1-260; echo ---; tail -n 25 $T/jobs/$tag/flash.log 2> /dev/null | cut -c1-260" > $D/chain/$tag.flash.tail
   say "COLLECTED $label after $tag: $(ls $D/out/$label/post-*.ok 2> /dev/null | wc -l) clips here, $(grep -c '"kind": "clip"' $D/out/$label/rows.jsonl 2> /dev/null) clip rows, $(du -sm $D/out/$label 2> /dev/null | cut -f1) MB"
+  nc=$(ls $D/out/$label/post-*.ok 2> /dev/null | wc -l); [ "$nc" != "${LASTNC:-0}" ] && { LASTNC=$nc; ttp progress report result --key "f302-$label-$nc" "om-f3-gbh02 lane: $nc clips of $label on the project host after $tag" > /dev/null 2>&1; }
 }
 
 mkdir -p $D/chain $D/out
 T0=$(date +%s); CPID=
+claim_now() {   # one box per arm (claim1936.sh), taken when a job is about to go, not while the step waits for the box:
+  case $step in   # the box that opens first takes the arm; an arm another box holds by then is left out here
+    w) ;;
+    s) [ "$($P/t1936/claim1936.sh $BOX speed-off)" = speed-off ] || return 1 ;;
+    *) plan=$($P/t1936/claim1936.sh $BOX $plan); case $plan in ''|base) return 1 ;; esac ;;
+  esac
+  export SEND1599_PLAN=$plan
+}
 say "chain302 starts: box $BOX, lane $T"
 while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync inside the loop read stdin
   [ -n "$step" ] || continue
-  case $step in   # one box per arm: an arm another box holds is left out here (claim1936.sh)
-    w) ;;
-    s) [ "$($P/t1936/claim1936.sh $BOX speed-off)" = speed-off ] || { say "STEP_SKIP $step: speed-off is another box's arm"; continue; } ;;
-    *) plan=$($P/t1936/claim1936.sh $BOX $plan); case $plan in ''|base) say "STEP_SKIP $step: its arms are another box's"; continue ;; esac ;;
-  esac
   export SEND1599_PLAN=$plan
-  n=0; rc=; hb=0; prec=0
+  n=0; rc=; hb=0; prec=0; skip=
   while :; do
     n=$((n + 1)); tag=t1936$GEN$step$n
     [ $n -gt "$sends" ] && { say "STEP_CUT $step: $sends jobs ran and the plan is not done"; rc=7; break; }
@@ -73,10 +77,11 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
         # before each send, as the serving project asked (its note d47fb0cb72c3a90d): no customer pods, no user job,
         # and the last generation of the box 600 s or more ago
         pz=$($P/t1936/pre302.sh 2>&1 | tail -n 1 | cut -c1-200)
-        case $pz in PRE_GO*) ;; *) cause="pre: $pz"; say "$tag waits: $pz"; sleep 60; continue ;; esac
+        case $pz in PRE_GO*) ;; PRE_STOP*) fin 9 "the leaf check stops the chain before $tag: $pz" ;; *) cause="pre: $pz"; say "$tag waits: $pz"; sleep 60; continue ;; esac
         c=$($S check 2>&1 | tail -n 1 | cut -c1-200)
         case $c in
           GO*)
+            claim_now || { say "STEP_SKIP $step: its arms are another box's"; skip=1; break; }
             say "LOAD1 before $tag: $(box 'cut -d" " -f1-3 /proc/loadavg')"
             t1=$(date +%s)
             o=$($S submit $tag 570 $label $more 2>&1 | tail -n 3 | tr '\n' ';' | cut -c1-400)
@@ -86,6 +91,7 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
         esac
         sleep 60
       done
+      [ -n "$skip" ] && break
       m=$(( (t1 - w0) / 60 )); [ $m -ge 5 ] && $P/harness/bin/fasth3-box-hours add --wait $BOX 1936 $m "no job sent to $BOX for $m min before $tag: $cause" > /dev/null 2>&1
       say "$tag (step $step, job $n, plan $plan) sent: $o"
       sleep 30
@@ -106,6 +112,7 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
     prec=$nrec
     [ $hb -ge 4 ] && fin 8 "four jobs in a row were stopped by the hold check of $BOX with no new record (the last: $tag, ${R:0:160}): nothing more is sent"
   done
+  [ -n "$skip" ] && continue
   say "STEP_END $step rc=$rc jobs=$n label=$label plan=$plan"
   [ "$rc" = 0 ] || { [ "$step" = w ] && fin 7 "the build and warm step did not end in $sends jobs: no arm job is sent"; }
 done 3<<EOF

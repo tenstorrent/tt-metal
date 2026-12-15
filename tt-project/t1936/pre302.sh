@@ -26,4 +26,13 @@ print("%s jobs_running=%d queue_depth=%d last_gen_end=%s" % ("PRE_GO" if ok else
       "null" if age is None else "%d s ago" % age))
 sys.exit(0 if ok else 75)
 ' "$h" || exit 75
+# (3) the serving project's ErosMax leaf is read through our own symlink folder (leaf302.sh; its note
+# 6b9bf5a9e6c42eee: read in place, read only). A real file of ours beside the links, a second leaf folder, a broken
+# link or a newer file of theirs is the mismatch sign: nothing more is sent (PRE_STOP).
+l=$(timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX 'bash -s check' < "$(dirname "$0")/leaf302.sh" 2> /dev/null | tail -n 1)
+case $l in
+  "LEAF links=531 real=0 folders=1 broken=0 "*" their_newer=0") ;;
+  LEAF*) echo "PRE_STOP $l"; exit 6 ;;
+  *) echo "PRE_NO leaf check unread"; exit 75 ;;
+esac
 echo "PRE_GO pods: $p"

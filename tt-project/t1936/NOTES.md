@@ -389,3 +389,44 @@ Done in this run (commit 51091e0d3689 and this one):
   /home/smarton/fasth3/data/t1912/in/home.png --with /home/smarton/fasth3/data/t1912/in/prompt.txt
   --time 30 --repeat 2 --name t1936-arms --purpose "..."`.
 - blx04 chain1936 (pid 3733276) still waits behind the stream; its job body filters arms by claims.
+
+## run 7694, state at 14:16 PST 12-15 (4 compactions; read this entry first)
+
+No arm clip exists yet. Three detached drivers of this run wait and work by themselves:
+- om-f3-gbh02 lane: `t1936-f302i` (`T1936_GEN=i bash tt-project/t1936/chain302.sh`; log and rc in
+  `tt-project/state/runs/7694/t1936-f302i.{log,rc}`), steps a (base + samp-euler-lcm + samp-lcm-euler), c (base +
+  noise-lo, noise-hi, upscale-plain), b (base + refine3, full), s (speed-off). No cache job any more: the serving
+  project's leaf (note 6b9bf5a9e6c42eee) is read through our own leaf of 531 symlinks (`leaf302.sh make`, 14:04 PST:
+  `LEAF links=531 real=0 folders=1 broken=0 their_writable=532 their_newer=0`); `pre302.sh` runs `leaf302.sh check`
+  before each send and a real file of ours, a second leaf folder, a broken link or a newer file of theirs ends the
+  chain with rc 9 (then: ROWS note, build our own leaf into /mnt/sulphur/fasth3/cache). Answer sent: 4cef2b6060e93d70.
+  The box's users generated about once a minute from 14:05 PST, so the 600 s rule kept every send out so far.
+  The first lane job of this run, t1936gw1 (build,warm; 13:49:03 PST), was stopped 13:51:54 PST by the hold check for
+  a user job and left no leaf; 171 s recorded in box-hours.
+- blx04: chain1936 of run 7679 (pid 3733276, log `tt-project/state/runs/7679/chain1936.log`). The stream ended 13:49
+  PST, and from then to 14:11 PST every submit failed with `blx04-submit.sh: Permission denied`: the copy in
+  `/home/smarton/fasth3/data/t1936/job/` had no execute bit (my fault; 22 free minutes lost). `chmod +x` at 14:12 PST;
+  a new stream holds blx04 since 14:11 PST, the chain tries each minute (150 tries, to about 16:19 PST).
+- Claims (`/home/smarton/fasth3/data/t1936/claims.txt`): noise-lo, noise-hi, upscale-plain are om-f3-gbh02's; every
+  other arm is taken by the box that sends first (chain302.sh now claims when a job is about to go, `claim_now`, not
+  when the step starts to wait; the blx04 job claims at its start). An arm moves only by an edit of that file while its
+  box has no clip of it.
+- yyz2-c21u08: `t1936-get` (`getwatch1936.sh`; log and rc `tt-project/state/runs/7694/t1936-get.{log,rc}`) asks the box
+  every 5 min to run `/mnt/raid/smarton/fasth3-t1936/get1936.sh`, which downloads the public ErosMax low-step file
+  (anonymous https, sha256 204b9a5d...476b as our copy's) only when /mnt/raid has the file's rest + 100 G free
+  (94 G free at 14:13 PST, 137 G needed). The upscaler is already in the lane there with our sha256 (e45171c8...).
+  I removed nothing there and started no copy from blx04; KEEP.txt written 14:03 PST; ledger #10854.
+  After GET_DONE: build the converted leaf by broker jobs (41 G more: same df rule, `templates/broker-box/send.sh`,
+  device-lint first, compile-only warm pass first), then arms that still have no rows and no other box's claim.
+- exabox: no batch. `tt-project/exabox/submit.sh nodes` named no candidate node: our account had 6 jobs on 6 nodes
+  against its limit of 4. Tree t1451 (9ef37adb150f) takes base, noise-lo, noise-hi, upscale-plain (`exa1936.sh`).
+- ROWS note sent 14:14 PST (`/home/smarton/fasth3/data/t1936/rows-1415.txt`; 913 characters, 13 over the limit: keep
+  the next ones shorter). Owed: a ROWS note at first rows; one before 15:45 PST if first rows slip; one before
+  17:00 PST with the time for all rows and the sheet.
+
+Next step at a wake (`probe1936.sh` passed): read which driver moved (`tail -n 3` of the three logs). New lane clips
+(`/home/smarton/fasth3/data/t1936/f302/out/<label>/*-rawwin.mp4`, `-k25.mp4`) or blx04 clips
+(`/home/smarton/fasth3/data/t1936/out/arms/`): measure base and arms with shim.py in the rule's windows (the command
+is in the 14:05 entry above), rows per seed against the base of the same job and box, ROWS note. Then write what was
+read into `/home/smarton/fasth3/data/t1936/probe.seen` as `<lane post-*.ok count> <lines of chain-steps.log>` and each
+read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when for the next time note.

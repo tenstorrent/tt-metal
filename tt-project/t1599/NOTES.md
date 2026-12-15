@@ -329,3 +329,10 @@ None for this task: the lane is open (READY on the box, line in harness/bin/fast
 nothing sent, hand off waiting. One line to sulphur after each batch, at once if a user job waited behind ours.
 If sulphur asks for a new stay-off: write `<epoch> <why>` to /mnt/sulphur/fasth3/HOLD on the box (the wrapper then
 reads BUSY) and move READY to READY.held.
+
+## 12-15, task 1936: the lane's hold check and the ErosMax leaf on om-f3-gbh02
+The lane's ROUTE `hold=` now runs `hold-health.sh` (keyless /health: busy only when jobs_running > 0 or
+queue_depth > 0; the serving project's note d47fb0cb72c3a90d; ledger #10851). Under
+`/mnt/sulphur/fasth3/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/` our leaf is 531 symlinks into
+the serving project's non-serving copy (its note 6b9bf5a9e6c42eee; `tt-project/t1936/leaf302.sh`): read only, and any
+real file there is the sign of a mismatch.
