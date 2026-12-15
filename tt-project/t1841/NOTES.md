@@ -785,7 +785,7 @@ a run; the task was requeued. Order: no clock check-in before the save, at most 
   final `ROWS flash voice authors:` note (plain picture + voice route, one seed, the codec control), the reply to
   the serving thread af2bdeceeab2b38a if it needs the final row, ROWS.md, receipts on o893 and o900, clean-up.
 
-## State at 04:35 PST 12-15 (run 7649): the final row is delivered; nothing is left to wait for
+## State at 04:32 PST 12-15 (run 7649): the final row is delivered; nothing is left to wait for
 
 - Route: the boxes answered from 04:18 PST. Every step ran in one window of about 10 min (about 3 min of route
   use); no waiter was started. The old wait (`beat1841.sh`, `pass1841.sh`, `probe1841.sh`) is over: nothing of it
@@ -827,9 +827,12 @@ a run; the task was requeued. Order: no clock check-in before the save, at most 
 - Sent: the free note to Quad 04:22 PST (215cb8401327e78f); the times note `ROWS flash voice authors, times
   (04:29 PST 12-15)`; the final note `ROWS flash voice authors: final, forward 6` with the verdict line; the reply
   on the serving thread af2bdeceeab2b38a (filed as afec827ca0e6d1d3: nothing changes for serving); progress lines
-  on o893 and o900 at 04:31 PST, receipts at the hand-off.
+  on o893 and o900 at 04:29 PST, receipts at 04:31 PST.
 - Rows page: `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`, section "Final row" with
   `voice/final-authors-a2-s42.{wav,mp4}` and the frame sheet.
 - Next step of this task: none. Follow-up named in the hand-off: our Flash a2 clips (plain picture + voice, seeds
   42-44, same noise) rendered again on the ltx-rt tip with the voice-encode repair, measured on the same seconds
   against the authors' 0.557, to say whether the 0.04 closes.
+- Box folders are left in place (ledger entries 10276 yyz2-d26u08, 10208 yyz2-d30u08, 10272 yyz2-c21u08, each with
+  its undo and end date): files of tasks 1853, 1854, 1858 and 1870 name paths under them, so no removal in this
+  run. The two notes of this run went out at 04:29 PST.
