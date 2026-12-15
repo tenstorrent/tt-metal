@@ -1392,3 +1392,22 @@ Next: step 2 (warm passes on yyz2-d30u08 through its broker; read the broker's s
   drive1891.py, `T1891_NEWVOICE=1`, for how job 362 got 0.67 s against 0.115 s).
 - Next: write `tt-project/t1926/{job1926.sh,drive1926.py,stage.sh,chain.sh,judge.py}`, stage tree-6e3ab229be9b, read the
   broker once, launch the chain with `ttp detach ... --idle-ok "waits on the yyz2-d30u08 broker"`, hand off `waiting`.
+
+### Step 2/3 driver design (written 18:32 PST 12-14, after compaction 5)
+
+Drivers under `tt-project/t1926/` (notes branch only): `drive1926.py` (task 1925's drive1908.py + the pipeline row's
+`audio_t_shard`/`shard_key`, the clip row's `encoder_t_sharded`, and `_encode_tries`: 6 timed new-voice encodes after the
+clip, rows of kind `try` with `encode_s`), `job1926.sh` (task 1925's job1925.sh, edited: folder `$T/t1926`, inputs
+`$T/t1891/in`, arms `lazy`/`first` with `MINIMAX_H3_AUDIO_T_SHARD=0`, `lazyd`/`firstd` with the key unset, `enctest` = the
+tree's device test; every arm stops itself at DL - 110 s; an arm with less than NEED + 110 s left is not started).
+- Job arguments (as broker job 398, to reuse its kernel cache): `$L/t1926/tree-6e3ab229be9b 6e3ab229be9b
+  $L/build-91b739f8f40b <arms> voice serving lx 1 0` (no 10th argument).
+- Chain (`chain.sh`, to write): warm passes `w1..wN` with arms `first,firstd,lazy,lazyd,enctest` through the kit's
+  `send.sh run yyz2-d30u08 1926 <tag> 570 ...` after `device-lint.sh`; an arm is warm when it gave its clip and compiled
+  0 kernels in the same pass; stop at the first job that is not clean. Then the proof with `BROKER_BOX_QUIET=1`: one job
+  with all four arms if the measured arm seconds fit (sum + 150 <= 510), else two jobs that each hold both start orders
+  (`lazy,first` with key 0; `lazyd,firstd` with the key unset).
+- Still to do at this point: judge.py, stage.sh, chain.sh, staging on the box, the launch (`ttp detach t1926-chain
+  --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`), then hand off `waiting`.
+- Gotcha: a background job of a non-interactive shell ignores SIGINT, so `timeout -s INT` cannot stop pytest; the
+  enctest arm uses an alarm inside Python instead.
