@@ -725,7 +725,7 @@ def test_sigmoid_gated_rms_norm_silu_gate_column_offset_matches_sliced_gate(devi
         gate_column_offset=offset,
         silu_gate=True,
     )
-    assert_bit_identical(ttnn.to_torch(expected), ttnn.to_torch(actual), name="silu gate_column_offset")
+    assert_equal(ttnn.to_torch(expected), ttnn.to_torch(actual), name="silu gate_column_offset", bitwise=True)
 
 
 def test_sigmoid_gated_rms_norm_silu_gate_program_cache_does_not_alias(
