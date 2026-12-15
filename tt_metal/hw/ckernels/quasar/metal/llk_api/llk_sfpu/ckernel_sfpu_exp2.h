@@ -78,10 +78,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
 // xfails on fmod / remainder / where / rdiv), so a device-side NaN guard here
 // would be dead code.
 //
-// The overload taking c0, c1 and c2 is for a caller that evaluates it once per element
+// c0, c1 and c2 are taken as arguments for a caller that evaluates it once per element
 // (logaddexp2): as with _sfpu_exp_21f_bf16_unsafe_, it can load the fractional-part
-// coefficients once, before its loop, and pass the registers. Each may be a float or a
-// vFloat, so the one-argument form below, which passes floats, compiles as before.
+// coefficients once, before its loop, and pass the registers. Each may be a float or a vFloat.
 template <typename C0, typename C1, typename C2>
 sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     // Map x → xlog2 such that 2^x has biased exponent floor(xlog2) and the
@@ -121,25 +120,71 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     return sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
 }
 
-sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
-    return _sfpu_exp2_bf16_(x, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
-}
-
 // Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
 inline constexpr bool exp2_bf16_whole_tile = false;
 
+// _sfpu_exp2_bf16_ on one or two Dest rows (TWO), the rows' steps alternating so no SFPMAD waits on its predecessor.
+// The coefficients are vConstFloatPrgm0..2 (exp2_init). relu is the lower clamp; xlog2 >= 255 sets +inf whatever
+// the steps between leave, so no upper clamp is needed.
+template <bool TWO>
+sfpi_inline void _exp2_bf16_rows_() {
+    constexpr int N = TWO ? 2 : 1;
+    sfpi::vFloat xlog2[N], frac[N], y[N];
+    sfpi::vInt z[N], e[N];
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        xlog2[i] = sfpi::vFloat(sfpi::dst_reg[i]) + 127.f;
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        xlog2[i] = sfpi::rectified_linear_unit(xlog2[i]);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        z[i] = _float_to_int32_for_exp_21f_(xlog2[i]);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        e[i] = sfpi::exexp(sfpi::as<sfpi::vFloat>(z[i]), sfpi::ExponentMode::Biased);
+        frac[i] = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z[i])), sfpi::RoundMode::Nearest);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        y[i] = frac[i] * sfpi::vConstFloatPrgm2 + sfpi::vConstFloatPrgm1;
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        y[i] = y[i] * frac[i] + sfpi::vConstFloatPrgm0;
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        y[i] = sfpi::setexp(y[i], e[i]);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        v_if(xlog2[i] >= 255.0f) { y[i] = std::numeric_limits<float>::infinity(); }
+        v_endif;
+        sfpi::dst_reg[i] = sfpi::convert<sfpi::vFloat16b>(y[i], sfpi::RoundMode::Nearest);
+    }
+}
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_exp2() {
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
-
-        if constexpr (is_fp32_dest_acc_en) {
+    if constexpr (is_fp32_dest_acc_en) {
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat v = sfpi::dst_reg[0];
             sfpi::dst_reg[0] = _sfpu_exp2_fp32_accurate_(v);
-        } else {
-            sfpi::dst_reg[0] = _sfpu_exp2_bf16_(v);
+            sfpi::dst_reg++;
         }
-
-        sfpi::dst_reg++;
+    } else {
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            _exp2_bf16_rows_<true>();
+            sfpi::dst_reg += 2;
+        }
+        if constexpr (ITERATIONS % 2) {
+            _exp2_bf16_rows_<false>();
+            sfpi::dst_reg++;
+        }
     }
 }
 
@@ -151,6 +196,10 @@ inline void exp2_init() {
         sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
         sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
         sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
+    } else {
+        sfpi::vConstFloatPrgm0 = EXP_21F_BF16_C0;
+        sfpi::vConstFloatPrgm1 = EXP_21F_BF16_C1;
+        sfpi::vConstFloatPrgm2 = EXP_21F_BF16_C2;
     }
 }
 
