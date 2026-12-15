@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -21,6 +22,7 @@
 #include <ranges>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -412,6 +414,8 @@ protected:
     uint32_t domain_ = 0;
     uint32_t peer_domain_ = 0;
     uint32_t my_mesh_ = 0;
+    uint32_t closes_ = 0;
+    std::optional<uint32_t> late_domain_;
     bool active_ = false;
     bool saved_graph_builder_ = false;
     bool saved_inter_domain_ = false;
@@ -473,8 +477,16 @@ protected:
             << "TT_INTER_DOMAIN_ROUTING_PLANES_" << domain_ << "=" << *routing_planes << ": a plane count is 1 to 255";
         fabric_ = *fabric;
         routing_planes_ = routing_planes;
+        const std::string_view test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
+        if (test == "LateJoin") {
+            late_domain_ = 1;
+        } else if (test == "LateJoinReverse") {
+            late_domain_ = 0;
+        }
         protocol_.world->barrier();
-        open_domain();
+        if (domain_ != late_domain_) {
+            open_domain();
+        }
     }
 
     // All ranks in this domain open one epoch together. No peer participation is required.
@@ -509,6 +521,8 @@ protected:
         ASSERT_TRUE(mesh_->close()) << "failed to close domain " << domain_ << " at epoch " << protocol_.epoch;
         mesh_.reset();
         SetFabricConfig(FabricConfig::DISABLED);
+        ++closes_;
+        log_info(tt::LogTest, "domain {} closed epoch {}", domain_, protocol_.epoch);
     }
 
     void TearDown() override {
@@ -518,6 +532,7 @@ protected:
         if (mesh_) {
             close_domain();
         }
+        EXPECT_EQ(closes_, protocol_.epoch) << "domain " << domain_ << " must close every opened mesh once";
         protocol_.world->barrier();
         auto& rto = MetalContext::instance().rtoptions();
         rto.set_fabric_graph_builder(saved_graph_builder_);
@@ -593,34 +608,198 @@ protected:
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle_.value(), protocol_.timeout));
     }
 
-    // Domain 0 reopens once. Domain 1 keeps its original mesh and checks both peer epochs.
-    void run_peer_restart() {
+    // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
+    void verify_survivor_traffic(uint32_t round) const {
+        ASSERT_TRUE(mesh_) << "domain " << domain_ << " has no survivor mesh";
+        ASSERT_FALSE(local_rx_.empty()) << "domain " << domain_ << " has no receive chips";
+        if (local_rx_.size() == 1) {
+            log_info(
+                tt::LogTest, "domain {} sequence {}: single chip, no survivor transfer", domain_, protocol_.sequence);
+            return;
+        }
+
+        const auto& src = local_rx_.begin()->second;
+        const auto second = std::next(local_rx_.begin());
+        const auto same_mesh =
+            std::find_if(second, local_rx_.end(), [&](const auto& entry) { return entry.second.mesh == src.mesh; });
+        const auto& dst = (same_mesh == local_rx_.end() ? second : same_mesh)->second;
+        const FabricNodeId from{MeshId{src.mesh}, src.chip};
+        const FabricNodeId to{MeshId{dst.mesh}, dst.chip};
+        ASSERT_NE(from, to) << "survivor endpoints must be distinct";
+
+        std::vector<uint32_t> payload(kWords);
+        for (uint32_t i = 0; i < kWords; ++i) {
+            payload[i] = pattern(protocol_, domain_, src.asic, dst.asic, round, i);
+        }
+        const auto receiver = chips_.find(dst.asic);
+        if (receiver != chips_.end()) {
+            write_worker_l1(receiver->second.id, kCore, dst.addr, std::vector<uint32_t>(kWords, 0));
+        }
+        protocol_.local->barrier();
+        if (const auto sender = chips_.find(src.asic); sender != chips_.end()) {
+            const auto links = get_forwarding_link_indices(*mesh_, from, to);
+            ASSERT_FALSE(links.empty()) << "no survivor route from " << from << " to " << to;
+            const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
+            const CoreCoord core{1, 0};
+            write_worker_l1(sender->second.id, core, base + kSrcOffset, payload);
+            Program program = CreateProgram();
+            const auto kernel = CreateKernel(
+                program,
+                "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
+                core,
+                DataMovementConfig{
+                    .processor = DataMovementProcessor::RISCV_0,
+                    .noc = NOC::RISCV_0_default,
+                    .defines = {{"FABRIC_2D", "1"}}});
+            constexpr uint32_t local_unicast = 3;
+            std::vector<uint32_t> args = {
+                base + kSrcOffset,
+                base + kHeaderOffset,
+                kNumPackets,
+                kPacketSize,
+                local_unicast,
+                dst.chip,
+                dst.mesh,
+                0,
+                1,
+                dst.x,
+                dst.y,
+                dst.addr,
+                dst.mesh,
+                dst.chip};
+            append_fabric_connection_rt_args(*mesh_, from, to, links.front(), program, core, args);
+            SetRuntimeArgs(program, kernel, core, args);
+            distributed::MeshWorkload workload;
+            workload.add_program(distributed::MeshCoordinateRange(sender->second.coord), std::move(program));
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, true);
+        }
+        protocol_.local->barrier();
+        uint32_t checked = 0;
+        if (receiver != chips_.end()) {
+            const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
+            while (read_worker_l1(receiver->second.id, kCore, dst.addr, kBytes) != payload) {
+                ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+                    << "domain " << domain_ << " sequence " << protocol_.sequence << " survivor transfer " << from
+                    << " to " << to << " failed";
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            checked = kWords;
+        }
+        uint32_t total = 0;
+        protocol_.local->all_reduce<uint32_t>({&checked, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
+        ASSERT_EQ(total, kWords) << "domain " << domain_ << " must verify exactly one survivor transfer";
+        log_info(
+            tt::LogTest,
+            "domain {} sequence {} epoch {}: survivor {} to {} checked {} words",
+            domain_,
+            protocol_.sequence,
+            protocol_.epoch,
+            from,
+            to,
+            total);
+    }
+
+    // Collective on the receiving domain. A missing lifecycle event ends the case.
+    void await_peer(Lifecycle event) const {
+        ASSERT_TRUE(protocol_.await(event))
+            << "domain " << domain_ << " timed out waiting for " << enchantum::to_string(event) << " at sequence "
+            << protocol_.sequence << ", local epoch " << protocol_.epoch << ", peer epoch " << protocol_.peer_epoch;
+    }
+
+    // Each entry names the domain to close after a verified connection. A permanent departure ends the case.
+    void run_peer_restart(std::initializer_list<uint32_t> departures, bool permanent = false) {
+        ASSERT_FALSE(std::empty(departures)) << "a restart requires a departing domain";
+        ASSERT_TRUE(!permanent || departures.size() == 1) << "a permanent leave must end the case";
         protocol_.begin_attempt();
         protocol_.announce(Lifecycle::Up);
-        serve_traffic(Mode::Sanity, 0);
-        if (domain_ == 0) {
-            protocol_.announce(Lifecycle::Leaving, Reply::None);
-        } else {
-            ASSERT_TRUE(protocol_.await(Lifecycle::Leaving))
-                << "domain " << domain_ << " timed out waiting for Leaving at sequence " << protocol_.sequence
-                << ", local epoch " << protocol_.epoch << ", peer epoch " << protocol_.peer_epoch;
-        }
-        disconnect_peer_domain(0);
-        protocol_.begin_attempt();
+        uint32_t round = 0;
+        for (uint32_t leaving : departures) {
+            ASSERT_LT(leaving, 2u) << "departing domain must be 0 or 1";
+            serve_traffic(Mode::Sanity, round);
+            if (domain_ == leaving) {
+                protocol_.announce(Lifecycle::Leaving, Reply::None);
+            } else {
+                await_peer(Lifecycle::Leaving);
+            }
+            disconnect_peer_domain(round);
+            if (domain_ == leaving) {
+                close_domain();
+                protocol_.announce(Lifecycle::Down, Reply::None);
+                if (!permanent) {
+                    await_peer(Lifecycle::Resume);
+                }
+            } else {
+                await_peer(Lifecycle::Down);
+                log_info(
+                    tt::LogTest,
+                    "domain {} sequence {}: received Down from domain {}",
+                    domain_,
+                    protocol_.sequence,
+                    leaving);
+                verify_survivor_traffic(round);
+                if (!permanent) {
+                    log_info(
+                        tt::LogTest,
+                        "domain {} sequence {}: sending Resume to domain {}",
+                        domain_,
+                        protocol_.sequence,
+                        leaving);
+                    protocol_.announce(Lifecycle::Resume, Reply::None);
+                }
+            }
+            if (permanent) {
+                EXPECT_EQ(protocol_.epoch, 1u);
+                EXPECT_EQ(mesh_ == nullptr, domain_ == leaving);
+                return;
+            }
 
-        if (domain_ == 0) {
-            close_domain();
-            open_domain();
-            protocol_.announce(Lifecycle::Up, Reply::None);
-        } else {
-            ASSERT_LT(protocol_.peer_epoch, std::numeric_limits<uint32_t>::max()) << "domain " << peer_domain_;
-            ++protocol_.peer_epoch;
-            ASSERT_TRUE(protocol_.await(Lifecycle::Up))
-                << "domain " << domain_ << " timed out waiting for Up at sequence " << protocol_.sequence
-                << ", local epoch " << protocol_.epoch << ", peer epoch " << protocol_.peer_epoch;
+            ++round;
+            protocol_.begin_attempt();
+            if (domain_ == leaving) {
+                open_domain();
+                protocol_.announce(Lifecycle::Up, Reply::None);
+            } else {
+                ASSERT_LT(protocol_.peer_epoch, std::numeric_limits<uint32_t>::max()) << "domain " << peer_domain_;
+                ++protocol_.peer_epoch;
+                await_peer(Lifecycle::Up);
+            }
         }
-        serve_traffic(Mode::Sanity, 1);
-        disconnect_peer_domain(1);
+        serve_traffic(Mode::Sanity, round);
+        disconnect_peer_domain(round);
+        EXPECT_EQ(protocol_.epoch, 1u + std::ranges::count(departures, domain_));
+        EXPECT_EQ(protocol_.peer_epoch, 1u + std::ranges::count(departures, peer_domain_));
+    }
+
+    // Both domains retire their meshes twice, exchanging Up after every open.
+    void run_both_reopen() {
+        for (uint32_t round = 0; round < 3; ++round) {
+            if (round != 0) {
+                close_domain();
+                open_domain();
+                ++protocol_.peer_epoch;
+            }
+            protocol_.begin_attempt();
+            ASSERT_EQ(protocol_.epoch, round + 1);
+            protocol_.announce(Lifecycle::Up);
+            serve_traffic(Mode::Sanity, round);
+            disconnect_peer_domain(round);
+        }
+    }
+
+    // The late domain waits for Up before opening and confirms its epoch through metadata.
+    void run_late_join() {
+        ASSERT_TRUE(late_domain_.has_value());
+        protocol_.begin_attempt();
+        if (domain_ == late_domain_) {
+            ASSERT_FALSE(mesh_);
+            await_peer(Lifecycle::Up);
+            open_domain();
+        } else {
+            protocol_.announce(Lifecycle::Up, Reply::None);
+        }
+        ASSERT_EQ(protocol_.epoch, 1u);
+        serve_traffic(Mode::Sanity, 0);
+        disconnect_peer_domain(0);
     }
 
     // Routing plane mismatch (scenarios 1 to 4): every routed port, live or relaying, carries streams into the peer
@@ -1802,7 +1981,27 @@ TEST_F(InterDomain, RepeatedReconnect) {
     EXPECT_EQ(protocol_.peer_epoch, 1u);
 }
 
-TEST_F(InterDomain, PeerRestart) { run_peer_restart(); }
+TEST_F(InterDomain, PeerRestart) { run_peer_restart({0}); }
+
+TEST_F(InterDomain, PeerRestartReverse) { run_peer_restart({1}); }
+
+TEST_F(InterDomain, RepeatedPeerRestart) { run_peer_restart({0, 0}); }
+
+TEST_F(InterDomain, RepeatedPeerRestartReverse) { run_peer_restart({1, 1}); }
+
+TEST_F(InterDomain, AlternatingRestarts) { run_peer_restart({0, 1, 0}); }
+
+TEST_F(InterDomain, AlternatingRestartsReverse) { run_peer_restart({1, 0, 1}); }
+
+TEST_F(InterDomain, BothReopen) { run_both_reopen(); }
+
+TEST_F(InterDomain, LateJoin) { run_late_join(); }
+
+TEST_F(InterDomain, LateJoinReverse) { run_late_join(); }
+
+TEST_F(InterDomain, PermanentLeave) { run_peer_restart({0}, true); }
+
+TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, true); }
 
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
