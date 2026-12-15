@@ -668,9 +668,9 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
     // write-back L1 D$ is incoherent with the TL1 SRAM the compute consumer reads -- a plain cacheable fill
     // is invisible to the consumer and corrupts the neighbor DFB (see reader_row_col_mixed_bcast_dfb.cpp).
     // All are admitted only for bf16, on both the FPU (add/subtract) and SFPU
-    // (multiply/divide/maximum/minimum) compute kernels (fp32/int bcast paths are later tasks). Admitting a type
-    // here without a matching factory kernel would route it to an unwired factory path, so a not-yet-wired
-    // type stays unsupported.
+    // (multiply/divide/maximum/minimum) compute kernels (the fp32 and int broadcast paths are not wired here; on
+    // Quasar the native factory runs fp32 broadcast). Admitting a type here without a matching factory kernel would
+    // route it to an unwired factory path, so a not-yet-wired type stays unsupported.
     switch (attributes.subtile_broadcast_type) {
         case SubtileBroadcastType::NONE: break;  // whole no-broadcast slice (FPU/SFPU, any dtype)
         case SubtileBroadcastType::ROW_A:
@@ -682,7 +682,7 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         case SubtileBroadcastType::ROW_A_COL_B:
         case SubtileBroadcastType::ROW_B_COL_A:
             if (tensor_args.input_tensor_a.dtype() != tt::tt_metal::DataType::BFLOAT16) {
-                return false;  // bf16 only (FPU + SFPU) until the fp32 / int bcast paths are wired
+                return false;  // bf16 only (FPU + SFPU)
             }
             break;
     }
@@ -767,8 +767,9 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args) &&
                CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, /*one_entry_operand=*/false);
     }
-    // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. That
-    // takes no 32-bit operand on Quasar, so in fp32 the reader expands them in software and the compute copies them.
+    // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. In
+    // fp32 the reader expands them in software and the compute copies them; Quasar's unary_bcast takes a 32-bit
+    // operand that unpacks to Dest, but this path does not use it yet.
 
     // In bf16 and MX, add and subtract run the FPU kernel; multiply, divide, maximum and minimum run the SFPU kernel.
     // In fast and approximate mode multiply runs the FPU kernel, and in bf16 divide does too. In fp32 all six run the

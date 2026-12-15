@@ -12,8 +12,8 @@ the compute waits on in1 once and reuses tile index 0. This is the make-or-break
 plain cacheable fill would leave the consumer reading zeros (out ~ a / ~ 0) or corrupt the neighbor DFB.
 
 add/subtract are bf16-FPU. The metal_v2 / DFB tensor-scalar path is arch-portable -- CB-backed on
-Wormhole/Blackhole, overlay-backed on Quasar -- and the is_scalar gate admits interleaved + sharded
-scalar ops to it with no arch check, so these tests run on all three.
+Wormhole/Blackhole, overlay-backed on Quasar, where it runs only with TTNN_QSR_NATIVE=0 -- so these tests
+run on all three.
 
 Routing: every case here runs a DFB factory: on Quasar the native factory by default, and the Metal 2.0 factory with
 TTNN_QSR_NATIVE=0 or off Quasar; an op outside their slices throws. The program-cache test below guards the property

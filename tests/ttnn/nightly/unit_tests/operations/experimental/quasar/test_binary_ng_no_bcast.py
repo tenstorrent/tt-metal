@@ -6,8 +6,8 @@
 Sweep for the generalized Metal 2.0 / DataflowBuffer (DFB) no-broadcast slice of the experimental
 quasar binary ops. matches_metal_v2_slice routes the whole no-broadcast tensor-tensor TILE slice to the
 DFB factory (binary_ng_metal_v2_factory.cpp) — FPU and SFPU, interleaved and sharded, every dtype but
-int32 with matching a and b dtypes, full lhs/rhs/post activations. On Quasar the native gate goes first and takes the cases it admits,
-unless TTNN_QSR_NATIVE=0, so this sweep runs both factories there.
+int32 with matching a and b dtypes, full lhs/rhs/post activations. On Quasar the native factory runs every case,
+and a case its gate refuses raises; TTNN_QSR_NATIVE=0 runs the deprecated Metal 2.0 factory instead.
 
 This sweep exercises the capabilities the ResNet residual-add canary (test_binary_ng_resnet_add.py)
 does not: the interleaved/DRAM path (TensorAccessor NoC reads + split_work_to_cores placement +

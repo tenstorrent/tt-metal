@@ -78,7 +78,7 @@ and the emulator.**
 - **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
   and inf for NaN. The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, and it turns the -0.0 into +0.0 before
   the SFPU sees it. A strict expected failure asserts the 119 differing elements of its tile (the 5 pairs with a
-  -0.0 divisor); an LLK follow-up is drafted.
+  -0.0 divisor). The LLK fix is tracked in tt-metal#69237 (open).
 - **The gate refuses what is not validated on the pair:** a subtile broadcast of the bfloat16 operand (it would need
   `unary_bcast` in a kernel that unpacks to Dest), an op beyond the six, a user activation, and an output other than
   float32 or bfloat16. A float32 broadcast operand is admitted: the reader fills it.

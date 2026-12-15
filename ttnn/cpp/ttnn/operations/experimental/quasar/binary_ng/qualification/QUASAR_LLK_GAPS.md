@@ -12,8 +12,8 @@ not change as support lands; only the Quasar cell flips** (`kernel` → `bridge`
 any Quasar cell that is not yet `✓`. Over time the WH and Quasar columns converge.
 
 - **How to maintain:** when the LLK team lands a primitive, flip its Quasar cell — do **not** delete the
-  row. A new op WH gains becomes a new row (WH `✓`, Quasar per its state). Re-derive live any time with
-  `qualify_quasar_binary.py --coverage` / `--supports <op>`.
+  row. A new op WH gains becomes a new row (WH `✓`, Quasar per its state). Re-derive by hand against the
+  build tree.
 
 ## Legend
 
@@ -46,17 +46,18 @@ itself lacks.
 - **Broadcast rows** (Table 3) = the `unary_bcast<BroadcastType>` primitive `binary_ng`'s Quasar DFB
   factory uses to realize `SubtileBroadcastType != NONE` for a **single** operand
   (`SCALAR`/`ROW`/`COL`). The mixed types need **no new primitive** — both `ROW_B_COL_A` and `ROW_A_COL_B`
-  are op-wired and sim-certified using the same ROW body plus a reader software-fill for the COL operand, so
-  they add no row here. Do not read their absence from Table 3 as an LLK gap. Tracked in
-  `../QUASAR_PARITY_GAPS.md` §6.
+  are op-wired and sim-certified with the single-operand bodies: the COL operand of a mix is held and expanded
+  once by the compute (native factory); the Metal 2.0 factory fills it in the reader. So they add no row here.
+  Do not read their absence from Table 3 as an LLK gap. Tracked in `../QUASAR_PARITY_GAPS.md` §6.
 - **Which `tt_llk_quasar` tree is authoritative** — there are **two** and they disagree. The build uses
   **`tt_metal/tt-llk/tt_llk_quasar/`** (on the kernel `-I` path — `tt_metal/hw/CMakeLists.txt`). The other,
   `tt_metal/third_party/tt_llk/tt_llk_quasar/`, is **NOT** on the include path (IDE glob only) and is
   staler-but-richer → inventorying it gives **false positives**. Classified against the build tree only.
 - **3-layer test for `✓`** (all present, none behind a bare `#ifndef ARCH_QUASAR`):
   1. Compute API `tt_metal/hw/inc/api/compute/…` — the `<op>_tile()` the kernel calls. **Available** =
-     `#ifndef ARCH_QUASAR … #else <quasar> #endif`; **gated out** = `#ifndef` with no `#else`, or a
-     dedicated header with zero `ARCH_QUASAR` mentions. The big gated blocks in `compute_kernel_api.h` are
+     the compute-API function compiles for Quasar: an `ARCH_QUASAR` arm, or an arch-neutral body that calls a
+     Quasar `llk_api` entry point of the same name. Only a compile run shows it. **Gated out** = a bare
+     `#ifndef ARCH_QUASAR` with no `#else`. The big gated blocks in `compute_kernel_api.h` are
      ~`263-671` and ~`828-1273`.
   2. Quasar LLK-API bridge `tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/` — `ckernel::sfpu::calculate_<op>`.
   3. Quasar ckernel `tt_metal/tt-llk/tt_llk_quasar/common/inc/{sfpu,experimental}/` — `_calculate_<op>_`,
@@ -79,9 +80,9 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 ### Comparison
 | Op | Route | WH | Quasar | Evidence / to-close |
 |---|---|:--:|---|---|
-| `gt` | SFPU (int) / post-`GTZ` | ✓ | `✓*` float/bf16 · `bridge` int32 | float/bf16: `gt_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int `gt_int` wrapper exists |
-| `lt` `le` `ge` | SFPU (int) / post-`{L,LE,GE}TZ` | ✓ | `✓*` float/bf16 · `bridge` int32 | float/bf16: `lt/le/ge_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int ckernel `ckernel_sfpu_binary_comp.h` exists; add `lt/le/ge_int` wrappers |
-| `eq` `ne` | SFPU (fp) / post-`{EQ,NE}Z` | ✓ | `✓*` float/bf16 · `kernel` int | float/bf16: `eq/ne_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int path routes `sub_int` (unported) |
+| `gt` | SFPU (int) / post-`GTZ` | ✓ | `✓*` float/bf16 · `✓` int32 | float/bf16: `gt_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int32: `calculate_binary_comp_int32` (PR #63995); binary_ng does not admit int32 |
+| `lt` `le` `ge` | SFPU (int) / post-`{L,LE,GE}TZ` | ✓ | `✓*` float/bf16 · `✓` int32 | float/bf16: `lt/le/ge_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int32: `calculate_binary_comp_int32` (PR #63995); binary_ng does not admit int32 |
+| `eq` `ne` | SFPU (fp) / post-`{EQ,NE}Z` | ✓ | `✓*` float/bf16 · `✓` int32 | float/bf16: `eq/ne_binary_tile`, sim-certified on ttsim v1.17.0 by `test_native_op_chains_match_the_model` (exact); int32: `calculate_binary_comp_int32` gains eq / ne (PR #63995); binary_ng does not admit int32 |
 
 ### Integer arithmetic (int32; uint16/uint32 → `format`)
 | Op | Route | WH | Quasar | Evidence / to-close |
@@ -89,7 +90,7 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `add_int` | SFPU | ✓ | `✓!` | `ckernel_sfpu_add.h` compiles but is silent-wrong on the DFB — see Caveats |
 | `mul_int` | SFPU | ✓ | `✓!` | `ckernel_sfpu_mul_int32.h` compiles but is silent-wrong on the DFB — see Caveats |
 | `sub_int` / `rsub_int` | SFPU | ✓ | `kernel` | WH-only header |
-| `gcd` / `lcm` | SFPU | ✓ | `kernel` | |
+| `gcd` / `lcm` | SFPU | ✓ | `✓` | static: compute API plumbed by PR #61879; bridges `ckernel_sfpu_gcd.h`, `ckernel_sfpu_lcm.h` |
 | `div_int` / `floor_div` / `trunc_div` | SFPU | ✓ | `kernel` | `div_int32_sfpu.h`, `div_int32_floor.h` |
 | `remainder` / `fmod` | SFPU | ✓ | `kernel` | |
 | `bitwise_and` / `or` / `xor` | SFPU | ✓ | `kernel` | `binary_bitwise_sfpu.h` WH-only |
@@ -125,22 +126,23 @@ Dtype is called out in the Quasar cell where it differs (bf16 is the model-relev
 | `bias_gelu` | `ADD` + post `GELU` | ✓ | `✓` | `ADD` + post `GELU`, both supported |
 | `hypot` | `SQUARE`·`SQUARE`·`ADD`·post `SQRT` | ✓ | `✓` | all ✓ |
 | `logical_and` / `or` / `xor` | `NEZ`·`NEZ`·(`MUL`/`ADD`)·post `NEZ` | ✓ | `✓` | `NEZ` ✓ |
-| `logaddexp` | `EXP`·`EXP`·`ADD`·post `LOG` | ✓ | `kernel` | `LOG` (Tier-2) |
-| `logaddexp2` | `EXP2`·`EXP2`·`ADD`·post `LOG2` | ✓ | `kernel` | `EXP2`, `LOG2` (Tier-2) |
-| `ldexp` | rhs `EXP2` · `MUL` | ✓ | `kernel` | `EXP2` (Tier-2) |
+| `logaddexp` | `EXP`·`EXP`·`ADD`·post `LOG` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`) |
+| `logaddexp2` | `EXP2`·`EXP2`·`ADD`·post `LOG2` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`) |
+| `ldexp` | rhs `EXP2` · `MUL` | ✓ | `✓*` | none: sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`) |
 
 ## Table 2 — Fusable activations (WH baseline)
 
-Rows grouped by family (fixed). Currently `✓` on Quasar: **relu\*, silu\*, sigmoid\*, tanh\*, square\*,
-gelu\*, exp, sqrt, rsqrt, reciprocal, eqz/nez/gtz/ltz/gez/lez** (\* sim-certified).
+Rows grouped by family (fixed). Currently `✓` on Quasar: **relu\*, relu_max, relu_min, silu\*, sigmoid\*,
+tanh\*, square\*, gelu\*, exp, exp2\*, log\*, log2\*, sqrt, rsqrt, reciprocal, eqz/nez/gtz/ltz/gez/lez, neg\*,
+sign, signbit, maximum/minimum vs a scalar** (\* sim-certified).
 Everything else is `bridge` or `kernel`.
 
 ### relu family
 | Activation | WH | Quasar | Evidence / to-close |
 |---|:--:|---|---|
 | `relu` | ✓ | `✓*` | `eltwise_unary/relu.h` Quasar branch; ResNet50-certified |
-| `relu_max` | ✓ | `bridge` | `_relu_max_` + `SfpuType::relu_max` exist; un-gate `relu.h:52-177` |
-| `relu_min` | ✓ | `bridge` | `_relu_min_` + `SfpuType::relu_min` exist; un-gate |
+| `relu_max` | ✓ | `✓` | static: Quasar compute API added by PR #56489 |
+| `relu_min` | ✓ | `✓` | static: Quasar compute API added by PR #56489 |
 | `leaky_relu` | ✓ | `bridge` | `_calculate_lrelu_` + `SfpuType::lrelu` exist; un-gate |
 | `relu6` | ✓ | `kernel` | no ckernel / `SfpuType` |
 
@@ -158,10 +160,10 @@ Everything else is `bridge` or `kernel`.
 | Activation | WH | Quasar | Evidence / to-close |
 |---|:--:|---|---|
 | `exp` | ✓ | `✓` | `eltwise_unary/exp.h` Quasar path |
-| `exp2` | ✓ | `kernel` | no ckernel/`SfpuType` (also blocks `ldexp`/`logaddexp2`) |
+| `exp2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `ldexp` and `logaddexp2`; bridge `ckernel_sfpu_exp2.h` |
 | `expm1` | ✓ | `kernel` | |
-| `log` | ✓ | `kernel` | blocks `logaddexp` |
-| `log2` | ✓ | `kernel` | blocks `logaddexp2` |
+| `log` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `logaddexp`; bridge `ckernel_sfpu_log.h` |
+| `log2` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in `logaddexp2`; bridge `ckernel_sfpu_log.h` |
 | `log10` | ✓ | `kernel` | |
 | `log1p` | ✓ | `kernel` | |
 
@@ -203,8 +205,8 @@ Everything else is `bridge` or `kernel`.
 |---|:--:|---|---|
 | `abs` | ✓ | `bridge` | `common/inc/experimental/ckernel_sfpu_abs.h` + `SfpuType::abs`; un-gate `abs_tile` (~`:437`) |
 | `abs_int32` | ✓ | `format` | int32 abs path inside the gated int block (~`:462`) |
-| `neg` | ✓ | `kernel` | blocks `rsub` (FPU path) |
-| `sign` `signbit` | ✓ | `kernel` | |
+| `neg` | ✓ | `✓*` | sim-certified on ttsim v1.17.0 through binary_ng's op chains (`test_native_op_chains_match_the_model`), in bf16 `rsub`; bridge `ckernel_sfpu_negative.h` |
+| `sign` `signbit` | ✓ | `✓` | static: plumbed by PR #61879; bridges `ckernel_sfpu_sign.h`, `ckernel_sfpu_signbit.h` |
 | `heaviside` | ✓ | `kernel` | |
 | `power` `power_iterative` `rpow` `rdiv` | ✓ | `kernel` | |
 | `logit` | ✓ | `kernel` | |
@@ -232,7 +234,7 @@ Everything else is `bridge` or `kernel`.
 |---|:--:|---|---|
 | `mul_unary_sfpu` (`× const`) | ✓ | `bridge` | `ckernel_sfpu_binop_with_unary.h` exists, **Mul-only** |
 | `add_/sub_/div_unary_sfpu`, scalar `rsub` | ✓ | `kernel` | binop-with-unary `static_assert`s Mul-only |
-| `maximum` / `minimum` (vs a scalar) | ✓ | `kernel` | unary scalar max/min gated (~`:1110`/`:1237`) |
+| `maximum` / `minimum` (vs a scalar) | ✓ | `✓` | static: `unary_max`/`unary_min` (+ int32) plumbed by PR #61879; bridge `ckernel_sfpu_unary_max_min.h` |
 
 ### infra (not math activations — out of scope)
 `identity`, `fill`, `typecast`, `bitcast`, `where_tss`, `clamp_tss`, `threshold`, `prelu_sfpu`,
@@ -261,34 +263,31 @@ All three dimensions lower to the same Quasar LLK path — the MOVB2D srcB→des
 `llk_unpack_AB<BroadcastType>`), which is WH/BH-only and not used by the Quasar DFB kernels.
 
 **Mixed broadcast types need no row of their own.** `ROW_B_COL_A` and `ROW_A_COL_B` are both op-wired and
-sim-certified on the DFB path using the ROW row above — the COL half is a reader software-fill, not a second
-`unary_bcast` pass (a deliberate reader/compute load-balance that keeps compute at 2 LLK passes). The LLK
-side is `✓*` for both directions.
+sim-certified with the rows above. The COL operand of a mix is held and expanded once by the compute (native
+factory); the Metal 2.0 factory fills it in the reader instead, not with a second `unary_bcast` pass (a
+reader/compute load-balance that keeps compute at 2 LLK passes). The LLK side is `✓*` for both directions.
 
-- **32-bit formats are gated off:** the Quasar branch's `enable_unpack_to_dest` check omits
-  `DataFormat::UInt32` — Quasar has no uint32 device format (its 32-bit formats are `Float32`/`Int32`; the
-  enum slot WH/BH use for `UInt32` is `MxFp4_2x_B` on Quasar) — and asserts if a 32-bit format would need
-  the A2D unpack-to-dest path, which isn't implemented on Quasar. bf16 only for now.
+- **32-bit formats:** since PR #63990 `unary_bcast` takes a Float32 or Int32 operand that unpacks to a 32-bit
+  Dest. binary_ng still fills an fp32 broadcast operand in the reader (tt-metal#69203, open).
 - There is no mid-program bcast-type/format switch API (the WH/BH-only `reconfigure_unary_bcast` was
   removed); Quasar re-`init`s per broadcast type, as WH/BH now do.
-- No sim/LLK bug surfaced while certifying SCALAR/ROW/COL through the op — all 130 broadcast cases in
-  `test_binary_ng_bcast.py` pass on the QSR sim (0 skipped) alongside the 88-case no-bcast regression suite.
+- No sim/LLK bug surfaced while certifying SCALAR/ROW/COL through the op — all 134 broadcast cases in
+  `test_binary_ng_bcast.py` pass on ttsim (0 skipped) alongside the no-bcast regression suite (125 passed and 2
+  expected failures, week of 2026-12-07).
   The one race that DID surface was in the mixed `ROW_A_COL_B` composition and was a **simulator**
   credit-attribution bug (fixed by craq-sim #218), never an LLK or op defect — no single-operand dimension
   above was implicated; see the mixed-type note under Table 3.
 
 ## Priorities (by model impact)
 
-1. **int `lt`/`le`/`ge`** (binary) — `bridge`, trivial (ckernel already handles lt/gt/le/ge).
-2. **`abs`, `leaky_relu`, `relu_max`, `relu_min`** (activations) — `bridge`, cheap (un-gate; ckernels + slots exist).
-3. **`gelu_tanh`** — transformer MLPs using tanh-GELU (`kernel`; plain `gelu` is supported).
-4. **`log` / `exp2` / `log2`** — softmax-adjacent; unblock `logaddexp`/`logaddexp2`/`ldexp` (`kernel`).
-5. Everything else as op/model demand arises.
+1. **`abs`, `leaky_relu`** (activations) — `bridge`, cheap (un-gate; ckernels + slots exist).
+2. **`gelu_tanh`** — transformer MLPs using tanh-GELU (`kernel`; plain `gelu` is supported).
+3. Everything else as op/model demand arises.
 
 **Already done — no LLK work:** `relu` (ResNet50), `silu` (Llama SwiGLU), `sigmoid`, `tanh`, `square`, `gelu`
 — all sim-certified — plus the arithmetic/`where`/compare-to-zero core (bf16/fp32 add/sub/mul/div now
 sim-certified through both `binary_ng`'s tensor-tensor no-broadcast path AND its tensor-scalar path, the
-latter via a writer-filled RHS tile) and subtile broadcast `unary_bcast` SCALAR/ROW/COL — single-operand
+latter via a reader-filled `in1`) and subtile broadcast `unary_bcast` SCALAR/ROW/COL — single-operand
 plus BOTH mixed compositions, `ROW_B_COL_A` and `ROW_A_COL_B` (Table 3) — sim-certified through
 `binary_ng` itself.
 
@@ -301,14 +300,14 @@ plus BOTH mixed compositions, `ROW_B_COL_A` and `ROW_A_COL_B` (Table 3) — sim-
   (`tt_llk_quasar/llk_lib/llk_defs.h`).
 - **No ops-side change needed:** `binary_ng` already emits the correct `<op>_tile()` / `<op>_binary_tile()`
   calls; every gap here is below the compute-API line.
-- **Verify:** add the op to the Quasar LLK test, run on the QSR sim (`run_test.sh`), then re-run
-  `qualify_quasar_binary.py` to confirm the Quasar cell flips.
+- **Verify:** add the op to the Quasar LLK test, run on the QSR sim (`run_test.sh`), then run the binary_ng op
+  test that uses the op.
 
 ## Key files
 
 - Op routing / SFPU-fn map: `ttnn/cpp/ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_utils.cpp`
-  (`OpConfig` ctor `:152-399`, `get_sfpu_init_fn` `:402`, `add_activation_defines` `:570`),
-  `…/binary_ng_device_operation.cpp` (`is_binary_sfpu_op` `:18`).
+  (`OpConfig` ctor, `get_sfpu_init_fn`, `add_activation_defines`),
+  `…/binary_ng_device_operation.cpp` (`is_binary_sfpu_op`).
 - Activation emit: `binary_ng_utils.cpp::add_activation_defines` → `unary/common/unary_op_utils.cpp::get_op_init_and_func`.
 - Compute-API gates: `tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h` (binary SFPU),
   `compute_kernel_api.h` (gated blocks ~`:263-671`, ~`:828-1273`), `eltwise_unary/*.h`, per-op SFPU headers.
@@ -336,9 +335,8 @@ plus BOTH mixed compositions, `ROW_B_COL_A` and `ROW_A_COL_B` (Table 3) — sim-
   return wrong output at runtime (all-zero tiles on the tensor-scalar path; garbage on the tensor-tensor
   no-broadcast path) — a compute-path bug (suspected locus: the op factory's `set_unpack_mode`, which only
   emits an SFPU unpack mode for `Float32`, never `Int32`), not a compile or LLK-primitive gap. The
-  tensor-**scalar** AND tensor-**tensor** no-broadcast gates both exclude int32 (→ descriptor, a clean
-  "unsupported on Quasar" throw), so int32 no longer reaches the broken DFB path; the underlying compute bug
+  tensor-**scalar** AND tensor-**tensor** no-broadcast gates both exclude int32 (→ a clean "not supported" throw from
+  `select_program_factory`), so int32 no longer reaches the broken DFB path; the underlying compute bug
   is unfixed (int32 would be wrong if run there) (see `../QUASAR_PARITY_GAPS.md` §2 and §7). Do not read the
   `✓!` cells as a working claim.
-- Keep current on tt-llk / craq-sim pin bumps: re-run `qualify_quasar_binary.py --coverage` and reconcile.
-  The LLK team's `quasar-llk.yml` on the QSR sim is the upstream source of truth.
+- Keep current on tt-llk pin and `tt_metal/ttsim-version` bumps.

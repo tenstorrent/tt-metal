@@ -22,9 +22,11 @@ single-threaded CB→DFB mirror that also runs on WH/BH.
 
 1. **Demonstrator case** = *interleaved (DRAM-fed) tensor-tensor no-broadcast tiled binary add, bf16*.
    Rationale and rejected alternatives in §6.
-2. **Code placement** = a **second Quasar-native factory behind the existing `program_factory_t` variant
-   seam**. The current `ProgramFactoryMetalV2` stays live as the functional fallback/reference; the
-   descriptor `ProgramFactory` remains the general fallback. Details in §7.
+2. **Code placement** = a Quasar-native factory behind the `program_factory_t` variant seam. It is the
+   default on Quasar (since #61498, 2026-10-22). `ProgramFactoryMetalV2` is deprecated on Quasar: it runs
+   only with `TTNN_QSR_NATIVE=0`, as the A/B reference arm (#67698). #62591 removed the descriptor
+   `ProgramFactory` (2026-10-29). Details in §7. (The decision of 2026-08 kept both older factories live as
+   fallbacks.)
 3. Broadcast is **phase 2**, not the first target (§6.3).
 
 ---
@@ -180,7 +182,9 @@ number of compiled binaries is hidden.
 - **producers are always STRIDED** (`ProducerOf` comment: "All DFB producers are STRIDED");
 - consumers may be **STRIDED** (thread i takes every N-th entry) or **ALL** (every thread sees every
   entry — the broadcast primitive);
-- **BLOCKED is declared but rejected at runtime**.
+- **BLOCKED** (since #52360): a thread takes a block of `block_size` consecutive entries, then strides by
+  `block_size * num_threads`. A producer can be BLOCKED too (`BlockedProducerOf`). (In 2026-08 BLOCKED was
+  declared but rejected at runtime.)
 
 Crucially, **compute kernels need no thread-id code**: each thread's DFB interface is pre-initialized
 with its own tile counter and base/stride, so plain `wait_front(1) / copy_tile(id,0,0) / pop_front(1)`
@@ -213,9 +217,9 @@ a host/kernel mismatch structurally impossible. Both APIs work on DM **and** TRI
 (`kernel_thread_globals.h:55-77`, outside the `#ifndef COMPILE_FOR_TRISC` block at `:79`), with
 `my_thread_id` `thread_local` per-Neo (`trisck.cc:32-33,92-94`).
 
-**STRIDED is not a choice.** It is the default at every `num_threads` (`kernel_spec.hpp:143`) and the only
-legal producer access pattern (`dataflow_buffer.cpp:1754`) — so no binding changes are needed and
-`StridedConsumerOf` is never required.
+**STRIDED is the default.** It is the default at every `num_threads`. A producer can also be BLOCKED
+(`BlockedProducerOf`, since #52360; in 2026-08 STRIDED was the only legal producer pattern). This op uses
+STRIDED, so no binding changes are needed and `StridedConsumerOf` is never required.
 
 ### 2.2 Implicit sync is the Quasar-native dataflow contract
 
@@ -350,11 +354,9 @@ concurrency as ONE axis rather than three independent levers** — cheaper and f
 each exclusion in comments. Highlights relevant to us:
 Notation is `<producers><access pattern> × <consumers><access pattern>`, where **S = STRIDED** (thread
 *t* takes every *N*-th entry — a work split) and **A = ALL** (every thread reads every entry — a
-broadcast). The enum is `AccessPattern {STRIDED, ALL, BLOCKED}` (`kernel_spec.hpp:138`); BLOCKED is
-rejected at runtime and has no coverage — the `…BConfig` tests in `test_dataflow_buffer_configs.cpp`
-are named `B` but pass `ALL` (`:1751-1756`), and `BLOCKED` appears nowhere under
-`dataflow_buffer/`. Producers are always STRIDED (`kernel_spec.hpp:246`), so only
-the consumer letter varies. **We are STRIDED on both endpoints of all three DFBs, so the `nSxmS` rows
+broadcast). The enum is `AccessPattern {STRIDED, ALL, BLOCKED}`. BLOCKED is supported since #52360 and
+has tests under `dataflow_buffer/`. This op does not use it. (In 2026-08 BLOCKED was rejected at runtime
+and had no coverage.) The producers in the rows below are STRIDED, so only the consumer letter varies. **We are STRIDED on both endpoints of all three DFBs, so the `nSxmS` rows
 are ours**; the `A` rows describe replication, which would give every Neo the whole tile stream. Why
 that is forced for an elementwise op, and the one place ALL would belong instead (tensor-scalar):
 design §4.1.1.
@@ -414,9 +416,14 @@ ResNet OP bringup `LLK/2608463913`; Tensix Formats `TA/237174853`.
 
 ---
 
-## 4. Baseline: what the current `binary_ng` Quasar path does
+## 4. Baseline (2026-08-18): the Metal 2.0 path before the native factory
 
 `ttnn/cpp/ttnn/operations/experimental/quasar/binary_ng/`
+
+**History.** The native factory has been the default on Quasar since #61498 (2026-10-22). The Metal 2.0
+factory is deprecated there and runs only with `TTNN_QSR_NATIVE=0` (#67698). #62591 removed the descriptor
+factory, and int32 is refused. The rest of this section describes the Metal 2.0 path as it was on
+2026-08-18.
 
 - Three kernels, all **`.num_threads = 1`** (`device/binary_ng_metal_v2_factory.cpp:759`, `:807`, `:872`)
   → 2 of 6 user DM cores, 1 of 4 Tensix engines, ≈3 of 24 RISC processors.
@@ -432,13 +439,12 @@ ResNet OP bringup `LLK/2608463913`; Tensix Formats `TA/237174853`.
 
 Functional status (from `QUASAR_PARITY_GAPS.md` and prior sessions): no-broadcast, subtile broadcast and
 tensor-scalar pass on craq-sim; int32 stays on the descriptor;
-(The collection on this HEAD is **243 tests** — no_bcast 88 + bcast 130 + scalar 25 —
-with **zero** skip/xfail markers — use these per-file counts as the no-regression reference.)
+(On 2026-08-18 the collection was 243 tests: no_bcast 88, bcast 130, scalar 25.)
 several sim/LLK carve-outs tracked separately.
 
 **Consequence:** every Quasar-specific resource the project cares about — 6 DM cores, 4 compute engines,
-multi-threading, the shared 4 MB pool, implicit sync, IDMA, FPU/SFPU overlap — is currently unexercised
-by the op. That is the gap this work closes.
+multi-threading, the shared 4 MB pool, implicit sync, IDMA, FPU/SFPU overlap — was unexercised by the op
+on 2026-08-18. That is the gap this work closes.
 
 ---
 
@@ -850,15 +856,15 @@ caps adding Neos, because both levers shrink the same term.
 So there are **two batching levers and they attack different terms** — do not quote one's mechanism as
 the other's payoff. **They are also two distinct values, not one.** A DFB ring permits producer and
 consumer to transact at different granularities (`wait_front(N)` blocks until N entries exist, however
-they arrived), so all four combinations of (reader batch, compute batch) are coherent. In the current
-code the reader has **no batch parameter at all** — `constexpr uint32_t onetile = 1`
-(`reader_no_bcast_dfb.cpp:32`) — while `num_tiles_per_cycle` is a compile-time arg to the *compute*
+they arrived), so all four combinations of (reader batch, compute batch) are coherent. In the code of
+2026-09-09 the reader had **no batch parameter at all** — `constexpr uint32_t onetile = 1`
+(`reader_no_bcast_dfb.cpp:32`) — while `num_tiles_per_cycle` was a compile-time arg to the *compute*
 kernel only. What they share is two constraints, so they cannot be swept independently: ring capacity
 must hold both parties' working sets, and both face the same non-contiguity at stride > 1.
 
 | lever | shrinks | worth at `4,4,2` interleaved | where it pays | craq-sim verdict |
 |---|---|---|---|---|
-| compute-side `num_tiles_per_cycle` | the `C` term | **5.7%** | L1-resident/fused, where the DM terms vanish — but **unreachable on the native path today**, see below | a **ceiling** (instruction counts) |
+| compute-side `num_tiles_per_cycle` | the `C` term | **5.7%** | L1-resident/fused, where the DM terms vanish — but **unreachable on the native path on 2026-09-09**, see below | a **ceiling** (instruction counts) |
 | dataflow-side reader `n` + ring depth | `165.0/R`, `83.5/W` | the lever that actually matters here | the interleaved path, now | a **floor** — scores ~0, see §10.6 |
 
 The blocker on the first is the STRIDED-ring restriction `max(R,C) == 1 && max(C,W) == 1` plus
@@ -867,8 +873,8 @@ n = 1 on interleaved operands, not the layout as such. **Caveat:** these are cra
 costs. A credit op's instruction cost is real on silicon too, but the round-trip latency is not modelled
 here, so silicon's per-op cost is a floor, not a ceiling.
 
-⇒ **For DRAM-interleaved operands, n = 2 is the step to take** — one notch above today's ship (n = 1 on
-depth-2 rings; n = 2 needs depth 4). It collects the **entire** compute-side lever, which is solid: the
+⇒ **For DRAM-interleaved operands, n = 2 is the step to take** — one notch above the ship of 2026-09-09
+(n = 1 on depth-2 rings; n = 2 needs depth 4). It collects the **entire** compute-side lever, which is solid: the
 `C` term stops binding at n = 2. **On the read path, n = 2 is not a proven stopping point** — crossing
 the 2.36 KB issue/transport knee is the first-order win, but how much further `Q` pays depends on
 `T_fix` (§5.0.7 Q1), and the O2O study's per-core `B_eff` saturation (Q ≈ 3) and its whole-cluster
@@ -876,27 +882,17 @@ the 2.36 KB issue/transport knee is the first-order win, but how much further `Q
 ~144 B/cyc/cluster at Q=1 against the cluster curve's ~25. **Reconciling those two, or deriving one from
 the source study, is a prerequisite to quoting any read-path saturation figure.**
 
-**`num_tiles_per_cycle` on the native path is 1 unconditionally, and three things stack to keep it there:**
+**Today (the rule since #64018):** the compute and the DM roles batch one DST section (8 tiles on the FPU
+kernel in bf16, 4 on the SFPU kernel, 2 in fp32). They do this wherever each compute thread owns one counter
+of each ring (R <= C and W <= C), on rings of two batches per thread. `TTNN_QSR_TILES_PER_CYCLE`,
+`TTNN_QSR_DM_BATCH` and `TTNN_QSR_ENTRIES_PER_THREAD` override the rule. Sharded operands are borrowed (F3,
+#58221). #56195 fixed the pack-stride defect #56194, so a compute batch is exact at any ring stride.
 
-1. **It is not a knob.** No env var sets it. It is derived:
-   `n = 1; if (all_borrowed) n = min(is_sfpu ? 2 : 8, c_full_shard_tiles);`
-   (`binary_ng_quasar_native_factory.cpp:576-581`). Trying n > 1 at all is a code edit.
-2. **`all_borrowed` is unreachable.** It requires all three operands sharded, and the native gate rejects
-   *any* sharded operand (`binary_ng_device_operation.cpp:718-724`). So the `if (all_borrowed)` branch is
-   **dead code on this path**, and admitting sharded operands is F3 (M1.3).
-3. **Compute batching needs ring stride 1 until the pack path applies the stride per tile.** The
-   factory's `TT_FATAL` permits n > 1 only when `max(R,C) == 1 && max(C,W) == 1`, i.e. **`R=C=W=1`**,
-   because `get_output_tile_index` steps +1 entry per tile where the cursor converter divides by
-   `stride_size_tiles` (tt-metal#56194, §5.0.10). Dataflow batching has no such limit (§5.0.13). With
-   both knobs, `4,4,2` n = 8 runs at 26.56 cyc/tile against 44.00 (§5.0.13), output wrong until the fix
-   lands; the choices that are correct today are `4,4,2` with n = 1 or `1,1,1` with n = 8. That keeps
-   §5.0.3's item a *substrate ask* — on the LLK pack path — rather than a factory change. (The 1.08x in
-   the lever tables is *reader* batching from a hand-written probe, a different lever.)
-
-**Where n = 8 IS reachable: the `metal_v2` factory with all operands sharded** — identical
-`min(8, shard_tiles)` logic (`binary_ng_metal_v2_factory.cpp:509-511`) and no sharded rejection. The
-45.25 cyc/tile all-sharded roofline is a **metal_v2** measurement (design §2.2). Do not compare it to a
-native interleaved marginal: that mixes both factory and layout in one ratio.
+*(2026-09-09, superseded by the paragraph above.)* `num_tiles_per_cycle` on the native path was 1
+unconditionally: no env var set it, `all_borrowed` was unreachable because the native gate rejected any
+sharded operand, and compute batching needed ring stride 1 until #56194 was fixed. The 45.25 cyc/tile
+all-sharded roofline is a **metal_v2** measurement (design §2.2). Do not compare it to a native interleaved
+marginal: that mixes both factory and layout in one ratio.
 
 **Measured (2026-09-10), so the depth knob is not the lever:** at `4,4,2`, 1280 tiles,
 `entries_per_thread` 2 / 4 / 8 / 16 all bit-exact, cluster span **2909 / 2897 / 2893 / 2889** — 0.7%
@@ -987,8 +983,9 @@ program-level cycles plus one or two in-loop timestamps over dense instrumentati
 harness becomes the regression gate for phase-2 broadcast work.
 
 
-- **Primary metric: simulated cycles on craq-sim.** craq-sim applies every store synchronously and has
-  produced *bit-identical simulated clocks across 13 repeat runs*, so cycle deltas are deterministic and
+- **Primary metric: simulated cycles on the Quasar simulator (craq-sim until 2026-11-13, ttsim since).**
+  craq-sim applies every store synchronously and has produced *bit-identical simulated clocks across 13
+  repeat runs*, so cycle deltas are deterministic and
   comparable A/B. Quasar is pre-silicon; there are no real-HW numbers.
 - **Secondary: the device profiler**, which has Quasar support (`tt_metal/hw/inc/api/debug/kernel_profiler.hpp`
   has `ARCH_QUASAR` paths at `:22,48,114,212,234,717,881`), for per-engine timestamps; and the per-role
@@ -1115,7 +1112,7 @@ vanish and the compute term keeps binding. The unexamined lever remains the data
 is 70.9 of the reader's 165 cyc/tile — a body saving ~5x larger, so its break-even should be far more
 favourable.
 
-Harness: `TTNN_QSR_TILES_PER_CYCLE` (experimental, unstaged) + `debug/perf/util_rcw.py`.
+Harness: `TTNN_QSR_TILES_PER_CYCLE` (a `NativeTuning` knob, in the tree) + `debug/perf/util_rcw.py`.
 
 ---
 
@@ -1170,22 +1167,25 @@ because `Δmarginal` grows faster than the fixed cost does. Compute-only had 32;
 
 ⇒ **The two knobs are used together or not at all** — compute must not pop more than the reader pushes,
 so compute-only batching is a diagnostic arm, never a shipping config. Dataflow batching is legal at every
-clean `(R,C,W)`; compute batching is correct only at ring stride 1 until #56194 lands. So both knobs
-together are correct at `1,1,1` today, and `4,4,2` N=8 runs at 26.56 cyc/tile — 1.66x over N=1 — with
-wrong output until the fix (§5.0.13).
+clean `(R,C,W)` (§5.0.13). Compute batching was correct only at ring stride 1 until #56195 fixed the pack
+stride (#56194, 2026-10-06). The two knobs now run together at every clean `(R,C,W)`, and the rule runs
+`4,4,2` at a batch of 8 by default. (Before the fix, `4,4,2` N=8 ran at 26.56 cyc/tile, 1.66x over N=1,
+with wrong output; §5.0.13.)
 
-⇒ **One substrate ask: make the pack path apply `stride_size_tiles` per tile index.** `cb_api.h:146`
+⇒ *(2026-09-10; superseded by §5.0.13 and #56195, which made this fix on 2026-10-06.)* **One substrate
+ask: make the pack path apply `stride_size_tiles` per tile index.** `cb_api.h:146`
 already does exactly this on the unpack side, with the comment "per-tile spacing is `stride_size`, not
 `entry_size`". That single fix delivers **`2,2,2` N=8** — the only configuration batching can reach, and
 one that is **10% slower than the `4,4,2` N=1 default in absolute throughput**. So the fix is not on our
 critical path; it converts batching from unusable into an engine-constrained option.
 
-**Do not carry forward a `4,4,2` batching projection.** Earlier drafts of this section estimated 24-27
+*(2026-09-10; superseded by §5.0.13 and #56195: the counter-major walk made `4,4,2` N=8 legal usage, and
+the rule runs it by default.)* **Do not carry forward a `4,4,2` batching projection.** Earlier drafts of this section estimated 24-27
 cyc/tile there by scaling the `1,1,1` cut, then a bound of [1.05x, 1.81x]. Both are moot: `4,4,2` N=8 is
 not legal usage, so no fix makes it reachable. The batched-writer-constant probe at `4,4,1` that would
 have narrowed that range is withdrawn with it.
 
-Harness: `TTNN_QSR_DM_BATCH` + `debug/perf/batch_check.py` (both experimental, unstaged).
+Harness: `TTNN_QSR_DM_BATCH` (a `NativeTuning` knob, in the tree) + `debug/perf/batch_check.py` (debug only).
 
 ---
 
@@ -1201,12 +1201,11 @@ lever:
 | `1,1,1`, N=1 | 2 | 4 KB | 3.4% | yes |
 | **`1,1,1`, N=8** | 16 | 32 KB | **22.2%** | **yes — the only measured N=8** |
 | `4,4,2`, N=1 | 8 | 16 KB | 12.5% | yes |
-| `4,4,2`, N=8 | 64 | 128 KB | 53.3% | **runs, 26.56 cyc/tile; output wrong until #56194 (§5.0.13)** |
+| `4,4,2`, N=8 | 64 | 128 KB | 53.3% | **runs, 26.56 cyc/tile (craq-sim, measured before the #56195 fix; §5.0.13)** |
 
-**Read the fourth row with its caveat.** `4,4,2` N=8 runs at 26.56 cyc/tile (§5.0.13) and its output is
-wrong until #56194 lands, so its 128 KB / 53.3% is the airborne depth of a measured but not yet correct
-configuration. **The in-flight rise achieved on a correct configuration is 3.4% → 22.2%, on one
-thread.** Quote 12.5% → 53.3% as the `4,4,2` N=8 figure, not as the `1,1,1` result.
+**Read the fourth row with its caveat.** `4,4,2` N=8 was measured before #56195 fixed the pack stride, so
+its output was wrong then. The timing stands. It is the default of the rule now. **On 2026-09-10 the
+in-flight rise achieved on a correct configuration was 3.4% → 22.2%, on one thread.** Quote 12.5% → 53.3% as the `4,4,2` N=8 figure, not as the `1,1,1` result.
 
 §5.0.4 put the 50%-of-peak target at "~112 KB airborne, about 10 tiles per thread against the one we
 have". `1,1,1` N=8 delivers 16 tiles airborne per cluster against the ~56 that target needs; `4,4,2` N=8
@@ -1276,8 +1275,9 @@ count. **But batching lets a cheaper config nearly match a bigger one:**
 
 `2,2,2` at N=8 delivers **90% of the throughput on 60% of the engines**. On a shared cluster — or any time
 other work wants to be co-resident — that is the better trade, and it is the strongest argument batching
-has. But state it as a trade, not an upgrade: **48.70 against 44.12 is 10% less throughput**, and
-`4,4,2` N=1 remains the best config measured and the default. Do not frame N=8 as either a top-up on the
+has. But state it as a trade, not an upgrade: **48.70 against 44.12 is 10% less throughput**.
+`4,4,2` at a batch of 8 is the default (the rule since #64018). `4,4,2` N=1 was the default until batching
+shipped (#62954, 2026-10-30). Do not frame N=8 as either a top-up on the
 frontier config or a replacement for it.
 
 **Zoom out: N>1 requires the two operand shapes to be EQUAL.** Any broadcast, of either kind, puts N
@@ -1285,7 +1285,7 @@ back to 1 — but by different routes, and the distinction matters because the f
 
 | kind | why N is forced to 1 |
 |---|---|
-| **subtile** (ROW/COL/SCALAR) | the tile is not consumed 1:1; compute indexes *inside* it, so the batch cannot be formed. The Quasar factory states this directly (`factory:663-665`) |
+| **subtile** (ROW/COL/SCALAR) | the tile is not consumed 1:1; compute indexes *inside* it, so the batch cannot be formed |
 | **outer-dim** (leading N/C/D/nD) | handled by the reader re-reading a tile through zeroed strides — but only the **interleaved** reader does that (`reader_interleaved_no_bcast.cpp`, `#else` branch, cascade bounded by `dst_num_tiles`). Under `#if SRC_SHARDED` the reader pushes `src_num_tiles`, its own shard, with no duplication — and N>1 is gated on sharding |
 
 **Mind the two conditions and which way the implication runs.** The kernel named `no_bcast` is selected
@@ -1310,14 +1310,15 @@ dimension"*); the other sharded branch requires `!b_is_sharded`. Net:
 | DRAM-interleaved, shapes equal | **1** | never implemented on WH/BH — the gate requires sharding |
 | **L1-sharded, shapes equal** | **8** | the only paying case (2 for SFPU, reason undocumented) |
 
-**On the Quasar path neither broadcast kind is supported yet**, so all of the above is forward-looking:
+**On Quasar both broadcast kinds have run native since #64018 (2026-11-06), and they batch.** The WH/BH
+rule above does not apply to the Quasar factory:
 
 | kind | Quasar native today | roadmap |
 |---|---|---|
-| outer-dim | **not supported** — `a_dims_are_output_dims && b_dims_are_output_dims` (`factory:1044-1047`) rejects it, because `kernels_qsr/` collapsed the stride cascade to `page = start_tile_id + k` | **2.1 / F13** — a regression to restore, not a feature to add |
-| subtile | **not supported** | **2.2 / F8**, gated on `#51291` |
+| outer-dim | **runs native** (per-operand page strides, `operand_walk.hpp`; #64018) | **2.1 / F13** (done) |
+| subtile | **runs native** in bf16 and fp32 (#64018); ROW, COL and SCALAR batch (design F8) | **2.2 / F8** (done; #51291 is still open) |
 
-Every measurement in §5.0.8-§5.0.11 is therefore on dense shapes. **Implication for F13:** restoring the
+Every measurement in §5.0.8-§5.0.11 is on dense shapes. **Implication for F13 (2026-09-10):** restoring the
 cascade brings back outer-dim broadcast on the *interleaved* path, where N is 1 regardless — so F13 and
 the batch knob do not interact. They would only interact if a future sharded path wanted both, which
 needs a compute-side index mapping that does not exist today.
@@ -1330,31 +1331,13 @@ Two consequences. **The experiment was instrumentation first** — varying N is 
 constant gets separated from the rest of the chain, and that is what pinned the `C` roof as a *delivery*
 roof rather than an arithmetic one (§5.0.5). Read the 1.81x as a measurement of the cost model.
 
-**But the missing row is an opportunity for Quasar, and it is cheap.** Because WH/BH gate multi-tile on
-sharding, *DRAM-interleaved no-broadcast N>1 has never been implemented on any architecture* — and the
-Quasar factory is being written now, so it can be the first. The gap is a single branch:
-
-```cpp
-uint32_t num_tiles_per_cycle = 1;                       // factory:578-581, today
-if (all_borrowed) {
-    num_tiles_per_cycle = std::min<uint32_t>(is_sfpu ? 2u : 8u, c_full_shard_tiles);
-}
-```
-
-That is the production policy already ported — including the SFPU cap of 2 — and it covers the sharded
-row only. The experimental knob exists precisely to "reach the batched path on interleaved operands,
-which the `all_borrowed` branch above cannot". Making it permanent is: **extend that `if` with an
-interleaved + no-broadcast branch at any clean `(R,C,W)`, and derive `entries_per_thread = 2N` instead of
-defaulting to 2.** The kernels are already written and measured bit-exact across
-64/96/33/97/31/384/416/544/1280/1312 tiles.
-
-**Reach, stated honestly, because it does not help the default config today.** `1,1,1` works now; every
-other clean `(R,C,W)`, `4,4,2` included, follows the pack fix (§5.0.13). And `1,1,1` at N=8 is
-*strictly worse* than `4,4,2` at N=1 — higher prologue **and** higher marginal — so nobody choosing on
-speed alone would run it. The case for landing it is completeness and readiness: it closes a
-cross-architecture gap, it is a correct generalisation of a policy already in the factory, it is gated so
-the default is untouched, and the alternative is that a measured result evaporates with an unstaged env
-knob.
+**Quasar now batches the missing row.** Because WH/BH gate multi-tile on
+sharding, DRAM-interleaved no-broadcast N>1 had never been implemented on any architecture. Quasar is the
+first architecture to batch DRAM-interleaved no-broadcast operands. #62954 (2026-10-30) turned this on
+beside DRAM, and #64018 made one batch rule for every layout (`resolve_native_config`). (On 2026-09-10 the
+plan was one more branch beside `all_borrowed` in the factory, and the batched kernels were bit-exact from
+64 to 1312 tiles. Then `1,1,1` at N=8 was strictly worse than `4,4,2` at N=1, and every other clean
+`(R,C,W)` waited on the pack fix.)
 
 **Why 48.70 is a firm projection.** `2,2,2` divides all three roofs by exactly 2, so
 `marginal(2,2,2,N) = marginal(1,1,1,N)/2` holds under the fitted model whatever binds — validated at N=1
@@ -1362,8 +1345,8 @@ to 0.5% (88.00 predicted vs 88.43 measured). The 48.70 is that identity applied 
 aggregate, and it already carries whatever the writer batching cost, since 97.39 was measured with all
 three stages batched. Nothing else about it is extrapolated.
 
-**`4,4,2` batching number: 26.56 cyc/tile at N=8 with both knobs, 1.66x over 44.00 (§5.0.13), output
-wrong until #56194 lands.** The roof spread says where the gain comes from:
+**`4,4,2` batching number: 26.56 cyc/tile at N=8 with both knobs, 1.66x over 44.00 (§5.0.13), measured
+before #56195. The output has been exact since that fix.** The roof spread says where the gain comes from:
 
 | config | reader | compute | writer | binds | spread |
 |---|---:|---:|---:|---:|---:|
@@ -1376,32 +1359,31 @@ each other at N=1, so compressing the compute chain hands the roofline to the wr
 predicted, 26.56 measured): 1.66x, against 1.81x at `1,1,1`, where the 2.11x spread leaves more to
 compress.
 
-**So batching's value is twofold: more throughput at the frontier (1.66x at `4,4,2`, once #56194 lands),
+**So batching's value is twofold: more throughput at the frontier (1.66x at `4,4,2`, since #56195),
 and a given throughput on fewer engines** (`2,2,2` N=8 reaches 90% of the frontier's throughput on 60% of
 its engines, which is what the table shows). Batching is also worth most where DRAM is out of the picture — L1-sharded
 operands and fused chains (F3) — since a DRAM-interleaved `4,4,2` is very likely transport-limited on
 silicon (§5.0.10: demand is implausible, magnitude unknown), clipping
 most of what batching could add there but not on a resident-L1 path.
 
-**Placement choice, once tt-metal#56194 lands.** `4,4,2` N=8 (26.56 cyc/tile, §5.0.13) is the throughput
-choice on a dedicated cluster; `2,2,2` N=8 (48.70 projected) is the engine-constrained choice on a shared
-one, 90% of `4,4,2` N=1's throughput on 60% of the engines. Until then `4,4,2` N=1 is the only correct
-frontier: above stride 1 the compute half silently corrupts each batch. The factory runs that case so
-its timing can be measured, and logs a warning; two strict expected-failure tests hold it, so the day
-the pack fix lands they fail until their markers are removed (§5.0.14).
+**Placement choice.** `4,4,2` N=8 (26.56 cyc/tile, §5.0.13) is the throughput choice on a dedicated
+cluster (the default of the rule). `2,2,2` N=8 (48.70 projected) is the engine-constrained choice on a
+shared cluster, 90% of `4,4,2` N=1's throughput on 60% of the engines. (Until #56195, `4,4,2` N=1 was the
+only correct frontier, and a warning and two strict expected failures held the wrong batched output;
+#62954 removed the warning.)
 
-**Blocker, root-caused to one line — tt-metal#56194.** `get_output_tile_index` (`hw/ckernels/quasar/metal/llk_api/
-llk_pack_tile_api.h:58-74`) computes the within-batch tile address as `wr_entry_idx + output_tile_index`
-— **+1 entry per tile.** But that index is consumed by `dfb_slot_cursor_offset_units`, which converts with
-`(delta_entries / stride_size_tiles) * stride_size`, i.e. it *divides* by stride. At stride 1 the two
-agree. At stride > 1 the division truncates: tile `i` lands at `floor(i/S) * stride_size`, so a batch of
-`N` covers only `ceil(N/S)` distinct slots and loses **`1 - ceil(N/S)/N`** of its tiles. That predicts
-every measured rate — stride 4 at N=2 puts both tiles at offset 0 (50% predicted, 49.9% measured),
-stride 2 at N=8 collides them in pairs (50%, 50.0%), stride 4 at N=8 in groups of four (75%, 74.9%).
-The batch *base* is correct —
-`dfb_advance_slot` already does `wr_entry_idx += num_tiles * stride_size_tiles`. Only the per-tile step
-inside the batch was missed, and `cb_api.h:146` does it right on the unpack side with the comment
-"per-tile spacing is `stride_size`, not `entry_size`". **Earlier drafts hedged this as "pack or unpack,
+**Former blocker, fixed by #56195 (2026-10-06): tt-metal#56194.** `get_output_tile_index`
+(`hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`) computed the within-batch tile address as
+`wr_entry_idx + output_tile_index` — **+1 entry per tile.** But `dfb_slot_cursor_offset_units` consumed
+that index, and it converted with `(delta_entries / stride_size_tiles) * stride_size`, i.e. it *divided*
+by stride. At stride 1 the two agreed. At stride > 1 the division truncated: tile `i` landed at
+`floor(i/S) * stride_size`, so a batch of `N` covered only `ceil(N/S)` distinct slots and lost
+**`1 - ceil(N/S)/N`** of its tiles. That predicted every measured rate — stride 4 at N=2 put both tiles at
+offset 0 (50% predicted, 49.9% measured), stride 2 at N=8 collided them in pairs (50%, 50.0%), stride 4 at
+N=8 in groups of four (75%, 74.9%). The batch *base* was correct — `dfb_advance_slot` already did
+`wr_entry_idx += num_tiles * stride_size_tiles`. Only the per-tile step inside the batch was missed, and
+`cb_api.h:146` did it right on the unpack side with the comment "per-tile spacing is `stride_size`, not
+`entry_size`". **Earlier drafts hedged this as "pack or unpack,
 not decidable from any correct config" — reading the code settles it without needing a config.**
 
 ---
@@ -1452,7 +1434,7 @@ TC** (`base_addr[tc]`, `tc_slots[tc_idx]`), and our batched walk steps `i * stri
   single-TC, no wrap, stride 2, and compute batching still corrupts 50%. Root cause is
   `get_output_tile_index` adding +1 entry per tile into an index that `dfb_slot_cursor_offset_units`
   divides by `stride_size_tiles` (§5.0.10 has the derivation and the matching corruption rates). Public
-  API, documented STRIDED pattern, no restriction stated, wrong data out — **filed as tt-metal#56194**, in
+  API, documented STRIDED pattern, no restriction stated, wrong data out — **filed as tt-metal#56194 and fixed by #56195 (2026-10-06)**, in
   `hw/ckernels/quasar/metal/llk_api/` — NOT tt-llk and NOT craq-sim.** It is integer arithmetic, so silicon
   behaves identically; craq-sim is only where it was observed.
 - **Dataflow batching — no restriction on `(R,C,W)`.** `push_back(n)` credits the current tile counter
@@ -1464,9 +1446,9 @@ TC** (`base_addr[tc]`, `tc_slots[tc_idx]`), and our batched walk steps `i * stri
   skips the rotate — for broadcast only.
 
 **Consequence.** The two knobs ship together or not at all (compute must not pop more than the reader
-pushes), so the configurations that are correct today are those where compute batching is correct: ring
-stride 1, which is `1,1,1`. Every other clean `(R,C,W)` follows the pack fix (#56194). Measured at
-`2,2,2`, depth 16:
+pushes). Since #56195, compute batching is correct at every ring stride, so the two knobs run together at
+every clean `(R,C,W)`. The `2,2,2` measurement below is history (2026-09-10). Measured at `2,2,2`, depth
+16:
 
 | `2,2,2` | marginal | prologue |
 |---|---:|---:|
@@ -1477,12 +1459,10 @@ stride 1, which is `1,1,1`. Every other clean `(R,C,W)` follows the pack fix (#5
 roofline requires: `Cc/C = 176.5/2 = 88.25` and compute is not batched, so **compute binds at 88.25 either
 way**. The reader term falls to 48.70 and the writer to 28.05, both irrelevant because neither was binding.
 
-⇒ **The 1.81x at `1,1,1` is the only batching win that is correct today, because `1,1,1` is the one
-configuration where the LLK bug cannot fire (stride 1 on both rings).** Compute is the binding stage
-everywhere on the legal space (§8), so **the lever is gated on the single LLK fix**, which unlocks every
-other clean `(R,C,W)` at once — `4,4,2` N=8 at 26.56 cyc/tile, 1.66x over the default (§5.0.13), and
-`2,2,2` N=8 as an engine-constrained option (§5.0.10: 90% of the throughput on 60% of the engines).
-Until it lands, `4,4,2` N=1 is the default.
+⇒ **The LLK fix (#56195) unlocked every clean `(R,C,W)` at once:** `4,4,2` N=8 at 26.56 cyc/tile, 1.66x
+over N=1 (§5.0.13), is now the default of the rule, and `2,2,2` N=8 is an engine-constrained option
+(§5.0.10: 90% of the throughput on 60% of the engines). (On 2026-09-10, before the fix, the 1.81x at
+`1,1,1` was the only correct batching win, and `4,4,2` N=1 was the default.)
 
 Harness: `debug/perf/hang_matrix.py` (experimental, unstaged).
 
@@ -1495,7 +1475,7 @@ asymmetry is the whole finding.
 
 | ceiling | scope | denominator | status |
 |---|---|---|---|
-| **issue rate** | per DM core; `R + W` per cluster | ≤ 62 B/cyc, ~24 measured (O2O, BH-calibrated) | **binds today** at `4,4,2` N=1 |
+| **issue rate** | per DM core; `R + W` per cluster | ≤ 62 B/cyc, ~24 measured (O2O, BH-calibrated) | **binds** at `4,4,2` N=1 (2026-09-15) |
 | **NoC port** | **per cluster** — each of the 32 has its own | 256 B/cyc, `noc_parameters.h:390` | 54% used at N=1, 96% at N=8 |
 | **DRAM** | **device-wide** — all 32 clusters share one pool | **none exists** | **unrankable** |
 
@@ -1691,8 +1671,8 @@ case, where there is no transfer to price.)
 ⇒ **Which inverts this branch's standing caveat for exactly that configuration.** Everywhere else our
 numbers are upper bounds because craq-sim has no transport model. In the borrowed case there *is* no
 transport, so the missing model costs nothing: the `176.5/C` roof is the real governing limit and the
-4.00x is a **prediction**, not a ceiling. **craq-sim is not a compromised instrument for the
-fully-resident case — it is the right one.**
+4.00x is a **prediction**, not a ceiling. **craq-sim was the right instrument for the fully-resident
+case.**
 
 ⇒ **The NoC roof arrives with broadcast, not before.** A broadcast operand must be fetched from wherever
 it lives (multicast, or read across clusters), so the port becomes live at milestone 2 — outer-dim 2.1 /
@@ -1751,21 +1731,20 @@ below.
   counter 0 for 13 tiles when only 11 are ever credited (`wait_front(5)` with 3 left). Rule:
   **credit-count errors hang; address errors corrupt.** #56194 is the latter.
 
-**What this makes reachable.** `4,4,2` with both knobs at N=8 is blocked by **#56194 alone** (compute
-batching corrupts above stride 1; ~75% of elements at stride 4, matching `1 - ceil(N/S)/N`). Measured with
-the pack bug present. The timing is assumed representative because the instruction and credit counts do not
-change; only the destination offsets are wrong.
+**What this made reachable.** `4,4,2` with both knobs at N=8 was blocked by **#56194 alone** (compute
+batching corrupted above stride 1; ~75% of elements at stride 4, matching `1 - ceil(N/S)/N`) until #56195
+fixed it (2026-10-06). Measured with the pack bug present (timing only). The timing is assumed
+representative because the instruction and credit counts do not change; only the destination offsets were
+wrong.
 
 | `4,4,2`, 128/256 t/c | fit | marginal |
 |---|---|---:|
 | N=1 (HEAD kernels) | `1115 + 44.00*T` | 44.00 |
 | N=8, both knobs | `1929 + 26.56*T` | **26.56** |
 
-**1.66x**, break-even ~47 tiles/cluster; the writer binds (56.1/2 = 28.05 predicted). So #56194 gates the
-largest speedup available to this op, not an engine-efficiency option. It was under-rated when filed; the
-issue is left as filed by decision. The combination has never produced a correct result, so its correctness
-— including the compute kernel's remainder path, live for the first time — is unverified until the pack fix
-lands.
+**1.66x**, break-even ~47 tiles/cluster; the writer binds (56.1/2 = 28.05 predicted). So the fix unlocked
+the largest speedup available to this op, not an engine-efficiency option. On main the tests check the
+batched output as exact.
 
 **Two constraints that do survive.**
 - `entries_per_thread % dm_batch == 0` (and `% num_tiles_per_cycle` when overridden). A batch writes n
@@ -1773,9 +1752,7 @@ lands.
   past it. Found in review. The sweep used depth 16 with N in {1,2,4,8}, all divisors, so it could not have
   caught this. Guarded now.
 - A full batch needs `total_tiles >= N * C * 32` (`my_tiles >= N` per compute thread). Below that the
-  compute kernel runs its tiles as one short batch, silently — which still exercises the pack path, and
-  still corrupts at stride > 1 whenever that batch holds more than one tile. That is 1024 tiles at
-  `4,4,2` N=8.
+  compute kernel runs its tiles as one short batch. That is 1024 tiles at `4,4,2` N=8.
 
 **A regression found and fixed on the way.** Nesting the per-tile loop cost the shipping configuration
 16.5%: `44.00 -> 51.25` at `4,4,2` N=1, via +19 cyc/tile on the writer (`(83.5 + 19)/2 = 51.25`). An
@@ -1790,7 +1767,7 @@ the same basis (`git show HEAD:<kernel> > <kernel>`, measure, restore — JIT ma
 |---|---|---|
 | hardware | `C <= 4`, `R + W <= 6` | yes |
 | DFB implementation | intra-tensix DFBs are always STRIDED (`dataflow_buffer.cpp:1775`); the ratio rule | deep in tt-metal |
-| a filed bug | #56194 | no |
+| a filed bug, now fixed | #56194 (fixed by #56195) | no |
 | the shape of our kernel | a flat batched walk ⇒ `C <= R, C <= W` | no — the counter-major walk removes it |
 
 Only the first row is architecture, and a `TT_FATAL` of our own is not evidence of a hardware limit.
@@ -1803,7 +1780,8 @@ Only the first row is architecture, and a `TT_FATAL` of our own is not evidence 
 is the resident shard (`borrowed_from`, `num_entries = S`, the per-core shard tile count). The reader
 publishes credits, the compute unpacks and packs in place, the writer has nothing to do for the
 borrowed part, and none of it moves over the NoC. Only the tiles past the largest multiple of `C` are
-copied, through the tail rings (below). Mixed layouts stay on the fallback (F4).
+copied, through the tail rings (below). Mixed layouts run native too, and each operand is borrowed where
+it sits (F4, #60476).
 
 **The memory config must match, not only the grid or the shard spec.** Review of the staged change found
 that `is_native_L1_sharding` compared input and output shard *grids*; inputs height-sharded `[32,128]` and
@@ -1928,10 +1906,11 @@ staged and the new reader on one host build gave `939 + 46.75*T` and `851 + 46.5
 moved the four-thread arm. How it does so inside the simulator is not traced. The N=8 slope, 11.69,
 holds.
 
-**Batch default.** `num_tiles_per_cycle = min(8, S)` only when both ring strides are 1 (`1,1,1`), else 1
-until tt-metal#56194. A borrowed ring is walked exactly once, so a batch never wraps and `S % n` is not
-required; the knob's double-buffer and wrap guards do not apply to it. Above stride 1 the knob runs
-with a warning and the output is wrong (below).
+**Batch default.** The rule runs a borrowed program at `1,4,1`, with a compute batch of one DST section:
+8 on the FPU kernel, 4 on the SFPU kernel, 2 in fp32. A borrowed ring is walked exactly once, so a batch
+never wraps and `S % n` is not required; the knob's double-buffer and wrap guards do not apply to it.
+(Until #56195 fixed tt-metal#56194 on 2026-10-06, the batch was 1 above ring stride 1, and the knob ran
+there with a warning and wrong output.)
 
 **Measured** (craq-sim `ad401613`, L1 block shards over the full 8x4 grid, 64/128/192 tiles per cluster,
 interleaved arms rerun on the same basis in the session of the first borrowed measurement; "first" is
@@ -1943,7 +1922,7 @@ that session, with the draining writer, and "shipped" is the committed kernels):
 | `1,4,1` N=1 | `1450 + 166.00*T` | `1002 + 46.50*T` | `851 + 46.50*T` |
 | `4,4,2` N=1 | `1119 + 46.25*T` | `1021 + 46.50*T` | runs as `1,4,1` |
 | `1,1,1` N=8, both knobs | `1519 + 94.62*T`, DM-bound | `1016 + 46.75*T` | `1016 + 46.75*T` |
-| `1,4,1` N=8, compute knob, output wrong until #56194 | not measured | `1406 + 11.69*T` | `1231 + 11.69*T` |
+| `1,4,1` N=8, compute knob (measured before #56195; the output was wrong then) | not measured | `1406 + 11.69*T` | `1231 + 11.69*T` |
 
 - **Placement does not move the cycle count on craq-sim** (within 1 cyc/tile at equal `C`), because the
   simulator charges nothing for transport either way. It moves the roof: DRAM (§5.0.12) and the NoC port
@@ -1988,25 +1967,24 @@ still alive, so the cached program must rebind the borrowed shards to new buffer
 `add_`; and puts 256 tiles on each core. The `2,1,2` arm (DM
 side 2, Tensix side 1 on both rings) is bit-exact on craq-sim `9f6314bf` for borrowed and interleaved
 operands and wrong on `ad401613` for both, about half the elements: the simulator defect of the week of
-09-03 is independent of NoC fill, and that arm stays out of the committed module until the simulator in
-use moves past it. A borrowed program now runs one reader and one writer thread, so its DM side never
+09-03 is independent of NoC fill. The `2,1,2` arm is now in the committed module (`_NATIVE_ARMS`) and runs
+on ttsim. A borrowed program now runs one reader and one writer thread, so its DM side never
 outnumbers its Tensix side and that defect cannot reach it.
 
-**Constraints that survive.** Compute batching above stride 1 waits on #56194 (the stride is unchanged by
-borrowing). The factory runs it with a warning; `xfail(raises=_WrongOutput, strict=True)` on one
-interleaved and one borrowed test holds the wrong output, and fails the run once the fix makes them pass.
-Each test accepts only the defect's own signature: a batch of `n` at ring stride `s` lands `ceil(n/s)`
+**Constraints that survive.** None from #56194: #56195 fixed it (2026-10-06), and the tests predict no
+wrong tiles for a batched run. (Until then the factory ran compute batching above stride 1 with a warning,
+and `xfail(raises=_WrongOutput, strict=True)` on one interleaved and one borrowed test held the wrong
+output. Each test accepted only the defect's own signature: a batch of `n` at ring stride `s` lands `ceil(n/s)`
 tiles, which predicts 55.56% and 73.85% wrong for the interleaved 288- and 2080-tile shapes and 75.00%
 for the borrowed 64-tile shard, against 55.51%, 73.78% and 74.94% measured; a shape more than 1
-percentage point away fails. The
-tail rings pay off above a size. Derived from the fits, not measured at those sizes: at N=1 they pass the
+percentage point away failed.) The tail rings pay off above a size. Derived from the fits, not measured at those sizes: at N=1 they pass the
 `C = 1` path above about 9 tiles and the `C = 2` path above about 23. Against the path an `S mod 4 = 1`
 shard took before them, `C = 1` at its default N=8 (`1152 + 46.75*T`), they have the same slope and about
-760 cycles more intercept until #56194 lets `C = 4` batch. Shards of 1, 2 and 3 tiles, which go
+760 cycles more intercept (measured before #56195 let `C = 4` batch). Shards of 1, 2 and 3 tiles, which go
 through the rings whole, take 1694, 1790 and 1894 cycles against 1132, 1178 and 1258 in place on the one
 or two Neos that divide them (one build): about 600 cycles more per op. The unit test
-`test_binary_ng_resnet_add.py` uses 1-tile shards; the ResNet model's own residual add fuses a RELU,
-which the native gate does not admit, so this cost does not reach the model today. The 255-entry guard applies to the
+`test_binary_ng_resnet_add.py` uses 1-tile shards. The ResNet model's residual add fuses a RELU. The
+native gate has admitted it since F7 (#60847), so this cost reaches the model. The 255-entry guard applies to the
 derived NoC rings only: the `uint8_t` transaction fields it protects are built only when a DM side uses
 implicit sync, which this factory disables, and `num_entries` and the capacity pass through a guarded
 16-bit narrowing, so a borrowed ring above 255 entries is safe. The 256-tile shard in the borrowed set
@@ -2048,15 +2026,19 @@ about 25 tiles per cluster; on silicon, where the NoC path meets the cut at 48.0
 slide 4), above about 530 tiles per cluster at N=1 and about 10 at N=8.
 
 **Measured** (status, week of 09-29): the borrowed slices fit `754 + 186.00*T` at `1,1,1` N=1,
-`847 + 46.50*T` at `1,4,1` and `4,4,2`, and `1021 + 46.75*T` at the default `1,1,1`, against F3's
-shards at `757`, `851` and `1016` with the same slopes. On craq-sim the placement does not enter; what
-the borrow changes is the thread budget and the batch. At the default tuning an L1-interleaved add goes
-from `773 + 185.00*T` to `1021 + 46.75*T`, 3.96x on throughput, because the NoC path does not batch by
-default and a borrowed ring at stride 1 does.
+`847 + 46.50*T` at `1,4,1` and `4,4,2`, and `1021 + 46.75*T` at `1,1,1` (the borrowed default then),
+against F3's shards at `757`, `851` and `1016` with the same slopes. On craq-sim the placement does not
+enter; what the borrow changes is the thread budget and the batch. Measured in the week of 09-29, when the
+NoC path did not batch by default and the borrowed default was `1,1,1`: an L1-interleaved add went from
+`773 + 185.00*T` to `1021 + 46.75*T`, 3.96x on throughput. Both paths batch by default now (#64018).
 
 ---
 
-### 5.0.7 Next action and open questions
+### 5.0.7 Next action and open questions (2026-09-09; next action done)
+
+**Done.** Both steps ran on 2026-09-10 (§5.0.8, §5.0.9). Batching ships: beside DRAM since #62954, and on
+every layout since #64018. The `entries_per_thread` of the rule is two batches. #56195 fixed the pack
+stride (#56194).
 
 > **SCOPE OF EVERY MEASUREMENT IN §5.0.1-§5.0.6: `num_tiles_per_cycle = 1`.** The roofline constants,
 > the 4.00x/2.69x gains, the zone split, the occupancy figures — all of it is the unbatched compute
@@ -2070,7 +2052,7 @@ default and a borrowed ring at stride 1 does.
    `N <= capacity/2` is what buys overlap. `capacity = num_entries / max(P,C)`
    (`dataflow_buffer.cpp:1139`) and the factory sets `in_entries = entries_per_thread * max(R,C)`, so for
    the input DFBs **per-thread capacity == `entries_per_thread`** exactly. Double buffering a batch of N
-   therefore needs **`entries_per_thread >= 2N`**: today's default of 2 permits only N=1, before any other
+   therefore needs **`entries_per_thread >= 2N`**: the default of 2 (2026-09-09) permitted only N=1, before any other
    rule is consulted. N=2 needs depth 4, N=8 needs depth 16 — all inside the knob's range (measured
    working to 16, ceiling 63 at `4,4,2`).
 
@@ -2093,7 +2075,8 @@ default and a borrowed ring at stride 1 does.
 L1 shard and the reader and writer do no NoC work. The ring is the shard and is walked exactly once, so a
 batch never wraps and `S % n` is not required. The stride does not collapse, though: a borrowed ring with
 `R` producers and `C` consumers is still STRIDED by `max(R, C)`, so compute batching is correct only at
-ring stride 1 until #56194 lands, and at `4,4,2` the strides are 4 regardless of borrowing (§5.0.14).
+ring stride 1 until #56194 was fixed (#56195, 2026-10-06), and at `4,4,2` the strides are 4 regardless of
+borrowing (§5.0.14).
 
 **What the WH/BH precedent does and does not cover.** Production `binary_ng` sets
 `num_tiles_per_cycle = 8` (FPU, 16-bit) whenever the broadcast type is `NONE` **and** all three tensors
@@ -2101,7 +2084,7 @@ are sharded (`binary_ng_program_factory.cpp:1018-1040`). That establishes one th
 batch of 8 out of DST into a **contiguous** CB. It establishes **nothing about the interleaved
 configuration**, which was never implemented or tested on WH/BH either — so nothing anywhere exercises a
 producer pushing 1 while the consumer waits for N, input-ring sizing for that case, or the pipeline fill
-it implies. **Interleaved + N > 1 is unbuilt on every architecture**; on Quasar we would be first.
+it implies. **Interleaved + N > 1 was unbuilt on every architecture**; Quasar built it first (#62954, 2026-10-30).
 
 Two unknowns, then, and they must not be moved together: (a) does interleaved producer-1/consumer-N work
 at all, and (b) does the **strided** address walk survive the pack path — CBs are contiguous, so WH/BH
@@ -2118,7 +2101,7 @@ broadcast requires `num_tiles_per_cycle == 1` regardless of sharding**, because 
 reused across tiles, so "advance every DFB by N" is wrong for it. Our slice is no-broadcast, so only the
 sharding-shaped gate and the stride question apply.
 
-**Experiment, in two steps so the two unknowns stay separated** (not yet run):
+**Experiment, in two steps so the two unknowns stay separated** (run 2026-09-10, §5.0.8):
 
 | step | config | stride | isolates | change needed |
 |---|---|---:|---|---|
@@ -2153,9 +2136,9 @@ page going stale.
 1. **What is `T_fix` for Quasar?** One number converts our in-flight footprint into an expected
    bandwidth fraction and decides whether depth or transaction size is the bigger lever; the O2O model
    has everything else. Highest-value question on this list.
-2. **Should `entries_per_thread` default to >= 4?** We ship 2, giving Q=1 and ~39% of achievable
-   per-core bandwidth. The footprint at depth 16 is still ~2.7% of L1. craq-sim reports ~0 gain by
-   construction — that must not be read as a reason to leave it.
+2. ~~**Should `entries_per_thread` default to >= 4?**~~ Answered by #64018 (2026-11-06): the rule sets
+   two batches per thread, which is 16, 8 or 4 entries. (On 2026-09-09 we shipped 2, giving Q=1 and ~39%
+   of achievable per-core bandwidth; the footprint at depth 16 is ~2.7% of L1.)
 3. **Is 2-tile batching the single highest-value change?** It crosses the ~2.36 KB issue/transport knee
    AND raises Q. The `capacity >= 2n` coupling means it must be swept together with depth, never
    separately.
@@ -2190,9 +2173,9 @@ INTERLEAVED in DRAM** — i.e. the "normal path" of the current factory, on a la
    6 DM cores (STRIDED multi-producer reads + multi-consumer writes), 4 compute engines (STRIDED consumer),
    multi-threading (SPMD on both sides), shared SRAM pool (deep rings), and implicit sync (many outstanding
    NoC transactions instead of one).
-3. **There is a clean, already-green baseline**: this exact configuration is functionally passing today via
-   `ProgramFactoryMetalV2`, so the comparison is a pure performance delta with no functional risk, and the
-   fallback stays available if the native path regresses.
+3. **There was a clean, already-green baseline (2026-08-18):** `ProgramFactoryMetalV2` passed this
+   configuration, so the comparison was a pure performance delta. That factory is deprecated on Quasar now,
+   and `TTNN_QSR_NATIVE=0` still runs it as the A/B reference arm.
 4. **It is the configuration that DRAM-resident model eltwise actually hits.** (The sharded residual-add
    config in ResNet does zero NoC work by design.)
 5. **Simplest correctness surface of any case**: no subtile broadcast, no reader-side software fill (so no
@@ -2214,6 +2197,11 @@ INTERLEAVED in DRAM** — i.e. the "normal path" of the current factory, on a la
 ---
 
 ## 7. Where the code goes: a third variant alternative
+
+**Since then (main, 2026-12):** `program_factory_t = std::variant<ProgramFactoryMetalV2,
+ProgramFactoryQuasarNative>`. #62591 removed the descriptor factory. Routing: the native gate, then the
+Metal 2.0 gate, which on Quasar admits a case only with `TTNN_QSR_NATIVE=0`. Any other case throws. §7.1
+and §7.2 below are the decision record of 2026-08.
 
 ### 7.1 The existing seam
 
@@ -2264,7 +2252,8 @@ Why this is safe and cheap:
   it gets full reflection. Do not carry production's constraint across.
   The real constraint is narrower: on a cache hit the adapter re-applies **only tensor bindings**
   (`Program::update_tensor_args`), so every non-tensor per-cluster arg must be a function of hashed inputs — and
-  `worker_grid` is NOT hashed today, which is a hang risk once per-thread counts are baked in.
+  `worker_grid` is hashed (since #55000), so a cache hit cannot reuse a program placed on a different core
+  set.
   `ProgramRunArgs` (and `DFBRunOverrides` if ring depth is dynamic), or folded into the hash.
 - **Divisibility**: with R producer threads and C consumer threads on a DFB, keep `num_entries` a multiple
   of `lcm(R, C)`, prefer divisible R:C ratios, and make per-thread tile counts agree on both sides —
@@ -2292,13 +2281,17 @@ Dataflow / DM:
    the **uncached L1 alias** on Quasar DM, and `noc.h:103-108` maps such an address back to the cached
    range when it reaches a NOC API. The binary_ng kernels no longer hand-add `MEM_L1_UNCACHED_BASE` (that
    PR edited `reader_row_col_mixed_bcast_dfb.cpp` and `writer_scalar_dfb.cpp`). **Do not re-add it —
-   double-aliasing.** Note `QUASAR_PARITY_GAPS.md:121` is now **stale** on this point.
+   double-aliasing.** Note that the D$/TL1 row of `QUASAR_PARITY_GAPS.md` §4 is stale on this point: it
+   still names `MEM_L1_UNCACHED_BASE` as what this op's fills use.
    Still true: reading packer-written L1 needs `invalidate_l2_cache_range`; `invalidate_l1_cache()` is a
-   **no-op** on Quasar; and **the release fence before `push_back` is still unmitigated** —
+   **no-op** on Quasar; and **the release fence before `push_back` is still unmitigated in the Metal 2.0 kernels** —
    `TODO(#51291)` with the full analysis survives at `reader_row_col_mixed_bcast_dfb.cpp:40-55`
    (bare `asm("fence")` = `iorw,iorw`; `__atomic_thread_fence(RELEASE)` emits only `fence rw,w`, which does
    **not** order the overlay register write). craq-sim is **blind to store ordering** — green on sim is not
-   proof. (Only bites once we do reader/writer software fill, i.e. phase 2 and the scalar path.)
+   proof. This applies now, and the native factory closes it at its call sites: each software fill runs
+   inside `scoped_write_lock`, whose release flushes L2 between two bare `fence`s before `push_back`. The
+   Metal 2.0 kernels keep the unfenced fills (`TODO(#51291)`), and #51291 stays open for the platform
+   contract.
 5. Tile counters are 16-bit → ring depth cap, but on `capacity` (= `num_entries / max(R,C)`), not on
    `ring_trisc_units`. Plus an **unguarded `uint8_t` cliff** on `threshold`/`num_entries_per_txn_id` above
    **255** entries — not ~510: `num_txn_ids` falls back to 1 rather than staying ≥2 (§1.3).
@@ -2335,8 +2328,10 @@ Compute / LLK:
 13. Quasar shape validators are stricter than WH/BH (e.g. `y_dim != 16` when `z_dim == 4` rejected;
     non-power-of-2 `face_r_dim` rejected).
 14. Errata to keep in view when picking activation primitives: SFPU 2-cycle-op NOP insertion gaps
-    (TEN-4581/4605), packer-RELU leaving one 16×16 face unclamped (found in ResNet conv), MOP double-loop
-    with `loop1_len == 0`, `INC_SRC_TILE_FACE_ROW_IDX` bugs.
+    (TEN-4581/4605; the SFPI compiler inserts the NOP), MOP double-loop with `loop1_len == 0`,
+    `INC_SRC_TILE_FACE_ROW_IDX` bugs. (The packer RELU that left one 16x16 face unclamped in ResNet conv
+    was a software bug, #50711: `pack_init` reset the RELU config. Fixed by #50849, 2026-07-23, and Quasar
+    conv uses the packer RELU again.)
 
 Environment:
 15. Debug flags for bring-up: `TT_METAL_LLK_ASSERTS=1`, `TT_METAL_WATCHER=10`; keep
@@ -2361,14 +2356,14 @@ they are floors, not ceilings.**
 | DFB call batching (reader, n=2) | **1.08×** — and batching the *writer* is negative (serialization) |
 | `implicit_sync` | **≤1.10×** — 22 of 228 cyc/tile, barriers pre-satisfied. **≫ sim, unmeasured** — a barrier is a real stall |
 | ring depth | **1.02× on craq-sim** — 1→40, asymptotes by depth 4. A **lower** bound: depth hides transfer latency and the sim has none, so this is the one lever the sim undervalues |
-| **multi-DM STRIDED producers/consumers (R, W)** | **unmeasured — the only untested major lever** |
-| 4-thread compute | unmeasured; blocked on tt-llk #1678 |
+| **multi-DM STRIDED producers/consumers (R, W)** | measured: 4.000x with C at `4,4,2` (§5.0.2) |
+| 4-thread compute | measured; tt-llk#1678 fixed (2026-09-04) |
 
-1. **Multi-DM threads (R, W).** Untested, and now the whole question: everything else has been measured
+1. **Multi-DM threads (R, W).** (2026-08-20; since measured, §5.0.2.) Untested, and now the whole question: everything else has been measured
    small. Faithfully modelled as instruction-count reduction, but **unpenalised by contention**, so craq-sim
    will give an upper bound — the 4 NoC-read / 4 write L1 ports and DRAM bank conflicts are what bound it on
    silicon. Cannot be measured without the native factory (`num_threads > 1` is a host-side path).
-2. **4-thread compute.** Blocked. Note compute contributes only ~0.35 cyc/tile to the interleaved critical
+2. **4-thread compute.** (2026-08-20; since measured, §5.0.2.) Blocked. Note compute contributes only ~0.35 cyc/tile to the interleaved critical
    path today, so this buys headroom for (1) rather than time by itself.
 3. **DFB call batching, reader side only, n=2.** Banked 1.08×. Do **not** batch the writer.
 4. **Ring depth** — an *enabler* for (3), 1.02× alone. Do not plan on `DFBRunOverrides`: per-DFB overrides
@@ -2386,6 +2381,11 @@ end-to-end gain still caps at 8% because the pipeline re-absorbs it. **Attributi
 experiment reveals what is recoverable.**
 
 ## 10. craq-sim: what it can and cannot measure
+
+> **Historical. craq-sim was retired on 2026-11-13.** ttsim, the release that `tt_metal/ttsim-version`
+> pins (v1.18.0 on main), is the only Quasar simulator. It has the same limits as craq-sim (no transfer
+> latency, no contention). The instruments, env vars and source lines below are craq-sim's: check each one
+> on ttsim before you use it.
 
 Standalone reference. Verified against `/workspaces/craq-sim` @ `5ced8886` (2026-08-20) by reading the
 simulator source, plus our own runs. **Every "cannot" below is about the simulator's timing model, not its
@@ -2406,7 +2406,7 @@ TTNN_SILICON_HANDOFF}.md`, `docs/perf/calibration/`.
 to the simulator.** `PERF_CALIBRATION.md:31-33` states the architecture: *"Treat craq-sim as a deterministic
 feature extractor and silicon profiler data as the target."* The git history on those paths shows a GBDT
 fitted over a 31-shard silicon sweep (~11.7k targets). Nothing inside the simulator gained a cycle cost —
-verdicts in §10.4 are **current, not stale** (the only latency in the tree is `eth_latency_cycles`, default 0,
+verdicts in §10.4 were **current, not stale**, on 2026-08-20 (the only latency in the tree is `eth_latency_cycles`, default 0,
 plus a wall-clock read delay gated `#if TT_VERSION <= 1`).
 
 **Why this matters to us:** §10.5.1 says "report the shape, not the multiplier" on the premise that nothing
@@ -2487,7 +2487,7 @@ per tile** — the buffer saturates near 22 RISCs × 125 zones.
 |---|---|---|---|
 | DM thread count (R, W) | **Whether: yes. How much: no** | instruction-count reduction is real, but the *magnitude* is unpenalised by contention (§10.5.1) | **≤ sim** — contention, NoC ports, txn-id rendezvous, DM0 ISR |
 | **DFB call batching** (`reserve_back(n)`/`push_back(n)`) | **Yes — measured both ways** | the term is 56% of the baseline and `RD_RSV` falls as `1/n` when batched, but reader-only batching is **1.08×**: the span floors at ~196 because the writer is still per-tile. Batch both sides. Note the SUM zones are per-*call*, so they **flatter** batching (1.21× instrumented vs 1.08× clean) — quote the clean number | **≤ sim** — may vanish if DRAM-bound |
-| Compute thread count (C) | Yes in principle | blocked by tt-llk #1678, a green run would be evidence-free (§10.5.3), and `TENSIX_DEFAULT_LINGER` becomes live here | ≤ sim |
+| Compute thread count (C) | Yes | tt-llk#1678 fixed 2026-09-04; C = 4 is the default. A green run is still evidence-free about races (§10.5.3), and `TENSIX_DEFAULT_LINGER` becomes live here | ≤ sim |
 | `entries_per_thread` (ring depth) | **Yes, but only a floor: 1.8% ⇒ 1.02×** | measured across depth 1→40, asymptoting by depth 4 — deterministic real signal, immaterial magnitude. Treat as an enabler for call batching. Attribution does **not** need a deep ring, and does **not** work with a wall-clock zone around the loop either (that includes blocking); use `DeviceZoneScopedSumN1/N2` | **≫ sim, unmeasured** — real latency to hide |
 | `implicit_sync` | **Yes, but only a floor: ≤9.6% ⇒ ≤1.10×** | `RD_BAR + WR_BAR` = 22 of 228 cyc/tile, and barriers are pre-satisfied so even that is an instruction-count artifact | |
 | `num_tiles_per_cycle` | Partly | fewer per-tile instructions is real; DST/bank timing is not modelled | unknown |
