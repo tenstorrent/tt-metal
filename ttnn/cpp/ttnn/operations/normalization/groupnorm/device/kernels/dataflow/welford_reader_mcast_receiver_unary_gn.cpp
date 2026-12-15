@@ -2,6 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// welford_reader_mcast_receiver_unary_gn_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
+
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/common_values.hpp"
@@ -14,6 +19,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "two_pass_read_stats.h"
+#include "ckernel.h"
 
 void kernel_main() {
     constexpr std::uint32_t reduce_receiver_semaphore_id =
@@ -211,6 +217,11 @@ void kernel_main() {
             auto* p_global_vars = reinterpret_cast<volatile stats_write_t*>(global_vars_ptr);
             p_global_means[0] = local_result.mean;
             p_global_vars[0] = local_result.variance;
+
+            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+            // back, which makes those stores land before the sender NoC-reads these addresses.
+            (void)ckernel::load_blocking(p_global_means);
+            (void)ckernel::load_blocking(p_global_vars);
 
 #ifndef GN_DISTRIBUTED_AG
             // Signal to sender that our partial data is ready

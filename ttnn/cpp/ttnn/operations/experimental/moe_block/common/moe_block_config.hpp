@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt_stl/reflection.hpp>
 
 #include "ttnn/operations/experimental/moe_block/common/kernels/expert_activation_names.hpp"
@@ -24,7 +24,8 @@
 namespace ttnn::operations::experimental::moe_block {
 
 enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
-enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus };
+// Softmax: scores exp(logits), so the top-k weights (score / their sum) are the softmax over the top-k
+enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;
@@ -100,7 +101,7 @@ struct MoEBlockConfig {
     // plan for one piece (split_tokens); a call names its piece (split) for a padded chunk's real rows. 0 is 1.
     uint32_t chunk_splits = 0;
     // Test only: the MoE head's row blocks (its kernels' loop over the chunk's rows, a block's rows each). 0 (always,
-    // outside tests): the head's planner picks the count from its L1 fit - 1 wherever the chunk fits at once.
+    // outside tests): the head's planner picks the count (plan_moe_head).
     uint32_t force_head_row_blocks = 0;
     // Padding rows: the ops run the chunk with pad_tokens more tokens, pad_tokens / SP rows appended to each SP row's
     // (a chunk whose rows a mesh row are not a multiple of 32 x TP - the head's rows rule); they are padding tokens of

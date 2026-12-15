@@ -7,13 +7,13 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <utility>
 #include <vector>
 
@@ -131,8 +131,8 @@ CoreCoord clamped_next(const std::vector<CoreCoord>& order, uint32_t index) {
 
 // Append tensor accessors for input + output
 void append_accessors(std::vector<uint32_t>& args, const Tensor& main_tensor, const Tensor& output_tensor) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
-    tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
 }
 
 // The matmul's extents in tiles and how they split over the grid. create_descriptor() and override_runtime_arguments()
@@ -431,7 +431,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         };
         append_accessors(args, input_tensor, output_tensor);
         if (in0_needs_offsets) {
-            tt::tt_metal::TensorAccessorArgs(*tensor_args.offsets_tensor.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(tensor_args.offsets_tensor.mesh_tensor()).append_to(args);
         }
         return args;
     };
@@ -458,7 +458,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         };
         append_accessors(args, weight_tensor, output_tensor);
         if (in1_needs_offsets) {
-            tt::tt_metal::TensorAccessorArgs(*tensor_args.offsets_tensor.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(tensor_args.offsets_tensor.mesh_tensor()).append_to(args);
         }
         return args;
     };
@@ -521,16 +521,16 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         fp32_dest_acc_en,
         /*unpack_to_dest_mode=*/{},
         math_fidelity,
-        math_approx_mode));
+        math_approx_mode,
+        dst_full_sync_en));
 
     // ----- Per-core runtime args -----
     // On a cache hit override_runtime_arguments() rewrites the k*Idx slots on every core.
     // defer_write_k_block stagger is computed kernel-side from runtime K_num_blocks +
     // Y_AXIS_CORES (CT). Host just hands the kernel core.y here.
-    auto* const in0_buffer = input_tensor.buffer();
-    auto* const in1_buffer = weight_tensor.buffer();
-    auto* const out_buffer = output_tensor.buffer();
-    auto* const offsets_buffer = tensor_args.offsets_tensor.buffer();
+    const auto& in0_tensor = input_tensor.mesh_tensor();
+    const auto& in1_tensor = weight_tensor.mesh_tensor();
+    const auto& out_tensor = output_tensor.mesh_tensor();
 
     const auto cores = tt::tt_metal::corerange_to_cores(core_grid, num_cores, true);
     for (const CoreCoord& core : cores) {
@@ -599,7 +599,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         // 17: K_tiles                   (variable-K: matmul-K extent in tiles)
         tt::tt_metal::KernelDescriptor::RTArgList in0_args;
         in0_args.reserve(21U);
-        in0_args.push_back(in0_buffer);
+        in0_args.push_back(in0_tensor);
         in0_args.push_back(static_cast<uint32_t>(is_in0_sink));
         in0_args.push_back(static_cast<uint32_t>(in0_next_core_physical.x));
         in0_args.push_back(static_cast<uint32_t>(in0_next_core_physical.y));
@@ -610,7 +610,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         in0_args.push_back(N_start_tile);
         in0_args.push_back(N_end_tile);
         in0_args.push_back(defer_write_k_block);
-        in0_args.push_back(out_buffer);
+        in0_args.push_back(out_tensor);
         in0_args.push_back(split.logical_M_tiles);
         in0_args.push_back(split.padded_M_tiles);
         in0_args.push_back(split.M_blocks_per_core);
@@ -623,7 +623,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         //                      M range and derives per-core M from in0_idx.
         //   InputAndWeightK:   (offsets_addr, offsets_start_index)          — K-range only.
         if (in0_needs_offsets) {
-            in0_args.push_back(offsets_buffer);
+            in0_args.push_back(tensor_args.offsets_tensor.mesh_tensor());
             in0_args.push_back(operation_attributes.offsets_start_index);
             if (offset_row_mode) {
                 in0_args.push_back(in0_idx);
@@ -651,7 +651,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         // 16: K_tiles               (variable-K: matmul-K extent in tiles)
         tt::tt_metal::KernelDescriptor::RTArgList in1_args;
         in1_args.reserve(20U);
-        in1_args.push_back(in1_buffer);
+        in1_args.push_back(in1_tensor);
         in1_args.push_back(static_cast<uint32_t>(is_in1_sink));
         in1_args.push_back(static_cast<uint32_t>(in1_next_core_physical.x));
         in1_args.push_back(static_cast<uint32_t>(in1_next_core_physical.y));
@@ -662,7 +662,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         in1_args.push_back(N_start_tile);
         in1_args.push_back(N_end_tile);
         in1_args.push_back(defer_write_k_block);
-        in1_args.push_back(out_buffer);
+        in1_args.push_back(out_tensor);
         in1_args.push_back(split.logical_M_tiles);
         in1_args.push_back(split.padded_M_tiles);
         in1_args.push_back(split.M_blocks_per_core);
@@ -673,7 +673,7 @@ tt::tt_metal::ProgramDescriptor VariableMatmulProgramFactory::create_descriptor(
         //   InputAndWeightK:   (offsets_addr, offsets_start_index) — K-range only.
         //   InputAndOutputRow: also append in0_idx (kernel derives per-core M).
         if (in1_needs_offsets) {
-            in1_args.push_back(offsets_buffer);
+            in1_args.push_back(tensor_args.offsets_tensor.mesh_tensor());
             in1_args.push_back(operation_attributes.offsets_start_index);
             if (offset_row_mode) {
                 in1_args.push_back(in0_idx);

@@ -25,6 +25,9 @@
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/sqrt.h"
 #endif
+#ifdef ROUTER_SOFTMAX
+#include "api/compute/eltwise_unary/exp.h"
+#endif
 #include "api/debug/kernel_profiler.hpp"
 
 // Named compile-time args (head_router_program.cpp, the router's compute kernel)
@@ -258,13 +261,18 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus)), biased = scores + bias
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
                    // (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
+#elif defined(ROUTER_SOFTMAX)
+                    // (exp(logits): the top-k weights, score / their sum, are the softmax over the top-k; the
+                    // selection is the logits' top-k)
+                    exp_tile_init();
+                    exp_tile(0);
 #else
                     sigmoid_tile_init();
                     sigmoid_tile(0);
@@ -361,13 +369,18 @@ void process_row_block(const RouterComputeArgs& args) {
                 tile_regs_release();
             }
             cb_push_back(cb_best, 1);
+            PACK(({  // (drain the packer: the row builders read the best page and the scores with plain loads)
+                TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::PACK);
+                ckernel::tensix_sync();
+            }));
             const uint32_t done_words = args.done_words;
             PACK(({  // (the last best pair packed: the joint rows can go - BRISC and NCRISC told)
                 *reinterpret_cast<volatile uint32_t*>(done_words + router_done_words::kTopKDone) = 1;
                 *reinterpret_cast<volatile uint32_t*>(done_words + router_done_words::kNcriscTopKDone) = 1;
             }));
             {  // the joint rows' last two shares (tokens 16 .. 23 the MATH thread, 24 .. 31 the PACK thread; soft
-               // float): the cb_best page is in L1 once PACK passed its push - PACK tells MATH (math_sync_address)
+               // float): the cb_best page is in L1 once PACK has drained the packer (above) - PACK tells MATH
+               // (math_sync_address)
                 const uint32_t best_page_l1 = args.best_page_l1, rows_l1 = args.rows_l1;
                 // (my block of cb_logits: the scores)
                 const uint32_t scores_l1 = args.logits_l1 + router_tp_position * router_score_stride;

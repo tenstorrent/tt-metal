@@ -210,14 +210,81 @@ def resolve_parallel(
     return VisionParallel(sp_axis=sp.mesh_axis, sp_factor=sp.factor, ccl=ccl)
 
 
-def compute_kernel_config(mesh_device: ttnn.MeshDevice):
-    """HiFi4 with fp32 accumulation for every matmul: highest fidelity, no quantization."""
+class MatmulBlocks(NamedTuple):
+    """Block and subblock sizes, in tiles, of a `Linear`'s `ttnn.experimental.minimal_matmul`, or of its
+    `ttnn.experimental.minimal_matmul_split` when the `Linear` splits its output (`output_chunks`)."""
+
+    m: int
+    k: int
+    n: int
+    subblock_h: int
+    subblock_w: int
+
+
+class Matmul2DBlocks(NamedTuple):
+    """A `Linear`'s `ttnn.linear` with a 2D multicast program config
+    (`MatmulMultiCoreReuseMultiCastProgramConfig`), sizes in tiles. Rows are split over the grid's
+    `grid_y` rows and output columns over its `grid_x` columns; `Linear` derives the per-core
+    block from the input's row count."""
+
+    grid_x: int
+    grid_y: int
+    in0_block_w: int
+    subblock_h: int
+    subblock_w: int
+    out_block_h: int
+    out_block_w: int
+
+
+# Picked by sweeping block sizes on one Blackhole chip (12x10 worker grid) at each layer's
+# production shape: one ring chip's share of `RING_MAX_PATCHES` rows (a quarter of that for the
+# projector), with each layer's kernel config and with its input and output in DRAM or L1 as in the
+# model (`vision_block.py`): wqkv and fc0 read their norm's output from L1, and wo and fc1 write theirs to
+# L1. An L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes
+# those four can use. Subblocks hold at most 4 tiles: fp32 accumulation halves the destination
+# register. Patch embed uses `ttnn.linear` with a 2D program config, which
+# was faster than `minimal_matmul` in that sweep.
+PATCH_EMBED_BLOCKS = Matmul2DBlocks(
+    grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
+)
+# wqkv runs `minimal_matmul_split` (q, k and v as three outputs, all in DRAM), swept on its own in the same way.
+WQKV_SPLIT_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+WO_BLOCKS = MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC0_BLOCKS = MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1)
+MLP_FC1_BLOCKS = MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1)
+PROJECTOR_FC0_BLOCKS = MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1)
+PROJECTOR_FC1_BLOCKS = MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1)
+
+
+def _kernel_config(mesh_device: ttnn.MeshDevice, fidelity: ttnn.MathFidelity, *, packer_l1_acc: bool = False):
     import ttnn
 
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
-        packer_l1_acc=False,
+        packer_l1_acc=packer_l1_acc,
     )
+
+
+def compute_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi4 with fp32 accumulation: the norms, patch embed and projector."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi4)
+
+
+def linear_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi3 with fp32 accumulation and packer L1 accumulation: the encoder's wqkv, wo, fc0 and fc1."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi3, packer_l1_acc=True)
+
+
+def sdpa_kernel_config(mesh_device: ttnn.MeshDevice):
+    """HiFi3 with fp32 accumulation: the ring attention op, which also uses its approximate exp
+    (`vision_attention.py`)."""
+    import ttnn
+
+    return _kernel_config(mesh_device, ttnn.MathFidelity.HiFi3)
