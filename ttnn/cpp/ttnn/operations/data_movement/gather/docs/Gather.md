@@ -17,7 +17,7 @@ Both input tensors must have the same number of dimensions, and for all dimensio
 - **input_tensor (Tensor)**: The source tensor from which values are gathered.
 - **dim (int)**: The dimension along which values are gathered.
 - **input_index_tensor (Tensor)**: A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor. Must be of type UINT32 or UINT16.
-- **sparse_grad (bool, optional)**: If True, the gradient computation will be sparse. Defaults to False. **Note: Currently not supported.**
+- **sparse_grad (bool, optional)**: Deprecated, do not pass. Only False is accepted. Defaults to False.
 - **memory_config (MemoryConfig, optional)**: Specifies memory configuration for the output tensor. Defaults to None.
 - **optional_output_tensor (Tensor, optional)**: Preallocated tensor for the gathered values. Defaults to None.
 - **sub_core_grids (CoreRangeSet, optional)**: Custom core range set for operation execution. Allows specification of which cores should be used for the operation. Defaults to None (uses all available cores).
@@ -57,9 +57,6 @@ const ttnn::Tensor input_index_tensor = ...;
 // Set gather dimension
 const int8_t dim = 1;
 
-// Set sparse gradient flag
-const bool sparse_grad = false;
-
 // Optional parameters
 const std::optional<ttnn::MemoryConfig> memory_config = std::nullopt;
 std::optional<ttnn::Tensor> optional_output_tensor = std::nullopt;
@@ -68,7 +65,6 @@ ttnn::Tensor gathered_tensor = ttnn::gather(
     input_tensor,
     dim,
     input_index_tensor,
-    sparse_grad,
     memory_config,
     optional_output_tensor
 );
@@ -80,7 +76,7 @@ ttnn::Tensor gathered_tensor = ttnn::gather(
 - **Supported index tensor types**: `UINT32`, `UINT16`
 - **Layout**: Both tensors must be in `TILE` layout
 - **Memory**: Interleaved DRAM and L1 memory supported; **sharded memory not supported**
-- **Gradient**: `sparse_grad=True` is not supported in this implementation
+- **Gradient**: `sparse_grad` is deprecated; only `sparse_grad=False` is accepted
 - **Dimension constraints**: `input_index_tensor.size(d) <= input_tensor.size(d)` for all dimensions `d != dim`
 - **Core grids**: When `sub_core_grids` is specified, the provided cores will be used for execution; otherwise, the operation uses all available compute cores
 

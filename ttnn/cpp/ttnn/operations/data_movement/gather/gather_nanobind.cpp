@@ -32,7 +32,7 @@ void bind_gather_operation(nb::module_& mod) {
             index (ttnn.Tensor): A tensor containing the indices of elements to gather, with the same number of dimensions as the input tensor.
 
         Keyword Args:
-            sparse_grad (bool, optional): Must be `False`. Defaults to `False`.
+            sparse_grad (bool, optional): Deprecated, do not pass. Only `False` is accepted. Defaults to `False`.
             memory_config (ttnn.MemoryConfig, optional): Specifies the memory configuration for the output tensor. Defaults to `None`.
             out (ttnn.Tensor, optional): A preallocated tensor to store the gathered values. Defaults to `None`.
             sub_core_grids (ttnn.CoreRangeSet, optional): Custom core range set for operation execution. Allows specification of which cores should be used for the operation. Defaults to `None`.
@@ -71,16 +71,25 @@ void bind_gather_operation(nb::module_& mod) {
             - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; TILE input and index tensors can also be HEIGHT_SHARDED in DRAM
     )doc";
 
+    // Bound to the deprecated overload so callers passing sparse_grad=False (e.g. tt-mlir's EmitPy output) keep
+    // working. Remove sparse_grad here together with that overload, see
+    // https://github.com/tenstorrent/tt-metal/issues/64304.
+    using GatherWithSparseGradFn = Tensor (*)(
+        const Tensor&,
+        int8_t,
+        const Tensor&,
+        bool,
+        const std::optional<tt::tt_metal::MemoryConfig>&,
+        std::optional<Tensor>,
+        const std::optional<CoreRangeSet>&);
     ttnn::bind_function<"gather">(
         mod,
         doc,
-        &ttnn::gather,
+        static_cast<GatherWithSparseGradFn>(&ttnn::gather),
         nb::arg("input").noconvert(),
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        // Only false is supported. Removing sparse_grad is tracked in
-        // https://github.com/tenstorrent/tt-metal/issues/64304.
         nb::arg("sparse_grad") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
@@ -96,7 +105,6 @@ void bind_gather_operation(nb::module_& mod) {
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        nb::arg("sparse_grad") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
@@ -113,7 +121,6 @@ void bind_gather_operation(nb::module_& mod) {
         nb::arg("dim"),
         nb::arg("index"),
         nb::kw_only(),
-        nb::arg("sparse_grad") = false,
         nb::arg("memory_config") = nb::none(),
         nb::arg("out") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),

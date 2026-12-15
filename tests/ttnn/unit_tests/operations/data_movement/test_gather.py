@@ -754,6 +754,19 @@ def test_gather_rejects_out_with_different_dtype(layout, out_dtype, device, expe
         ttnn.gather(ttnn_input, -1, index=ttnn_index, out=ttnn_output)
 
 
+# sparse_grad is deprecated but still accepted for existing callers, see issue #64304.
+def test_gather_deprecated_sparse_grad(device, expect_error):
+    torch.manual_seed(0)
+    input = torch.randn(1, 1, 32, 64, dtype=torch.bfloat16)
+    index = torch.randint(0, 64, (1, 1, 32, 32), dtype=torch.int64)
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
+    ttnn_output = ttnn.gather(ttnn_input, -1, index=ttnn_index, sparse_grad=False)
+    assert torch.equal(ttnn.to_torch(ttnn_output), torch.gather(input, -1, index))
+    with expect_error(RuntimeError, "sparse_grad=True is not supported"):
+        ttnn.gather(ttnn_input, -1, index=ttnn_index, sparse_grad=True)
+
+
 def test_gather_rank1_nd_sharded_input(device):
     grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 3))])
     nd_shard_spec = ttnn.NdShardSpec(
