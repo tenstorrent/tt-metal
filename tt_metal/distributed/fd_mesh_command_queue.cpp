@@ -434,6 +434,19 @@ void FDMeshCommandQueue::clear_expected_num_workers_completed() {
 }
 
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
+    // Two copies, so the default one is compiled without the fan-out path.
+    if (mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
+        mesh_device_->impl().get_devices().size() > 1) {
+        this->enqueue_mesh_workload<true>(mesh_workload, blocking);
+    } else {
+        this->enqueue_mesh_workload<false>(mesh_workload, blocking);
+    }
+}
+
+// With `FanOut`, writes all devices, and the go signals to unused ones, in one parallel_for. Single-device programs
+// are updated by their worker, the rest here.
+template <bool FanOut>
+void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
     host_capture::note_fast_dispatch(mesh_device_->impl().metal_env().get_rtoptions());
     auto lock = lock_api_function_();
@@ -493,11 +506,6 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         return;
     }
 
-    // Write all devices, and the go signals to unused ones, in one parallel_for. Single-device programs are updated by
-    // their worker, the rest here.
-    const bool fan_out_writes = mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out() &&
-                                mesh_device_->impl().get_devices().size() > 1;
-
     // Per-device runtime args: validate and resolve every program's before any queue state changes or anything is
     // written, so an error leaves the queue as it was.
     struct ResolvedProgramArgs {
@@ -510,7 +518,7 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     if (mesh_workload.impl().has_per_device_runtime_args()) {
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
             if (const auto* per_device = mesh_workload.impl().per_device_runtime_args(
-                    device_range, /*commit_changed_devices_only=*/fan_out_writes)) {
+                    device_range, /*commit_changed_devices_only=*/FanOut)) {
                 per_device_runtime_args.push_back(ResolvedProgramArgs{
                     &device_range,
                     per_device,
@@ -603,8 +611,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
         !tt::tt_metal::getDeviceProfilerState(mesh_device_->impl().metal_env()) && TracyIsConnected;
 #endif
 
-    program_writes_.clear();
-    program_write_device_ids_.clear();
+    if constexpr (FanOut) {
+        program_writes_.clear();
+        program_write_device_ids_.clear();
+    }
 
     // Iterate over all programs. Update dispatch commands per program to reflect
     // current device state. Write the finalized program command sequence to each
@@ -625,8 +635,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             }
         }
         // With host transfer stats on, update here so the counted bytes match the written ones.
-        const bool update_on_worker = fan_out_writes && local_devices.size() == 1 && per_device_resolved == nullptr &&
-                                      !host_transfer_stats_->enabled();
+        bool update_on_worker = false;
+        if constexpr (FanOut) {
+            update_on_worker =
+                local_devices.size() == 1 && per_device_resolved == nullptr && !host_transfer_stats_->enabled();
+        }
         if (!update_on_worker) {
             program_dispatch::update_program_dispatch_commands(
                 program.impl(),
@@ -649,8 +662,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 dispatch_metadata.stall_before_program,
                 *per_device_resolved->per_device,
                 *per_device_resolved->resolved,
-                fan_out_writes);
-        } else if (fan_out_writes) {
+                FanOut);
+        } else if constexpr (FanOut) {
             ProgramWrite write{
                 .program_cmd_seq = &program_cmd_seq, .program = update_on_worker ? &program.impl() : nullptr};
             if (host_transfer_stats_->enabled() && !local_devices.empty()) {
@@ -693,10 +706,10 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             mcast_go_signals,
             mcast_launch_msg_wptr,
             dispatch_metadata,
-            fan_out_writes);
+            FanOut);
     }
 
-    if (fan_out_writes) {
+    if constexpr (FanOut) {
         const bool stall_first = dispatch_metadata.stall_first;
         const bool stall_before_program = dispatch_metadata.stall_before_program;
         const std::optional<uint32_t> go_signal_sync_count = config_ring_sync_count(dispatch_metadata);
@@ -734,14 +747,13 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                     per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
                 }
                 if (write.program != nullptr) {
-                    program_dispatch::update_program_dispatch_commands(
+                    program_dispatch::update_program_dispatch_commands_without_metadata(
                         *write.program,
                         *write.program_cmd_seq,
                         mcast_launch_msg_wptr,
                         expected_num_workers_completed,
                         dispatch_metadata,
-                        program_binary_status,
-                        /*record_program_metadata=*/false);
+                        program_binary_status);
                 }
                 // One hugepage write instead of one per fragment. Each worker packs (and patches) its own copy: a copy
                 // packed by the caller would cost the caller a cache miss per line on its next enqueue.

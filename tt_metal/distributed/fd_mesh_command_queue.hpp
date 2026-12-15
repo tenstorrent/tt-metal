@@ -67,6 +67,9 @@ private:
         bool notify_host,
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt,
         ThreadPool::AfterFanOut after = ThreadPool::AfterFanOut::Spin);
+    // enqueue_mesh_workload, with or without the fan-out (TT_METAL_WORKLOAD_FAN_OUT).
+    template <bool FanOut>
+    void enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking);
     void write_program_commands_to_devices(
         const std::vector<Device*>& devices,
         ProgramCommandSequence& program_cmd_seq,
