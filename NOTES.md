@@ -1369,3 +1369,26 @@ Step 1, review of draft 1768454c98be: done 18:25 PST.
   the long function is `__init__` (+1 line, the key read).
 
 Next: step 2 (warm passes on yyz2-d30u08 through its broker; read the broker's status first, one ssh call).
+
+### Step 2 plan and findings (written 18:25 PST 12-14, after compaction 4)
+
+- Coordinator update of 18:20 PST (acked): the `first` order's hashes are on record (task #1925's broker jobs 431 and 432:
+  cb3e5994dbb07653 / 6de36759eb4e705f on both start orders, split off); several compile-only passes, each ends by itself;
+  tell-first note to ltx-rt-mac before `ttp push` (`ttp note --reply 81eb5034863063a5`); a seconds row only from a job
+  sent with `BROKER_BOX_QUIET=1`; one ssh call a check, none faster than 60 s.
+- Box read at 18:20 PST (tmp/box/read1.txt): broker job 437 of task #1925 running, queue empty. On the box
+  (`L=/mnt/raid/smarton/fasth3-d30u08`): builds build-91b739f8f40b, build-a29b7b89691c; trees under `$L/t1891/tree-*`
+  (5b8e5dee0004 is the base for a hard-link copy); inputs `$L/t1891/in`; no `$L/t1926` yet.
+- Job script and driver to copy: task #1925's `job1925.sh` and `drive1908.py`
+  (`/home/smarton/fasth3/tt-metal/tt-project/worktrees/t1925/tt-project/t1925/`): they hold the proven self-stop
+  (`T1908_SELFSTOP` -> SIGALRM -> `WarmStop`, `warmstop-<ARM>`, rc 0, 110 s before the share ends), the `JIT cache stats`
+  line and the break after a warm-stopped arm. Its `chain.sh` + `judge.py` are the chain pattern (one broker job a pass
+  through the kit's `send.sh run`, an arm counts only from a pass that compiled no kernel).
+- My arms: `lazy`, `first` with `MINIMAX_H3_AUDIO_T_SHARD=0` (off); `lazyd`, `firstd` with the key unset (on, the new
+  default). #1891's job script sets the key to 0 in the base env: mine must not for the `d` arms.
+- Settings: host libs and kernel root build-91b739f8f40b (as job 398, whose cache has lazy off and lazy on warm and
+  1,463 of 3,378 kernels of first off), BIG 0, TRACE 0, 243 frames, kernel path `$L/t1908/tree-c1386094baad`.
+- The clip rows carry no encode seconds: the proof driver has to time the new-voice encode itself (see #1891's
+  drive1891.py, `T1891_NEWVOICE=1`, for how job 362 got 0.67 s against 0.115 s).
+- Next: write `tt-project/t1926/{job1926.sh,drive1926.py,stage.sh,chain.sh,judge.py}`, stage tree-6e3ab229be9b, read the
+  broker once, launch the chain with `ttp detach ... --idle-ok "waits on the yyz2-d30u08 broker"`, hand off `waiting`.
