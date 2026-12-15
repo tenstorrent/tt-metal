@@ -22,7 +22,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.media.stub_keys import stub_media_key
-from models.demos.common.prefill.prefill_chunk import MediaRef, validate_chunks, validate_media_refs
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks, validate_media_refs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
@@ -138,23 +138,18 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         self._warm_media()
 
     def _traces_media(self) -> bool:
-        """Whether this rank splices media under trace: a traced packed forward on the first rank with a reader."""
-        cfg = self.config
+        """Whether this rank splices media under trace: a traced forward on the first rank with a reader."""
         if getattr(self, "media_embedding_reader", None) is None:
             return False
+        cfg = self.config
         return bool(cfg.use_trace and cfg.is_first_rank)
 
     def _enable_traced_media(self) -> None:
         """Allocate the traced splice's buffers before the shared compile() warms and prepares the capture, which
-        then records the splice in every traced forward. Packed forwards only: a single-chunk traced runner stages
-        the H2D metadata (with the refs) into the runtime's fixed-size record, which does not fit it."""
+        then records the splice in every traced forward, packed or one chunk per forward."""
         if not self._traces_media():
             return
         cfg = self.config
-        if cfg.forward_chunks < 2:
-            raise ValueError(
-                "a traced Kimi media splice needs packed forwards (PREFILL_FORWARD_TOKENS_BUDGET over the chunk size)"
-            )
         self.model.media_embedding_reader = self.media_embedding_reader
         self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
         logger.info("Kimi media splice traced: one fixed table per chip, staged in place before each replay")
@@ -169,7 +164,7 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             raise ValueError("media refs need a media_embedding_reader")
         if self.config.use_trace:
             raise ValueError(
-                "traced media refs need the traced splice's buffers (TtKimiK3Runtime.compile, packed forwards); "
+                "traced media refs need the traced splice's buffers (TtKimiK3Runtime.compile); "
                 "this traced runtime has none"
             )
         self.model.media_refs_hook = tuple(media_refs)
@@ -435,7 +430,14 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind_partial(self, *args, **kwargs)
         # Validate before replaying a trace. Device-only metadata must satisfy the same
         # aligned-start, nonempty-interval contract.
-        validate_kda_bounds(bound.arguments.get("actual_start"), bound.arguments.get("actual_end"))
+        start, end = bound.arguments.get("actual_start"), bound.arguments.get("actual_end")
+        validate_kda_bounds(start, end)
+        if self._traces_media() and self.model.traced_media is not None:
+            if media_refs and (start is None or end is None):
+                raise ValueError("traced media refs need the chunk's host bounds (actual_start, actual_end)")
+            chunks = None if start is None else [PrefillChunk(bound.arguments.get("slot_id") or 0, start, end)]
+            self._stage_traced_media(chunks, media_refs)
+            return super().prefill_chunk(*args, **kwargs)
         armed = self._arm_media(media_refs)
         try:
             return super().prefill_chunk(*args, **kwargs)
@@ -463,24 +465,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             if not c.is_empty:
                 validate_kda_bounds(c.actual_start, c.actual_end)
         media_refs = kwargs.pop("media_refs", ())
-        traced_media = self.model.traced_media if cfg.use_trace else None
-        if traced_media is not None:
+        if cfg.use_trace and self.model.traced_media is not None:
             self._check_traced_media_metadata(kwargs.get("metadata_msg"))
-            rows_of, failed = None, {}
-            sink, failures = self.model.chunk_failure_sink, self.model.media_failures
-            if media_refs:
-                validate_media_refs(media_refs, chunks)
-                media_refs, rows_of, failed = fetch_media(
-                    self.media_embedding_reader,
-                    media_refs,
-                    image_rows(media_format, traced_media.hidden),
-                    sink,
-                    failures,
-                )
-            # Every forward, refs or not: a refless one clears what the previous forward staged. After the chunk
-            # and ref checks, so a refused forward leaves the buffers as the last replay read them.
-            traced_media.stage(chunks, media_refs, rows_of)
-            report_failed(chunks, failed, sink, failures)
+            self._stage_traced_media(chunks, media_refs)
             return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
         armed = self._arm_media(media_refs)
         try:
@@ -488,6 +475,25 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         finally:
             if armed:  # the forward takes the hook; this covers a failure before it does
                 self.model.media_refs_hook = None
+
+    def _stage_traced_media(self, chunks, media_refs) -> None:
+        """Write one traced forward's image rows into the splice's persistent buffers before its replay. Every
+        forward, refs or not: a refless one clears what the previous forward staged. After the chunk and ref checks,
+        so a refused forward leaves the buffers as the last replay read them."""
+        traced_media = self.model.traced_media
+        rows_of, failed = None, {}
+        sink, failures = self.model.chunk_failure_sink, self.model.media_failures
+        if media_refs:
+            validate_media_refs(media_refs, chunks)
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                image_rows(media_format, traced_media.hidden),
+                sink,
+                failures,
+            )
+        traced_media.stage(chunks, media_refs, rows_of)
+        report_failed(chunks, failed, sink, failures)
 
     def _check_traced_media_metadata(self, metadata_msg) -> None:
         """A traced packed forward copies metadata_msg into the fixed-size record its D2D send forwards. The first

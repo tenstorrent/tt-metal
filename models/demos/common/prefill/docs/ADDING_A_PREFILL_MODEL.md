@@ -313,7 +313,8 @@ keyword only when there are refs, and the D2D, D2H and indices records keep thei
 Positions are absolute positions in the chunk's slot, and a ref names the whole item even when only part of it falls
 in the chunk. The runtime replaces the token embeddings at the ref's positions inside the chunk with the item's
 rows; then set `supports_media = True`. The runner refuses `PREFILL_MEDIA_MAX_REFS > 0` without it, together with
-`PREFILL_USE_TRACE=1` or `PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. The model-independent
+`PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs an
+adapter that sets `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1` (Kimi-K3.1, packed or one chunk per forward). The model-independent
 parts are `media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
 `media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's
 `tt/tt_prefill_runtime.py` wires them in.
