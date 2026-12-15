@@ -20,6 +20,7 @@ from vllm.model_executor.models.qwen3_vl import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
+from models.common.sampling.vocab_sampler import configure_vllm_sampling, vllm_sampling_mode
 from models.demos.qwen3_vl.tt.common import (
     get_hf_visual,
     get_pad_embedding,
@@ -139,6 +140,8 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
     model_capabilities = {
         "supports_prefix_caching": False,
         "supports_async_decode": False,
+        "supports_sample_on_device": True,
+        "max_device_top_k": 0,
     }
 
     def __init__(self, *args, **kwargs):
@@ -188,7 +191,7 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
         vision_model_args.hf_config.vision_config.depth = config.vision_config.depth
         visual_model = DropInVisionTransformer(get_hf_visual(reference_model), vision_model_args)
 
-        return cls(
+        generator = cls(
             model,
             model_args,
             mesh_device,
@@ -196,6 +199,13 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
             reference_model=reference_model,
             visual_model=visual_model,
         )
+        if vllm_sampling_mode(standalone=None) is not None:
+            configure_vllm_sampling(generator, [model], max_batch_size, decode_only=True)
+            if "max_device_top_k" in generator.model_capabilities or max_batch_size != 32:
+                raise ValueError("Qwen3-VL requires a 32-slot full-vocabulary sampler for device decode.")
+            # TTNN does not use the legacy all-gather semaphore. Keep token feedback disabled.
+            model._tt_disable_sampling_trace = False
+        return generator
 
     @property
     def cache_path(self):

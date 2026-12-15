@@ -296,6 +296,8 @@ def test_qwen_vl_generator_forwards_slot_remap_to_shared_sampling_owner():
             tokens="tokens",
             start_pos="positions",
             slot_remap=[3, 1, 2, 3],
+            prompt_tokens="prompt",
+            output_tokens="output",
             reload_inputs=True,
             reload_page_table=False,
             reload_sampling_params=False,
@@ -303,7 +305,27 @@ def test_qwen_vl_generator_forwards_slot_remap_to_shared_sampling_owner():
         )
 
         assert result == "output"
+        assert calls[0]["prompt_tokens"] == "prompt"
+        assert calls[0]["output_tokens"] == "output"
         assert calls[0]["slot_remap"] == [3, 1, 2, 3]
+
+
+def test_qwen_vl_decode_warmup_uses_shared_trace_preparation():
+    from models.demos.qwen3_vl.tt.generator import Generator as Qwen3Generator
+    from models.demos.qwen25_vl.tt.generator import Generator as Qwen25Generator
+
+    # Qwen3-VL passes one cache. Qwen2.5-VL accepts one cache per data-parallel lane.
+    cache = object()
+    for wrapper, supplied in ((Qwen3Generator, cache), (Qwen25Generator, cache), (Qwen25Generator, [cache])):
+        calls = []
+        inner = SimpleNamespace(warmup_model_decode=lambda caches, **kw: calls.append((caches, kw)))
+        generator = SimpleNamespace(_ttt_generator=inner)
+        for trace in (False, True):
+            wrapper.warmup_model_decode(generator, kv_cache=supplied, enable_trace=trace, can_sample_on_device=True)
+        assert calls == [
+            ([cache], {"enable_trace": False, "can_sample_on_device": True}),
+            ([cache], {"enable_trace": True, "can_sample_on_device": True}),
+        ]
 
 
 def test_shared_generator_routes_slot_remap_to_exactly_one_sampling_owner():
