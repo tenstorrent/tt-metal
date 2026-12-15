@@ -754,7 +754,7 @@ register_hf_model(
     HfArchitecture(
         config=lambda hf_config, max_len, **overrides: llama.config({**hf_config, "model_type": "llama"}, max_len),
         model=llama.model,
-        layout=llama.layout,
+        spec=llama.spec,
     ),
 )
 
