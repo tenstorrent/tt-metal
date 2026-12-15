@@ -72,21 +72,6 @@ __attribute__((noinline, cold)) void reset_link() {
 
 namespace fabric_router::sender {
 
-__attribute__((noinline)) void restart_worker_channels(
-    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
-    for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
-        constexpr size_t CH = decltype(i)::value;
-        if constexpr (is_sender_channel_serviced[CH] && is_sender_channel_worker[CH]) {
-            reset_connection<CH>(connection_semaphores, producer_cursors);
-            init_ptr_val<SenderChannel<CH>::free_slots_stream>(SENDER_NUM_BUFFERS_ARRAY[CH]);
-            SenderChannelInterfaces::start_one<CH>(connection_semaphores);
-            carried_workers.template get<CH>() = SenderChannelState<CH>{};
-            WorkerChannel<CH>::dropped = 0;
-        }
-    });
-}
-
 FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
     if (polls++ == POLLS_PER_ROUTING_RUN) {
         polls = 0;
@@ -145,7 +130,7 @@ __attribute__((noinline, cold)) void drop_worker_packets() {
         state.progress,
         0);
     if (n != 0) {
-        WorkerChannel<CH>::dropped += n;
+        WorkerChannel<CH>::credited_between_sessions += n;
         const bool connected = WorkerChannel<CH>::connected(state);
         if (connected) {
             WorkerChannel<CH>::preset_credit();  // the base firmware may have used the command buffer
@@ -417,15 +402,40 @@ __attribute__((noinline, cold)) void return_forwarding_slots(
     progress.sent = progress.completed = progress.first_level_acked = 0;
 }
 
-__attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
+// Worker channel CH's slots its last session sent and did not credit back, credited to the worker (the read counter,
+// and the worker's L1 while one is connected); its session counts restarted. Its connection, its producer cursor, its
+// free-slots register and its next slot are left as they are, so a worker connected across the reset keeps sending.
+template <size_t CH>
+__attribute__((noinline, cold)) void return_worker_slots() {
+    auto& state = carried_workers.template get<CH>();
+    auto& progress = state.progress;
+    const uint32_t returned = SenderChannel<CH>::first_level_ack ? progress.first_level_acked : progress.completed;
+    WorkerChannel<CH>::credited_between_sessions += progress.sent + split_of(state);
+    if (progress.sent != returned) {
+        const bool connected = WorkerChannel<CH>::connected(state);
+        if (connected) {
+            WorkerChannel<CH>::preset_credit();  // the base firmware may have used the command buffer
+        }
+        WorkerChannel<CH>::credit(0, connected);
+    }
+    progress.sent = progress.completed = progress.first_level_acked = 0;
+    if constexpr (is_inter_domain_split) {
+        state.split = 0;
+    }
+}
+
+// The link's end for the sender channels: the peer-fed counters zeroed, and every channel's slots sent and not
+// credited back returned to its producer, its session counts restarted. Writes nothing a producer writes.
+__attribute__((noinline, cold)) void reset_link() {
     zero_credit_counters(to_sender_remote_ack_counters_base_address);
     zero_credit_counters(to_sender_remote_completion_counters_base_address);
-    restart_worker_channels(args.connection_semaphores, args.producer_cursors);
     for_each_index<NUM_SENDER_CHANNELS>([](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
             auto& state = carried_forwarding.template get<CH>();
             return_forwarding_slots(state.progress, state.upstream_free_slots_addr, SenderChannel<CH>::first_level_ack);
+        } else if constexpr (((SenderChannels::worker_channels >> CH) & 1u) != 0) {
+            return_worker_slots<CH>();
         }
     });
 }
@@ -435,7 +445,7 @@ __attribute__((noinline, cold)) void reset_link(const RuntimeArgs& args) {
 namespace fabric_router {
 
 template <typename Loop>
-FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
+FORCE_INLINE void run_inter_domain(Loop&& loop) {
     for (;;) {
         bool on = false;
         uint32_t request = 0;
@@ -476,7 +486,7 @@ FORCE_INLINE void run_inter_domain(const RuntimeArgs& args, Loop&& loop) {
             receiver::reset_link();
         }
         if constexpr (is_sender_role) {
-            sender::reset_link(args);
+            sender::reset_link();
         }
     }
 }

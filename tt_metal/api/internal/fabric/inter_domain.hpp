@@ -69,6 +69,8 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // confirmation require another cleanup for the recorded peer. Drops count the
 // packets the router discards in DRAIN on its forwarding channels and on its worker channels, which take a worker on
 // its chip.
+// The caller waits until every sender on the port's chip has finished before it connects: such a sender posts no
+// marker, and a packet it publishes after this call reads the drop counters is sent in the new session.
 // Precondition failures throw std::runtime_error without modifying the port.
 //
 // On timeout the call requests ABORT and waits up to 5 s for acknowledgment. An unanswered ABORT throws
@@ -136,6 +138,10 @@ void stop_inter_domain_requests(
 // Each wave requires one count per chip. The host supplies the exit chip's count only. A retry resumes pending
 // waves and confirms a wave whose markers arrived after the previous call stopped waiting. Drops after confirmation
 // require a new wave.
+//
+// A sender on a forced port's own chip keeps its connection and is credited for every slot it had in flight or
+// waiting, so it runs on; the router drops and counts what it sends after. A confirmed wave does not show that such a
+// sender finished: the caller waits for every one before it treats the drain as confirmed.
 //
 // Each forced router gets its own `timeout`. A timeout throws std::runtime_error and stops the scan at that port.
 // Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws
