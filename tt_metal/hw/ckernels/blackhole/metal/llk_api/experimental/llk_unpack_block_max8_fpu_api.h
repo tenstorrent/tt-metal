@@ -10,7 +10,8 @@ namespace ckernel {
 
 /**
  * @brief Publish the SrcA (negative infinity) and SrcB (1.0) sources for one FPU block-max call.
- * @note Call once per @ref llk_math_block_max8_fpu, after any unpack the math thread consumes first.
+ * @note Call once per @ref llk_math_block_max8_fpu or @ref llk_math_block_max8_fpu_out_of_place, after any unpack
+ *       the math thread consumes first.
  */
 inline void llk_unpack_block_max8_fpu() {
     SAN_HOOK(unsupported());

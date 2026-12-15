@@ -48,10 +48,15 @@ namespace {
 // layouts). num_shards == ring_size for recv-contig is enforced separately by the validator. At one
 // receiver per bank the prefetcher reads a WIDTH_SHARDED weight as receiver-contiguous while this
 // checks it as K-row-major; the two layouts name the same bytes there, so the checks agree.
-bool is_receiver_contiguous_weight(const ttnn::Tensor& weight) {
+bool is_receiver_contiguous_weight(const ttnn::Tensor& weight, uint32_t receiver_count) {
     TT_FATAL(weight.is_allocated() && weight.buffer()->is_dram(), "prefetcher weight must live in DRAM");
     if (weight.buffer()->has_shard_spec()) {
-        return false;  // legacy K-row-major (WIDTH_SHARDED)
+        // ttnn also derives a legacy 2D shard spec for an NdShardSpec weight with one shard per DRAM bank (a
+        // grouped (G, K, N/n) shard flattens to (G*K, N/n)). Like detect_layout_mode, treat it as
+        // receiver-contiguous when it has an NdShardSpec with exactly one shard per receiver.
+        const auto& bds = weight.buffer()->buffer_distribution_spec();
+        return weight.nd_shard_spec().has_value() && bds.has_value() &&
+               static_cast<uint32_t>(bds->num_shards()) == receiver_count;
     }
     return weight.nd_shard_spec().has_value();
 }
@@ -331,7 +336,7 @@ uint32_t tensor_prefetcher_block_count_for_matmul_1d(
     const GlobalCircularBuffer& gcb) {
     const uint32_t receiver_count = gcb.receiver_cores().num_cores();
     TT_FATAL(receiver_count > 0, "global_cb has no receivers");
-    if (is_receiver_contiguous_weight(weight)) {
+    if (is_receiver_contiguous_weight(weight, receiver_count)) {
         return validate_recv_contig_weight_for_matmul_1d(program_config, weight, receiver_count, SlabDepth::WeightK);
     }
     // Weight checks first: they establish num_global_cb_receivers > 0 and that it divides the
@@ -350,7 +355,7 @@ uint32_t tensor_prefetcher_block_count_for_matmul_1d(
         tt::tt_metal::experimental::GetPrefetcherPipeReceiverCores(ttnn::prefetcher_pipe_refs(prefetcher_pipes))
             .num_cores();
     TT_FATAL(receiver_count > 0, "prefetcher_pipes has no receivers");
-    if (is_receiver_contiguous_weight(weight)) {
+    if (is_receiver_contiguous_weight(weight, receiver_count)) {
         return validate_recv_contig_weight_for_matmul_1d(
             program_config,
             weight,

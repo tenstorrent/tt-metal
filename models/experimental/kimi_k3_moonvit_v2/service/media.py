@@ -17,8 +17,9 @@ ttnn is imported only where the chips are used, in `device_params` and `load`: `
 `stored_nbytes` must also run in a process without ttnn. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
-The constructor loads Kimi's own tokenizer (`tokenizer_source`; it needs `transformers` and `tiktoken`), which
-`expansion` uses to tokenize each image's prompt. Each source is loaded once per process.
+The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint folder,
+its `weights_path` argument or else $KIMI_K3_HF_MODEL (`tokenizer_source`), and never downloads it. `expansion` uses
+it to tokenize each image's prompt. Each folder is loaded once per process.
 
 The service must not call `load`, `encode` or `close` from several threads at once: they share the device inputs and
 the one captured trace.
@@ -26,9 +27,11 @@ the one captured trace.
 
 from __future__ import annotations
 
+import base64
 import functools
 import gc
 import hashlib
+import json
 import os
 import traceback
 from dataclasses import dataclass
@@ -36,10 +39,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from PIL import Image
 
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array
+from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import RING_SIZE, MoonViTConfig
 
 if TYPE_CHECKING:
@@ -48,31 +52,74 @@ if TYPE_CHECKING:
 
 # The ring is along mesh axis 1.
 SP_AXIS = 1
-# The Hugging Face repo id: the tokenizer's source when no local checkpoint folder is given.
-MODEL_NAME = "moonshotai/Kimi-K3"
+TOKENIZER_FILES = ("tiktoken.model", "tokenizer_config.json")
+RESERVED_SPECIAL_TOKENS = 256
+PAT_STR = "|".join(
+    [
+        r"""[\p{Han}]+""",
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""\p{N}{1,3}""",
+        r""" ?[^\s\p{L}\p{N}]+[\r\n]*""",
+        r"""\s*[\r\n]+""",
+        r"""\s+(?!\S)""",
+        r"""\s+""",
+    ]
+)
 
 
-# TODO(#66023): settle how production finds the tokenizer instead of the env var with a download fallback.
-def tokenizer_source() -> str:
-    """Where `AutoTokenizer.from_pretrained` loads Kimi's tokenizer from: the local checkpoint folder that
-    $KIMI_K3_HF_MODEL names, which saves a download when the tokenizer ships with the weights, else MODEL_NAME (the
-    files are then downloaded into the Hugging Face cache)."""
-    return os.environ.get(CHECKPOINT_ENV) or MODEL_NAME
+def tokenizer_source(weights_path: str | None = None) -> str:
+    """The local checkpoint folder Kimi's tokenizer is loaded from: `weights_path` if given, else the folder
+    $KIMI_K3_HF_MODEL names. Nothing is downloaded: it raises when neither names a folder, or when the folder
+    lacks one of TOKENIZER_FILES."""
+    source = weights_path or os.environ.get(CHECKPOINT_ENV)
+    if not source:
+        raise ValueError(f"no checkpoint folder for Kimi's tokenizer: pass weights_path or set ${CHECKPOINT_ENV}")
+    missing = [name for name in TOKENIZER_FILES if not os.path.isfile(os.path.join(source, name))]
+    if missing:
+        raise FileNotFoundError(f"{source} has no {', '.join(missing)}: Kimi's tokenizer needs {TOKENIZER_FILES}")
+    return source
+
+
+class KimiTokenizer:
+    """Kimi-K3's tokenizer for the image prompt, built from two data files of the checkpoint folder: `tiktoken.model`
+    (the BPE ranks) and `tokenizer_config.json` (the names of the special tokens). It gives the ids of the
+    checkpoint's own `tokenization_kimi.py:TikTokenTokenizer.encode` without running that file."""
+
+    def __init__(self, source: str) -> None:
+        import tiktoken
+
+        with open(os.path.join(source, "tiktoken.model")) as f:
+            ranks = {base64.b64decode(token): int(rank) for token, rank in map(str.split, f.read().splitlines())}
+        with open(os.path.join(source, "tokenizer_config.json")) as f:
+            names = {int(i): token["content"] for i, token in json.load(f)["added_tokens_decoder"].items()}
+        self.special_tokens = {
+            names.get(i, f"<|reserved_token_{i}|>"): i for i in range(len(ranks), len(ranks) + RESERVED_SPECIAL_TOKENS)
+        }
+        self._model = tiktoken.Encoding(
+            name="tiktoken.model", pat_str=PAT_STR, mergeable_ranks=ranks, special_tokens=self.special_tokens
+        )
+
+    def encode(self, text: str) -> list[int]:
+        """Token ids of `text`, with every special token's name encoded as that token."""
+        return self._model.encode(text, allowed_special="all")
+
+    def decode(self, ids: list[int]) -> str:
+        """The text of `ids`, with every special token written as its name."""
+        return self._model.decode(ids)
 
 
 @functools.cache
-def load_tokenizer(source: str):
-    """Kimi-K3's tokenizer from `source`, loaded once per process."""
-    from transformers import AutoTokenizer
-
-    return AutoTokenizer.from_pretrained(source, trust_remote_code=True)
+def load_tokenizer(source: str) -> KimiTokenizer:
+    """Kimi-K3's tokenizer from the local folder `source`, loaded once per process."""
+    return KimiTokenizer(source)
 
 
 @dataclass(frozen=True)
 class K3Image:
     pixels: np.ndarray
-    """Resized and padded RGB image, uint8 [height, width, 3]; height and width are multiples of 28. encode
-    normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
+    """Resized and padded RGB image, uint8 [height, width, 3], alpha already composited; height and width are
+    multiples of 28. encode normalizes it and cuts it into patches straight into the device inputs (`TT_MoonViT_Vision_Model.prepare_image`)."""
     grid_h: int
     """Image-token rows: height / 28 (14x14 patches merged 2x2)."""
     grid_w: int
@@ -140,7 +187,7 @@ class KimiK3Media:
             "trace_region_size": TRACE_REGION_SIZE,
         }
 
-    def __init__(self, hf_config: dict):
+    def __init__(self, hf_config: dict, weights_path: str | None = None):
         # Raises for a vision_config that is not MoonViT-V2.
         self.config = MoonViTConfig.from_hf_config(hf_config)
         self.hidden = self.config.text_hidden_size
@@ -148,9 +195,9 @@ class KimiK3Media:
         # image arrives as this one token. expansion replaces it with the image's whole prompt.
         self.placeholder_token_ids = {"image": hf_config["media_placeholder_token_id"]}
         # Loaded here, not in load: the service also calls expansion in processes that never load the encoder.
-        source = tokenizer_source()
+        source = tokenizer_source(weights_path)
         self.tokenizer = load_tokenizer(source)
-        pad = self.tokenizer.convert_tokens_to_ids("<|media_pad|>")
+        pad = self.tokenizer.special_tokens.get("<|media_pad|>")
         if pad != self.placeholder_token_ids["image"]:
             raise ValueError(
                 f"the tokenizer of {source} maps <|media_pad|> to {pad}, config.json's media_placeholder_token_id is"
@@ -165,15 +212,23 @@ class KimiK3Media:
         encode does the rest of HF's processing (normalize, patchify), so the item stays uint8 and pickles small.
 
         media: non-empty uint8 RGB [height, width, 3], any size: the largest grid HF's resize makes (67,320
-        patches) fits the device's 67,584 rows.
+        patches) fits the device's 67,584 rows. An image converted to RGB before this call has lost its alpha and,
+        if it is resized, may differ from HF in other modes too: `prepare_image` takes the image itself.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"Kimi-K3 does not accept {kind}")
-        # TODO(#66023): Kimi-K3's reference handles non-RGB images (alpha onto a chessboard, after the resize), which
-        # an RGB array can't reproduce. Either the service does it, or this interface takes alpha or the original image.
         pixels = resize_array(media, self.config)  # raises for anything but a non-empty uint8 RGB array
-        fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         height, width = media.shape[:2]
+        return self._item(pixels, width, height)
+
+    def prepare_image(self, image: Image.Image) -> K3Image:
+        """`prepare` for the decoded PIL image, in whatever mode it was decoded to (`tt/image_prep.py:resize_image`).
+        The image is resized in its own mode and only then made RGB, as HF does, so every mode matches HF bit for
+        bit, with or without a resize. The item holds no reference to `image`, which the caller may close."""
+        return self._item(resize_image(image, self.config), image.width, image.height)
+
+    def _item(self, pixels: np.ndarray, width: int, height: int) -> K3Image:
+        fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         return K3Image(pixels, pixels.shape[0] // fh, pixels.shape[1] // fw, width, height)
 
     def expansion(self, item: K3Image) -> list[tuple[int, int]]:
@@ -197,8 +252,8 @@ class KimiK3Media:
         """Put the vision weights on `mesh_device`, run the encoder once and capture its trace.
 
         mesh_device: the (1, 4) ring, opened by the service with `device_params`; it is not opened, closed or reset
-        here, and any other width along axis 1 raises ValueError. weights_path: the Kimi-K3 checkpoint folder; only
-        the shards that hold the vision tower and projector are read. options:
+        here, and any other width along axis 1, or 4 chips wired as a line, raises ValueError. weights_path: the
+        Kimi-K3 checkpoint folder; only the shards that hold the vision tower and projector are read. options:
         - `cache_dir` (optional): a folder that keeps the converted weights for the next load
           (`tt/module.py:load_cached`); valid only for this mesh shape.
         - `stub_embeddings` (optional, bool): encode writes seeded stand-in embeddings; mesh_device and weights_path
@@ -222,7 +277,12 @@ class KimiK3Media:
             raise ValueError("mesh_device is None: load runs the encoder on the ring that the service opened")
         import ttnn
         from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import load_vision_state_dict
-        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_NUM_LINKS, TT_CCL, ParallelFactor
+        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+            RING_NUM_LINKS,
+            TT_CCL,
+            ParallelFactor,
+            check_ring,
+        )
         from models.experimental.kimi_k3_moonvit_v2.tt.module import load_cached
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import Trace
         from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
@@ -233,6 +293,7 @@ class KimiK3Media:
             model = self._model = TT_MoonViT_Vision_Model(
                 self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl
             )
+            check_ring(mesh_device, SP_AXIS)
             load_cached(model, options.get("cache_dir"), lambda: load_vision_state_dict(weights_path))
             # The inputs are written in place on every call, so a trace captured on this image replays any other.
             inputs = model.prepare_image(np.zeros((28, 28, 3), np.uint8))

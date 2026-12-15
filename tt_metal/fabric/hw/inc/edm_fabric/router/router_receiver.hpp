@@ -106,10 +106,23 @@ constexpr uint32_t receiver_vcs = [] {
     return vcs;
 }();
 
-// VC's receiver channel: its ring, its packets-received register and its features (the host's, per VC or per channel).
-template <size_t VC>
+// Scenario 4: an owner's receive relay (is_inter_domain_rx_relayed), stepped as a channel of its own after the VCs'. It
+// is the owner's VC0 receiver channel (idle on an inter-domain router), fed over the NoC by a same-side aux router, and
+// its packets are VC2 arrivals: VC2's routing, downstreams and landing, on channel 0's ring, IDs and register.
+constexpr size_t kReceiveRelayKey = MAX_NUM_VCS;
+constexpr bool runs_receive_relay = is_inter_domain_rx_relayed && is_receiver_role && runs_vc(2);
+
+// The channels whose state lives in the receiver loop (ReceiverChannelStates), one bit each: the serviced VCs' (bit
+// VC). The receive relay's lives across loops (receive_relay_state).
+constexpr uint32_t receiver_channel_keys = receiver_vcs;
+
+// A receiver channel, by key (a VC, or kReceiveRelayKey): its ring, its packets-received register and its features (the
+// host's, per VC or per channel).
+template <size_t KEY>
 struct ReceiverChannel {
-    static constexpr size_t rx = receiver_channel_of(VC);  // the host's index of the channel
+    // the VC its packets travel on (the receive relay's: VC2), and the host's index of the channel
+    static constexpr size_t vc = KEY == kReceiveRelayKey ? 2 : KEY;
+    static constexpr size_t rx = KEY == kReceiveRelayKey ? 0 : receiver_channel_of(KEY);
 
     // num_slots slots of channel_buffer_size bytes from first_slot_addr, each starting with its packet header.
     static constexpr uint32_t num_slots = RECEIVER_NUM_BUFFERS_ARRAY[rx];
@@ -117,12 +130,13 @@ struct ReceiverChannel {
     static constexpr uint32_t packets_received_stream = to_receiver_packets_sent_streams[rx];
 
     // Without forwarding, a channel only delivers: every packet is for this chip, nothing to decode or admit.
-    static constexpr bool forwards = !is_vc_forwarding_disabled[VC];
-    static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[VC];
-    // The channel's packets come from another mesh.
-    static constexpr bool intermesh_ingress = receiver_channel_is_intermesh_ingress[rx];
+    static constexpr bool forwards = !is_vc_forwarding_disabled[vc];
+    static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
+    // The channel's packets come from another mesh (the receive relay's, as the owner's VC2 channel's).
+    static constexpr bool intermesh_ingress =
+        receiver_channel_is_intermesh_ingress[KEY == kReceiveRelayKey ? receiver_channel_of(2) : rx];
     // The VC of the downstream routers the channel forwards to: its own, or VC1 where it crosses over.
-    static constexpr size_t forwards_on_vc = forwards_on_vc_of(VC);
+    static constexpr size_t forwards_on_vc = forwards_on_vc_of(vc);
     // UDM: packets for this chip go to the fabric's relay, admitted with the forwards.
     static constexpr bool delivers_through_relay = udm_mode;
 #if defined(FABRIC_2D)
@@ -229,6 +243,24 @@ struct ReceiverChannelState {
     SlotSourcesOf<VC> sources{};
 };
 
+// An owner's receive relay (scenario 4): a credit loop with the aux router on this chip, over the NoC. It carries on
+// across inter-domain connects and disconnects (the domain's links connect and disconnect together, and the aux
+// router's side of the loop carries on too), so its state lives here, not in the receiver loop's ReceiverChannelStates,
+// which each connection starts afresh. Its arrivals register is neither drained nor reset with the link's.
+template <size_t KEY>
+struct ReceiveRelayState {};
+template <>
+struct ReceiveRelayState<1> {
+    ReceiverChannelState<kReceiveRelayKey> channel{};
+};
+inline ReceiveRelayState<runs_receive_relay ? 1 : 0> receive_relay_state{};
+// receive_relay_state, named through a template argument so a router without a receive relay (no `channel`) names it
+// only in template-dependent code
+template <typename Dependent>
+FORCE_INLINE auto& receive_relay_state_of() {
+    return receive_relay_state;
+}
+
 // One credit sender for every channel: the counts are one L1 block indexed by remote sender channel, and the channels'
 // remote sender channels differ, so one credit frame per pass carries every channel's credits. An object of its own:
 // inside an aggregate with the channel states, its constant block addresses would be loaded from the stack at each use.
@@ -276,11 +308,13 @@ FORCE_INLINE void retire(ReceiverChannelProgress& progress, SlotSourcesOf<VC>& s
     advance<VC>(progress);
 }
 
-// Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel.
+// Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel. Telemetry
+// counts what crossed this router's link: not the receive relay's arrivals, which the aux router counted as it
+// received them over its own link.
 template <size_t VC>
 FORCE_INLINE void note_received(uint32_t size) {
     channel_trimming_usage_recorder.set_receiver_channel_data_forwarded(ReceiverChannel<VC>::rx);
-    if constexpr (telemetry::counts_received) {
+    if constexpr (telemetry::counts_received && VC != kReceiveRelayKey) {
         telemetry::note_received(size);
     }
 }
@@ -311,13 +345,13 @@ FORCE_INLINE void record_forwarded(uint32_t forward_to) {
 
 // A 1D sparse multicast going past this chip: write this chip's page group, advance write_idx and chip_idx, forward the
 // advanced header. The local write comes first because it reads the indices before the advance. Out of line: rare.
-template <size_t VC>
+template <size_t VC, typename Routers>
 __attribute__((noinline)) void sparse_multicast_hop(
     tt_l1_ptr PACKET_HEADER_TYPE* header,
     uint16_t payload_size,
     uint32_t route_word,
     uint32_t forward_to,
-    Downstreams<ReceiverChannel<VC>::forwards_on_vc>& downstreams,
+    Routers& downstreams,
     uint32_t slot_addr,
     uint32_t size,
     uint8_t trid) {
@@ -331,6 +365,97 @@ __attribute__((noinline)) void sparse_multicast_hop(
     record_forwarded<VC>(forward_to);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Scenario 4: the receive relay
+// ---------------------------------------------------------------------------------------------------------------------
+
+// An aux router (is_inter_domain_rx_relay): where its VC2 arrivals go, the owner's receive relay (its channel 0 ring).
+// To the owner it is that ring's one producer: it keeps a copy of the ring's free slots that the owner credits, and
+// counts each packet into the ring's packets-received register, as a link's far sender does over Ethernet. Set at
+// init.
+struct ReceiveRelayTarget {
+    static constexpr uint8_t noc = tt::tt_fabric::edm_to_downstream_noc;
+    static constexpr uint32_t last_slot_offset = (inter_domain_rx_relay_num_slots - 1) * channel_buffer_size;
+
+    uint64_t noc_base;  // the owner's NoC coordinate, as a NoC address's high bits
+    uint64_t arrivals;  // the owner's channel 0 packets-received register
+    uint32_t first_slot_addr;
+    uint32_t next_slot_addr;
+    uint32_t free_slots;  // known free there: a lower bound of the local copy, re-read only at zero
+};
+inline ReceiveRelayTarget receive_relay_target{};
+
+// Before the Ethernet handshake: the owner's ring is empty, so the local copy starts at its slot count.
+__attribute__((noinline)) void init_receive_relay_target(const InterDomainReceiveRelayArgs& args) {
+    init_ptr_val<inter_domain_rx_relay_credit_stream>(inter_domain_rx_relay_num_slots);
+    auto& t = receive_relay_target;
+    t.noc_base = get_noc_addr(args.noc_x, args.noc_y, 0, ReceiveRelayTarget::noc);
+    t.arrivals = get_noc_addr(
+        args.noc_x,
+        args.noc_y,
+        get_stream_reg_write_addr(to_receiver_packets_sent_streams[0]),
+        ReceiveRelayTarget::noc);
+    t.first_slot_addr = args.first_slot_addr;
+    t.next_slot_addr = args.first_slot_addr;
+    t.free_slots = 0;
+}
+
+// The aux router's step on a VC2 arrival: the packet into the owner's next ring slot, tagged with its own slot's
+// completion ID (so the usual completion proof credits the far sender once the copy has left), then +1 on the owner's
+// packets-received register. Nothing is decoded or landed here. Returns false while the owner's ring is full.
+template <size_t VC>
+FORCE_INLINE bool relay_to_owner(ReceiverChannelProgress& progress, SlotSourcesOf<VC>& sources, uint32_t header_word) {
+    auto& t = receive_relay_target;
+    if (t.free_slots == 0) {
+        t.free_slots = read_stream_count<inter_domain_rx_relay_credit_stream>();
+        if (t.free_slots == 0) {
+            return false;
+        }
+    }
+    const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
+    const uint32_t size = packet.payload_size_bytes + sizeof(PACKET_HEADER_TYPE);
+    note_received<VC>(size);
+    const uint32_t dst = t.next_slot_addr;
+    noc_async_write_one_packet_with_trid</*update_counter=*/is_blackhole_arch, /*posted=*/true>(
+        progress.next_slot_addr,
+        t.noc_base | dst,
+        size,
+        ReceiverChannel<VC>::CompletionTrids::of_slot(progress.next_index),
+        CommandBuffers::forward_data[2],
+        ReceiveRelayTarget::noc);
+    // after the data on the same NoC and VC, as a forward's doorbell follows its packet
+    noc_inline_dw_write<InlineWriteDst::REG>(
+        t.arrivals, pack_value_for_inc_on_write_stream_reg_write(1), INLINE_WRITE_ALL_BYTES, ReceiveRelayTarget::noc);
+    t.next_slot_addr = dst == t.first_slot_addr + ReceiveRelayTarget::last_slot_offset ? t.first_slot_addr
+                                                                                       : dst + channel_buffer_size;
+    t.free_slots--;
+    increment_local_update_ptr_val<inter_domain_rx_relay_credit_stream>(-1);
+    retire<VC>(progress, sources, source_channel(packet.src_ch_id));
+    return true;
+}
+
+// An owner (runs_receive_relay): its receive relay's completions go back to the aux router's copy of its free slots
+// over the NoC, not in the Ethernet credit frame (the aux, not the far sender, filled the ring).
+inline uint64_t receive_relay_credit_addr = 0;
+struct ReceiveRelayCredits {
+    FORCE_INLINE void accumulate_completion_credit(uint8_t /*source*/, uint32_t count) {
+        noc_inline_dw_write<InlineWriteDst::REG>(
+            receive_relay_credit_addr,
+            pack_value_for_inc_on_write_stream_reg_write(count),
+            INLINE_WRITE_ALL_BYTES,
+            tt::tt_fabric::edm_to_downstream_noc);
+    }
+};
+
+// Whether an inter-domain router sends a packet into the domain on its partner plane: the destination chip's low bit
+// (one plane per destination keeps each destination's packets in order). Out of line: perimeter routers only. A
+// template, so only a scattering router (a 2D fabric's packet header, which names the destination chip) builds it.
+template <typename Header>
+__attribute__((noinline)) bool scatters_to_partner_plane(tt_l1_ptr Header* header) {
+    const volatile Header* const volatile_header = header;
+    return (volatile_header->dst_start_chip_id & 1u) != 0;
+}
+
 // Admits, forwards and/or delivers, then retires the next slot's packet. Returns false when a downstream had no room;
 // the packet stays for a later pass.
 template <size_t VC, typename Connections>
@@ -340,13 +465,25 @@ FORCE_INLINE bool handle(
     Connections& downstreams,
     uint32_t header_word,
     uint32_t route_word) {
+    if constexpr (VC == 2 && is_inter_domain_rx_relay) {
+        return relay_to_owner<VC>(progress, sources, header_word);  // an aux router lands nothing itself
+    }
     using Routing = typename ReceiverChannel<VC>::Routing;
     const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
     auto* const header = reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     if constexpr (ReceiverChannel<VC>::forwards) {
         auto& routers = downstreams.template of<ReceiverChannel<VC>::forwards_on_vc>();
         const typename Routing::Route route(route_word);
-        if (route.forwards() && !routers.admit(route.forward_to())) {
+        // an inter-domain router lands some of it on its partner plane (scatter bank): only the admit and the forward
+        // differ, so the rest of the step stays one copy
+        bool partner = false;
+        if constexpr (VC == 2 && is_inter_domain_scatter) {
+            partner = route.forwards() && scatters_to_partner_plane(header);
+            if (partner && !scatter_admit(downstreams.vc2_scatter, route.forward_to())) {
+                return false;
+            }
+        }
+        if (route.forwards() && !partner && !routers.admit(route.forward_to())) {
             return false;
         }
         if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
@@ -372,7 +509,16 @@ FORCE_INLINE bool handle(
             // Forward first (the downstream router starts sooner), then write here.
             if (route.forwards()) {
                 Routing::update_for_next_hop(header, route_word);
-                routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
+                if constexpr (VC == 2 && is_inter_domain_scatter) {
+                    if (partner) {
+                        scatter_forward_all(
+                            downstreams.vc2_scatter, route.forward_to(), progress.next_slot_addr, size, trid);
+                    } else {
+                        routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
+                    }
+                } else {
+                    routers.forward_all(route.forward_to(), progress.next_slot_addr, size, trid);
+                }
                 record_forwarded<VC>(route.forward_to());
             }
             if (route.delivers()) {
@@ -419,7 +565,7 @@ FORCE_INLINE bool receive(
     // Payload size, send type and source channel in one load, kept packed until the packet is handled.
     const uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
     uint32_t route_word = 0;
-    if constexpr (ReceiverChannel<VC>::forwards) {
+    if constexpr (ReceiverChannel<VC>::forwards && !(VC == 2 && is_inter_domain_rx_relay)) {
         route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
     }
     return handle<VC>(progress, sources, downstreams, header_word, route_word);
@@ -558,7 +704,8 @@ FORCE_INLINE bool credit_completions(
                 // transaction ID); otherwise leave the credit to a later pass.
                 const bool local_write_ready = noc_cmd_buf_ready(LOCAL_DELIVERY_NOC, CommandBuffers::local_writes);
                 const bool forward_ready =
-                    noc_cmd_buf_ready(tt::tt_fabric::edm_to_downstream_noc, CommandBuffers::forward_data[VC]);
+                    noc_cmd_buf_ready(
+                        tt::tt_fabric::edm_to_downstream_noc, CommandBuffers::forward_data[ReceiverChannel<VC>::vc]);
                 if (!(local_write_ready & forward_ready) && waiting <= 1) {
                     return false;
                 }
@@ -584,12 +731,12 @@ FORCE_INLINE bool credit_completions(
 
 // VC's step: ack what arrived (first-level acks), at most one packet, then completions. `arrived_raw`: the channel's
 // register from the pass's reads. Sets `credit_frame_due` when the counts changed.
-template <size_t VC, typename Connections>
+template <size_t VC, typename Connections, typename CreditSender>
 FORCE_INLINE void step(
     ReceiverChannelProgress& progress,
     SlotSourcesOf<VC>& sources,
     Connections& downstreams,
-    Credits& credits,
+    CreditSender& credits,
     bool& credit_frame_due,
     uint32_t arrived_raw,
     const ChipCoordinates& my_chip) {
@@ -646,7 +793,7 @@ FORCE_INLINE bool vc0_register_empty() { return read_stream_count<ReceiverChanne
 // Every serviced VC's channel state. The loop-local VC's progress is copied into a local of the receiver loop (run()'s,
 // or the single-ERISC router's), so it can stay in registers; every other VC's state is stepped in memory.
 // The accessors are templates on VC so an absent channel's state is named only in template-dependent code.
-struct ReceiverChannelStates : Each<receiver_vcs, ReceiverChannelState> {
+struct ReceiverChannelStates : Each<receiver_channel_keys, ReceiverChannelState> {
     // The lowest serviced VC (a trimmed router can run VC1's and not VC0's); 0 where none runs.
     static constexpr size_t loop_local_vc = receiver_vcs != 0 ? lowest_bit(receiver_vcs) : 0;
 
@@ -711,6 +858,20 @@ FORCE_INLINE void pass(
     step_channel<0>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[0], my_chip);
     step_channel<1>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[1], my_chip);
     step_channel<2>(loop_copy, states, downstreams, credits, credit_frame_due, arrived[2], my_chip);
+    if constexpr (runs_receive_relay) {
+        // scenario 4: the aux router's arrivals, landed and forwarded as VC2's; credited to the aux over the NoC
+        ReceiveRelayCredits relay_credits;
+        bool no_frame = false;  // nothing of the receive relay goes in the credit frame
+        auto& relay = receive_relay_state_of<LoopCopy>().channel;
+        step<kReceiveRelayKey>(
+            relay.progress,
+            relay.sources,
+            downstreams,
+            relay_credits,
+            no_frame,
+            read_stream_raw<ReceiverChannel<kReceiveRelayKey>::packets_received_stream>(),
+            my_chip);
+    }
     if (credit_frame_due) {
         credit_frame_due = !send_credit_frame(credits, txq_status);
     }
@@ -744,6 +905,10 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
         }
         if constexpr (any_forwards_on_vc(2)) {
             init_downstreams(downstreams.vc2, args.vc2());
+            if constexpr (is_inter_domain_scatter) {
+                init_downstreams(downstreams.vc2_scatter, args.vc0());  // listed as VC0's
+                scatter_preset_args = args.of_vc<lowest_bit(CommandBuffers::vcs_on_forward_pair(2))>();
+            }
         }
         if constexpr (udm_mode) {
             init_relay(downstreams.relay, args.relay);
@@ -751,6 +916,16 @@ FORCE_INLINE Connections set_up_channels(const RuntimeArgs& args) {
         auto receiver_channels =
             ReceiverChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, RECEIVER_TO_ENTRY_IDX>::make();
         receiver_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
+        if constexpr (is_inter_domain_rx_relay) {
+            init_receive_relay_target(args.inter_domain_receive_relay);
+        }
+        if constexpr (runs_receive_relay) {
+            receive_relay_credit_addr = get_noc_addr(
+                args.inter_domain_receive_relay.noc_x,
+                args.inter_domain_receive_relay.noc_y,
+                get_stream_reg_write_addr(inter_domain_rx_relay_credit_stream),
+                tt::tt_fabric::edm_to_downstream_noc);
+        }
     }
     return downstreams;
 }
@@ -777,6 +952,12 @@ FORCE_INLINE void open_connections(const RuntimeArgs& args) {
     }
     if constexpr (any_forwards_on_vc(2) && open_downstream_vc2_connections) {
         open_downstreams<2>(args.vc2());
+        static_assert(
+            !is_inter_domain_scatter || !open_downstream_vc0_connections,
+            "the scatter bank is listed as VC0's: opened once, here");
+        if constexpr (is_inter_domain_scatter) {
+            open_downstreams<2, 0>(args.vc0());
+        }
     }
     if constexpr (udm_mode) {
         open_relay(args.relay);
