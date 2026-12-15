@@ -90,12 +90,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Stand in for unpack's half of the unpack-to-DEST handshake:
                 // accept math's DEST index and release one tile without reading L1.
-                for (std::uint32_t tile = 0; tile < loop_factor * total_tiles; ++tile)
-                {
-                    (void)mailbox_read(ThreadId::MathThreadId);
-                    wait_for_dest_available();
-                    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-                }
+                _perf_unpack_to_dest_handshakes(loop_factor * total_tiles);
             }
             else
             {
@@ -235,7 +230,7 @@ inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint
     if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
     {
         _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
-            0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, tile_size);
+            0 /* tile_index */, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, tile_size);
         return;
     }
 #endif
@@ -321,13 +316,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     if (IS_BFP_FORMAT(formats.pack_dst))
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<true>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
+        pack_blocks<true /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
         PROFILER_SYNC();
     }
     else
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<false>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
+        pack_blocks<false /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
         PROFILER_SYNC();
     }
 }

@@ -241,9 +241,7 @@ inline void top32_perf_unpack_mock()
     {
         // Stand in only for unpack's half of the unpack-to-Dest protocol. Math still
         // executes the same transpose/copy helpers measured by L1_TO_L1.
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         _llk_unpack_set_srcb_dummy_valid_();
     }
     else

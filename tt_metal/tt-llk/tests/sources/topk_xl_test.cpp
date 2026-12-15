@@ -195,9 +195,7 @@ inline void topk_xl_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);

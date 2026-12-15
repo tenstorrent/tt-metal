@@ -202,7 +202,7 @@ inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint
 #ifdef ARCH_BLACKHOLE
     // The sweep packs Float16_b only (helpers/pack_tiny_tile.py FORMATS), never BFP.
     _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, false /* bfp_output */>(
-        0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]));
+        0 /* tile_index */, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]));
 #else
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
