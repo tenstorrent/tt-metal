@@ -2131,8 +2131,14 @@ __attribute__((noinline, optimize("Os"))) void service_shutdown() {
     command_block->header.state = abi::SERVICE_STOPPED;
 }
 
+#ifndef CMDSTREAM_PORT_BURST
+#define CMDSTREAM_PORT_BURST 16
+#endif
 int main() {
     service_boot();
+    // cmd-stream port: the DMA burst register keeps its value across kernels; set it explicitly
+    // (16 beats = the hardware default) so a run never inherits another kernel's setting
+    experimental::dma_set_burst_size(CMDSTREAM_PORT_BURST);
 
     TransactionRing txn_ring;
     BounceArena bounce_arena(l1::BOUNCE_BUFFER_START, l1::BOUNCE_BUFFER_SIZE);
