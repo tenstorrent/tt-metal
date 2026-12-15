@@ -868,6 +868,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         reader_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         reader_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
         reader_named_compile_args["step_signals"] = step_signals ? 1 : 0;
+        reader_named_compile_args["step_whole_batches"] = step_signals ? fused_op_signaler->step_whole_batches : 0;
     }
 
     // Positional args: TensorAccessorArgs

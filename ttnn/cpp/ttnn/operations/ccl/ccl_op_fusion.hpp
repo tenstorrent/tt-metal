@@ -126,6 +126,9 @@ struct ReduceScatterFusedOpSignaler {
     // The producer signals once per (ring step, batch) instead of once per batch: the ring kernels make one traversal
     // with every batch inside each step, and the reader waits for signal i * B + b before step i of batch b.
     bool step_signals = false;
+    // with step_signals: the first step_whole_batches batches are signalled once each (whole), before the others'
+    // (step, batch) signals; the reader waits for signal b, or step_whole_batches + i * (B - W) + (b - W)
+    uint32_t step_whole_batches = 0;
 
     bool initialized_reduce_scatter = false;
     bool initialized_fused_op = false;

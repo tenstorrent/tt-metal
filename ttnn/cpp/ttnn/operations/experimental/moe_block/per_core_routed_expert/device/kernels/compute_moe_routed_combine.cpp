@@ -16,6 +16,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/tilize.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "combine_order.hpp"
 
 namespace {
@@ -38,23 +39,29 @@ constexpr uint32_t Y_PAGES = Q_MAX * DB;
 constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
 constexpr bool SKIP = get_named_compile_time_arg_val("skip_combine") != 0;  // diagnostic: no rows
+constexpr uint32_t WHOLE = get_named_compile_time_arg_val("whole_batches");
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_weights, cb_y, cb_out);  // matmul: in0 (W) -> srcB, in1 -> srcA
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t me =
+        get_absolute_logical_x() * grid_y + get_absolute_logical_y() - get_named_compile_time_arg_val("grid_y0");
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
     // step_order: the token tiles in the groups of combine_order.hpp (the same number, in another order)
-    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
+    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores, WHOLE>;
     const uint32_t count = SKIP        ? 0
                            : STEP_ORDER ? Order::total(me)
                                         : num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
 
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
     for (uint32_t u = 0; u < count; ++u) {
-        cbmeta.wait_front(1);
+        DeviceZoneScopedN("CC-TILE");
+        {
+            DeviceZoneScopedN("CC-META");
+            cbmeta.wait_front(1);
+        }
         uint32_t kq = 0;
         UNPACK(({
             asm volatile("fence" ::: "memory");  // Blackhole: the meta page was written by the reader (another RISC)
@@ -69,18 +76,25 @@ void kernel_main() {
 
         cbw.wait_front(W_PAGES);
         for (uint32_t b = 0; b < DT / DB; ++b) {
-            reconfig_data_format_srca(cb_rows);
-            pack_reconfig_data_format(cb_y);
-            tilize_init(cb_rows, DB, cb_y);
-            cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
-            for (uint32_t k = 0; k < kt; ++k) {
-                cbrows.wait_front(DB);
-                tilize_block(cb_rows, DB, cb_y, 0, k * DB);
-                cbrows.pop_front(DB);
+            {
+                DeviceZoneScopedN("CC-TILIZE");
+                reconfig_data_format_srca(cb_rows);
+                pack_reconfig_data_format(cb_y);
+                tilize_init(cb_rows, DB, cb_y);
+                cby.reserve_back(Y_PAGES);  // constant blocks: the ring never splits one
+                for (uint32_t k = 0; k < kt; ++k) {
+                    {
+                        DeviceZoneScopedN("CC-ROWWAIT");
+                        cbrows.wait_front(DB);
+                    }
+                    tilize_block(cb_rows, DB, cb_y, 0, k * DB);
+                    cbrows.pop_front(DB);
+                }
+                tilize_uninit(cb_rows, cb_y);
+                cby.push_back(Y_PAGES);
+                cby.wait_front(Y_PAGES);
             }
-            tilize_uninit(cb_rows, cb_y);
-            cby.push_back(Y_PAGES);
-            cby.wait_front(Y_PAGES);
+            DeviceZoneScopedN("CC-MM");
 
             reconfig_data_format(cb_y, cb_weights);
             pack_reconfig_data_format(cb_out);

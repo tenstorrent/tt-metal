@@ -88,11 +88,23 @@ uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRouted
     return ceiling > base ? ceiling - base : 0;
 }
 
+tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor_beside(
+    const PerCoreRoutedExpertFfnParams& op,
+    const PerCoreRoutedExpertFfnInputs& t,
+    ttnn::Tensor& output,
+    const std::optional<ExpertConsumerSignal>& consumer) {
+    return create_descriptor(op, t, output, std::nullopt, consumer);
+}
+
 tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
     const PerCoreRoutedExpertFfnParams& op,
     const PerCoreRoutedExpertFfnInputs& t,
     ttnn::Tensor& output,
-    const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal) {
+    const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal,
+    const std::optional<ExpertConsumerSignal>& consumer) {
+    TT_FATAL(
+        !(group_signal.has_value() && consumer.has_value()),
+        "per_core_routed_expert_moe: a group signal or an all-done consumer signal, not both");
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = t.x.device();
     const uint32_t options = experimental_options();
@@ -140,7 +152,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const auto full_grid = device->compute_with_storage_grid_size();
     const uint32_t reserve_rows = (options >> OPT_RESERVE_ROWS_SHIFT) & 0xF;
     TT_FATAL(reserve_rows < full_grid.y, "MOE_EXPERT_OPTS leaves out {} of {} grid rows", reserve_rows, full_grid.y);
-    const CoreCoord grid = group_signal ? group_signal->grid : CoreCoord(full_grid.x, full_grid.y - reserve_rows);
+    const CoreCoord grid = group_signal ? group_signal->grid
+                           : consumer   ? consumer->grid
+                                        : CoreCoord(full_grid.x, full_grid.y - reserve_rows);
     TT_FATAL(
         grid.x >= 1 && grid.y >= 1 && grid.x <= full_grid.x && grid.y <= full_grid.y,
         "per_core_routed_expert_moe: expert grid {} outside the device's {}",
@@ -258,6 +272,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
+        {"consumer_signal", consumer.has_value() ? 1u : 0u},
+        {"consumer_sem", consumer.has_value() ? consumer->semaphore : 0u},
+        {"num_consumer_cores", consumer.has_value() ? static_cast<uint32_t>(consumer->cores.size()) : 0u},
         {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
         {"prefetch", (options & OPT_NO_PREFETCH) == 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
@@ -327,6 +344,11 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(t.down_proj.buffer());
     writer_args.push_back(output.buffer());
+    if (consumer.has_value()) {
+        for (const uint32_t xy : consumer->cores) {
+            writer_args.push_back(xy);
+        }
+    }
     writer.emplace_common_runtime_args(writer_args);
     writer.config = tt::tt_metal::WriterConfigDescriptor{};
 

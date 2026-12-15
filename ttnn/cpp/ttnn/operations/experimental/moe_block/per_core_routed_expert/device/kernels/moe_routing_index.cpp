@@ -85,6 +85,14 @@ FORCE_INLINE uint32_t ids_page(uint32_t row) {
     return ((row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32) * IDS_COLUMN_TILES;
 }
 constexpr uint32_t CRI_PAGE = get_named_compile_time_arg_val("cri_page_bytes");
+// combine_pairs (with IDS_FACES): per batch of 32 rows a page of its routed pairs in combine_row_index's order (word 0
+// the count, from word 4 (row | token << 24, fp32 weight)); the weights from the batch's routing tile (columns K + j,
+// 2 K + j: the upper and lower halves), read one batch ahead
+constexpr bool PAIRS = get_named_compile_time_arg_val("pairs") != 0;
+constexpr uint32_t O_PAIR_TILES = get_named_compile_time_arg_val("o_pair_tiles");
+constexpr uint32_t O_PAIR_PAGE = get_named_compile_time_arg_val("o_pair_page");
+constexpr uint32_t PAIRS_PAGE = get_named_compile_time_arg_val("pairs_page_bytes");
+static_assert(!PAIRS || (IDS_FACES && IDS_COLUMN_TILES == 1), "combine_pairs: whole routing tiles, 3 k <= 32");
 
 constexpr uint32_t NO_SLOT = 0xFFFF;
 constexpr uint32_t SKIP = 0xFFFFFFFFu;
@@ -128,7 +136,8 @@ void kernel_main() {
     const auto offsets_acc = TensorAccessor(offsets_args, get_common_arg_val<uint32_t>(3), G * 4);
     const auto xri_acc = TensorAccessor(xri_args, get_common_arg_val<uint32_t>(4), XRI_ENTRIES * 4);
     const auto cri_acc = TensorAccessor(cri_args, get_common_arg_val<uint32_t>(5), CRI_PAGE);
-    constexpr uint32_t CORE_ARGS = 6;  // then each core's NoC x | y << 16
+    constexpr auto pairs_args = TensorAccessorArgs<cri_args.next_compile_time_args_offset()>();
+    constexpr uint32_t CORE_ARGS = 7;  // then each core's NoC x | y << 16
 
     Noc noc;
     CircularBuffer scratch(cb_scratch);
@@ -515,10 +524,42 @@ void kernel_main() {
         }
     }
     const uint32_t staging = base + O_OUT_ROWS;
+    [[maybe_unused]] const auto pairs_acc =
+        TensorAccessor(pairs_args, get_common_arg_val<uint32_t>(6), PAIRS ? PAIRS_PAGE : CRI_PAGE);
+    [[maybe_unused]] uint32_t* pair_page = reinterpret_cast<uint32_t*>(base + O_PAIR_PAGE);
+    [[maybe_unused]] uint32_t pairs_n = 0;
+    // a routing tile row's weight halves of choice j (uint16 offsets)
+    [[maybe_unused]] uint32_t col_hi[K], col_lo[K];
+    if constexpr (PAIRS) {
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t ch = K + j, cl = 2 * K + j;
+            col_hi[j] = (ch >> 4) * 256 + (ch & 15);
+            col_lo[j] = (cl >> 4) * 256 + (cl & 15);
+        }
+        if (rows > 0) {
+            noc.async_read(
+                ids_acc, CoreLocalMem<uint32_t>(base + O_PAIR_TILES), 2048, {.page_id = ids_page(row0)}, {});
+        }
+    }
+    // (fast: the L0 data cache on; the routing tiles read meanwhile are behind a read barrier and a fence, which
+    // flushes the cache, before they are loaded)
     cache_on();
     for (uint32_t o = 0; o < rows; ++o) {
         if (o % 32 == 0) {
-            noc.async_write_barrier();  // the previous batch's rows have left the staging rows
+            noc.async_write_barrier();  // the previous batch's rows (and pairs) have left the staging rows
+            if constexpr (PAIRS) {
+                noc.async_read_barrier();  // this batch's routing tile
+                asm volatile("fence" ::: "memory");
+                if (o + 32 < rows) {
+                    noc.async_read(
+                        ids_acc,
+                        CoreLocalMem<uint32_t>(base + O_PAIR_TILES + ((o / 32 + 1) % 2) * 2048),
+                        2048,
+                        {.page_id = ids_page(row0 + o + 32)},
+                        {});
+                }
+                pairs_n = 0;
+            }
         }
         const uint32_t staged = staging + (o % 32) * ROW_STRIDE;
         uint32_t* out = reinterpret_cast<uint32_t*>(staged);
@@ -534,11 +575,35 @@ void kernel_main() {
                     }
                 }
                 out[j] = v;
+                if constexpr (PAIRS) {  // (as below)
+                    if (v != SKIP) {
+                        const uint32_t i = o % 32;
+                        const uint16_t* tile = reinterpret_cast<const uint16_t*>(
+                                                   base + O_PAIR_TILES + ((o / 32) % 2) * 2048) +
+                                               (i >> 4) * 512 + (i & 15) * 16;
+                        pair_page[4 + 2 * pairs_n] = v | (i << 24);
+                        pair_page[5 + 2 * pairs_n] =
+                            (static_cast<uint32_t>(tile[col_hi[j]]) << 16) | tile[col_lo[j]];
+                        ++pairs_n;
+                    }
+                }
             }
         } else {
         for (uint32_t j = 0; j < K; ++j) {
             const uint32_t s = pslot[o * K + j];
-            out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+            const uint32_t v = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+            out[j] = v;
+            if constexpr (PAIRS) {
+                if (v != SKIP) {
+                    const uint32_t i = o % 32;
+                    const uint16_t* tile = reinterpret_cast<const uint16_t*>(
+                                               base + O_PAIR_TILES + ((o / 32) % 2) * 2048) +
+                                           (i >> 4) * 512 + (i & 15) * 16;
+                    pair_page[4 + 2 * pairs_n] = v | (i << 24);
+                    pair_page[5 + 2 * pairs_n] = (static_cast<uint32_t>(tile[col_hi[j]]) << 16) | tile[col_lo[j]];
+                    ++pairs_n;
+                }
+            }
         }
         }
         const uint32_t row = row0 + o;
@@ -548,6 +613,9 @@ void kernel_main() {
                 out[j] = SKIP;
             }
             if (o % 32 == 31) {
+                if constexpr (PAIRS) {
+                    pair_page[0] = pairs_n;
+                }
                 asm volatile("fence" ::: "memory");
                 const uint32_t page = (row / IDS_T) * IDS_T_TILES + (row % IDS_T) / 32;
                 for (uint32_t f = 0; f < 2; ++f) {
@@ -557,6 +625,12 @@ void kernel_main() {
                         1024,
                         {},
                         {.page_id = page, .offset_bytes = f * 2048});
+                }
+                if constexpr (PAIRS) {
+                    // the used part of the page, 64-byte aligned (the page is a multiple of 64 bytes)
+                    const uint32_t bytes = ((4 + 2 * pairs_n) * 4 + 63) & ~63u;
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(base + O_PAIR_PAGE), pairs_acc, bytes, {}, {.page_id = row / 32});
                 }
             }
         } else if constexpr (IDS_TILED) {
