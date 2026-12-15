@@ -362,3 +362,61 @@ Next wake, in this order:
    No verdict of ours.
 6. A date moves: a new `ROWS arm A protocol, times:` note under 900 characters (check with `wc -m`) and the same
    to ltx-rt-mac; `ttp obligation progress o937` at least every 2 h.
+
+## State at 16:15 PST 12-14 (run 7548 hand-off; this section wins over the ones above)
+
+Wake reason: the urgent update with the serving project's timed-part-done note for yyz2-d35u02 (its note
+e00c88e630486bb4) and the owner's agent's condition (message id 6111: only cores the serving worker does not use,
+and tell the serving project first). Nothing was started, stopped or moved on any box in this run.
+
+yyz2-d35u02, read 16:07-16:08 PST (read only: `taskset -cp`, `ps -L -o psr` on the worker's pid):
+- 32 cores, 2 threads each (CPU n and n+32 are one core).
+- The serving worker `ltx_server.worker` (pid 1302645, user ltx-host, 264 threads) is allowed on CPUs 0,3-31 and its
+  threads run across all of them. Cores 1-2 carry the storage client (two wekanode slots at 100%).
+- Task 1917's CPU copy (`ref1917.py`, pid 1291347) is pinned to CPUs 40-63, the second threads of cores 8-31.
+- So no whole core lies outside the worker's set (step 3 of the update, not step 2): the ex2 pair did not start
+  there, our `stop` file stays, the pair stays on yyz2-d30u08. Told the serving project (note 0cef5b983c66f287, reply
+  to e00c88e630486bb4): nothing asked; if it offers whole cores (both threads) it names them in that thread. Its
+  answer reaches this task only through the coordinator. Never share a core with task 1917's run there.
+- Finding for the coordinator (project note `FINDING yyz2-d35u02 cores`): task 1917's copy shares 24 physical cores
+  with the serving worker. Not ours to touch.
+
+Reads of 16:02-16:09 PST, all six author fp32 renders alive (`probe1895.sh` rc 1):
+
+| case | box, CPUs | state | rate |
+| --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08, 8-31, 24 threads | 3 forwards saved at 16:02 (forward 3: 154 min) | 285 s a block beside task 1917's run: 3.96 h a forward |
+| ex4 s46 | yyz2-c21u08, 0,3-7, 6 threads | forward 1 block 24/50 at 15:44 | 298 s a block: 4.14 h a forward |
+| ex5 s45 | yyz2-c31u02, 14 threads | forward 2 block 16/50 at 15:50 | 270 s a block |
+| ex5 s46 | yyz2-c31u02, 14 threads | forward 2 block 20/50 at 16:08 | 294 s a block |
+| ex2 s45r, s46r | yyz2-d30u08, 4-17 / 18-31, 14 threads each | forward 1 block 8/50 at 15:50 | 420 s a block: 5.8 h a forward |
+
+Dates (PST), sent 16:09 PST as project note `ROWS arm A protocol, times:` (796 characters) and to ltx-rt-mac as
+reply f5cd5112a5cf7510 to its note ea34e6db1dfd6bb1 (`--reply d234ccd3c98fc17d` is refused: that id is our own note):
+- ex4 s45: 03:30-04:30 12-15.
+- ex5 pair: 09:30-11:30 12-15.
+- ex4 s46: 14:30-16:30 12-15 (stays on its 6 cores).
+- ex2 pair and all six: 21:30 12-15 to 02:00 12-16, with the pair moved to ex4 s45's 24 cores on yyz2-c21u08
+  (CPUs 8-19 and 20-31) at about 04:15 12-15, continued from its last saved forward (2 saved by then; the forward in
+  progress on yyz2-d30u08 is lost, about 2 h). Without that move 01:30-06:00 12-16.
+- No R is finished: no D-R or A-R figure, no verdict.
+
+`probe1895.sh`: wait line now names 03:30-04:30 PST 12-15. `retry_when`: `bash tt-project/t1895/probe1895.sh 1797337800`.
+
+Next wake, in this order:
+1. Status of all six first (`stage1895a.sh status <host>` for yyz2-c21u08, yyz2-c31u02, yyz2-d30u08). A dead one
+   restarts from its last saved forward on its own box (never the project host; nothing new on yyz2-d26u08, where
+   Quad's kill repro may take the box down from about 17:20 PST 12-14; nothing on yyz2-d35u02).
+2. ex4 s45 ended: decode R (AUTHOR.md), three `calib` runs and `eps` for ex4-s45. Then the ex2 pair moves to
+   yyz2-c21u08: read its load and what task 1917's run holds; `stage1895a.sh seed yyz2-c21u08 ex2`; copy each ex2
+   render's saved forwards from yyz2-d30u08 first; start `ref-ex2-s45` with `CPUS=8-19 THREADS=12` and
+   `ref-ex2-s46` with `CPUS=20-31 THREADS=12` as `ttp detach --remote yyz2-c21u08 --dir .../detach` jobs
+   (`MAXLOAD` in box-yyz2-c21u08.env raised for three renders); only once the new pair runs, end the two
+   yyz2-d30u08 copies by their own stop (the `stop` file there; never by name or pattern); put the new names in
+   `probe1895.sh`'s LIST. ex4 s46 keeps its 6 cores. If the serving project has named whole cores on yyz2-d35u02
+   by then (relayed by the coordinator), weigh them against this plan.
+3. yyz2-c31u02's cores after the ex5 pair: nothing new there before Quad's free note; task 1917 has the first claim.
+4. `freeze` waits for all six; then the `case` runs and `ROWS a-fl acceptance author:` to ltx-rt-mac by `--reply`.
+   No verdict of ours.
+5. A date moves: a new `ROWS arm A protocol, times:` note under 900 characters (`wc -m`) and the same to
+   ltx-rt-mac (`--reply ea34e6db1dfd6bb1`); `ttp obligation progress o937` at least every 2 h.

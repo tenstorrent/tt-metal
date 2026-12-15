@@ -18,5 +18,5 @@ yyz2-c31u02 7447 ref-ex5-s46b
 LIST
 if [ -n "$ended" ]; then echo "task 1895: author render ended:$ended"; exit 0; fi
 if [ -n "$1" ] && [ "$(date +%s)" -ge "$1" ]; then echo "task 1895: time reached, read the renders and move the ex2 pair"; exit 0; fi
-echo "task 1895: waits on the author fp32 renders (six running; the first to end is ex4 s45 on yyz2-c21u08, about 00:15-04:30 PST 12-15)"
+echo "task 1895: waits on the author fp32 renders (six running; the first to end is ex4 s45 on yyz2-c21u08, about 03:30-04:30 PST 12-15)"
 exit 1
