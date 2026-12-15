@@ -25,3 +25,4 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+// CI check branch 2026-12-15: this comment changes every kernel's PCH so no compile hits the shared kernel cache.
