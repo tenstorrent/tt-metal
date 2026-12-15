@@ -1204,12 +1204,13 @@ def run_indexer_m3(device):
 # lower expected util than the multi-head DSA cases.)
 # ---------------------------------------------------------------------------
 _MATH_UTIL_CASES = [
+    # GLM5 targets cover both P150B vIOMMU CI and single-chip LoudBox measurements.
     # (case_id, run_fn(device) -> op output, mm_flops_thunk, expected_util, math_fidelity, margin)
     (
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        39.4,
+        38.5,
         "LoFi",
         0.04,
     ),
@@ -1229,7 +1230,7 @@ _MATH_UTIL_CASES = [
         "glm5_tp1",
         lambda device: run_indexer_short(device, 32),
         lambda: indexer_mm_flops(short_valid_tiles(), 32),
-        66.0,
+        71.0,
         "LoFi",
         INDEXER_PERF_MARGIN,
     ),
