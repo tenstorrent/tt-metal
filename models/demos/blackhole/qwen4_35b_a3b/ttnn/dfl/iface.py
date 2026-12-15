@@ -45,7 +45,7 @@ SERVED = (
     (8, 3),
 )  # (B, K) pairs that get a compiled program: B = 4 any K, B = 8 only K = 3
 VOCAB = 248320
-PAD_SOURCE_ROW = 0  # padded compact rows (>= B W) replicate compact row 0 (the WP5 dead-row convention: no extra MoE experts); their outputs are never read
+PAD_SOURCE_ROW = 0  # host-built data of the padded compact rows (>= B W) replicate compact row 0; the MoE guarantee (no extra experts) is the front's fold / table / fill (moe_front/wide.py), NOT this padding; their outputs are never read
 
 
 @dataclass(frozen=True)
