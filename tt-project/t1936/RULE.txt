@@ -1,0 +1,30 @@
+Rule of task 1936, written 11:27 PST 2026-12-15, before any arm's clip was rendered or opened. Never rewritten.
+
+An arm goes forward when, on at least 2 of the 3 Momo seeds (42, 43, 44), all of these hold against the
+as-served ErosMax fast clip (arm base) of the same seed from the same start noise, same job, same box:
+1. its sweater figure and its mouth figure both fall by at least 25 % of the distance from as-served to our
+   LightX2V's figure of that window;
+2. the dark notches on the teeth at 3x are gone or clearly weaker;
+3. the wall shimmer and the still-area flicker are not worse than as served by more than 0.01;
+4. frames 0-24 keep their sharpness against the start picture;
+5. the background does not swim;
+6. it costs at most 0.5 s a clip.
+
+Measures (fixed with the rule):
+- sweater, mouth: S = mean |(hp[t-1]+hp[t+1])/2 - hp[t]|, hp = grey minus its 5x5 box blur, full-size grey, over the
+  low-motion end-pose frames (215..242), in the sweater window and the mouth window of rows1927.py / region1923.py
+  (the windows of the owner's agent's figures if its scripts on this host give them; said in the rows which).
+  Read raw (frames before any export) and through the export as served today (hqdn3d + rounding 5x5 kernel at
+  0.25, x264 crf 17). The rule's item 1 is read on the exported figure; the raw figure stands beside it.
+- wall shimmer S: the same S on the patch x,y,w,h = 1024,120,128,128, frames 215..242.
+- still-area flicker F: mean |frame - previous| on the stillest quarter of 32x32 blocks, 672x384 grey, frames 24..end,
+  on the crf 17 export.
+- teeth: 3x crops at the teeth frames of pick1923.py (seed 42 f165, 43 f46, 44 f42) and the teeth-pixel shimmer of
+  teeth1927.py as a number beside the look.
+- frames 0-24: h3_clip_measures.py first_frames detail against the start picture; kept = not lower than as served
+  by more than the calibration error (3 %).
+- background: bg1923.sh's swim figure not above as served by more than the seed spread (6 %), plus the look.
+- our LightX2V's figure: measured the same way on our LightX2V Momo clip of the records (0.42 by the owner's
+  agent's measure for the sweater; my own measure's figure on that clip is the one the 25 % is counted from).
+Baseline condition: arm base must show the aliasing in these measures (sweater and mouth above our LightX2V's)
+before any arm is read.
