@@ -1805,7 +1805,7 @@ class TestWrite:
 
         monkeypatch.setattr(os, "replace", fail_install_then_interrupt_restore)
         with pytest.warns(RuntimeWarning, match=r"KeyboardInterrupt\(\).*KeyboardInterrupt\(\).*\.backup"):
-            with pytest.raises(KeyboardInterrupt):
+            with expect_error(KeyboardInterrupt, ""):
                 hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, out_kb, dtype=np.float32, max_shard_size=40)
         kept_kb = list(tmp_path.glob(f".hf_export_{out_kb.name}_*"))
         assert len(kept_kb) == 1 and (kept_kb[0] / ".backup").is_dir()
