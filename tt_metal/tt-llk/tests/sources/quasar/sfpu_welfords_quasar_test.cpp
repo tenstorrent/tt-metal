@@ -77,7 +77,7 @@ using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
 
-// An empty LUT selects the kernel's RISC-V division fallback.
+// An empty LUT selects the kernel's table-free path: 1/N from the vector unit's reciprocal instruction.
 template <std::size_t SIZE>
 constexpr std::array<std::uint32_t, SIZE> make_welfords_reciprocal_lut()
 {

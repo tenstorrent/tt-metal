@@ -43,6 +43,11 @@ WELFORDS_RTOL = {
     DataFormat.Float32: 1e-4,
 }
 
+# With no reciprocal table the kernel takes 1/N from the vector unit's reciprocal instruction,
+# which is approximate, while the golden divides exactly. The error of each 1/N carries into the
+# running mean and variance: measured up to 1.9e-2 on the variance over these scenarios.
+WELFORDS_TABLE_FREE_RTOL = 2.0**-5
+
 # After the row-quad transpose, state lane (r, c) tracks tile column QUAD_COLUMN[r](c).
 GROUP_UNITS = 4
 LANE_COLUMNS = 8
@@ -322,6 +327,8 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
         )
 
     rtol = WELFORDS_RTOL[formats.output_format]
+    if not scenario.use_lut:
+        rtol = max(rtol, WELFORDS_TABLE_FREE_RTOL)
     failed = []
     for name, golden_lanes, device_lanes in checks:
         atol = floor_atol(golden_lanes, rtol)

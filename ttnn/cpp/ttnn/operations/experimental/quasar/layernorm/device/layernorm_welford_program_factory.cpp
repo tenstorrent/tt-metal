@@ -303,9 +303,8 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
                 dfb(names.gamma, datatype_to_dataformat_converter(gamma->dtype()), stream_window));
         }
         if (beta.has_value()) {
-            // The fused kernel takes beta once per kernel and expands it as it arrives: a streamed ring.
-            spec.dataflow_buffers.push_back(dfb(
-                names.beta, datatype_to_dataformat_converter(beta->dtype()), fused ? stream_window : stream_window));
+            spec.dataflow_buffers.push_back(
+                dfb(names.beta, datatype_to_dataformat_converter(beta->dtype()), stream_window));
         }
         spec.dataflow_buffers.push_back(dfb(names.ex, stats_df, 1));
         spec.dataflow_buffers.push_back(dfb(names.ex2pe, stats_df, 1));
