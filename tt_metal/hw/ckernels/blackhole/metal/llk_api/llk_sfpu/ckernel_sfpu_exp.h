@@ -461,19 +461,8 @@ constexpr float EXP_FP32_P1 = 8.37312452e-3f;  // 0x1.125edcp-7
 // tanhshrink's fp32 path (this exp inside its large-|x| branch, with x, |x| and the result live) past the
 // eight LRegs ("too few lregs"). The base_two form reads neither log2(e) nor -ln2_hi.
 // _sfpu_exp_fp32_accurate_(a) below passes the literals and is what everything not hoisting reads.
-//
-// scale 2^k is optional. The result is then exp(a) * 2^k. Pass a negative k when exp(a) is too big for fp32
-// but exp(a) * 2^k fits.
-struct NoExpScale {};
-template <
-    bool unsafe = false,
-    bool base_two = false,
-    typename K,
-    typename H,
-    typename P0,
-    typename P1,
-    typename E = NoExpScale>
-sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a, K log2e, H neg_ln2_hi, P0 p0, P1 p1, E scale = {}) {
+template <bool unsafe = false, bool base_two = false, typename K, typename H, typename P0, typename P1>
+sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a, K log2e, H neg_ln2_hi, P0 p0, P1 p1) {
     sfpi::vInt i, e;
     sfpi::vFloat f, r, j, y;
     sfpi::vSMag16 sm;
@@ -510,18 +499,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a, K log2e, H neg
 
     if constexpr (unsafe) {
         // y = 2**i * r
-        if constexpr (!std::is_same_v<E, NoExpScale>) {
-            r = r * scale;
-        }
         e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
         y = sfpi::setexp(r, e);
     } else {
         // overflow: y = infinity or NaN
         y *= std::numeric_limits<float>::infinity();
-
-        if constexpr (!std::is_same_v<E, NoExpScale>) {
-            r = r * scale;
-        }
 
         e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
         v_if(sfpi::nearby(e < 255)) {
