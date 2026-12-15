@@ -365,7 +365,7 @@ if _orig_set_fabric_config is not None:
 # ── Fabric configuration: match the device setup the traced model used ────────
 # The fabric is part of a mesh device's configuration, not a global default, and the model
 # tests treat it that way: conftest.py's mesh_device fixture pops fabric_config /
-# reliability_mode / fabric_tensix_config out of device_params, calls set_fabric BEFORE
+# reliability_mode out of device_params, calls set_fabric BEFORE
 # open_mesh_device, and reset_fabric after. Every galaxy model behind our traced configs
 # relies on it -- llama3_70b_galaxy/demo/text_demo.py sets "fabric_config": True, and
 # deepseek_v3/demo/demo.py calls set_fabric_config(get_fabric_config(), RELAXED_INIT) with
