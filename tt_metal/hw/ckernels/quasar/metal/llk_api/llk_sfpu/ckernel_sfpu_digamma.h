@@ -82,7 +82,7 @@ inline void calculate_digamma() {
 #ifdef INP_FLOAT32
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
-        // Rational fit on [0.01, 51.005); the last steps add a1, a0, b1, b0 from the program constants.
+        // Rational fit on [0.01, 51.005); the last steps add a1, a0, b0 from the program constants.
         sfpi::vFloat numer = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE];
         sfpi::vFloat denom = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1 + DIGAMMA_DEN_DEGREE];
         numer = numer * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE - 1];
