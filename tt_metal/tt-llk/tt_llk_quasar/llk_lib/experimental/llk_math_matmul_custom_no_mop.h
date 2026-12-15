@@ -18,7 +18,7 @@ using namespace ckernel::math;
  *************************************************************************/
 
 // The MOP-based matmul programs BANK0 (see _llk_math_matmul_mop_config_) with
-//     outer = 1, inner = FIDELITY_PHASES, LOOP_INSTR0 = REPLAY(0, len), LOOP_INSTR1 = matmul_op,
+//     outer = 1, inner = FIDELITY_PHASES, LOOP_INSTR0 = REPLAY(start, len), LOOP_INSTR1 = matmul_op,
 //     LOOP0_LAST_INSTR = matmul_op_last
 // which the MOP expands into [REPLAY, matmul_op] x (FIDELITY_PHASES - 1) then [REPLAY, matmul_op_last].
 //
@@ -30,31 +30,30 @@ using namespace ckernel::math;
 /**
  * @brief Issues the MVMUL stream for one Tile x Tile matrix multiply directly, bypassing the MOP.
  *
- * @tparam MATH_FIDELITY_TYPE: Controls multiplication precision via the number of FPU fidelity phases; higher values use more of the input mantissa bits,
- * values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam ENABLE_2X_FORMAT: When true, replays the non-DI MXFP4_2x sequence (8 MVMULs per tile instead of 16).
+ * @param fidelity: Phase schedule from init, see @ref math_fidelity_schedule.
  * @param reuse_a: True when SrcA is held across the reuse dimension (ct_dim >= rt_dim), so the closing MVMUL releases SrcA; otherwise it releases SrcB.
+ * @param replay_start_idx: First replay-buffer slot to issue; from @ref _llk_math_matmul_execution_geometry_ (0 for 32x32 and 2x).
+ * @param replay_len: Number of MVMULs to issue from the replay buffer before the closing MVMUL.
  * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args first this replays the buffer and addrmod slots it programmed.
  */
-template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool ENABLE_2X_FORMAT = false>
-inline void _llk_math_matmul_run_no_mop_(const bool reuse_a)
+template <bool ENABLE_2X_FORMAT = false>
+inline void _llk_math_matmul_run_no_mop_(
+    const MathFidelitySchedule fidelity, const bool reuse_a, const std::uint32_t replay_start_idx, const std::uint32_t replay_len)
 {
-    constexpr std::uint32_t FIDELITY_PHASES = MATH_FIDELITY_TYPE == ckernel::MathFidelity::LoFi ? 1 : to_underlying(MATH_FIDELITY_TYPE);
-    constexpr std::uint32_t replay_buf_len  = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
-
     constexpr std::uint8_t fidelity_phase_completion_addr_mod = ADDR_MOD_4;
     constexpr std::uint8_t tile_completion_addr_mod           = ADDR_MOD_5;
 
-    // load_mode = 0 makes REPLAY issue replay_buffer[0 +: replay_buf_len] to Tensix instead of recording
-    // into it, which is what the MOP's LOOP_INSTR0 does. FIDELITY_PHASES is constexpr, so this unrolls.
-    for (std::uint32_t phase = 0; phase < FIDELITY_PHASES - 1; phase++)
+    // load_mode = 0 makes REPLAY issue replay_buffer[replay_start_idx +: replay_len] to Tensix instead of recording
+    // into it, which is what the MOP's LOOP_INSTR0 does.
+    for (std::uint32_t phase = 1; phase < fidelity.phase_count; phase++)
     {
-        TTI_REPLAY(0, replay_buf_len, 0, 0, 0, 0);
+        TT_REPLAY(replay_start_idx, replay_len, 0, 0, 0, 0);
         // matmul_op: close this fidelity phase, rewind dest to the start of the tile, advance the fidelity counter.
         TTI_MVMUL(p_setrwc::CLR_NONE, 0, fidelity_phase_completion_addr_mod, 0);
     }
 
-    TTI_REPLAY(0, replay_buf_len, 0, 0, 0, 0);
+    TT_REPLAY(replay_start_idx, replay_len, 0, 0, 0, 0);
     // matmul_op_last: close the tile, advance dest to the next one, clear the fidelity counter, and
     // release whichever operand is not being reused across the block row.
     if (reuse_a)
@@ -74,23 +73,44 @@ inline void _llk_math_matmul_run_no_mop_(const bool reuse_a)
  * For DstSync::SyncHalf: ct_dim * rt_dim <= 8 tiles in a 16-bit format, ct_dim * rt_dim <= 4 tiles in a 32-bit format.
  * For DstSync::SyncFull: ct_dim * rt_dim <= 16 tiles in a 16-bit format, ct_dim * rt_dim <= 8 tiles in a 32-bit format.
  *
- * @tparam MATH_FIDELITY_TYPE: Controls multiplication precision via the number of FPU fidelity phases; higher values use more of the input mantissa bits,
- * values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam ENABLE_2X_FORMAT: Enable matrix multiplication with MXFP_2X mode (double the performance)
+ * @param src_a_format: Effective SrcA register format (input 1).
+ * @param src_b_format: Effective SrcB register format (input 0).
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
+ * @param src_b_shape: Input 0/SrcB tile shape; Pass the same shapes to init and block.
+ * @param src_a_shape: Input 1/SrcA tile shape; Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
  * @note On the unpack thread, pair with @ref _llk_unpack_matmul_init_ (T0); on the pack thread, with @ref _llk_pack_init_ (T2).
- * @note @ref _llk_math_matmul_block_no_mop_ runs the configured matmul with matching template args.
+ * @note @ref _llk_math_matmul_block_no_mop_ runs the configured matmul with matching template args and source formats.
+ * @note Pass the source register formats: init lowers the fidelity to the highest one they can use and skips phases they cannot use.
+ *       Run init again whenever either format changes.
  * @note Reload before every matmul that is interleaved with another replay-using op: every Quasar LLK
  *       records its replay buffer at slot 0, so an intervening op overwrites this one's image. Unlike the
  *       MOP path there is no MOP config holding the length, so a stale image would silently replay the
  *       wrong instructions.
  */
 template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool ENABLE_2X_FORMAT = false>
-inline void _llk_math_matmul_init_no_mop_(std::uint8_t ct_dim, std::uint8_t rt_dim)
+inline void _llk_math_matmul_init_no_mop_(
+    const DataFormat src_a_format,
+    const DataFormat src_b_format,
+    std::uint8_t ct_dim,
+    std::uint8_t rt_dim,
+    const TensorShape src_b_shape,
+    const TensorShape src_a_shape)
 {
-    _llk_math_matmul_addrmod_<MATH_FIDELITY_TYPE, ENABLE_2X_FORMAT>(ct_dim, rt_dim);
-    _llk_math_matmul_load_replay_<ENABLE_2X_FORMAT>();
+    if constexpr (ENABLE_2X_FORMAT)
+    {
+        LLK_ASSERT(
+            src_b_shape.face_r_dim == MAX_FACE_R_DIM && src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.face_r_dim == MAX_FACE_R_DIM &&
+                src_a_shape.total_num_faces() == NUM_FACES,
+            "2x no-mop matmul supports exact 16x16-face, 2x2 operand shapes only");
+    }
+    const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
+    const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+    _llk_math_matmul_addrmod_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
+    _llk_math_matmul_load_replay_<ENABLE_2X_FORMAT>(geometry.use_half_face_replay);
+    _set_tile_shape_idx_gpr_(geometry.dst_rows_per_tile);
 
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }
@@ -108,16 +128,39 @@ inline void _llk_math_matmul_init_no_mop_(std::uint8_t ct_dim, std::uint8_t rt_d
  *    Input 0 [rt_dim, kt_dim] x Input 1 [kt_dim, ct_dim] = Output [rt_dim, ct_dim],
  *    be aware that this function does not iterate over kt_dim; iterate over kt_dim externally to this function.
  *
- * @tparam MATH_FIDELITY_TYPE: Controls multiplication precision via the number of FPU fidelity phases; higher values use more of the input mantissa bits,
- * values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam ENABLE_2X_FORMAT: Enable matrix multiplication with MXFP_2X mode (double the performance)
+ * @param src_a_format: Effective SrcA register format (input 1).
+ * @param src_b_format: Effective SrcB register format (input 0).
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
- * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args before this function.
+ * @param src_b_shape: Input 0/SrcB tile shape; Pass the same shapes to init and block.
+ * @param src_a_shape: Input 1/SrcA tile shape; Must be a pair @ref validate_matmul_tensor_shapes_ accepts.
+ * @note Call @ref _llk_math_matmul_init_no_mop_ with matching template args and source formats before this function.
  */
 template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool ENABLE_2X_FORMAT = false>
-inline void _llk_math_matmul_block_no_mop_(std::uint8_t ct_dim, std::uint8_t rt_dim)
+inline void _llk_math_matmul_block_no_mop_(
+    const DataFormat src_a_format,
+    const DataFormat src_b_format,
+    std::uint8_t ct_dim,
+    std::uint8_t rt_dim,
+    const TensorShape src_b_shape,
+    const TensorShape src_a_shape)
 {
+    // 2x keeps its fixed full-tile image; other formats replay only the MVMULs this shape needs.
+    constexpr std::uint32_t replay_buf_len               = _llk_math_matmul_replay_buf_len_<ENABLE_2X_FORMAT>();
+    std::uint32_t replay_start_idx                       = 0;
+    std::uint32_t replay_len                             = replay_buf_len;
+    if constexpr (!ENABLE_2X_FORMAT)
+    {
+        // Only the replay window is read; the rest of the inlined geometry compiles away.
+        const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+        replay_start_idx                                     = geometry.replay_start_idx;
+        replay_len                                           = geometry.replay_len;
+    }
+    // Dest rows per output tile, recorded by init (_set_tile_shape_idx_gpr_).
+    const std::uint32_t dst_rows_per_tile = 1U << ckernel::trisc::dest_tile_shape_idx;
+    const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
     // Matmul Block, reset the dest addr to 0 for fused kernels
     _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
 
@@ -129,7 +172,7 @@ inline void _llk_math_matmul_block_no_mop_(std::uint8_t ct_dim, std::uint8_t rt_
     {
         for (std::uint32_t rut = 0; rut < rut_dim; rut++)
         {
-            _llk_math_matmul_run_no_mop_<MATH_FIDELITY_TYPE, ENABLE_2X_FORMAT>(reuse_a);
+            _llk_math_matmul_run_no_mop_<ENABLE_2X_FORMAT>(fidelity, reuse_a, replay_start_idx, replay_len);
 
             // Clear srcB or srcA at end of reuse (once per u block row)
             if (rut == (rut_dim - 1))
@@ -152,7 +195,7 @@ inline void _llk_math_matmul_block_no_mop_(std::uint8_t ct_dim, std::uint8_t rt_
         //  Below offsets by 1 tile * (t+1), for every subsequence above to start from the next dest_idx
         if (!reuse_a && ct_dim >= 2)
         {
-            TT_SETRWC(p_setrwc::CLR_NONE, 0, 64 * (t + 1), p_setrwc::SET_D);
+            TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_rows_per_tile * (t + 1), p_setrwc::SET_D);
         }
     }
     _reset_counters_<p_setrwc::SET_ABD_F>();

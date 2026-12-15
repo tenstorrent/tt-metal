@@ -2,101 +2,144 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from fast_untilize_common import (
+    FAST_UNTILIZE_CT_DIMS,
+    FAST_UNTILIZE_RT_DIMS,
+    fast_untilize_dest_acc_modes,
+    fast_untilize_formats,
+)
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
+from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    DestSync,
+    PackUntilizeBenchmark,
     PerfRunType,
 )
-from helpers.param_config import (
-    input_output_formats,
-    parametrize,
+from helpers.param_config import input_output_formats, parametrize
+from test_pack_untilize import (
+    PACK_UNTILIZE_FULL_TILE,
+    PACK_UNTILIZE_TINY_CT_DIMS,
+    PACK_UNTILIZE_TINY_RT_DIMS,
+    PACK_UNTILIZE_WIDE_CT_DIMS,
+    PACK_UNTILIZE_WIDE_RT_DIMS,
+    pack_untilize_block_ct_dim,
+    pack_untilize_tile_dimensions,
 )
-from helpers.perf.core import PerfConfig
-from helpers.stimuli_config import StimuliConfig
-from helpers.test_variant_parameters import (
-    LOOP_FACTOR,
-    TILE_COUNT,
-    generate_input_dim,
+from test_pack_untilize import test_pack_untilize as run_pack_untilize
+
+STANDARD_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+        DataFormat.Int32,
+        DataFormat.Bfp8_b,
+        DataFormat.Fp8_e4m3,
+    ]
 )
+PACK_UNTILIZE_RUN_TYPES = [
+    PerfRunType.L1_TO_L1,
+    PerfRunType.UNPACK_ISOLATE,
+    PerfRunType.MATH_ISOLATE,
+    PerfRunType.PACK_ISOLATE,
+]
+
+
+def pack_untilize_benchmarks():
+    benchmarks = [PackUntilizeBenchmark.Standard]
+    if get_chip_architecture() == ChipArchitecture.BLACKHOLE:
+        benchmarks.append(PackUntilizeBenchmark.FastUntilizeBaseline)
+    return benchmarks
+
+
+def pack_untilize_formats(benchmark):
+    return (
+        STANDARD_FORMATS
+        if benchmark == PackUntilizeBenchmark.Standard
+        else fast_untilize_formats()
+    )
+
+
+def pack_untilize_dest_acc_modes(benchmark, formats):
+    if benchmark == PackUntilizeBenchmark.Standard:
+        return get_valid_dest_accumulation_modes(formats)
+    return fast_untilize_dest_acc_modes(formats)
+
+
+def pack_untilize_perf_tile_dimensions(benchmark, formats):
+    if benchmark == PackUntilizeBenchmark.Standard:
+        return pack_untilize_tile_dimensions(formats)
+    return [PACK_UNTILIZE_FULL_TILE]
+
+
+def pack_untilize_rt_dims(benchmark, tile_dimensions):
+    if tile_dimensions != PACK_UNTILIZE_FULL_TILE:
+        return PACK_UNTILIZE_TINY_RT_DIMS
+    if benchmark == PackUntilizeBenchmark.Standard:
+        return list(range(1, 9))
+    return FAST_UNTILIZE_RT_DIMS
+
+
+def pack_untilize_ct_dims(benchmark, tile_dimensions, full_rt_dim):
+    if tile_dimensions != PACK_UNTILIZE_FULL_TILE:
+        return PACK_UNTILIZE_TINY_CT_DIMS
+    if benchmark == PackUntilizeBenchmark.Standard:
+        wide = (
+            PACK_UNTILIZE_WIDE_CT_DIMS
+            if full_rt_dim in PACK_UNTILIZE_WIDE_RT_DIMS
+            else []
+        )
+        return list(range(1, 9)) + wide
+    return FAST_UNTILIZE_CT_DIMS
 
 
 @pytest.mark.perf
 @parametrize(
-    formats=input_output_formats(
-        [
-            DataFormat.Float16_b,
-            DataFormat.Float16,
-            DataFormat.Float32,
-            DataFormat.Int32,
-            DataFormat.Bfp8_b,
-            DataFormat.Fp8_e4m3,
-        ]
-    ),
-    full_rt_dim=[1, 2, 3, 4, 5, 6, 7, 8],
-    full_ct_dim=[1, 2, 3, 4, 5, 6, 7, 8],
+    benchmark=pack_untilize_benchmarks,
+    formats=pack_untilize_formats,
+    dest_acc=pack_untilize_dest_acc_modes,
+    tile_dimensions=pack_untilize_perf_tile_dimensions,
+    full_rt_dim=pack_untilize_rt_dims,
+    full_ct_dim=pack_untilize_ct_dims,
+    dest_sync=[DestSync.Half],
+    run_types=[PACK_UNTILIZE_RUN_TYPES],
+    # 32 like perf_pack_untilize_quasar and the loop_factor=32 rows of
+    # perf_fast_untilize, so paired rows amortize the loop's fixed cost alike.
+    loop_factor=[32],
+    compile_time_formats=lambda benchmark: [
+        benchmark == PackUntilizeBenchmark.FastUntilizeBaseline
+    ],
+    is_perf=[True],
 )
 def test_perf_pack_untilize(
     perf_report,
+    benchmark,
     formats,
+    dest_acc,
+    tile_dimensions,
     full_rt_dim,
     full_ct_dim,
+    dest_sync,
+    run_types,
+    loop_factor,
+    compile_time_formats,
+    is_perf,
 ):
-    if (
-        formats.input_format == DataFormat.Fp8_e4m3
-        or formats.output_format == DataFormat.Fp8_e4m3
-    ) and get_chip_architecture() != ChipArchitecture.BLACKHOLE:
-        pytest.skip(
-            "Pack Untilize does not support Fp8_e4m3 format on non-BLACKHOLE architectures"
-        )
+    block_ct_dim = pack_untilize_block_ct_dim(formats, dest_acc, full_ct_dim, dest_sync)
+    dimensions = [full_rt_dim * tile_dimensions[0], full_ct_dim * tile_dimensions[1]]
 
-    if formats.output_format == DataFormat.Bfp8_b:
-        pytest.skip("Pack Untilize does not support Bfp8_b output")
-
-    if (formats.input_format == DataFormat.Int32) ^ (
-        formats.output_format == DataFormat.Int32
-    ):
-        pytest.skip("Pack Untilize does not support mixing Int32 with other formats")
-
-    max_block_dim = 4 if formats.input_format.is_32_bit() else 8
-
-    # fixme: handle format outlier case properly
-    if (
-        formats.input_format == DataFormat.Float16_b
-        or formats.input_format == DataFormat.Bfp8_b
-    ) and formats.output_format == DataFormat.Float16:
-        max_block_dim = 4
-
-    # Find the maximum block size that divides full_ct_dim and is <= max_block_dim
-    block_ct_dim = 1
-    for candidate in range(min(full_ct_dim, max_block_dim), 0, -1):
-        if full_ct_dim % candidate == 0:
-            block_ct_dim = candidate
-            break
-
-    tile_count = full_rt_dim * full_ct_dim
-    dimensions = [full_rt_dim * 32, full_ct_dim * 32]
-
-    configuration = PerfConfig(
-        "sources/pack_untilize_perf.cpp",
+    run_pack_untilize(
         formats,
-        run_types=[
-            PerfRunType.L1_TO_L1,
-            PerfRunType.PACK_ISOLATE,
-            PerfRunType.L1_CONGESTION,
-        ],
-        templates=[generate_input_dim(dimensions, dimensions, block_ct_dim)],
-        runtimes=[TILE_COUNT(tile_count), LOOP_FACTOR(32)],
-        variant_stimuli=StimuliConfig(
-            None,
-            formats.input_format,
-            None,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_count,
-            tile_count_B=tile_count,
-            tile_count_res=tile_count,
-        ),
-        unpack_to_dest=formats.input_format.is_32_bit(),
+        dest_acc,
+        tile_dimensions,
+        dimensions,
+        dest_sync,
+        tile_dst_ct_offset=0,
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        block_ct_dim=block_ct_dim,
+        compile_time_formats=compile_time_formats,
+        benchmark=benchmark,
     )
-
-    configuration.run(perf_report)

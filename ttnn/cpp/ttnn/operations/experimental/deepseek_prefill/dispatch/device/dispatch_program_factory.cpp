@@ -9,26 +9,29 @@
 #include <unordered_set>
 #include <utility>
 #include <limits>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <ttnn/global_semaphore.hpp>
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 namespace ttnn::operations::experimental::deepseek_prefill::dispatch {
 
 namespace detail {
 
-uint32_t get_num_pages(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->num_pages(); }
+uint32_t get_num_pages(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().num_pages(); }
 
-uint32_t get_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->page_size(); }
+uint32_t get_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.mesh_buffer().page_size(); }
 
-uint32_t get_aligned_page_size(const ttnn::Tensor& tensor) { return (uint32_t)tensor.buffer()->aligned_page_size(); }
+uint32_t get_aligned_page_size(const ttnn::Tensor& tensor) {
+    return (uint32_t)tensor.mesh_buffer().aligned_page_size();
+}
 
 uint32_t get_num_rows(const ttnn::Tensor& tensor) {
     auto logical_volume = tensor.logical_shape().volume();
@@ -93,6 +96,7 @@ namespace {
 // cores across links where more than one plane exists. (Shared by the tile and row-major paths below;
 // kept file-local because the natural shared home, ccl/common, is outside this op's code ownership.)
 std::vector<uint32_t> compute_per_neighbor_forwarding_links(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
     const tt::tt_fabric::FabricNodeId& src_fabric_node_id,
     const std::vector<tt::tt_fabric::FabricNodeId>& dst_nodes,
     uint32_t core_link,
@@ -100,7 +104,7 @@ std::vector<uint32_t> compute_per_neighbor_forwarding_links(
     std::vector<uint32_t> per_conn_links;
     per_conn_links.reserve(dst_nodes.size());
     for (const auto& dst_node : dst_nodes) {
-        const auto links = tt::tt_fabric::get_forwarding_link_indices(src_fabric_node_id, dst_node);
+        const auto links = tt::tt_fabric::get_forwarding_link_indices(mesh_device, src_fabric_node_id, dst_node);
         TT_FATAL(
             !links.empty(), "No forwarding links from {} to {} neighbor {}", src_fabric_node_id, axis_label, dst_node);
         log_debug(
@@ -109,7 +113,7 @@ std::vector<uint32_t> compute_per_neighbor_forwarding_links(
             axis_label,
             src_fabric_node_id,
             dst_node,
-            tt::tt_fabric::get_eth_forwarding_direction(src_fabric_node_id, dst_node).value(),
+            tt::tt_fabric::get_eth_forwarding_direction(mesh_device, src_fabric_node_id, dst_node).value(),
             core_link,
             links.size(),
             links[core_link % links.size()]);
@@ -161,6 +165,18 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
 
     auto* mesh_device = input_tensor.device();
     const auto& mesh_view = mesh_device->get_view();
+    const bool local_only = num_links == 0;
+    TT_FATAL(
+        !local_only || ((mesh_device->shape().mesh_size() == 1 ||
+                         (operation_attributes.axis.has_value() && *operation_attributes.axis <= 1 &&
+                          mesh_device->shape()[*operation_attributes.axis] == 1)) &&
+                        operation_attributes.dispatch_group_size == 1 && topology == tt::tt_fabric::Topology::Linear),
+        "Zero-link prefill dispatch requires a singleton communication domain, dispatch_group_size=1, and Linear "
+        "topology");
+    TT_FATAL(
+        !local_only || (operation_attributes.experts_per_chip > 0 &&
+                        operation_attributes.num_routed_experts == operation_attributes.experts_per_chip),
+        "Local prefill dispatch requires all routed experts on its only chip");
 
     auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
     uint32_t src_mesh_id = *src_fabric_node_id.mesh_id;
@@ -181,7 +197,8 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
 
     auto subdevice_cores = corerange_to_cores(worker_core_range_set);
     constexpr uint32_t MAX_WORKER_CORES = 4;
-    uint32_t effective_num_links = std::min(num_links, MAX_WORKER_CORES);
+    // Local NoC work still needs a sender group for mailboxes, drains, and sentinels.
+    uint32_t effective_num_links = local_only ? 1 : std::min(num_links, MAX_WORKER_CORES);
     TT_FATAL(
         subdevice_cores.size() >= effective_num_links,
         "Not enough cores {} for {} links",
@@ -264,7 +281,8 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     // 8-at-a-time (read_batch_size==8), double-buffered against the writer drain to keep overlap.
     const uint32_t read_batch_size = is_row_major ? 8u : 32u;
 
-    const auto l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const auto l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
     uint32_t total_batches = (tokens_per_device + read_batch_size - 1) / read_batch_size;
 
     // Largest divisor of (hidden_size / 32) that is <= 8.  Mirrors the combine program factory.
@@ -410,7 +428,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     // configs and topologies (any mesh shape) with fabric present. FABRIC_2D uses a portable
     // RoutingPlaneConnectionManager (not array-indexable) and is excluded; this is_2d_fabric gate mirrors
     // the kernel's FABRIC_2D #ifdef (same INVARIANT as the is_2d_fabric derivation further below).
-    const bool is_1d_fabric = !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+    const bool is_1d_fabric = !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
     const bool sparse_has_fabric = (operation_attributes.num_links > 0);
     // fp8_scaled_input is supported: it extends metadata to 3 routing fields + one word per
     // per-128-block scale, and because a group is one token fanned out to several chips, that scale tail
@@ -553,7 +571,8 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     }
 
     const auto [neighbors, directions] =
-        ccl::common::get_neighbors(mesh_view, mesh_coordinate, topology, operation_attributes.axis);
+        local_only ? std::pair<std::vector<ttnn::MeshCoordinate>, std::array<bool, 4>>{}
+                   : ccl::common::get_neighbors(mesh_view, mesh_coordinate, topology, operation_attributes.axis);
 
     // FABRIC_2D uses the portable RoutingPlaneConnectionManager (one connection per required physical
     // first-hop direction) so dispatch-axis traffic forwards multi-hop; FABRIC_1D keeps the legacy
@@ -562,7 +581,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     // injects based on the control plane's is_2D_routing_enabled(). If the two ever diverge, the host
     // pushes 2D-shaped args while the kernel compiles the 1D #else branch (or vice-versa) and arg
     // parsing corrupts.
-    const bool is_2d_fabric = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+    const bool is_2d_fabric = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
     TT_FATAL(
         !is_2d_fabric || (operation_attributes.axis.has_value() && operation_attributes.axis.value() < 2),
         "FABRIC_2D dispatch requires cluster_axis 0 or 1; got {}",
@@ -599,7 +618,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     log_debug(tt::LogOp, "dest_mesh_id: {}", ccl::common::stringify(dest_mesh_id));
     log_debug(tt::LogOp, "directions: {}", ccl::common::stringify(directions));
 
-    auto fabric_max_packet_size = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
+    auto fabric_max_packet_size = local_only ? 0 : tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
     log_debug(
         tt::LogOp, "Fabric max packet size: {} bytes, L1 alignment: {} bytes", fabric_max_packet_size, l1_alignment);
 
@@ -671,12 +690,12 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     };
 
     // Append TensorAccessorArgs for all 6 tensors
-    tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(indices_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(offsets_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(metadata_tensor.buffer()).append_to(compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(dispatch_table_tensor.buffer()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(indices_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(offsets_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(metadata_tensor.mesh_tensor()).append_to(compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(dispatch_table_tensor.mesh_tensor()).append_to(compile_time_args);
 
     std::map<std::string, std::string> fabric_defines;
     if (operation_attributes.num_links > 0) {
@@ -817,21 +836,21 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
             block_ct_dim_dispatch,                                 // 27: must match the compute kernel
         };
 
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(worker_reader_compile_args);
-        tt::tt_metal::TensorAccessorArgs(indices_tensor.buffer()).append_to(worker_reader_compile_args);
-        tt::tt_metal::TensorAccessorArgs(offsets_tensor.buffer()).append_to(worker_reader_compile_args);
-        tt::tt_metal::TensorAccessorArgs(dispatch_table_tensor.buffer()).append_to(worker_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(worker_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(indices_tensor.mesh_tensor()).append_to(worker_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(offsets_tensor.mesh_tensor()).append_to(worker_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(dispatch_table_tensor.mesh_tensor()).append_to(worker_reader_compile_args);
 
         if (has_padding_config) {
             // padding_config accessor + scratch CB id appended LAST so the existing index layout is unchanged.
-            tt::tt_metal::TensorAccessorArgs(tensor_args.padding_config.value().buffer())
+            tt::tt_metal::TensorAccessorArgs(tensor_args.padding_config.value().mesh_tensor())
                 .append_to(worker_reader_compile_args);
             worker_reader_compile_args.push_back(static_cast<uint32_t>(cb_padding_config_reader));
         }
         if (fp8_scaled_input) {
             // scales accessor + CB id + aligned page size appended after padding_config so the
             // kernel's chained TensorAccessorArgs offsets stay consistent (padding before scales).
-            tt::tt_metal::TensorAccessorArgs(tensor_args.scales_tensor.value().buffer())
+            tt::tt_metal::TensorAccessorArgs(tensor_args.scales_tensor.value().mesh_tensor())
                 .append_to(worker_reader_compile_args);
             worker_reader_compile_args.push_back(static_cast<uint32_t>(cb_scales));
             worker_reader_compile_args.push_back(aligned_scales_page_size);
@@ -856,10 +875,10 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
             static_cast<uint32_t>(tt::CBIndex::c_15),                    // 12: cb_route_info_scratch_id
             read_batch_size * operation_attributes.num_experts_per_tok,  // 13: meta_scratch_slots
         };
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(worker_writer_compile_args);
-        tt::tt_metal::TensorAccessorArgs(metadata_tensor.buffer()).append_to(worker_writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(worker_writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(metadata_tensor.mesh_tensor()).append_to(worker_writer_compile_args);
         if (has_padding_config) {
-            tt::tt_metal::TensorAccessorArgs(tensor_args.padding_config.value().buffer())
+            tt::tt_metal::TensorAccessorArgs(tensor_args.padding_config.value().mesh_tensor())
                 .append_to(worker_writer_compile_args);
             worker_writer_compile_args.push_back(static_cast<uint32_t>(cb_padding_config_writer));
         }
@@ -970,12 +989,12 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     // KernelDescriptor::RTArgList builder so the framework records
     // BufferBindings for the cache-hit fast path.
     std::vector<uint32_t> base_runtime_args = {
-        input_tensor.buffer()->address(),
-        indices_tensor.buffer()->address(),
-        offsets_tensor.buffer()->address(),
-        output_tensor.buffer()->address(),
-        metadata_tensor.buffer()->address(),
-        dispatch_table_tensor.buffer()->address(),
+        input_tensor.mesh_buffer().address(),
+        indices_tensor.mesh_buffer().address(),
+        offsets_tensor.mesh_buffer().address(),
+        output_tensor.mesh_buffer().address(),
+        metadata_tensor.mesh_buffer().address(),
+        dispatch_table_tensor.mesh_buffer().address(),
         (uint32_t)cross_device_semaphore.address(),
         (uint32_t)init_semaphore.address(),
         0,                            // token_start_idx
@@ -990,12 +1009,12 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     auto promote_rt_args_with_buffer_bindings = [&](const std::vector<uint32_t>& raw_args) {
         tt::tt_metal::KernelDescriptor::RTArgList args;
         args.reserve(raw_args.size());
-        args.push_back(input_tensor.buffer());
-        args.push_back(indices_tensor.buffer());
-        args.push_back(offsets_tensor.buffer());
-        args.push_back(output_tensor.buffer());
-        args.push_back(metadata_tensor.buffer());
-        args.push_back(dispatch_table_tensor.buffer());
+        args.push_back(input_tensor.mesh_tensor());
+        args.push_back(indices_tensor.mesh_tensor());
+        args.push_back(offsets_tensor.mesh_tensor());
+        args.push_back(output_tensor.mesh_tensor());
+        args.push_back(metadata_tensor.mesh_tensor());
+        args.push_back(dispatch_table_tensor.mesh_tensor());
         for (size_t i = 6; i < raw_args.size(); ++i) {
             args.push_back(raw_args[i]);
         }
@@ -1055,7 +1074,8 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
                         continue;
                     }
                     const auto peer_node = mesh_device->get_fabric_node_id(peer_coordinate);
-                    const auto direction = tt::tt_fabric::get_eth_forwarding_direction(src_fabric_node_id, peer_node);
+                    const auto direction =
+                        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_fabric_node_id, peer_node);
                     TT_FATAL(
                         direction.has_value(),
                         "No Fabric2D forwarding direction from dispatch source {} to peer {}",
@@ -1082,10 +1102,11 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
                 //
                 // Pick a forwarding link valid for each neighbor's own direction (see
                 // compute_per_neighbor_forwarding_links above for why a single broadcast {core_link} hangs).
-                const std::vector<uint32_t> per_conn_links =
-                    compute_per_neighbor_forwarding_links(src_fabric_node_id, dst_nodes, core_link, "dispatch-axis");
+                const std::vector<uint32_t> per_conn_links = compute_per_neighbor_forwarding_links(
+                    *mesh_device, src_fabric_node_id, dst_nodes, core_link, "dispatch-axis");
                 writer_runtime_args.push_back(static_cast<uint32_t>(dst_nodes.size()));
                 tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
+                    *mesh_device,
                     src_fabric_node_id,
                     dst_nodes,
                     per_conn_links,
@@ -1103,7 +1124,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
                 // Legacy per-direction array connection (FABRIC_1D linear/ring — never deadlocked).
                 for (const auto& dst_node : dst_nodes) {
                     tt::tt_fabric::append_fabric_connection_rt_args<tt::tt_metal::ProgramDescriptor>(
-                        src_fabric_node_id, dst_node, core_link, desc, sender_core, writer_runtime_args);
+                        *mesh_device, src_fabric_node_id, dst_node, core_link, desc, sender_core, writer_runtime_args);
                 }
             }
         }
@@ -1123,10 +1144,10 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
         // Reader RT args
 
         tt::tt_metal::KernelDescriptor::RTArgList worker_reader_rt_args;
-        worker_reader_rt_args.push_back(input_tensor.buffer());
-        worker_reader_rt_args.push_back(indices_tensor.buffer());
-        worker_reader_rt_args.push_back(offsets_tensor.buffer());
-        worker_reader_rt_args.push_back(dispatch_table_tensor.buffer());
+        worker_reader_rt_args.push_back(input_tensor.mesh_tensor());
+        worker_reader_rt_args.push_back(indices_tensor.mesh_tensor());
+        worker_reader_rt_args.push_back(offsets_tensor.mesh_tensor());
+        worker_reader_rt_args.push_back(dispatch_table_tensor.mesh_tensor());
         worker_reader_rt_args.push_back(0u);                           // token_start_idx
         worker_reader_rt_args.push_back((uint32_t)tokens_per_device);  // token_end_idx
         // Baton-ring offset sync: owner (group[0]) holds the shared offsets[]; the next core
@@ -1146,11 +1167,11 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
         }
         // padding_config base address appended last (as Buffer* so it refreshes on cache hit).
         if (has_padding_config) {
-            worker_reader_rt_args.push_back(tensor_args.padding_config.value().buffer());
+            worker_reader_rt_args.push_back(tensor_args.padding_config.value().mesh_tensor());
         }
         // scales base address appended after padding_config (as Buffer* so it refreshes on cache hit).
         if (fp8_scaled_input) {
-            worker_reader_rt_args.push_back(tensor_args.scales_tensor.value().buffer());
+            worker_reader_rt_args.push_back(tensor_args.scales_tensor.value().mesh_tensor());
         }
         desc.kernels[reader_worker_kernel_ids[j]].emplace_runtime_args(all_worker_cores[j], worker_reader_rt_args);
 
@@ -1165,11 +1186,11 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
         worker_writer_rt_args.push_back(cross_addr_semaphore_id);
         worker_writer_rt_args.push_back(data_avail_semaphore_ids[local_u_id]);
         worker_writer_rt_args.push_back(space_avail_semaphore_id);
-        worker_writer_rt_args.push_back(output_tensor.buffer());
-        worker_writer_rt_args.push_back(metadata_tensor.buffer());
+        worker_writer_rt_args.push_back(output_tensor.mesh_tensor());
+        worker_writer_rt_args.push_back(metadata_tensor.mesh_tensor());
         // padding_config base address appended last (as Buffer* so it refreshes on cache hit).
         if (has_padding_config) {
-            worker_writer_rt_args.push_back(tensor_args.padding_config.value().buffer());
+            worker_writer_rt_args.push_back(tensor_args.padding_config.value().mesh_tensor());
         }
         desc.kernels[writer_worker_kernel_ids[j]].emplace_runtime_args(all_worker_cores[j], worker_writer_rt_args);
     }

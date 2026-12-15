@@ -19,6 +19,11 @@ from dataclasses import dataclass
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.qwen38_27b_qb2.tt.cache_initialization import (
+    allocate_cache_zero,
+    device_zero_eligible,
+    require_cache_initialization_ready,
+)
 from models.demos.qwen38_27b_qb2.tt.decode_conv import make_actual_start, packed_decode_conv
 
 # Measured Blackhole 11x10 / eight-bank policy. Overrides are full experiment policies.
@@ -85,6 +90,9 @@ class Qwen38Decoder(LightweightModule):
     PAGE_SIZE = 32
     CHUNK_SIZE = DEFAULT_POLICY["chunk_size"]
 
+    def __init__(self):
+        self._cache_initialization_pending = None
+
     @classmethod
     def from_state_dict(cls, state_dict, *, hf_config, layer_idx, mesh_device, policy=None, replicated_mesh=False):
         """Load an HF layer-local state dict (keys match Qwen3_5DecoderLayer)."""
@@ -105,6 +113,13 @@ class Qwen38Decoder(LightweightModule):
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
+        )
+        # The batch-1 Q/K norms use subblock_w=8, which needs bf16 accumulation.
+        self.qk_norm_ckc = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
         )
         if mesh_device.get_num_devices() != 1 and not replicated_mesh:
             raise ValueError("Optimized decoder requires a single-device mesh")
@@ -244,7 +259,14 @@ class Qwen38Decoder(LightweightModule):
     def allocate_state(self, *, batch_size, num_pages=None):
         """Setup only. Page ownership and page-table construction belong to caller."""
 
+        require_cache_initialization_ready(self)
+        device_zero = self.policy.get("device_zero_cache", True)
+        if type(device_zero) is not bool:
+            raise ValueError("device_zero_cache must be a boolean")
+
         def zeros(shape, dtype, layout=ttnn.TILE_LAYOUT):
+            if device_zero and device_zero_eligible(shape, dtype, layout, self.device):
+                return allocate_cache_zero(self, shape, dtype=dtype)
             return ttnn.zeros(
                 shape, dtype=dtype, layout=layout, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
@@ -745,6 +767,7 @@ class Qwen38Decoder(LightweightModule):
                 epsilon=self.eps,
                 memory_config=norm_memory,
                 program_config=norm_config,
+                compute_kernel_config=self.qk_norm_ckc,
             )
             k = ttnn.rms_norm(
                 k,
@@ -752,6 +775,7 @@ class Qwen38Decoder(LightweightModule):
                 epsilon=self.eps,
                 memory_config=norm_memory,
                 program_config=norm_config,
+                compute_kernel_config=self.qk_norm_ckc,
             )
         else:
             # Batch shards span height; RMSNorm rejects height sharding and a

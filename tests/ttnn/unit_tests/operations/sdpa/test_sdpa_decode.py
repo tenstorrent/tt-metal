@@ -118,7 +118,6 @@ def test_sdpa_decode(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, single
     "b, nh, nkv, s, d, grid_size, cur_pos_tensor",
     ([2, 20, 20, 512, 64, (8, 8), True],),  # Whisper-large (nh not multiple of 32; grid must give num_cores/b <= nkv)
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_non_tile_aligned_heads(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, cur_pos_tensor):
     """Regression test for models with num_heads not a multiple of 32 (e.g. Whisper-large with 20 heads).
 
@@ -285,7 +284,6 @@ def test_sdpa_decode_paged_attention(
     ],
     ids=["blackhole_b32_nkv8"],
 )
-@pytest.mark.timeout(120)
 def test_sdpa_decode_kv_head_core_divisibility(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype):
     """Regression test for github.com/tenstorrent/tt-metal/issues/40978.
 
@@ -320,6 +318,36 @@ def test_sdpa_decode_sharded(device, b, nh, nkv, s, d, dtype, grid_size, q_dtype
     )
     run_test_sdpa_decode_single_iter(
         device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sharded_in=False, sharded_out=True
+    )
+
+
+@pytest.mark.parametrize("dtype, q_dtype", [[ttnn.bfloat8_b, ttnn.bfloat16]], ids=["kv_bfp8_q_bf16"])
+@pytest.mark.parametrize("b, nh, nkv, s, d", ([32, 32, 8, 2048, 128], [8, 32, 8, 2048, 128]))
+def test_sdpa_decode_sharded_q_block_wide_grid(device, b, nh, nkv, s, d, dtype, q_dtype):
+    # The Q shard stays on the 8x4 block used by the model code while the op runs on the whole grid.
+    grid = device.compute_with_storage_grid_size()
+    if grid.x <= 8 or grid.y <= 4:
+        pytest.skip(f"needs a grid wider than 8 and taller than 4, got {grid}")
+    sub_core_grids = ttnn.CoreRangeSet(
+        [
+            ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3)),
+            ttnn.CoreRange(ttnn.CoreCoord(8, 0), ttnn.CoreCoord(grid.x - 1, 3)),
+            ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(grid.x - 1, grid.y - 1)),
+        ]
+    )
+    run_test_sdpa_decode_single_iter(
+        device,
+        b,
+        nh,
+        nkv,
+        s,
+        d,
+        dtype,
+        (grid.x, grid.y),
+        q_dtype,
+        sharded_in=True,
+        sharded_out=False,
+        sub_core_grids=sub_core_grids,
     )
 
 
@@ -445,7 +473,6 @@ def test_sdpa_decode_program_cache(device, b, nh, nkv, s, d, dtype, reset_seeds)
     ],
 )
 @pytest.mark.parametrize("cur_pos_tensor", [True], ids=["cur_pos_tensor"])
-@pytest.mark.timeout(120)
 def test_sdpa_decode_sliding_window(
     device, b, nh, nkv, s, d, dtype, grid_size, q_dtype, sliding_window_size, cur_pos_tensor
 ):
@@ -516,4 +543,24 @@ def test_sdpa_decode_broadcast_mask_batch(device, b, nh, nkv, s, d, dtype, grid_
         dtype=dtype,
         grid_size=grid_size,
         mask_dtype=mask_dtype,
+    )
+
+
+@pytest.mark.parametrize("d", [384], ids=["d384"])
+def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
+    # head_dim / 32 = 12 tiles is not a multiple of the 8-tile half-sync dest, exercising the output subblock split.
+    run_test_sdpa_decode_single_iter(
+        device,
+        1,
+        8,
+        1,
+        2048,
+        d,
+        ttnn.bfloat8_b,
+        (8, 4),
+        ttnn.bfloat16,
+        cur_pos_tensor=False,
+        sharded_in=False,
+        sharded_out=False,
+        override_k_chunk_size=128,
     )

@@ -4,15 +4,30 @@
 
 #pragma once
 
-#include <cstdint>
+#include <type_traits>
 
-#include "ckernel_ops.h"
+#include "ckernel_addrmod.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Square math policy, shared by Dest and SrcS. */
+struct SquareMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return x * x; }
+};
+
+/** @brief Math of op::Square on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Square, LAYOUT> {
+    using type = SquareMath;
+};
 
 /**
  * @brief Configure the SFPU address mode used by the square op.
@@ -31,52 +46,34 @@ inline void init_square() {
 }
 
 /**
- * @brief Square one SFPU pass worth of rows (Quasar = 2 rows): dest = x * x.
+ * @brief Square a Dest span in place.
  *
- * Loads x from dest, multiplies it by itself, and stores the result back to dest using
- * ADDR_MOD_6 to advance to the next pair of rows.
- *
- * @note ADDR_MOD_6 must already be programmed by @ref init_square.
+ * @tparam ITERATIONS: number of SFPI rows to process.
+ * @tparam LAYOUT: SFPLOAD/SFPSTORE format; Default lets the HW derive it from the ALU config.
+ * @note Call @ref init_square before this.
  */
-inline void calculate_square_sfp_rows() {
-    sfpi::vFloat v = sfpi::dst_reg[0];                     // load x from dest (SFPLOAD)
-    sfpi::dst_reg[0].mode<>(ckernel::ADDR_MOD_6) = v * v;  // x * x via SFPMUL, store back to dest (SFPSTORE)
-}
-
-/**
- * @brief Square a full Dest tile in place: dest = x * x.
- *
- * @tparam ITERATIONS: Number of SFPU passes (each covers 2 rows) needed to span the tile.
- * @note Call @ref init_square before this to program the address mode it depends on.
- */
-template <int ITERATIONS = SFPU_ITERATIONS>
+template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_square() {
+    using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+    using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>>;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_square_sfp_rows();
+        calculate_operands<SquareMath, 1 /*ITERATIONS*/>(Output{}, Input{});
     }
 }
 
-// Squares one pair of rows (Quasar SFPU ops cover 2 rows)
-inline void calculate_square_rows(
-    const int load_addr, const int store_addr, const std::uint32_t load_sfpmem, const std::uint32_t store_sfpmem) {
-    TT_SFPLOAD(p_sfpu::LREG0, load_sfpmem, ADDR_MOD_7, 0, load_addr);
-    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-    TT_SFPSTORE(p_sfpu::LREG0, store_sfpmem, ADDR_MOD_7, 0, store_addr);
-}
+/** @brief Dest square op type: ADDR_MOD_6 store, see @ref calculate_square. */
+template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SquareMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
 
-// Addresses select Dest (bit 10 = 0) or SrcS (bit 10 = 1). Float16 needs an explicit FP16A.
-inline void calculate_square(
-    const int load_base_addr,
-    const int store_base_addr,
-    const int num_sfpu_iterations,
-    const std::uint32_t load_sfpmem,
-    const std::uint32_t store_sfpmem) {
-#pragma GCC unroll 8
-    for (int d = 0; d < num_sfpu_iterations; d++) {
-        calculate_square_rows(load_base_addr + (d << 1), store_base_addr + (d << 1), load_sfpmem, store_sfpmem);
-    }
-}
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { init_square(); }
+    static void calculate() { calculate_square<ITERATIONS, LAYOUT>(); }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

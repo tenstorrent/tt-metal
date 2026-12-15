@@ -6,14 +6,16 @@
 
 #include <variant>
 #include <optional>
+#include <string_view>
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/global_semaphore.hpp"
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 
@@ -35,28 +37,21 @@ struct MeshPartitionDeviceOperation {
     using tensor_return_value_t = ttnn::Tensor;
 
     struct MeshPartition {
-        using OverrideRuntimeArgsCallback = std::function<void(
-            const void*,
-            tt::tt_metal::Program&,  // ‼  no const, exact type
-            const std::vector<ttnn::Tensor>&,
-            const std::vector<std::optional<const ttnn::Tensor>>&,
-            const std::vector<ttnn::Tensor>&)>;
+        // One program per mesh coordinate, each built by the slice program factory that slice selects for that
+        // coordinate's slice bounds. Coordinates can differ in more than runtime args (row-major last-dim splits
+        // differ in compile-time args, buffer sizes and even the slice factory), so the programs are not merged.
+        static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
         // Each coordinate owns a program with fixed slice geometry; cache hits refresh only tensors.
-        struct shared_variables_t {};
-        using cached_mesh_workload_t = ttnn::device_operation::AdaptedCachedMeshWorkload<shared_variables_t>;
-
-        static ttnn::device_operation::CachedProgram<shared_variables_t> create_at(
-            const operation_attributes_t& operation_attributes,
-            const ttnn::MeshCoordinate& mesh_coordinate,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-
-        static void override_runtime_arguments(
-            cached_mesh_workload_t& cached_workload,
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
+            tensor_return_value_t& tensor_return_value,
+            const ttnn::MeshCoordinateRange& range);
     };
 
     using program_factory_t = std::variant<MeshPartition>;
@@ -75,11 +70,17 @@ struct MeshPartitionDeviceOperation {
 
     // Create the output tensors based on the operation attributes and tensor args
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);
+
+    // Label the output Shard{dim} along the partitioned mesh axis. The rules are the CCL topology helper's
+    // (ttnn/operations/ccl/common/host/ccl_topology_utils.hpp, mesh_partition_output_topology: the reduce_scatter rule
+    // where nothing is summed); a label the helper refuses leaves the input's label on the output.
+    static std::vector<tt::tt_metal::TensorTopology> compute_output_topologies(
+        const operation_attributes_t&, const tensor_args_t&);
 };
 
 namespace detail {
 uint32_t get_cluster_axis_size(const ttnn::Tensor& input_tensor, const std::optional<uint32_t>& cluster_axis);
-}
+}  // namespace detail
 
 }  // namespace ttnn::operations::ccl
 

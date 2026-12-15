@@ -5,14 +5,16 @@
 #pragma once
 
 #include <tt_stl/indestructible.hpp>
+#include <atomic>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 #include <llrt/hal.hpp>  // Hal — full definition needed to call hal().get_*() via MetalContext
 #include <llrt/rtoptions.hpp>
 #include <impl/allocator/allocator_types.hpp>
-#include <tt-metalium/allocator.hpp>
 #include "impl/device/firmware/firmware_initializer.hpp"
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "context_types.hpp"
 #include <tt-metalium/experimental/context/metal_env.hpp>
 #include "hostdevcommon/common_values.hpp"
@@ -39,6 +41,7 @@ namespace inspector {
 class Data;
 }
 
+class BuildEnvManager;
 class ContextDescriptor;
 class DataCollector;
 class DeviceManager;
@@ -48,6 +51,7 @@ class DispatchQueryManager;
 class DPrintServer;
 class WatcherServer;
 class DispatchMemMap;
+class HostTransferStats;
 class NOCDebugState;
 
 // A class to manage one-time initialization and teardown (FW, dispatch, fabric, cluster) and access to related state.
@@ -77,6 +81,13 @@ public:
 
     // Check if a MetalContext for a given context id exists.
     static bool instance_exists(ContextId context_id = DEFAULT_CONTEXT_ID);
+
+    // Deprecated thread-local command queue selection (see Push/Pop/GetCurrentCommandQueueIdForThread in host_api.hpp).
+    // Returns the id on top of this thread's stack, or 0 if the stack is empty or the default context does not exist
+    // (never creates a context). Only consulted when a caller omits the queue id; Metal-internal code and TTNN always
+    // pass one. Removed together with the public API.
+    // TODO: https://github.com/tenstorrent/tt-metal/issues/39819 (make this work for non-default contexts)
+    static uint8_t current_command_queue_id_for_thread();
 
     // Returns the id of this instance. The ID cannot be used to uniquely identify the context.
     // IDs are recycled after instances are destroyed.
@@ -145,10 +156,14 @@ public:
 
     std::unique_ptr<ProfilerStateManager>& profiler_state_manager() { return profiler_state_manager_; }
     std::unique_ptr<DataCollector>& data_collector() { return data_collector_; }
+    // Lives as long as the context; teardown logs and clears it.
+    HostTransferStats& host_transfer_stats() { return *host_transfer_stats_; }
     std::unique_ptr<DeviceManager>& device_manager() { return device_manager_; }
     bool is_device_manager_initialized() const { return device_manager_ != nullptr; }
 
     std::unique_ptr<NOCDebugState>& noc_debug_state() { return noc_debug_state_; }
+
+    BuildEnvManager& build_env_manager() { return *build_env_manager_; }
 
     void initialize_device_manager(
         const std::vector<ChipId>& device_ids,
@@ -222,6 +237,14 @@ public:
     // Hang detection
     void on_dispatch_timeout_detected();
 
+    // A device error the open cannot recover from, such as a Tensix BRISC halted on an L1 ECC error. Callable from any
+    // thread. Logs each message and keeps the first; until the next init, waits throw it at once, device close skips
+    // dispatch teardown and the next init tears the context down first.
+    void report_device_error(const std::string& message);
+    bool device_error_detected() const { return device_error_detected_.load(std::memory_order_acquire); }
+    std::string device_error_message() const;
+    void clear_device_error();
+
 private:
     friend class ttsl::Indestructible<MetalContext>;
 
@@ -236,7 +259,7 @@ private:
     static ContextId create_default_instance_implicit_locked();
 
     // Register handlers -- caller already holds the instance lock
-    static void register_handlers_locked();
+    static void register_handlers_locked(bool silicon_cluster_open);
 
     // Reinitialize dispatch managers when transitioning dispatch modes (SD<->FD)
     // This updates cached dispatch/compute core allocations to match current dispatch mode
@@ -263,12 +286,20 @@ private:
     std::mutex dispatch_timeout_detection_mutex_;
     bool dispatch_timeout_detection_processed_ = false;
 
+    mutable std::mutex device_error_mutex_;
+    std::string device_error_message_;
+    std::atomic<bool> device_error_detected_{false};
+
     // The MetalEnv is normally owned by the user
     // For the legacy code, we will initialize it in the MetalContext constructor and own the env
     // This means MetalContext will delete the env in the MetalContext destructor.
     tt::tt_metal::MetalEnv* env_;
     bool env_owned_ = false;
     ContextId context_id_;
+
+    // Declared before the other components so it is destroyed after them: their teardown may still read build envs.
+    // Not reset by teardown(); build envs persist across re-initialization of this context.
+    std::unique_ptr<BuildEnvManager> build_env_manager_;
 
     std::unique_ptr<internal::ServiceCoreManager> service_core_manager_;
     std::unique_ptr<dispatch_core_manager> dispatch_core_manager_;
@@ -278,6 +309,7 @@ private:
     std::unique_ptr<WatcherServer> watcher_server_;
     std::unique_ptr<ProfilerStateManager> profiler_state_manager_;
     std::unique_ptr<DataCollector> data_collector_;
+    std::unique_ptr<HostTransferStats> host_transfer_stats_;
     std::unique_ptr<DeviceManager> device_manager_;
     std::unique_ptr<NOCDebugState> noc_debug_state_;
     // The context descriptor used for runtime components.

@@ -28,9 +28,13 @@ for _name in ("train", "callbacks"):
         del sys.modules[_name]
 
 from callbacks import EpochCallback  # noqa: E402
+from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
+    DeviceConfig,
     TrainingConfig,
-    build_lr_schedule,
+    build_collate,
+    build_lr_lambda,
+    init_context_parallel,
     resolve_data_parallel_axes,
     resolve_effective_max_steps,
     resolve_warmup_steps,
@@ -69,15 +73,14 @@ def test_negative_warmup_steps_clamps_to_zero():
     assert resolve_warmup_steps(_config(warmup_steps=-5), 1000) == 0
 
 
-# ── build_lr_schedule ─────────────────────────────────────────────────────────
+# ── build_lr_lambda ───────────────────────────────────────────────────────────
 
 _PEAK_LR = 1.0
 
 
 def _schedule(total_steps: int = 1000, **training_config):
     training_config.setdefault("scheduler_type", "warmup_linear")
-    optimizer = types.SimpleNamespace(get_lr=lambda: _PEAK_LR)
-    return build_lr_schedule(_config(**training_config), optimizer, total_steps)
+    return build_lr_lambda(_config(**training_config), total_steps)
 
 
 def test_warmup_ramps_to_peak_over_the_warmup_window():
@@ -190,3 +193,16 @@ def _mesh(**axes):
 )
 def test_data_parallel_size_counts_only_batch_sharding_axes(axes, expected_axes, expected_size):
     assert resolve_data_parallel_axes(_mesh(**axes)) == (expected_axes, expected_size)
+
+
+def test_context_parallel_rejects_non_llama(expect_error):
+    device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
+    with expect_error(NotImplementedError, "llama only"):
+        init_context_parallel(device_cfg, "gpt2")
+
+
+def test_build_collate_takes_the_cp_collate_under_cp():
+    device_cfg = DeviceConfig({"device_config": {"enable_cp": True, "mesh_shape": [1, 2]}})
+    collate, data_parallel_size = build_collate(_mesh(cp=2), _config(), device_cfg, seq_len=64)
+    assert collate.func is causal_lm_cp_collate_fn
+    assert data_parallel_size == 1

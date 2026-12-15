@@ -6,8 +6,12 @@
 
 #include <algorithm>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -21,6 +25,33 @@ const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal:
 }
 
 }  // namespace
+
+uint32_t row_major_row_bytes(const tt::tt_metal::TensorSpec& tensor_spec) {
+    return tensor_spec.padded_shape()[-1] *
+           tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(tensor_spec.data_type()));
+}
+
+uint32_t row_major_shard_row_bytes(const tt::tt_metal::TensorSpec& input_a_spec) {
+    const auto& shard = *get_shard_spec(input_a_spec);
+    return shard.shape[1] * tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(input_a_spec.data_type()));
+}
+
+uint32_t packed_rows_l1_alignment() { return tt::tt_metal::hal::get_l1_alignment(); }
+
+uint32_t packed_rows_dram_alignment() { return tt::tt_metal::hal::get_dram_alignment(); }
+
+bool packed_rows_l1_aligned(uint32_t row_bytes) { return row_bytes % packed_rows_l1_alignment() == 0; }
+
+bool packed_rows_dram_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+    // A DRAM input_b page lands in the packed rows at an offset that is congruent with its source
+    // address only when the row is a multiple of the DRAM alignment, which the NoC requires.
+    return input_b_spec.memory_config().buffer_type() != tt::tt_metal::BufferType::DRAM ||
+           row_bytes % packed_rows_dram_alignment() == 0;
+}
+
+bool packed_shard_rows_readable(uint32_t row_bytes, const tt::tt_metal::TensorSpec& input_b_spec) {
+    return packed_rows_l1_aligned(row_bytes) && packed_rows_dram_readable(row_bytes, input_b_spec);
+}
 
 bool is_uneven(const tt::tt_metal::TensorSpec& t) {
     if (!t.memory_config().is_sharded()) {
@@ -48,7 +79,7 @@ bool is_uneven(const tt::tt_metal::TensorSpec& t) {
 
 bool is_native_indexed_fill_sharding(
     const tt::tt_metal::TensorSpec& input_a_spec,
-    const tt::tt_metal::TensorSpec& /*input_b_spec*/,
+    const tt::tt_metal::TensorSpec& input_b_spec,
     const tt::tt_metal::TensorSpec& batch_id_spec,
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using tt::tt_metal::BufferType;
@@ -117,6 +148,12 @@ bool is_native_indexed_fill_sharding(
         return false;
     }
 
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
+    }
+
     return true;
 }
 
@@ -170,6 +207,12 @@ bool is_shard_local_indexed_fill(
         return false;
     }
 
+    // The data DFB is borrowed from the output, whose shard stores rows packed.
+    if (input_a_spec.layout() == tt::tt_metal::Layout::ROW_MAJOR &&
+        !packed_shard_rows_readable(row_major_shard_row_bytes(input_a_spec), input_b_spec)) {
+        return false;
+    }
+
     if (layout == TensorMemoryLayout::BLOCK_SHARDED) {
         // The factory's shard_row = i / shard_n_x and cx = i % shard_n_x only match
         // corerange_to_cores(row_wise = true) when the shard grid is a full rectangle.
@@ -187,6 +230,15 @@ bool is_shard_local_indexed_fill(
         const uint32_t B = padded[0];
         const uint32_t n_y = a_shard.grid.bounding_box().grid_size().y;
         if (n_y == 0 || B % n_y != 0) {
+            return false;
+        }
+        // The factory also assumes every grid row holds a shard row; a taller grid leaves rows
+        // without data and gives each used row too few batches.
+        uint64_t height = 1;
+        for (int i = 0; i < static_cast<int>(padded.rank()) - 1; ++i) {
+            height *= padded[i];
+        }
+        if (n_y != tt::div_up(height, a_shard.shape[0])) {
             return false;
         }
     }
@@ -289,10 +341,11 @@ tt::tt_metal::ShardSpec generate_output_shard_spec(
     const Tensor& input_tensor,
     const ttnn::Shape& padded_out_shape,
     tt::tt_metal::TensorMemoryLayout memory_layout,
+    tt::tt_metal::BufferType buffer_type,
     bool is_tile) {
     // IndexedFill: forced ROW_MAJOR — no input-orientation inheritance path (unlike Transpose/Repeat/Fold).
     return common::synthesize_output_shard_spec(
-        input_tensor.device()->compute_with_storage_grid_size(),
+        common::shard_synthesis_grid(input_tensor.device(), buffer_type),
         padded_out_shape,
         memory_layout,
         {.is_tile = is_tile,
@@ -315,8 +368,11 @@ tt::tt_metal::MemoryConfig resolve_output_memory_config(
         return output_mem_config;
     }
 
+    // Reuse input_a's grid only when its buffer type matches the output's; a buffer-type change
+    // (e.g. L1 → DRAM) synthesizes fresh so shards land on the output's grid.
     tt::tt_metal::ShardSpec derived_spec =
-        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value())
+        (input_tensor_a.is_sharded() && input_tensor_a.memory_config().shard_spec().has_value() &&
+         input_tensor_a.memory_config().buffer_type() == output_mem_config.buffer_type())
             ? adjust_to_shape(
                   *input_tensor_a.memory_config().shard_spec(),
                   input_tensor_a.padded_shape(),
@@ -326,6 +382,7 @@ tt::tt_metal::MemoryConfig resolve_output_memory_config(
                   input_tensor_a,
                   padded_out_shape,
                   output_mem_config.memory_layout(),
+                  output_mem_config.buffer_type(),
                   input_tensor_a.layout() == tt::tt_metal::Layout::TILE);
 
     return tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived_spec);

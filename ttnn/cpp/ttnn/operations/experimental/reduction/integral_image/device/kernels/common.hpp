@@ -31,10 +31,13 @@ struct df_to_std<DataFormat::Int32> {
     using std_type = uint32_t;
 };
 
+// Quasar has no UInt32 DataFormat (and intimg only runs bf16/fp32 there).
+#ifndef ARCH_QUASAR
 template <>
 struct df_to_std<DataFormat::UInt32> {
     using std_type = uint32_t;
 };
+#endif
 
 template <>
 struct df_to_std<DataFormat::UInt16> {
@@ -68,19 +71,20 @@ using std_type_t = typename df_to_std<df>::std_type;
  * Example usage:
  * @code
  * {
- *     ReadCBGuard guard(cb_id, num_tiles);
+ *     ReadCBGuard guard(dfb, num_tiles);
  *     // Safely read from DFB: data is guaranteed ready.
  *     // ...
  * } // Automatically pops the tiles on scope exit.
  * @endcode
  */
+template <typename DFB>
 class ReadCBGuard {
-    uint32_t cb;
+    DFB& dfb;
     uint32_t tiles;
 
 public:
-    ReadCBGuard(uint32_t cb, uint32_t tiles) : cb{cb}, tiles{tiles} { DataflowBuffer(cb).wait_front(tiles); }
-    ~ReadCBGuard() { DataflowBuffer(cb).pop_front(tiles); }
+    ReadCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.wait_front(tiles); }
+    ~ReadCBGuard() { dfb.pop_front(tiles); }
 
     ReadCBGuard(const ReadCBGuard&) = delete;  // can not allow to touch the object anyhow
     ReadCBGuard(ReadCBGuard&&) = delete;
@@ -108,19 +112,20 @@ public:
  * Example usage:
  * @code
  * {
- *     WriteCBGuard guard(cb_id, num_tiles);
+ *     WriteCBGuard guard(dfb, num_tiles);
  *     // Safely write to DFB: space is guaranteed reserved.
  *     // ...
  * } // Automatically pushes tiles to the DFB on scope exit.
  * @endcode
  */
+template <typename DFB>
 class WriteCBGuard {
-    uint32_t cb;
+    DFB& dfb;
     uint32_t tiles;
 
 public:
-    WriteCBGuard(uint32_t cb, uint32_t tiles) : cb{cb}, tiles{tiles} { DataflowBuffer(cb).reserve_back(tiles); }
-    ~WriteCBGuard() { DataflowBuffer(cb).push_back(tiles); }
+    WriteCBGuard(DFB& dfb, uint32_t tiles) : dfb{dfb}, tiles{tiles} { dfb.reserve_back(tiles); }
+    ~WriteCBGuard() { dfb.push_back(tiles); }
 
     WriteCBGuard(const WriteCBGuard&) = delete;  // can not allow to touch the object anyhow
     WriteCBGuard(WriteCBGuard&&) = delete;
@@ -149,8 +154,8 @@ FORCE_INLINE uint32_t get_tile_id(
     const uint32_t tensor_face_block_size = channels_blocks_num * height_blocks_num;
     const uint32_t tensor_face_thickness = tensor_face_block_size * generic_block_depth;
     const uint32_t block_first_tile_id =
-        tensor_face_thickness * column_block_i + row_block_i * channels_blocks_num + channels_slice_i;
-    const uint32_t tile_id = block_first_tile_id + inner_tile_stride * tensor_face_block_size;
+        (tensor_face_thickness * column_block_i) + (row_block_i * channels_blocks_num) + channels_slice_i;
+    const uint32_t tile_id = block_first_tile_id + (inner_tile_stride * tensor_face_block_size);
     return tile_id;
 }
 

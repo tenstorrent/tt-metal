@@ -7,6 +7,7 @@
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 namespace tt::tt_fabric {
@@ -23,9 +24,7 @@ NonExpressInjectionPolicy::NonExpressInjectionPolicy(Topology topology, eth_chan
 }
 
 bool NonExpressInjectionPolicy::participates(uint32_t vc) const {
-    // VC1 carries intermesh traffic with no bubble flow control; Linear/Mesh mark no injection
-    // channels at all.
-    return vc != 1 && topology_ != Topology::Linear && topology_ != Topology::Mesh;
+    return builder_config::bubble_flow_control_enabled_on_vc(vc, topology_);
 }
 
 bool NonExpressInjectionPolicy::worker_is_injection(uint32_t /*vc*/) const {
@@ -84,13 +83,7 @@ bool ExpressInjectionPolicy::producer_is_injection(uint32_t vc, eth_chan_directi
     // still reaches classify_producer_effect genuinely signals map/derivation disagreement, not a
     // correctly unwired slot.
     if (!wires_into(
-            ingress,
-            *ingress_capability,
-            egress_,
-            egress_capability_,
-            chip_z_role_,
-            /*express_routing_enabled=*/true,
-            vc)) {
+            ingress, *ingress_capability, egress_, egress_capability_, chip_z_role_, queries_.express_axis, vc)) {
         return false;
     }
     return is_injection_effect(

@@ -13,44 +13,47 @@
 #include <tracy/Tracy.hpp>
 
 #include "metal_context.hpp"
+#include "simulator_termination.hpp"
 #include "context_types.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "context/metal_env_accessor.hpp"
 #include <tt-metalium/experimental/context/metal_env.hpp>
-#include "dispatch_core_common.hpp"
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "metal_env_impl.hpp"
 #include "context_descriptor.hpp"
-#include "core_coord.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "device/firmware/risc_firmware_initializer.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "jit_build/build_env_manager.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/fabric_tensix_builder.hpp"
 #include "llrt/core_descriptor.hpp"
 #include "debug/dprint_server.hpp"
 #include "debug/inspector/inspector.hpp"
 
-#include <umd/device/types/xy_pair.hpp>
 #include "debug/inspector/data.hpp"
 #include "debug/watcher_server.hpp"
 #include "debug/noc_debugging.hpp"
 #include "dispatch/topology.hpp"
 #include "dispatch/dispatch_core_common.hpp"
+#include "profiler/host_capture.hpp"
 #include "profiler/profiler_state_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/mock_device/mock_device.hpp>
 #include "device/device_manager.hpp"
-#include <distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <experimental/fabric/fabric.hpp>
-#include <system_mesh.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 
-#include <tt_metal.hpp>
-#include <umd/device/types/arch.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-umd/types/arch.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "dispatch/data_collector.hpp"
+#include "dispatch/host_transfer_stats.hpp"
+#include <tt-metalium/utils/math.hpp>
 
 #include <dispatch/dispatch_query_manager.hpp>
 #include <dispatch/dispatch_core_manager.hpp>
@@ -64,9 +67,19 @@ std::array<std::atomic<MetalContext*>, MAX_CONTEXT_COUNT> g_instances{};
 std::atomic<MetalEnv*> g_default_env =
     nullptr;  // used for implicit creation of the default context -- legacy behaviour
 std::mutex g_instance_mutex;
-bool registered_handlers = false;
 
 namespace {
+
+bool registered_handlers = false;
+bool teardown_registered_after_silicon_open = false;
+
+void register_exit_teardown() {
+    std::atexit([]() {
+        // Exit closes any devices still open instead of throwing.
+        MetalContext::destroy_all_instances(false);
+    });
+    install_simulator_exit_guard();
+}
 
 void check_context_id(ContextId context_id) {
     TT_FATAL(context_id.get() >= 0, "context_id {} is invalid.", context_id);
@@ -104,32 +117,12 @@ void validate_worker_l1_size(size_t& worker_l1_size, const Hal& hal) {
 }  // namespace
 
 ContextId extract_context_id(const IDevice* device) {
-    // get_mesh_device is not const
-    if (const_cast<IDevice*>(device)->get_mesh_device() != nullptr) {
-        const auto& mesh_device = const_cast<IDevice*>(device)->get_mesh_device();
-        return mesh_device->impl().get_context_id();
+    if (const auto* device_concrete = dynamic_cast<const Device*>(device)) {
+        return device_concrete->get_context_id();  // Its mesh's, without locking the mesh.
     }
-    // Must be a Device if not MeshDevice
-    const auto* device_concrete = dynamic_cast<const Device*>(device);
-    TT_ASSERT(device_concrete != nullptr, "Device is not a Device");
-    return device_concrete->get_context_id();
-}
-
-ContextId extract_context_id(const distributed::MeshDevice* mesh_device) {
-    TT_ASSERT(mesh_device != nullptr, "MeshDevice is nullptr");
+    const auto mesh_device = const_cast<IDevice*>(device)->get_mesh_device();  // get_mesh_device is not const
+    TT_ASSERT(mesh_device != nullptr, "Device is neither a Device nor part of a MeshDevice");
     return mesh_device->impl().get_context_id();
-}
-
-ContextId extract_context_id(const distributed::MeshDevice* mesh_device, const IDevice* device) {
-    ContextId context_id = DEFAULT_CONTEXT_ID;
-    if (mesh_device != nullptr) {
-        context_id = extract_context_id(mesh_device);
-    } else if (device != nullptr) {
-        context_id = extract_context_id(device);
-    } else {
-        TT_FATAL(false, "Both MeshDevice and Device are nullptr");
-    }
-    return context_id;
 }
 
 void MetalContext::initialize_device_manager(
@@ -161,6 +154,10 @@ void MetalContext::initialize(
     }
     // Fabric config changes (e.g. legacy DeviceManager enabling dispatch fabric) also force a re-init.
     if (MetalEnvAccessor(*env_).impl().consume_force_reinit()) {
+        force_reinit_ = true;
+    }
+    // After a device error, tear down so the dispatch cores stuck on the failed worker are reset.
+    if (device_error_detected()) {
         force_reinit_ = true;
     }
 
@@ -205,6 +202,8 @@ void MetalContext::initialize(
             }
         }
     }
+    // run_launch_phase below releases any BRISC still halted and zeroes every halt record.
+    clear_device_error();
 
     initialized_ = true;
 
@@ -260,7 +259,6 @@ void MetalContext::initialize(
     rtoptions().resolve_mesh_coords_to_chip_ids(this->get_system_mesh());
     if (rtoptions().get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
         TT_FATAL(!rtoptions().get_profiler_enabled(), "Both DPRINT and Profiler cannot be enabled at the same time.");
-        rtoptions().set_disable_dma_ops(true);  // DMA is not thread-safe
         dprint_server_ = std::make_unique<DPrintServer>(this, *this->env_, num_hw_cqs, dispatch_core_config_);
     }
     // Emulated devices have no firmware for the watcher to poll; skip it. A null
@@ -279,7 +277,7 @@ void MetalContext::initialize(
     }
 
     if (rtoptions().get_profiler_enabled()) {
-        profiler_state_manager_ = std::make_unique<ProfilerStateManager>(MetalEnvAccessor(*this->env_).impl());
+        profiler_state_manager_ = std::make_unique<ProfilerStateManager>(*this);
     }
 
     data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
@@ -302,6 +300,19 @@ void MetalContext::initialize(
     // Set internal routing for active ethernet cores, this is required for our FW to run
     if (has_flag(get_fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) &&
         !get_cluster().is_mock_or_emulated()) {
+        // Only Wormhole non-Galaxy clusters reach remote chips through UMD ethernet gateways.
+        if (tt_fabric::is_tt_fabric_config(get_fabric_config()) && get_cluster().arch() == tt::ARCH::WORMHOLE_B0 &&
+            !get_cluster().is_galaxy_cluster()) {
+            // The channel lookup reads the fabric routing tables. A control plane rebuilt after SetFabricConfig (e.g.
+            // by initialize_control_plane()) has none until DeviceManager configures fabric, so configure it here.
+            this->initialize_fabric_config();
+            // Pin UMD's remote-transfer cores here, before the watcher attaches and firmware launches: UMD does not
+            // lock its core list against concurrent remote transfers.
+            for (const auto& [mmio_chip, eth_chans] :
+                 tt_fabric::get_remote_transfer_dispatch_channels(this->get_control_plane(), get_cluster())) {
+                get_cluster().configure_ethernet_cores_for_remote_transfers(mmio_chip, eth_chans);
+            }
+        }
         get_cluster().set_internal_routing_info_for_ethernet_cores(this->get_control_plane(), true);
     }
 
@@ -350,16 +361,19 @@ void MetalContext::teardown() {
         data_collector_->DumpData();
         data_collector_.reset();
     }
+    if (host_transfer_stats_->enabled()) {
+        host_transfer_stats_->log_summary();
+        host_transfer_stats_->reset();
+    }
 
     if (dprint_server_) {
         if (!get_cluster().is_mock_or_emulated()) {
             dprint_server_->detach_devices();
         }
         dprint_server_.reset();
-        rtoptions().set_disable_dma_ops(false);
     }
 
-    if (!get_cluster().is_mock_or_emulated()) {
+    if (watcher_server_) {
         watcher_server_->detach_devices();
     }
     watcher_server_.reset();
@@ -373,6 +387,7 @@ void MetalContext::teardown() {
     if (profiler_state_manager_) {
         profiler_state_manager_.reset();
     }
+    host_capture::release(*this);
 
     teardown_dispatch_state();
 
@@ -426,8 +441,8 @@ MetalContext& MetalContext::instance(ContextId context_id) {
             }
         }
         create_default_instance_implicit_locked();
-        register_handlers_locked();
         instance = g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire);
+        register_handlers_locked(/*silicon_cluster_open=*/!instance->rtoptions().get_mock_enabled());
     }
     return *instance;
 }
@@ -448,34 +463,27 @@ ContextId MetalContext::create_default_instance_implicit_locked() {
     instance->env_owned_ = true;
 
     g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
-    // Seed the per-context BuildEnvManager slot with this context's HAL on first call,
-    // no-op thereafter. Using the by-HAL form (rather than get_instance(ContextId)) avoids
-    // re-entering MetalContext::instance() while we hold g_instance_mutex.
-    BuildEnvManager::seed_if_unseeded_with_hal(DEFAULT_CONTEXT_ID, instance->hal());
     return DEFAULT_CONTEXT_ID;
 }
 
 ContextId MetalContext::create_instance(MetalEnv& env_to_use) {
     std::lock_guard lock(g_instance_mutex);
-    register_handlers_locked();
+    const bool silicon = !MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled();
+    register_handlers_locked(/*silicon_cluster_open=*/silicon);
 
     // Allow only one instance connected to a silicon cluster
-    if (!MetalEnvAccessor(env_to_use).impl().get_rtoptions().get_mock_enabled()) {
+    if (silicon) {
         if (g_instances[DEFAULT_CONTEXT_ID.get()].load(std::memory_order_acquire) != nullptr) {
             TT_THROW("Only one silicon MetalContext instance may exist; context_id 0 is already in use.");
         }
         MetalContext* instance = new MetalContext(DEFAULT_CONTEXT_ID, env_to_use);
         g_instances[DEFAULT_CONTEXT_ID.get()].store(instance, std::memory_order_release);
-        // Seed the per-context BuildEnvManager slot with this context's HAL on first call.
-        // By-HAL form avoids re-entering MetalContext::instance() while holding g_instance_mutex.
-        BuildEnvManager::seed_if_unseeded_with_hal(DEFAULT_CONTEXT_ID, instance->hal());
         return DEFAULT_CONTEXT_ID;
     }
 
     ContextId context_id = find_free_context_id_locked();
     MetalContext* instance = new MetalContext(context_id, env_to_use);
     g_instances[context_id.get()].store(instance, std::memory_order_release);
-    BuildEnvManager::seed_if_unseeded_with_hal(context_id, instance->hal());
     return context_id;
 }
 
@@ -496,8 +504,6 @@ void MetalContext::destroy_instance(bool check_device_count, ContextId context_i
     // Only store to g_instance after the instance is deleted to allow MetalContext::instance() calls during teardown to
     // return the old instance.
     g_instances[index].store(nullptr, std::memory_order_release);
-    // Free the slot so a recycled context_id reseeds fresh.
-    BuildEnvManager::destroy_for_context(context_id);
 }
 
 void MetalContext::destroy_all_instances(bool check_device_count) {
@@ -506,15 +512,17 @@ void MetalContext::destroy_all_instances(bool check_device_count) {
     }
 }
 
-void MetalContext::register_handlers_locked() {
+void MetalContext::register_handlers_locked(bool silicon_cluster_open) {
     if (!registered_handlers) {
-        std::atexit([]() {
-            // Don't check device count because the destruction order is complicated and we can't guarantee that the
-            // client isn't holding onto devices on process exit.
-            MetalContext::destroy_all_instances(false);
-        });
+        // Registered first so it runs after destroy_all_instances.
+        install_simulator_termination_handler();
+        register_exit_teardown();
         registered_handlers = true;
+    } else if (silicon_cluster_open && !teardown_registered_after_silicon_open) {
+        // Re-register: the statics ~Cluster uses (UMD's TLB tables) were built after the first registration.
+        register_exit_teardown();
     }
+    teardown_registered_after_silicon_open = teardown_registered_after_silicon_open || silicon_cluster_open;
 }
 
 void MetalContext::teardown_dispatch_state() {
@@ -527,9 +535,11 @@ void MetalContext::teardown_dispatch_state() {
 MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_env) :
     env_(&metal_env), context_id_(context_id) {
     check_context_id(context_id);
+    build_env_manager_ = std::make_unique<BuildEnvManager>(hal());
     // Construct before the dispatch managers: dispatch core (re)initialization queries it to exclude
     // claimed service cores from the FD pool.
     service_core_manager_ = std::make_unique<internal::ServiceCoreManager>(MetalEnvAccessor(*this->env_).impl(), *this);
+    host_transfer_stats_ = std::make_unique<HostTransferStats>(rtoptions().get_host_transfer_stats_enabled());
     device_manager_ = std::make_unique<DeviceManager>(metal_env, *this);
 }
 
@@ -588,7 +598,12 @@ DispatchCoreConfig MetalContext::resolve_dispatch_core_config(
 }
 
 dispatch_core_manager& MetalContext::get_dispatch_core_manager() {
-    TT_FATAL(dispatch_core_manager_, "Trying to get dispatch_core_manager before initializing it.");
+    if (!dispatch_core_manager_) {
+        constexpr const char* reason = "Trying to get dispatch_core_manager before initializing it.";
+        // The context is already unusable. Throwing lets gtest continue and hold the Zebu job.
+        (void)release_simulator_session(1 /*exit_code*/, reason);
+        TT_FATAL(false, "{}", reason);
+    }
     return *dispatch_core_manager_;
 }
 
@@ -783,6 +798,14 @@ void MetalContext::init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker
 
 thread_local MetalContext::CommandQueueIdStack MetalContext::command_queue_id_stack_for_thread_;
 
+uint8_t MetalContext::current_command_queue_id_for_thread() {
+    if (!MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
+        return 0;
+    }
+    const auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
+    return cq_stack.empty() ? 0 : cq_stack.back();
+}
+
 MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() {
     return MetalContext::command_queue_id_stack_for_thread_;
 }
@@ -799,6 +822,26 @@ bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
     CoreCoord virtual_coord = get_cluster().get_virtual_coordinate_from_logical_coordinates(id, coord, core_type);
     return get_cluster().is_ethernet_core(virtual_coord, id) || get_cluster().is_worker_core(virtual_coord, id) ||
            get_cluster().is_dram_core(virtual_coord, id) || get_cluster().is_dispatch_core(virtual_coord, id);
+}
+
+void MetalContext::report_device_error(const std::string& message) {
+    log_error(tt::LogMetal, "{}", message);
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    if (!device_error_detected_.load(std::memory_order_relaxed)) {
+        device_error_message_ = message;
+        device_error_detected_.store(true, std::memory_order_release);
+    }
+}
+
+std::string MetalContext::device_error_message() const {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    return device_error_message_;
+}
+
+void MetalContext::clear_device_error() {
+    std::lock_guard<std::mutex> lock(device_error_mutex_);
+    device_error_message_.clear();
+    device_error_detected_.store(false, std::memory_order_release);
 }
 
 void MetalContext::on_dispatch_timeout_detected() {

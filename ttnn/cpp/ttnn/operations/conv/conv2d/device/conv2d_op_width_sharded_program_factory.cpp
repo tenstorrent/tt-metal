@@ -2,8 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <functional>
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include "ttnn/operations/conv/conv2d/conv2d_op_program_factory_common.hpp"
@@ -12,13 +15,17 @@
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/workload_descriptor.hpp>
+#include "ttnn/tensor/tensor_utils.hpp"
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include "ttnn/operations/compute_throttle_utils.hpp"
 
 namespace ttnn::prim {
@@ -184,7 +191,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     if (has_bias) {
         // Tensor bias is of shape {output_channels}
         TT_FATAL(bias.has_value(), "Bias tensor must be provided when has_bias is true");
-        TT_FATAL(bias.value().buffer() != nullptr, "Bias tensor buffer must not be null");
+        TT_FATAL(bias.value().is_allocated(), "Bias tensor buffer must not be null");
         auto bias_shape_without_padding = bias.value().logical_shape();
         TT_FATAL(bias_shape_without_padding[0] == 1, "Bias should have batch == 1");
     }
@@ -207,8 +214,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         a.storage_type() == ttnn::StorageType::DEVICE && b.storage_type() == ttnn::StorageType::DEVICE,
         "Operands to large matmul need to be on device!");
     TT_FATAL(a.device() == b.device(), "Operands to conv need to be on the same device!");
-    TT_FATAL(
-        a.buffer() != nullptr && b.buffer() != nullptr, "Operands to conv need to be allocated in buffers on device!");
+    TT_FATAL(a.is_allocated() && b.is_allocated(), "Operands to conv need to be allocated in buffers on device!");
     if (has_bias) {
         TT_FATAL(bias.value().storage_type() == ttnn::StorageType::DEVICE, "Bias should be on device");
         TT_FATAL(bias.value().device() == a.device(), "Bias should be on the same device as act tensor");
@@ -310,7 +316,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         num_blocks_output_w,
         num_blocks_weight_w);
 
-    TT_FATAL(output.buffer() != nullptr, "Output buffer should be allocated on device!");
+    TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
 
     uint32_t out_subblock_num_tiles = out_subblock_h_ntiles * out_subblock_w_ntiles;
     TT_FATAL(out_subblock_num_tiles <= 8, "Need to ensure that matmul partials fit in dst");
@@ -361,54 +367,28 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         (uint32_t)weights_noc,
         (uint32_t)device->arch());
 
-    // Sequential semaphore IDs match the order in which CreateSemaphore would have
-    // allocated them; the framework realises desc.semaphores in this order on cache miss.
-    uint32_t act_mcast_sender_semaphore = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = act_mcast_sender_semaphore,
-        .core_ranges = all_cores,
-        .initial_value = 0,  // 0 == INVALID
-    });
-    uint32_t act_mcast_receiver_semaphore = static_cast<uint32_t>(desc.semaphores.size());
-    desc.semaphores.push_back(SemaphoreDescriptor{
-        .id = act_mcast_receiver_semaphore,
-        .core_ranges = all_cores,
-        .initial_value = 0,  // 0 == INVALID
-    });
+    const SkipMcast skip_mcast = conv_skip_mcast(parallelization_config, a.memory_config().memory_layout());
+    const bool skip_activation_mcast = skip_mcast.skip_activation_mcast;
 
-    CoreCoord act_mcast_start_core_logical(0, 0);
-    CoreCoord act_mcast_end_core_logical(all_cores.bounding_box().end_coord.x, all_cores.bounding_box().end_coord.y);
-    auto act_mcast_start = device->worker_core_from_logical_core(act_mcast_start_core_logical);
-    auto act_mcast_end = device->worker_core_from_logical_core(act_mcast_end_core_logical);
-
-    // Swap multicast coordinates if using NOC_1 for proper addressing
-    // NOC_0 and NOC_1 have inverted coordinate systems on some architectures
-    if (act_noc == tt::tt_metal::NOC::NOC_1) {
-        std::swap(act_mcast_start, act_mcast_end);
-        log_debug(
-            tt::LogOp,
-            "Conv2D: Swapped mcast coords for NOC_1: start=({},{}), end=({},{})",
-            act_mcast_start.x,
-            act_mcast_start.y,
-            act_mcast_end.x,
-            act_mcast_end.y);
+    const CoreRangeSet all_reader_cores_set(all_reader_cores);
+    std::optional<ttnn::kernel_lib::host::Mcast> activation_mcast;
+    if (!skip_activation_mcast) {
+        activation_mcast.emplace(
+            *device,
+            ttnn::kernel_lib::host::McastConfig{
+                .noc = act_noc,
+                .handshake = true,
+                .handshake_cores = all_cores,
+                .data_ready = dataflow_kernel_lib::DataReadySignal::Flag},
+            all_reader_cores_set,
+            /*receiver_group_size=*/all_reader_cores_set.num_cores(),
+            ttnn::kernel_lib::host::McastRotatingSenderConfig{});
     }
 
     TT_FATAL(act_block_h_datums % 2 == 0, "2 Indices are packed in one uint32_t word.");
 
     std::map<std::string, std::string> writer_defines;
-    std::map<std::string, std::string> writer_mcast_sender_defines;
     std::map<std::string, std::string> compute_defines;
-
-    const SkipMcast skip_mcast = conv_skip_mcast(parallelization_config, a.memory_config().memory_layout());
-    const bool skip_activation_mcast = skip_mcast.skip_activation_mcast;
-    const bool skip_weights_mcast = skip_mcast.skip_weights_mcast;
-    if (skip_activation_mcast) {
-        reader_defines["SKIP_MCAST"] = "1";
-    }
-    if (skip_weights_mcast) {
-        writer_mcast_sender_defines["SKIP_MCAST"] = "1";
-    }
 
     bool pack_relu = fused_activation.has_value() && fused_activation.value().op_type == unary::UnaryOpType::RELU;
     if (fused_activation.has_value() && !pack_relu) {
@@ -441,6 +421,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // populated by the reader kernel.
     const uint32_t reader_indices_actual_page_size = conv_reader_indices_buffer->page_size();
     std::vector<CBInfo> cb_info = get_cb_info(
+        *device,
         compute_kernel_config,
         block_config,
         p_config,
@@ -464,7 +445,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // output, READER_INDICES on the workload-scoped indices buffer) and patches
     // their addresses on cache hits — no per-op UpdateDynamicCircularBufferAddress
     // override needed.
-    const CoreRangeSet all_reader_cores_set(all_reader_cores);
     emit_cb_descriptors(cb_info, desc, all_reader_cores_set, a.buffer(), output.buffer(), conv_reader_indices_buffer);
     std::vector<uint32_t> compute_kernel_args = {
         act_block_w_ntiles,                         // in0_block_w
@@ -524,12 +504,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         (uint32_t)input_num_cores,
         (uint32_t)num_blocks_act_h_per_core,
         (uint32_t)per_core_num_blocks_act_w,
-        (uint32_t)act_mcast_sender_semaphore,
-        (uint32_t)act_mcast_receiver_semaphore,
-        (uint32_t)act_mcast_start.x,
-        (uint32_t)act_mcast_start.y,
-        (uint32_t)act_mcast_end.x,
-        (uint32_t)act_mcast_end.y,
         (uint32_t)act_block_num_tiles * tt::tile_size(tilized_act_df),
         (uint32_t)output_num_cores,
         (uint32_t)all_reader_cores.size(),
@@ -568,8 +542,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         log_debug(tt::LogOp, "activation_kernel_compile_args[{}] = {}", index, activation_kernel_compile_args[index]);
     }
 
-    tt::tt_metal::TensorAccessorArgs(b.buffer()).append_to(weights_kernel_compile_args);
-    tt::tt_metal::TensorAccessorArgs(bias ? bias->buffer() : nullptr).append_to(weights_kernel_compile_args);
+    tt::tt_metal::TensorAccessorArgs(b.mesh_tensor()).append_to(weights_kernel_compile_args);
+    tt::tt_metal::TensorAccessorArgs(ttnn::as_optional_mesh_tensor(bias)).append_to(weights_kernel_compile_args);
 
     KernelDescriptor act_kernel_desc;
     act_kernel_desc.kernel_source = activation_kernel_path;
@@ -611,21 +585,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     };
 
     auto full_core_grid = device->compute_with_storage_grid_size();
-    std::vector<uint32_t> act_mcast_noc_y;
-    std::vector<uint32_t> act_mcast_noc_x;
-
-    act_mcast_noc_x.reserve(full_core_grid.x);
-    for (uint32_t core_index = 0; core_index < full_core_grid.x; core_index++) {
-        act_mcast_noc_x.push_back(device->worker_core_from_logical_core(CoreCoord(core_index, 0)).x);
-    }
-
-    act_mcast_noc_y.reserve(full_core_grid.y);
-    for (uint32_t core_index = 0; core_index < full_core_grid.y; core_index++) {
-        act_mcast_noc_y.push_back(device->worker_core_from_logical_core(CoreCoord(0, core_index)).y);
-    }
-
-    tt::tt_metal::Buffer* weights_buffer = b.buffer();
-    tt::tt_metal::Buffer* bias_buffer = bias ? bias->buffer() : nullptr;
+    const auto& weights_tensor = b.mesh_tensor();
     auto total_num_active_cores = std::max(input_num_cores, output_num_cores);
     auto total_num_cores = all_reader_cores.size();
     act_kernel_desc.runtime_args.reserve(total_num_cores);
@@ -638,13 +598,6 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             core_y,
             full_core_grid.x,  // num_cores_x
         };
-
-        // Mcast X Lookup table
-        rt_args.insert(rt_args.end(), act_mcast_noc_x.begin(), act_mcast_noc_x.end());
-
-        // Mcast Y Lookup Table
-        rt_args.insert(rt_args.end(), act_mcast_noc_y.begin(), act_mcast_noc_y.end());
-
         act_kernel_desc.runtime_args.emplace_back(CoreCoord(core_x, core_y), std::move(rt_args));
 
         // Weights kernel is not placed on inactive cores.  Weights[1] is the
@@ -657,9 +610,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             KernelDescriptor::RTArgList weights_rt_args;
             weights_rt_args.reserve(4);
             weights_rt_args.push_back(static_cast<uint32_t>(core_index * weight_block_w_ntiles));
-            weights_rt_args.push_back(weights_buffer);
-            if (bias_buffer != nullptr) {
-                weights_rt_args.push_back(bias_buffer);
+            weights_rt_args.push_back(weights_tensor);
+            if (bias.has_value()) {
+                weights_rt_args.push_back(bias->mesh_tensor());
             } else {
                 weights_rt_args.push_back(uint32_t{0});
             }
@@ -674,6 +627,15 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     // after this function returns.
     post_conv2d_op_memory_checks_descriptor(desc, operation_attributes, tensor_args, reader_indices_actual_page_size);
 
+    if (activation_mcast.has_value()) {
+        activation_mcast->attach(
+            desc,
+            "activation_mcast",
+            std::array{std::ref(act_kernel_desc)},
+            static_cast<uint32_t>(desc.semaphores.size()));
+    } else {
+        ttnn::kernel_lib::host::attach_absent_mcast(act_kernel_desc, "activation_mcast");
+    }
     desc.kernels.push_back(std::move(act_kernel_desc));
     desc.kernels.push_back(std::move(weights_kernel_desc));
     desc.kernels.push_back(std::move(compute_kernel_desc));

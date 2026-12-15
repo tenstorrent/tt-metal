@@ -45,6 +45,13 @@ void kernel_main() {
     constexpr auto reduce_type = unpack_fp32_active ? PoolType::SUM : PoolType::AVG;
     constexpr auto reduce_fp32_mode = unpack_fp32_active ? ReduceFp32Mode::Accurate : ReduceFp32Mode::Fast;
     DataflowBuffer dfb_reduce(dfb::reduce);
+    DataflowBuffer dfb_inp(dfb_inp_id);
+    DataflowBuffer dfb_x2(dfb::x2);
+    DataflowBuffer dfb_out(dfb::out);
+#ifdef FUSE_PRE_ADD
+    DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_res(dfb::res);
+#endif
     constexpr auto in0_input =
         ckl::input(dfb::in0, ckl::WaitPolicy::PerBlockSize, ckl::PopPolicy::PerBlockSize, ckl::InputTileMapping::Block);
 #ifdef FUSE_PRE_ADD
@@ -71,13 +78,13 @@ void kernel_main() {
                 in0_input,
                 res_input,
                 ckl::output(dfb_inp_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
-                squaring_shape);
+                squaring_shape, dfb_in0, dfb_res, dfb_inp);
         } else {
             ckl::add<
                 in0_input,
                 res_input,
                 ckl::output(dfb_inp_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
-                squaring_shape);
+                squaring_shape, dfb_in0, dfb_res, dfb_inp);
         }
 #endif
 
@@ -85,11 +92,13 @@ void kernel_main() {
             ckl::unary<
                 ckl::Square<>,
                 input_squared,
-                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(squaring_shape);
+                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+                squaring_shape, dfb_inp, dfb_x2);
         } else {
             ckl::square<
                 input_squared,
-                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(squaring_shape);
+                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+                squaring_shape, dfb_inp, dfb_x2);
         }
 
         /*
@@ -105,7 +114,7 @@ void kernel_main() {
             dfb::out,
             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-            reduce_fp32_mode>(compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+            reduce_fp32_mode>(dfb_x2, dfb_reduce, dfb_out, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
 
         /*
          * sum(x)
@@ -120,7 +129,7 @@ void kernel_main() {
             dfb::out,
             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-            reduce_fp32_mode>(compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+            reduce_fp32_mode>(dfb_inp, dfb_reduce, dfb_out, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
     }
     dfb_reduce.pop_front(1);
 }

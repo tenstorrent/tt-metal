@@ -9,8 +9,8 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -46,6 +46,14 @@ struct UpdatePaddedKvCacheDeviceOperation {
         // KV dedup: second axis to also shard the cache across. The input stays TP-replicated and each chip
         // persists only its own 1/tp window; the axes linearize to one block-cyclic axis of size sp*tp.
         std::optional<uint32_t> tp_axis;
+        // Input row window (tokens, multiples of 32): write rows [input_row_offset, input_row_offset +
+        // input_rows) of every head of `input`, as if that slice were the input. Lets a batched prefill
+        // step write each request's KV from the stacked input without a slice. input_rows is hashed; the
+        // offset is a runtime arg. nullopt input_rows = every row from the offset on.
+        uint32_t input_row_offset = 0;
+        std::optional<uint32_t> input_rows;
+        // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
+        std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -62,8 +70,6 @@ struct UpdatePaddedKvCacheDeviceOperation {
         std::optional<Tensor> valid_global;
         // Optional tiled BF16 RoPE input: fuse packing and untilization into the row-major cache write.
         std::optional<Tensor> rope;
-        // Optional FP32 scales: selects mixed-field ROW_MAJOR FP8 packing.
-        std::optional<Tensor> scales;
     };
 
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -140,6 +146,8 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<ttnn::Tensor>& scales = std::nullopt);
+    uint32_t input_row_offset = 0,
+    std::optional<uint32_t> input_rows = std::nullopt,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

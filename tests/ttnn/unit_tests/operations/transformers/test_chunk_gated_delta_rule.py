@@ -23,7 +23,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from models.experimental.gated_attention_gated_deltanet.torch_functional.delta_rule_ops import (
     l2_norm,
     recurrent_gated_delta_rule,
@@ -32,11 +32,15 @@ from tests.ttnn.utils_for_testing import check_with_pcc
 
 CHUNK = 32  # the phased op's supported chunk size (Ct=1); 64 splits the WY matrix (see fused_chunk.py)
 
-# The simulator runs are much slower than silicon (roughly x100),
-# so the long cases run on hardware only.
-_SIM = bool(os.environ.get("TT_METAL_SIMULATOR"))
-_hw_only = pytest.mark.skipif(_SIM, reason="hardware test only: too slow on the simulator for the coverage it adds")
-REPEATS = 0 if _SIM else 8  # extra multicast runs per shape, to give a non-deterministic race a chance to show
+# The chunk-64 phased prep program (Ct=2) exceeds the kernel-config buffer when the watcher is compiled in: its three
+# compute binaries alone are 62 KB of the 69 KB there. The production chunk size is 32.
+_no_watcher = pytest.mark.skipif(
+    bool(os.environ.get("TT_METAL_WATCHER")),
+    reason="chunk-64 prep binaries exceed the kernel-config buffer under the watcher",
+)
+REPEATS = (
+    8  # extra multicast runs per shape in test_scan_mcast_repeats, to give a non-deterministic race a chance to show
+)
 
 # Measured:
 PCC_O = 0.99999
@@ -65,9 +69,10 @@ PCC_STATE = 0.99999
 # Tensor parallelism (TP) distributes both head sets, so (Hk/TP, HV/TP) and the GQA group
 # drive the shape of the kernel inputs.
 # Hk = 16 caps TP at 16 for every model in the family.
-# BH = batch * HV/TP determines the amount of work per core in the scan part. In consequence,
-# the test skips a shape whose BH exceeds the grid. On an 11x10 Blackhole chip that is for
-# the hv128_tp1 case only (128 heads > 110 cores).
+# BH = batch * HV/TP determines the amount of work per core in the scan part. The phased scan
+# takes one core per head, so above the grid (hv128_tp1's 128 heads, or batch 16 at TP-4, on an
+# 11x10 Blackhole chip) the op runs the shape as fused head waves; the test skips a shape only
+# when no fused geometry exists for it either (the op's wave plan is empty).
 # Note that hv128_tp1 is a rather unrealistic deployment (2.4T model with TP1).
 # --------------------------------------------------------------------------------------------
 _QWEN_GDN_HK = 16  # linear_num_key_heads, invariant across the family
@@ -80,6 +85,8 @@ _REGIME_SHAPES = [
     pytest.param(1, 16, 48, 128, 128, id="single_dev"),  # Qwen3.6-27B single-device shape (GQA group 3)
     pytest.param(1, 12, 12, 128, 128, id="no_gqa"),  # no GQA: group 1, so the head-map is the identity
     pytest.param(2, 4, 12, 128, 128, id="batch2"),  # batch > 1: BH = 24 independent scans
+    pytest.param(8, 4, 12, 128, 128, id="batch8"),  # BH = 96: more heads than one program holds
+    pytest.param(16, 4, 12, 128, 128, id="batch16"),  # BH = 192: more heads than the grid has cores
     pytest.param(1, 4, 12, 128, 64, id="v64"),  # Small V: V=64
     pytest.param(1, 4, 12, 128, 32, id="v32"),  # Small V: V=32
 ]
@@ -196,6 +203,116 @@ def test_gated_delta_attn_seq_golden_matches_documented_scan():
     torch.testing.assert_close(actual_state, expected_state)
 
 
+def _gated_delta_attn_seq_inputs(batch_heads, num_chunks, with_initial_state, seed):
+    """Inputs for gated_delta_attn_seq at the only size it accepts (C = Dk = Dv = 128)."""
+    gen = torch.Generator().manual_seed(seed)
+    C = Dk = Dv = 128
+
+    def r(*shape):
+        return torch.randn(*shape, generator=gen) * 0.1
+
+    # Well-conditioned unit-lower-triangular L, and the inverse of each of its 32x32 diagonal blocks.
+    L_unit = (
+        torch.eye(C).expand(batch_heads, num_chunks, C, C)
+        + torch.tril(r(batch_heads, num_chunks, C, C), diagonal=-1) * 0.1
+    )
+    L_inv = torch.cat([torch.linalg.inv(L_unit[..., i : i + 32, i : i + 32]) for i in range(0, C, 32)], dim=-2)
+    inputs = dict(
+        L_unit=L_unit,
+        v_beta_sc=r(batch_heads, num_chunks, C, Dv),
+        k_bd_sc=r(batch_heads, num_chunks, C, Dk),
+        intra_attn=torch.tril(r(batch_heads, num_chunks, C, C)),
+        q_decay=r(batch_heads, num_chunks, C, Dk),
+        k_decay_t=r(batch_heads, num_chunks, Dk, C),
+        dl_exp=torch.rand(batch_heads, num_chunks, 1, 1, generator=gen) * 0.5 + 0.5,
+        L_inv=L_inv,
+    )
+    initial_state = r(batch_heads, Dk, Dv) if with_initial_state else None
+    return inputs, initial_state
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2, 3, 4], ids=lambda n: f"NC{n}")
+@pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
+def test_gated_delta_attn_seq_vs_golden(device, num_chunks, with_initial_state):
+    """Device gated_delta_attn_seq vs its golden.
+
+    The reader seeds the starting state (loaded, or zero-filled when there is none) into its own CB,
+    which compute reads on chunk 0; on later chunks compute reads the state it carried over itself.
+    NC = 1 covers the seed alone; NC >= 2 covers the hand-off from the seed to the carried state.
+    The op runs twice with fresh inputs, so the second run hits the program cache.
+    """
+    batch_heads = 3
+    golden = ttnn.get_golden_function(ttnn.transformer.gated_delta_attn_seq)
+
+    def dev(t):
+        return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    for run in range(2):
+        inputs, initial_state = _gated_delta_attn_seq_inputs(
+            batch_heads, num_chunks, with_initial_state, seed=100 * num_chunks + 10 * with_initial_state + run
+        )
+        out_tt, state_tt = ttnn.transformer.gated_delta_attn_seq(
+            **{name: dev(t) for name, t in inputs.items()},
+            initial_state=dev(initial_state) if initial_state is not None else None,
+        )
+        out_ref, state_ref = golden(**inputs, initial_state=initial_state)
+
+        ok_o, pcc_o = check_with_pcc(out_ref, ttnn.to_torch(out_tt), 0.999)
+        ok_s, pcc_s = check_with_pcc(state_ref, ttnn.to_torch(state_tt), 0.999)
+        print(f"\nrun {run}: PCC output={pcc_o} final_state={pcc_s}")
+        assert ok_o, f"run {run}: output vs golden: {pcc_o}"
+        assert ok_s, f"run {run}: final_state vs golden: {pcc_s}"
+
+
+@pytest.mark.parametrize("num_chunks", [1, 4], ids=lambda n: f"NC{n}")
+def test_gated_delta_attn_seq_honors_math_fidelity(device, num_chunks):
+    """compute_kernel_config.math_fidelity reaches the kernel: HiFi4 must be measurably closer to the
+    fp32 golden than HiFi2. PCC cannot see this (the HiFi2 error is mostly a uniform shrink of the
+    state), so compare relative L2 error instead."""
+    golden = ttnn.get_golden_function(ttnn.transformer.gated_delta_attn_seq)
+    inputs, initial_state = _gated_delta_attn_seq_inputs(1, num_chunks, True, seed=7)
+    ref_out, ref_state = golden(
+        **{name: t.double() for name, t in inputs.items()}, initial_state=initial_state.double()
+    )
+
+    def dev(t):
+        return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    def rel_err(got, want):
+        return ((ttnn.to_torch(got).double() - want).norm() / want.norm()).item()
+
+    errors = {}
+    for fidelity in (ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi4):
+        config = ttnn.init_device_compute_kernel_config(device.arch(), math_fidelity=fidelity, fp32_dest_acc_en=True)
+        out_tt, state_tt = ttnn.transformer.gated_delta_attn_seq(
+            **{name: dev(t) for name, t in inputs.items()},
+            initial_state=dev(initial_state),
+            compute_kernel_config=config,
+        )
+        errors[fidelity] = (rel_err(out_tt, ref_out), rel_err(state_tt, ref_state))
+    print(f"relative L2 error (output, state): {errors}")
+
+    hifi2, hifi4 = errors[ttnn.MathFidelity.HiFi2], errors[ttnn.MathFidelity.HiFi4]
+    assert hifi4[0] < 0.5 * hifi2[0], f"output: HiFi4 {hifi4[0]} not below HiFi2 {hifi2[0]}"
+    assert hifi4[1] < 0.5 * hifi2[1], f"final_state: HiFi4 {hifi4[1]} not below HiFi2 {hifi2[1]}"
+
+
+def test_gated_delta_attn_seq_requires_fp32_dest(device, expect_error):
+    """The kernel and its buffers are Float32, so a 16-bit Dest is rejected rather than run."""
+    inputs, initial_state = _gated_delta_attn_seq_inputs(1, 1, True, seed=7)
+
+    def dev(t):
+        return ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)
+    with expect_error(RuntimeError, "requires compute_kernel_config.fp32_dest_acc_en = true"):
+        ttnn.transformer.gated_delta_attn_seq(
+            **{name: dev(t) for name, t in inputs.items()},
+            initial_state=dev(initial_state),
+            compute_kernel_config=config,
+        )
+
+
 def _const_tiles(device, chunk_size=CHUNK):
     """The op's constant tiles (mirrors qwen36 fused_chunk.build_fused_const_tiles).
 
@@ -221,7 +338,7 @@ def _const_tiles(device, chunk_size=CHUNK):
 
 @pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
 @pytest.mark.parametrize("batch, num_k_heads, num_v_heads, key_dim, val_dim", _REGIME_SHAPES)
-@pytest.mark.parametrize("seq_len", [CHUNK, 128, pytest.param(256, marks=_hw_only)], ids=lambda v: f"T{v}")
+@pytest.mark.parametrize("seq_len", [CHUNK, 128, 256], ids=lambda v: f"T{v}")
 @pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
 def test_chunk_vs_recurrent_reference(
     device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, with_initial_state
@@ -236,7 +353,7 @@ def test_chunk_vs_recurrent_reference(
 @pytest.mark.parametrize("batch, num_k_heads, num_v_heads, key_dim, val_dim", _QWEN_FAMILY_SHAPES)
 @pytest.mark.parametrize(
     "seq_len",
-    [CHUNK, pytest.param(128, marks=_hw_only), pytest.param(256, marks=_hw_only)],
+    [CHUNK, 128, 256],
     ids=lambda v: f"T{v}",
 )
 @pytest.mark.parametrize("with_initial_state", [False, True], ids=["s0=0", "s0=rand"])
@@ -261,8 +378,15 @@ def _check_vs_recurrent_reference(
     ), f"num_v_heads ({num_v_heads}) must be a multiple of num_k_heads ({num_k_heads}) for the GQA head-map"
 
     grid = device.compute_with_storage_grid_size()
-    if B * num_v_heads > grid.x * grid.y:
-        pytest.skip(f"BH={B * num_v_heads} exceeds the {grid.x}x{grid.y} grid (scan needs a core per head)")
+    BH = B * num_v_heads
+    if BH > grid.x * grid.y:
+        # Above the grid the phased scan cannot run (one core per head) and the op dispatches the fused head
+        # waves instead; the shape is out of reach only when no fused geometry fits it at all.
+        from ttnn._ttnn.operations import transformer as _t
+
+        waves = _t.chunk_gdn_fused_wave_plan(grid.x, grid.y, BH, -(-T // CHUNK), Dv // 32)[0]
+        if not waves:
+            pytest.skip(f"BH={BH} exceeds the {grid.x}x{grid.y} grid and no fused geometry fits it (no wave plan)")
 
     # Inputs in the op's numeric regime: q/k L2-normalized upstream (the GDN layer normalizes over
     # the head dim), beta in (0,1) from a sigmoid, g <= 0 from -softplus.
@@ -381,32 +505,24 @@ def _run_op(device, tensors, const_tiles, initial_state, chunk_size, use_mcast):
 # The last three rows are the branches the shared-input transfer counts actually differ on --
 # K != V changes the ck/kc counts, chunk_size=64 makes Ct=2, and T == chunk_size makes NC==1 a
 # single-chunk handshake with no steady state. All three are supported and verified bit-exact.
-@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
-@pytest.mark.parametrize(
-    "batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast",
-    [
-        (1, 4, 12, 128, 128, 256, 32, True),  # TP-4 per-device shape: BH=12 -> NV=4, fan-out 3
-        (1, 16, 48, 128, 128, 128, 32, True),  # single-device Qwen3.6 shape: BH=48 -> NV=2, fan-out 1
-        pytest.param(
-            2, 16, 48, 128, 128, 256, 32, False, marks=_hw_only
-        ),  # batched prefill: BH=96 -> NV=1, plain reader
-        (1, 4, 12, 64, 128, 256, 32, True),  # K != V: kd/q_decay/k_dec_t shrink, v_beta does not
-        (1, 4, 12, 128, 128, 256, 64, True),  # chunk_size=64 -> Ct=2: two tile-rows per chunk
-        (1, 4, 12, 128, 128, 32, 32, True),  # T == chunk_size -> NC==1: single-chunk handshake
-        (1, 4, 12, 128, 64, 256, 32, True),  # small V: Ct*Vt < 3, the prep mask-slot capacity regime
-    ],
-    ids=[
-        "tp4",
-        "single_dev",
-        "nv1_plain",
-        "k_ne_v",
-        "chunk64_ct2",
-        "nc1",
-        "small_v",
-    ],
-)
-@pytest.mark.parametrize("with_initial_state", [False, True])
-def test_scan_mcast_bit_exact(
+_SCAN_MCAST_CASES = [
+    pytest.param(1, 4, 12, 128, 128, 256, 32, True, id="tp4"),  # TP-4 per-device shape: BH=12 -> NV=4, fan-out 3
+    pytest.param(
+        1, 16, 48, 128, 128, 128, 32, True, id="single_dev"
+    ),  # single-device Qwen3.6: BH=48 -> NV=2, fan-out 1
+    pytest.param(2, 16, 48, 128, 128, 256, 32, False, id="nv1_plain"),  # batched prefill: BH=96 -> NV=1, plain reader
+    pytest.param(1, 4, 12, 64, 128, 256, 32, True, id="k_ne_v"),  # K != V: kd/q_decay/k_dec_t shrink, v_beta does not
+    pytest.param(
+        1, 4, 12, 128, 128, 256, 64, True, id="chunk64_ct2", marks=_no_watcher
+    ),  # chunk_size=64 -> Ct=2: two tile-rows per chunk
+    pytest.param(1, 4, 12, 128, 128, 32, 32, True, id="nc1"),  # T == chunk_size -> NC==1: single-chunk handshake
+    pytest.param(1, 4, 12, 128, 64, 256, 32, True, id="small_v"),  # small V: Ct*Vt < 3, the prep mask-slot regime
+]
+_SCAN_MCAST_PARAMS = "batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast"
+
+
+def _check_scan_mcast(
+    repeats,
     device,
     batch,
     num_k_heads,
@@ -475,10 +591,33 @@ def test_scan_mcast_bit_exact(
     # deterministic (verified: 12 identical-config runs are bit-identical), so re-running only the
     # multicast arm against the same plain-reader reference is the cheap way to buy that power —
     # every repeat is a program-cache hit.
-    for rep in range(REPEATS):
+    for rep in range(repeats):
         o_rep, fs_rep = _run_op(device, tensors, const_tiles, s0, chunk, use_mcast=True)
         assert torch.equal(o_on, o_rep), f"multicast o not reproducible on repeat {rep + 1}: race"
         assert torch.equal(fs_on, fs_rep), f"multicast final_state not reproducible on repeat {rep + 1}: race"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
+@pytest.mark.parametrize(_SCAN_MCAST_PARAMS, _SCAN_MCAST_CASES)
+@pytest.mark.parametrize("with_initial_state", [False, True])
+def test_scan_mcast_bit_exact(
+    device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast, with_initial_state
+):
+    """Multicast on vs off: bit-identical o and final state, and the toggle recompiles only the scan prim."""
+    shape = (batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast)
+    _check_scan_mcast(0, device, *shape, with_initial_state)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="phased chunk_gated_delta_rule is Blackhole-only")
+@pytest.mark.parametrize(_SCAN_MCAST_PARAMS, _SCAN_MCAST_CASES)
+@pytest.mark.parametrize("with_initial_state", [False, True])
+def test_scan_mcast_repeats(
+    device, batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast, with_initial_state
+):
+    """test_scan_mcast_bit_exact, then the multicast arm REPEATS more times against its first result: a semaphore race
+    is non-deterministic, so one comparison has little power. The simulator legs leave it out (ttsim-skip-list.yaml)."""
+    shape = (batch, num_k_heads, num_v_heads, key_dim, val_dim, seq_len, chunk, want_mcast)
+    _check_scan_mcast(REPEATS, device, *shape, with_initial_state)
 
 
 # The kernels run one arithmetic (HiFi4, fp32 destination accumulation, no approx) on every path;
@@ -553,6 +692,19 @@ def test_compute_kernel_config_contract(device, expect_error, make_program_confi
         with expect_error(RuntimeError, "HiFi4 with fp32 destination accumulation"):
             _run_with_compute_config(device, tensors, const_tiles, pc, ttnn.WormholeComputeKernelConfig(**kwargs))
             pytest.fail(f"{name} was accepted; the op must reject arithmetic other than the one it was validated at")
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="chunk_gated_delta_rule is Blackhole-only")
+@pytest.mark.parametrize("chunk_size", [48, 96, 128])
+def test_chunk_size_contract(device, expect_error, chunk_size):
+    """The kernels are validated at one and two tile rows per chunk; any other chunk_size, a multiple of
+    32 or not, is rejected."""
+    (q, k, v, g, beta), (eye, tril, ones, masks) = _small_inputs(device)
+    with expect_error(RuntimeError, "chunk_size must be 32 or 64"):
+        ttnn.transformer.chunk_gated_delta_rule(
+            q, k, v, g, beta, chunk_size=chunk_size, eye=eye, tril=tril, ones=ones, masks=masks
+        )
+        pytest.fail(f"chunk_size {chunk_size} was accepted; the op supports 32 and 64 only")
 
 
 # --------------------------------------------------------------------------------------------

@@ -16,8 +16,8 @@
 #include <fmt/core.h>
 
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
-#include <umd/device/pcie/pci_device.hpp>
-#include <umd/device/tt_device/tt_device.hpp>
+#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd/tt_device/tt_device.hpp>
 
 namespace {
 
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
 
     const int pci_device_id = pci_device_ids.at(device_index);
     std::unique_ptr<tt::umd::TTDevice> tt_device = tt::umd::TTDevice::create(pci_device_id);
-    tt_device->init_tt_device();
+    tt_device->init_device();
 
     tt::tt_metal::DispatchTelemetry telemetry(*tt_device);
     while (true) {

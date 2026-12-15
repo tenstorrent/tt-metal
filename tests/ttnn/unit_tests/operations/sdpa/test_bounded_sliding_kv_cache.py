@@ -158,7 +158,6 @@ def _run_decode_walk(device, sliding_window, use_modulo_kwarg, decode_steps, sca
 # ── Positive: cache_position_modulo makes bounded cache correct ────────────
 
 
-@pytest.mark.timeout(180)
 def test_bounded_sliding_kv_cache_position_modulo_round_trip(device):
     """With ``cache_position_modulo=sliding_window`` set, the bounded cache addresses
     correctly across multiple wrap cycles; PCC ≥ 0.99 at every step."""
@@ -176,7 +175,6 @@ def test_bounded_sliding_kv_cache_position_modulo_round_trip(device):
 # ── Negative: without the kwarg, positions past sliding_window clobber block 0 ──
 
 
-@pytest.mark.timeout(180)
 def test_bounded_sliding_kv_cache_without_modulo_clobbers(device):
     """Without ``cache_position_modulo``, positions past sliding_window route through
     the zero-padded page_table tail and collapse onto physical block 0 — silently
@@ -271,10 +269,41 @@ def test_paged_update_cache_modulo_must_be_multiple_of_block_size(device, expect
         )
 
 
+def test_paged_update_cache_modulo_must_fit_page_table(device, expect_error):
+    """``cache_position_modulo`` wider than ``page_table_width * block_size`` must fail: the kernel
+    would look up page-table entries past the end of the table."""
+    torch.manual_seed(3)
+    num_users = 1
+    num_kv_heads = 1
+    block_size = 32
+    head_dim = 128
+    num_blocks = 8
+    page_table_width = 4
+
+    cache_torch = torch.randn(num_blocks, num_kv_heads, block_size, head_dim).bfloat16().float()
+    cache_tt = ttnn.Tensor(cache_torch, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+
+    page_table = torch.arange(page_table_width, dtype=torch.int32).reshape(num_users, page_table_width)
+    page_table_tt = ttnn.Tensor(page_table, ttnn.int32).to(device)
+    cache_idxs_tt = ttnn.Tensor(torch.zeros(num_users, dtype=torch.int32), ttnn.int32).to(device)
+
+    x = torch.randn([1, num_users, num_kv_heads, head_dim]).bfloat16().float()
+    x_padded = torch.nn.functional.pad(x, (0, 0, 0, 32 - num_kv_heads), "constant", 0)
+    xt = _sharded_kv_input(device, x_padded)
+
+    with expect_error(RuntimeError, "cache_position_modulo .* must fit in max_num_blocks_per_seq"):
+        ttnn.experimental.paged_update_cache(
+            cache_tt,
+            xt,
+            update_idxs_tensor=cache_idxs_tt,
+            page_table=page_table_tt,
+            cache_position_modulo=6 * block_size,  # fits the 8-block pool, not the 4-entry page table
+        )
+
+
 # ── paged_fill_cache: long prefill with wrap survives the last cache_position_modulo tokens ──
 
 
-@pytest.mark.timeout(60)
 def test_paged_fill_cache_bounded_capacity_wrap(device):
     """A prefill of length > cache_position_modulo, written with the kwarg set, must
     leave the cache holding *exactly* the last cache_position_modulo tokens (each at
@@ -337,7 +366,6 @@ def test_paged_fill_cache_bounded_capacity_wrap(device):
     assert eq, f"Bounded fill_cache wrap mismatch: {msg}"
 
 
-@pytest.mark.timeout(60)
 def test_paged_fill_cache_valid_seq_len_tensor_skips_padding_tail(device):
     """Padded prefill + valid_seq_len_tensor must keep the last real window, not padding.
 
@@ -440,7 +468,6 @@ def test_paged_fill_cache_valid_seq_len_tensor_skips_padding_tail(device):
     assert eq2, f"valid_seq_len_tensor refresh mismatch: {msg2}"
 
 
-@pytest.mark.timeout(30)
 def test_paged_fill_cache_valid_seq_len_tensor_rejects_multi_element(device, expect_error):
     """API contract: valid_seq_len_tensor must be a single scalar element."""
     block_size = 32

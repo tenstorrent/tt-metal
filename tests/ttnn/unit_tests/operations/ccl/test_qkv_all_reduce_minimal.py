@@ -12,7 +12,7 @@ import os
 
 from conftest import is_6u
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
-from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
+from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from tracy import signpost
 
 from tests.ttnn.utils_for_testing import assert_with_pcc
@@ -20,10 +20,7 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 from tests.ttnn.nightly.unit_tests.operations.matmul.test_matmul_1d_gather_in0 import (
     round_up,
 )
-from models.demos.llama3_70b_galaxy.tt.model_config import (
-    PREFETCHER_NOC1_GRID,
-)
-from models.demos.llama3_70b_galaxy.tt.model_config import set_tg_attention_config
+from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import PREFETCHER_NOC1_GRID, set_tg_attention_config
 
 
 RING_CRS = ttnn.CoreRangeSet(

@@ -25,7 +25,9 @@ dense MLP path is byte-for-byte unchanged.
 - The **27B** variants (Qwen3.5-27B, Qwen3.6-27B and Qwen3.8-27B) run on a
   **P150x4** (a `(1, 4)` Blackhole mesh) using **4-way tensor parallelism (TP)**.
   The TP path needs `FABRIC_1D` for the cross-device collectives (all-reduce /
-  reduce-scatter) and a trace region for the captured chunk-outer prefill trace.
+  reduce-scatter) and a trace region for the captured prefill traces: the chunk-outer
+  trace and, in vLLM serving, one masked-bucket trace per prompt bucket (two for a
+  bucket that a KV block boundary falls inside).
 - **Qwen3.6-27B and Qwen3.8-27B also run at TP=8** on a `(1, 8)` mesh (`P150x8`),
   the Galaxy configuration. Because these checkpoints have only **4 KV heads**,
   TP=8 cannot give each device its own head: each head is instead **replicated
@@ -135,6 +137,27 @@ Two execution variants exist per ISL, identified by the test id prefix:
 
 Single-user TP decode runs **MTP speculative decode by default**. Set
 `QWEN36_SPEC=0` to turn it off and fall back to plain single-token decode.
+
+Multi-user TP decode with up to 8 users also runs MTP speculative decode by
+default. All users' verify rows share one 32-row tile, so the draft length K
+shrinks as the batch grows (B=2: K=11, B=4: K=7, B=8: K=3); batches above 8 run
+plain batched decode (the automatic policy keeps K >= 3). The traced draft chain and the traced reseed run for every
+batch size. Knobs:
+
+- `QWEN36_SPEC=0` — plain decode.
+- `QWEN36_SPEC_DRAFT_LEN=<K>` — override K (must keep B x (K+1) <= 32).
+- `QWEN36_SPEC_EAGER_DRAFTER=1` — run the drafter eagerly instead of as a recorded
+  trace (default 0; for A/B, same tokens).
+- `QWEN36_SPEC_TIMING=1` — per-phase timing lines.
+- `QWEN36_SPEC_BATCH_DISTINCT=1` — distinct prompts per user in the batched demo
+  cases.
+
+```bash
+# Batched spec decode demo cases (B=2/4/8 at 128 tokens, B=4/8 at 4k, B=8 at 8k/16k)
+pytest models/demos/blackhole/qwen36/demo/text_demo.py -v -s -k "spec_128_b8"
+# Batched spec decode unit tests (lossless vs plain greedy, determinism, traced == eager)
+pytest models/demos/blackhole/qwen36/tests/test_spec_batched.py
+```
 
 Run the preferred traced cases (the env vars above must already be exported):
 

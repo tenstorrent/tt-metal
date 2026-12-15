@@ -55,12 +55,12 @@ from .packing import (
     MINIMAX_H3_MIN_DURATION,
 )
 from .packing_ref2va import (
-    MINIMAX_H3_MAX_REFERENCE_AUDIOS,
-    MINIMAX_H3_MAX_REFERENCE_IMAGES,
-    MINIMAX_H3_MAX_REFERENCE_VIDEOS,
-    MINIMAX_H3_MAX_REFERENCES,
     MiniMaxH3PreparedReference,
     MiniMaxH3Reference,
+    MiniMaxH3ReferenceClip,
+    check_reference_clip,
+    check_reference_clips,
+    check_reference_kinds,
     prepare_reference_frames,
     prepare_reference_image,
     prepare_reference_waveform,
@@ -83,29 +83,26 @@ MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS = math.ceil(
 )
 
 
-def check_references(references: Sequence[MiniMaxH3Reference]) -> list[str]:
+def check_references(references: Sequence[MiniMaxH3Reference], audio_sampling_rate: int | None = None) -> list[str]:
     """Validate a ``references`` list against the documented per-request limits.
 
-    Returns the modality of each entry, in request order. The "audio cannot be
-    alone" rule is the reference's: an audio reference has to be paired with at
-    least one image or video, because a ref2va request with no visual reference has
-    nothing to condition the picture on.
+    A waveform without its own ``sample_rate`` is at ``audio_sampling_rate``; when that is None too,
+    its duration is unknown and only its count is checked. Returns the modality of each entry, in
+    request order.
     """
-    if not references:
-        raise ValueError("ref2va needs at least one reference; use a t2va call for text-only requests")
-
-    kinds = [reference_kind(index, entry) for index, entry in enumerate(references)]
-    for kind, limit in (
-        ("image", MINIMAX_H3_MAX_REFERENCE_IMAGES),
-        ("video", MINIMAX_H3_MAX_REFERENCE_VIDEOS),
-        ("audio", MINIMAX_H3_MAX_REFERENCE_AUDIOS),
-    ):
-        if kinds.count(kind) > limit:
-            raise ValueError(f"H3 accepts at most {limit} {kind} references, got {kinds.count(kind)}")
-    if len(kinds) > MINIMAX_H3_MAX_REFERENCES:
-        raise ValueError(f"H3 accepts at most {MINIMAX_H3_MAX_REFERENCES} references in total, got {len(kinds)}")
-    if set(kinds) == {"audio"}:
-        raise ValueError("an audio reference must be paired with at least one image or video reference")
+    kinds = [reference_kind(index, entry) for index, entry in enumerate(references or [])]
+    check_reference_kinds(kinds)
+    clips = []
+    for index, (kind, entry) in enumerate(zip(kinds, references)):
+        if kind == "video":
+            duration_s = len(entry.video) / entry.fps
+        elif kind == "audio" and (entry.sample_rate or audio_sampling_rate):
+            duration_s = entry.audio.shape[-1] / (entry.sample_rate or audio_sampling_rate)
+        else:
+            duration_s = None
+        check_reference_clip(f"references[{index}]", kind, duration_s)
+        clips.append(MiniMaxH3ReferenceClip(kind, duration_s, entry.has_audio))
+    check_reference_clips(clips)
     return kinds
 
 
@@ -154,7 +151,7 @@ def prepare_references(
     LANCZOS rescale onto its encode size. Frames handed over at 24 fps and already at
     that canvas therefore reach the VAE untouched, which is the parity-exact route.
     """
-    check_references(references)
+    check_references(references, audio_sampling_rate)
     num_frames = resolve_num_frames(references, num_frames, audio_sampling_rate)
 
     prepared = [

@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <umd/device/types/arch.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-umd/types/arch.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "llrt/get_platform_architecture.hpp"
@@ -36,13 +37,17 @@ TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromMockToRealHardwareWithDevi
     // and reinitializes base objects (cluster_, hal_) with real hardware
     experimental::disable_mock_mode();
     EXPECT_FALSE(experimental::is_mock_mode_registered());
-    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+    // "Real" hardware is the simulator when TT_METAL_SIMULATOR is set. Read the environment directly rather than
+    // rtoptions, whose target the cluster copies, so a restore that wrongly picks the target still fails here.
+    const tt::TargetDevice real_target =
+        std::getenv("TT_METAL_SIMULATOR") != nullptr ? tt::TargetDevice::Simulator : tt::TargetDevice::Silicon;
+    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
 
     // Create real hardware device - verifies full reinitialization worked correctly
     // including cleanup and reinitialization of device-specific data structures
     {
         auto real_device = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
-        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
         real_device->close();
         real_device.reset();
     }
@@ -55,11 +60,15 @@ TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromRealToMockHardware) {
         GTEST_SKIP() << "No TT hardware detected - skipping real-to-mock transition test";
     }
 
+    // "Real" hardware is the simulator when TT_METAL_SIMULATOR is set (see NIGHTLY_SwitchFromMockToRealHardware above).
+    const tt::TargetDevice real_target =
+        std::getenv("TT_METAL_SIMULATOR") != nullptr ? tt::TargetDevice::Simulator : tt::TargetDevice::Silicon;
+
     // Phase 1: Create real hardware device
     {
         auto real_device = distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
         ASSERT_NE(real_device, nullptr);
-        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
         real_device->close();
         real_device.reset();
     }
@@ -81,14 +90,14 @@ TEST_F(MockDeviceAPINightlyFixture, NIGHTLY_SwitchFromRealToMockHardware) {
     // Phase 4: Switch back to real hardware
     experimental::disable_mock_mode();
     EXPECT_FALSE(experimental::is_mock_mode_registered());
-    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+    EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
 
     // Phase 5: Verify real hardware works again
     {
         auto real_device2 =
             distributed::MeshDevice::create(distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
         ASSERT_NE(real_device2, nullptr);
-        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), tt::TargetDevice::Silicon);
+        EXPECT_EQ(MetalContext::instance().get_cluster().get_target_device_type(), real_target);
         real_device2->close();
         real_device2.reset();
     }

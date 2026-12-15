@@ -5,6 +5,7 @@
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -12,12 +13,14 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "impl/allocator/algorithms/free_list_opt.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include "distributed/mesh_device_impl.hpp"
 
 #include <llrt/hal.hpp>
 #include "llrt/llrt.hpp"
@@ -60,6 +63,9 @@ void ServiceCoreManagerImpl::claim(IDevice* device, const std::vector<CoreCoord>
         state.fd_compute_grid = device->compute_with_storage_grid_size();
     }
 
+    // Bump before the loop below: a duplicate core TT_FATALs midway, after earlier cores are claimed.
+    claims_generation_.fetch_add(1, std::memory_order_acq_rel);
+
     // Init per-core allocator
     auto [base, size] = l1_service_range(env_.get_hal());
     const DeviceAddr dram_align = env_.get_hal().get_alignment(HalMemType::DRAM);
@@ -90,6 +96,37 @@ void ServiceCoreManagerImpl::release(IDevice* device, const std::vector<CoreCoor
                 core,
                 device->id());
         }
+    }
+    claims_generation_.fetch_add(1, std::memory_order_acq_rel);
+
+    // The device's compute grid grows back once its last claim is gone. Meshes that cached the capped grid in
+    // slow dispatch refresh now; in fast dispatch the grid stays the same and terminate refreshes them anyway.
+    if (!it->second.cores.empty() || env_.get_rtoptions().get_fast_dispatch()) {
+        return;
+    }
+    std::erase_if(capped_meshes_, [&](const std::weak_ptr<distributed::MeshDevice>& weak_mesh) {
+        // A closed mesh has no sub-device state left to refresh, even if something still holds it.
+        const auto mesh_device = weak_mesh.lock();
+        if (!mesh_device || !mesh_device->is_initialized()) {
+            return true;
+        }
+        const auto mesh_device_ids = mesh_device->get_device_ids();
+        if (std::find(mesh_device_ids.begin(), mesh_device_ids.end(), device->id()) == mesh_device_ids.end()) {
+            return false;
+        }
+        mesh_device->impl().refresh_compute_grid();
+        return std::none_of(mesh_device_ids.begin(), mesh_device_ids.end(), [this](ChipId id) {
+            return get_safe_compute_grid(id).has_value();
+        });
+    });
+}
+
+void ServiceCoreManagerImpl::track_capped_mesh(const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    const bool tracked = std::any_of(capped_meshes_.begin(), capped_meshes_.end(), [&](const auto& weak_mesh) {
+        return weak_mesh.lock() == mesh_device;
+    });
+    if (!tracked) {
+        capped_meshes_.push_back(mesh_device);
     }
 }
 
@@ -136,7 +173,10 @@ std::vector<CoreCoord> ServiceCoreManagerImpl::get_claimable_cores(IDevice* devi
     return available;
 }
 
-void ServiceCoreManagerImpl::on_device_close(ChipId device_id) { devices_.erase(device_id); }
+void ServiceCoreManagerImpl::on_device_close(ChipId device_id) {
+    devices_.erase(device_id);
+    claims_generation_.fetch_add(1, std::memory_order_acq_rel);
+}
 
 bool ServiceCoreManagerImpl::has_any_claims() const {
     for (const auto& [id, state] : devices_) {
@@ -285,6 +325,9 @@ void ServiceCoreManager::wait_done(IDevice* device, CoreCoord core) const { pimp
 ServiceCoreManagerImpl& ServiceCoreManager::impl() { return *pimpl_; }
 const ServiceCoreManagerImpl& ServiceCoreManager::impl() const { return *pimpl_; }
 
-ServiceCoreManager& service_core_manager() { return MetalContext::instance().get_service_core_manager(); }
+// Returns the ServiceCoreManager of the MetalContext that owns `mesh_device`.
+ServiceCoreManager& service_core_manager(distributed::MeshDevice& mesh_device) {
+    return mesh_device.impl().metal_context().get_service_core_manager();
+}
 
 }  // namespace tt::tt_metal::internal

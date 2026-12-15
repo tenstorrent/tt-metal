@@ -11,55 +11,6 @@
 ////////////////////////////////////////
 // clang-format off
 /**
- * Initializes the transaction ID starts array where each element in the array is the start transaction ID for a
- * receiver channel
- *
- * Return value: constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS>
- *
- * | Template Argument                | Description                              | Type                  | Valid Range                        |
- * |----------------------------------|------------------------------------------|-----------------------|------------------------------------|
- * | NUM_RECEIVER_CHANNELS            | number of receiver channels              | size_t                | 1 to MAX_NUM_RECEIVER_CHANNELS - 1 |
- * | NUM_TRANSACTION_IDS_PER_CHANNEL  | number of transaction IDs per channel    | size_t                | 1 to 16                            |
- */
-// clang-format on
-template <size_t NUM_RECEIVER_CHANNELS, size_t NUM_TRANSACTION_IDS_PER_CHANNEL>
-constexpr auto initialize_receiver_channel_trid_starts() -> std::array<uint8_t, NUM_RECEIVER_CHANNELS> {
-    std::array<uint8_t, NUM_RECEIVER_CHANNELS> arr{};
-    size_t trid_start = 0;
-    for (size_t i = 0; i < NUM_RECEIVER_CHANNELS; i++) {
-        arr[i] = trid_start;
-        trid_start += NUM_TRANSACTION_IDS_PER_CHANNEL;
-    }
-    return arr;
-}
-
-// clang-format off
-/**
- * constexpr function that will take the first n elements from an input array and assign those values
- * to a constexpr output array
- *
- * Return value: constexpr std::array<T, NUM_TO_TAKE>
- *
- * | Template Argument     | Description                              | Type                  | Valid Range      |
- * |-----------------------|------------------------------------------|-----------------------|------------------|
- * | NUM_TO_TAKE           | output array size in elem, also equal to | size_t                | 1 to max<size_t> |
- * |                       | the number of elements to take from the  |                       |                  |
- * |                       | input array                              |                       |                  |
- * | IN_ARRAY_SIZE         | size of input array, in elements         | size_t                | 1 to max<size_t> |
- * | T                     | element type                             | <typename>            | -----            |
- */
-// clang-format on
-template <size_t NUM_TO_TAKE, size_t IN_ARRAY_SIZE, typename T>
-constexpr auto take_first_n_elements(const std::array<T, IN_ARRAY_SIZE>& arr_in) -> std::array<T, NUM_TO_TAKE> {
-    std::array<T, NUM_TO_TAKE> arr{};
-    for (size_t i = 0; i < NUM_TO_TAKE; i++) {
-        arr[i] = arr_in[i];
-    }
-    return arr;
-}
-
-// clang-format off
-/**
  * Fills an array at compile time with a given value
  *
  * Return value: constexpr std::array<T, N>

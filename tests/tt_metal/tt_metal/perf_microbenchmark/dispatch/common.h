@@ -8,19 +8,19 @@
 #include <cstdint>
 #include <unordered_map>
 #include <random>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
-#include "tt_metal.hpp"
+#include "tt-metalium/execution/slow_dispatch.hpp"
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "tt_metal/impl/dispatch/command_queue_common.hpp"
 
 #include "llrt.hpp"
-#include "env_lib.hpp"
-#include <tt-metalium/tt_align.hpp>
+#include "common/env_lib.hpp"
+#include <tt-metalium/utils/math.hpp>
 
 #include "llrt/hal.hpp"
 #include "tt_metal/impl/context/metal_context.hpp"
@@ -34,12 +34,13 @@
 #include "dispatch/device_command_calculator.hpp"
 #include "command_queue_fixture.hpp"
 #include "tests/tt_metal/tt_metal/common/mesh_dispatch_fixture.hpp"
-#include "tt_metal/impl/dispatch/system_memory_manager.hpp"
+#include "tt_metal/impl/dispatch/host_cq.hpp"
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
 #include "host_api/temp_quasar_api.hpp"
 #include "tt_metal/impl/dispatch/host_device_transfer.hpp"
+#include "distributed/mesh_device_impl.hpp"
 
 namespace tt::tt_metal::tt_dispatch_tests::Common {
 
@@ -577,16 +578,6 @@ inline void DeviceData::overflow_check(distributed::MeshDevice::IDevice* device)
     }
 }
 
-// Forward declare the accessor
-// This accessor class provides test access to private members
-// of FDMeshCommandQueue
-class FDMeshCQTestAccessor {
-public:
-    static tt_metal::SystemMemoryManager& sysmem(tt_metal::distributed::FDMeshCommandQueue& cq) {
-        return cq.reference_sysmem_manager();
-    }
-};
-
 namespace DeviceDataUpdater {
 
 // Update DeviceData for linear write
@@ -1023,27 +1014,34 @@ inline tt_metal::KernelHandle create_sd_cq_kernel(
             .defines = defines});
 }
 
-// Quasar simulator exposes only 64 MB as physical DRAM memory; addresses above this alias back into the same physical
-// space even though the bank is configured as 1 GB. Code that places data in DRAM on Quasar must keep it within this 64
-// MB window to avoid aliasing collisions.
-static constexpr uint32_t QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE = 1u << 26;  // 64 MB
+// The Quasar 1x3, 2x3 and 2x3_DISPATCH emulators back 64 MiB of DRAM per channel. Their soc descriptors declare
+// 1 GiB, but an offset at or above 64 MiB wraps onto the low 64 MiB. tt-metal clamps the descriptor's DRAM size to
+// 64 MiB on these models (qa_emulator_models.hpp), so the allocator, dram_size_per_channel() and both watchers see
+// 64 MiB on every run. Test code that places DRAM data by hand must still stay below 64 MiB itself.
+static constexpr uint32_t QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE = 1u << 26;  // 64 MiB
 
-// DRAM addresses and sizes for the command queue on the Quasar simulator. Issue queue (8 MB) and completion queue (8
-// MB) sit at [48, 56) and [56, 64) MB respectively, exactly reaching the physical DRAM window size limit.
-static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_BASE = 0x3000000u;  // 48 MB
-static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_SIZE = 0x800000;    // 8 MB
+// DRAM addresses and sizes for the command queue on the Quasar simulator. Issue queue (8 MiB) and completion queue
+// (8 MiB) sit at [48, 56) and [56, 64) MiB, ending at the top of the emulator's 64 MiB DRAM channel.
+static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_BASE = 0x3000000u;  // 48 MiB
+static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_SIZE = 0x800000;    // 8 MiB
 static constexpr uint32_t QUASAR_SIMULATION_COMPLETION_QUEUE_BASE =
-    QUASAR_SIMULATION_ISSUE_QUEUE_BASE + QUASAR_SIMULATION_ISSUE_QUEUE_SIZE;   // 56 MB
-static constexpr uint32_t QUASAR_SIMULATION_COMPLETION_QUEUE_SIZE = 0x800000;  // 8 MB
+    QUASAR_SIMULATION_ISSUE_QUEUE_BASE + QUASAR_SIMULATION_ISSUE_QUEUE_SIZE;   // 56 MiB
+static constexpr uint32_t QUASAR_SIMULATION_COMPLETION_QUEUE_SIZE = 0x800000;  // 8 MiB
 static_assert(
     QUASAR_SIMULATION_COMPLETION_QUEUE_BASE + QUASAR_SIMULATION_COMPLETION_QUEUE_SIZE <=
         QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE,
-    "CQ overruns Quasar simulator physical DRAM window");
+    "CQ overruns the Quasar emulator's 64 MiB DRAM channel");
 
 inline bool is_quasar_sim() {
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     return rtoptions.get_simulator_enabled() &&
            tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR;
+}
+
+// The qsr.s1 chiplet model (grendel_qsr1 ATT map): only the four corner Tensix tiles of its 8x4 grid are live.
+inline bool is_quasar_sparse_sim() {
+    const auto att_map = tt::tt_metal::MetalContext::instance().rtoptions().get_noc_att_map();
+    return is_quasar_sim() && att_map.has_value() && *att_map == "grendel_qsr1";
 }
 
 // Honour an explicit TT_METAL_DRAM_BACKED_CQ value, otherwise retain the DRAM-backed default required by the Quasar
@@ -1090,7 +1088,7 @@ protected:
     // and command-buffer helpers so derived fixtures
     // only implement workload-specific planning
     tt_metal::distributed::FDMeshCommandQueue* fdcq_ = nullptr;
-    tt_metal::SystemMemoryManager* mgr_ = nullptr;
+    tt_metal::HostCq* cq_ = nullptr;  // device_'s CQ that fdcq_ drives
     distributed::MeshDevice::IDevice* device_ = nullptr;
 
     // HW properties
@@ -1138,17 +1136,17 @@ protected:
         send_to_all_ = cfg_.send_to_all;
 
         // Initialize common pointers
-        auto& mcq = mesh_device_->mesh_command_queue();
+        auto& mcq = mesh_device_->mesh_command_queue(0);
         fdcq_ = &dynamic_cast<distributed::FDMeshCommandQueue&>(mcq);
-        device_ = mesh_device_->get_devices()[0];
-        mgr_ = &device_->sysmem_manager();  // Use Chip 0's SystemMemoryManager
+        device_ = mesh_device_->impl().get_devices()[0];
+        cq_ = &host_cq(*device_, fdcq_->id());
 
         if (Common::is_quasar_sim()) {
             TT_FATAL(
-                mgr_->is_dram_backed() == Common::is_quasar_cq_dram_backed(),
-                "Quasar CQ backing configuration mismatch: SystemMemoryManager reports DRAM-backed={}, "
+                cq_backing(*device_).is_dram_backed() == Common::is_quasar_cq_dram_backed(),
+                "Quasar CQ backing configuration mismatch: the CQ backing reports DRAM-backed={}, "
                 "but the test policy expects DRAM-backed={}",
-                mgr_->is_dram_backed(),
+                cq_backing(*device_).is_dram_backed(),
                 Common::is_quasar_cq_dram_backed());
         }
 
@@ -1182,6 +1180,11 @@ protected:
     }
 
     CoreRange worker_range(const CoreCoord& first_worker, bool multi_core = true) const {
+        if (Common::is_quasar_sparse_sim()) {
+            // The qsr.s1 model exposes only the four corner tiles of an 8x4 grid: a multi-tile rectangle
+            // contains stub tiles that never acknowledge, so keep the multicast destination a single tile.
+            return CoreRange{first_worker, first_worker};
+        }
         if (Common::is_quasar_sim()) {
             const CoreCoord worker_grid = device_->compute_with_storage_grid_size();
             const CoreCoord last_worker = multi_core ? CoreCoord{worker_grid.x - 1, worker_grid.y - 1} : first_worker;
@@ -1193,7 +1196,7 @@ protected:
 
     // SD (slow dispatch) issue + completion queue sizes. Must fit in one device's hugepage slot
     // (MAX_DEV_CHANNEL_SIZE = 256 MB) on WH/BH; an even 50/50 split gives 128 MB each. Quasar's default
-    // DRAM-backed policy uses fixed 8 MB queues in its 64 MB physical-DRAM window. An explicit
+    // DRAM-backed policy uses fixed 8 MiB queues at the top of the emulator's 64 MiB DRAM channel. An explicit
     // TT_METAL_DRAM_BACKED_CQ=0 uses the same mapped-host split as WH/BH.
     uint32_t sd_issue_queue_size() const {
         return Common::is_quasar_cq_dram_backed() ? QUASAR_SIMULATION_ISSUE_QUEUE_SIZE
@@ -1214,12 +1217,12 @@ protected:
         uint32_t avail = 0;
         while (avail < total_expected_cq_payload) {
             const auto [completion_q_write_ptr_16B, completion_q_write_toggle] =
-                split_ptr_toggle(mgr_->completion_queue_wait_front(fdcq_->id(), exit_condition));
+                split_ptr_toggle(cq_->completion_queue_wait_front(exit_condition));
             const uint32_t completion_q_write_ptr = completion_q_write_ptr_16B << 4;
-            const uint32_t completion_q_read_ptr = mgr_->get_completion_queue_read_ptr(fdcq_->id());
-            const uint32_t completion_q_read_toggle = mgr_->get_completion_queue_read_toggle(fdcq_->id());
-            const uint32_t completion_q_base = mgr_->get_issue_queue_limit(fdcq_->id());
-            const uint32_t limit = mgr_->get_completion_queue_limit(fdcq_->id());  // offset of end, in bytes
+            const uint32_t completion_q_read_ptr = cq_->completion_queue_read_ptr();
+            const uint32_t completion_q_read_toggle = cq_->completion_queue_read_toggle();
+            const uint32_t completion_q_base = cq_->issue_queue_limit();
+            const uint32_t limit = cq_->completion_queue_limit();  // offset of end, in bytes
 
             if (completion_q_write_toggle == completion_q_read_toggle) {
                 avail = (completion_q_write_ptr > completion_q_read_ptr)
@@ -1303,7 +1306,7 @@ protected:
         // PHASE 3: Reserve and write commands
         // Reserve a continuous block in the system memory issue queue for all commands across all iterations
         // This memory is mapped and visible to the device's prefetcher kernel
-        void* cmd_buffer_base = mgr_->issue_queue_reserve(total_cmd_bytes, fdcq_->id());
+        void* cmd_buffer_base = cq_->issue_queue_reserve(total_cmd_bytes);
 
         // Use DeviceCommand helper (HugepageDeviceCommand) to write to the issue queue memory
         // Two stage command construction:
@@ -1337,7 +1340,7 @@ protected:
         // between test fixtures possibly because the previously issued commands
         // are not completed before next firmware launch
         HostMemDeviceCommand cmd(metal_ctx, cmd_calc.write_offset_bytes());
-        cmd.add_dispatch_wait(CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0, 0);
+        cmd.add_dispatch_wait(CQ_DISPATCH_CMD_WAIT_FLAG_BARRIER, 0, 0, 0);
         dc.add_data(cmd.data(), cmd.size_bytes(), cmd.size_bytes());
         entry_sizes.push_back(cmd.size_bytes());
 
@@ -1346,21 +1349,21 @@ protected:
 
         // PHASE 4: Submit and execute commands
         // Update host-side write pointer
-        // Tells the SystemMemoryManager that valid data exists in the issue queue upto this point
-        mgr_->issue_queue_push_back(dc.write_offset_bytes(), fdcq_->id());
+        // Tells the CQ that valid data exists in the issue queue up to this point
+        cq_->issue_queue_push_back(dc.write_offset_bytes());
 
         // Write the commands to the device-side fetch queue
         // This updates the read/write pointers in the Device's L1 memory, effectively
         // Signals to the prefetcher kernel that new commands are available to fetch
         const auto start = std::chrono::steady_clock::now();
         for (const uint32_t sz : entry_sizes) {
-            mgr_->fetch_queue_reserve_back(fdcq_->id());
-            mgr_->fetch_queue_write(sz, fdcq_->id());
+            cq_->fetch_queue_reserve_back();
+            cq_->fetch_queue_write(sz, /*stall_prefetcher=*/false);
         }
 
         // Wait for completion of the issued commands
         if (wait_for_completion) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(mesh_device_->mesh_command_queue(0));
         } else if (wait_for_host_writes) {
             uint32_t total_expected_cq_payload = device_data.size() * sizeof(uint32_t);
             // For host writes, wait until expected data is written into completion queue by dispatcher
@@ -1414,7 +1417,10 @@ inline std::map<std::string, std::string> make_sd_dispatch_defines(
     const tt_metal::NOC upstream_noc =
         (device_->arch() == tt::ARCH::QUASAR) ? tt_metal::NOC::NOC_0 : tt_metal::NOC::NOC_1;
     const auto upstream_virtual = device_->virtual_noc0_coordinate(upstream_noc, phys_spoof);
-    const auto downstream_virtual = device_->virtual_noc0_coordinate(tt_metal::NOC::NOC_0, CoreCoord{0, 0});
+    // The slow-dispatch harness has no downstream and no dispatch_s. Name the dispatcher's own tile
+    // for both instead of the {0,0} / (255,255) placeholders: the CQ kernels latch these coordinates
+    // at entry, and a placeholder has no address-map entry under ATT (the resolver traps on it).
+    const auto downstream_virtual = my_virtual;
 
     const bool cq_dram_backed = Common::is_quasar_cq_dram_backed();
     const std::string is_cq_dram_backed = cq_dram_backed ? "1" : "0";
@@ -1447,6 +1453,10 @@ inline std::map<std::string, std::string> make_sd_dispatch_defines(
         {"MAX_NUM_WORKER_SEMS", std::to_string(DispatchSettings::DISPATCH_MESSAGE_ENTRIES)},
         {"MAX_NUM_GO_SIGNAL_NOC_DATA_ENTRIES", std::to_string(DispatchSettings::DISPATCH_GO_SIGNAL_NOC_DATA_ENTRIES)},
         {"MCAST_GO_SIGNAL_ADDR", "0"},
+        {"MCAST_GO_RING_SIZE", "0"},  // The harness sends no gos.
+        // Workers report done for a go to the dispatcher that sent it.
+        {"GO_DONE_NOC_X", std::to_string(my_virtual.x)},
+        {"GO_DONE_NOC_Y", std::to_string(my_virtual.y)},
         {"UNICAST_GO_SIGNAL_ADDR", "0"},
         {"DISTRIBUTED_DISPATCHER", "0"},
         {"HOST_COMPLETION_Q_WR_PTR",
@@ -1510,8 +1520,8 @@ inline std::map<std::string, std::string> make_sd_dispatch_defines(
         {"UPSTREAM_NOC_Y", std::to_string(upstream_virtual.y)},
         {"DOWNSTREAM_NOC_X", std::to_string(downstream_virtual.x)},
         {"DOWNSTREAM_NOC_Y", std::to_string(downstream_virtual.y)},
-        {"DOWNSTREAM_SUBORDINATE_NOC_X", "255"},
-        {"DOWNSTREAM_SUBORDINATE_NOC_Y", "255"},
+        {"DOWNSTREAM_SUBORDINATE_NOC_X", std::to_string(downstream_virtual.x)},
+        {"DOWNSTREAM_SUBORDINATE_NOC_Y", std::to_string(downstream_virtual.y)},
         {"IS_D_VARIANT", "1"},
         {"IS_H_VARIANT", "1"},
     };
@@ -1557,8 +1567,8 @@ inline std::map<std::string, std::string> make_sd_prefetch_defines(
         {"UPSTREAM_NOC_Y", std::to_string(my_virtual.y)},
         {"DOWNSTREAM_NOC_X", std::to_string(downstream_virtual.x)},
         {"DOWNSTREAM_NOC_Y", std::to_string(downstream_virtual.y)},
-        {"DOWNSTREAM_SUBORDINATE_NOC_X", "255"},
-        {"DOWNSTREAM_SUBORDINATE_NOC_Y", "255"},
+        {"DOWNSTREAM_SUBORDINATE_NOC_X", std::to_string(downstream_virtual.x)},
+        {"DOWNSTREAM_SUBORDINATE_NOC_Y", std::to_string(downstream_virtual.y)},
         {"DOWNSTREAM_CB_BASE", std::to_string(dispatch_cb_base)},
         {"DOWNSTREAM_CB_LOG_PAGE_SIZE", std::to_string(DispatchSettings::DISPATCH_BUFFER_LOG_PAGE_SIZE)},
         {"DOWNSTREAM_CB_PAGES", std::to_string(dispatch_cb_pages)},

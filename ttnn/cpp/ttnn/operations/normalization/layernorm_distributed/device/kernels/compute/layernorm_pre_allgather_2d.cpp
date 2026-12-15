@@ -46,9 +46,17 @@ void kernel_main() {
     constexpr auto reduce_fp32_mode = unpack_fp32_active ? ReduceFp32Mode::Accurate : ReduceFp32Mode::Fast;
     DataflowBuffer dfb_inp(dfb_inp_id);
     DataflowBuffer dfb_reduce(dfb::reduce);
+    DataflowBuffer dfb_x2(dfb::x2);
+    DataflowBuffer dfb_out(dfb::out);
+#ifdef FUSE_PRE_ADD
+    DataflowBuffer dfb_in0(dfb::in0);
+    DataflowBuffer dfb_res(dfb::res);
+#endif
     constexpr uint32_t onetile = 1;
 #ifdef IS_MERGE_CORE
     DataflowBuffer dfb_zero(dfb::zero);
+    DataflowBuffer dfb_x2_merge(dfb::x2_merge);
+    DataflowBuffer dfb_out_final(dfb::out_final);
 #endif
 #ifdef FUSE_PRE_ADD
     constexpr auto in0_input =
@@ -76,13 +84,13 @@ void kernel_main() {
                 in0_input,
                 res_input,
                 ckl::output(dfb_inp_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
-                squaring_shape);
+                squaring_shape, dfb_in0, dfb_res, dfb_inp);
         } else {
             ckl::add<
                 in0_input,
                 res_input,
                 ckl::output(dfb_inp_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
-                squaring_shape);
+                squaring_shape, dfb_in0, dfb_res, dfb_inp);
         }
 #endif
 
@@ -90,11 +98,13 @@ void kernel_main() {
             ckl::unary<
                 ckl::Square<>,
                 input_squared,
-                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(squaring_shape);
+                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+                squaring_shape, dfb_inp, dfb_x2);
         } else {
             ckl::square<
                 input_squared,
-                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(squaring_shape);
+                ckl::output(dfb::x2, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>(
+                squaring_shape, dfb_inp, dfb_x2);
         }
 
         // BulkWaitBulkPop: All Wt tiles already in the buffer (see cumulative wait above)
@@ -106,7 +116,7 @@ void kernel_main() {
             dfb::out,
             compute_kernel_lib::ReduceInputPolicy::BulkWaitBulkPop,
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
-            reduce_fp32_mode>(compute_kernel_lib::ReduceInputBlockShape::row(Wt));
+            reduce_fp32_mode>(dfb_x2, dfb_reduce, dfb_out, compute_kernel_lib::ReduceInputBlockShape::row(Wt));
         dfb_inp.pop_front(Wt);
 
         // On a merge core, do a final sum over the column's partial statistics for this row and write
@@ -114,8 +124,6 @@ void kernel_main() {
         // whole block is gated at the preprocessor rather than on a runtime flag.
 #ifdef IS_MERGE_CORE
         {
-            DataflowBuffer dfb_x2_merge(dfb::x2_merge);
-            DataflowBuffer dfb_out_final(dfb::out_final);
             constexpr int dst0 = 0;
 
             // Wait for all num_cores_y tiles

@@ -17,21 +17,23 @@ from loguru import logger
 
 import ttnn
 from models.common.rmsnorm import RMSNorm
+from models.demos.blackhole.qwen36.tt import tp_common as tpc
+from models.demos.blackhole.qwen36.tt.draft_head import build_draft_head
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
+from models.demos.blackhole.qwen36.tt.spec_argmax_fused import ROWS, FusedShardArgmax
 from models.tt_transformers.tt.common import Mode
 
 
 def argmax_last(logits):
-    """argmax over the vocab dim for ONE row of drafter logits -> [1,1,1] uint32 ROW_MAJOR.
+    """argmax over the vocab dim of drafter logits -> [1,1,B,1] uint32 ROW_MAJOR (one id per row).
 
     ttnn.argmax needs ROW_MAJOR input: a TILE tensor takes a single-core internal-untilize path that
     is catastrophically slow on a 151k-wide vocab, so untilize multicore first. The GATHERED form:
-    ``logits`` is the full replicated [1,1,1,vocab] row. Reached through draft_argmax, which is what
-    both the eager draft step (SpeculativeDecoder._draft_argmax) and the traced chain
-    (Qwen36Model._draft_body) call, so the two pick their ids through byte-identical ops.
+    ``logits`` is the full replicated [1,1,B,vocab]. Reached through draft_argmax, which is what
+    every drafter step (spec_engine._drafter_body) calls, so all pick their ids through byte-identical ops.
     """
     u = ttnn.untilize(logits, use_multicore=True)
-    out = ttnn.argmax(u, dim=-1, keepdim=False)  # [1,1,1] uint32 RM
+    out = ttnn.argmax(u, dim=-1, keepdim=True)  # [1,1,B,1] uint32 RM
     ttnn.deallocate(u)
     return out
 
@@ -39,23 +41,42 @@ def argmax_last(logits):
 def draft_argmax(mtp, logits):
     """Drafter logits -> token id, for whichever LM-head form the flag selected.
 
-    THE shared drafter pick: the eager chain (SpeculativeDecoder._draft/_draft_warmup, via
-    _draft_argmax) and the traced one (Qwen36Model._draft_body) both come through here, so the two
-    dispatch on one value and switch together — the same reason argmax_last was hoisted to module
-    level in the first place. Both forms take the drafter's own logits and return [1,1,1] uint32
-    ROW_MAJOR, and neither frees ``logits``: the caller owns it.
+    THE shared drafter pick: the engine's drafter (spec_engine._drafter_body) comes through here, so
+    all callers dispatch on one value and switch together — the same reason argmax_last was hoisted to module
+    level in the first place. Both forms take the drafter's own logits and return [1,1,B,1] uint32
+    ROW_MAJOR (one id per row), and neither frees ``logits``: the caller owns it.
 
     QWEN36_DRAFT_SHARDED_ARGMAX (resolved once in Qwen36MTP.__init__) selects the sharded form, in
-    which ``logits`` is THIS device's [1,1,1,vocab/tp] fp32 shard and the vocab all-gather never
+    which ``logits`` is THIS device's [1,1,B,vocab/tp] fp32 shard and the vocab all-gather never
     happened; off, ``logits`` is the gathered full-vocab row and this is exactly argmax_last.
+    The sharded form takes the fused per-shard argmax (tt/spec_argmax_fused.py: the same ids in two kernels and one
+    all-gather) for every shard it supports, and _argmax_sharded otherwise.
     """
     if mtp._sharded_argmax:
+        fused = getattr(mtp, "_fused_argmax", None)
+        if fused is not None and fused.supports(logits) is None:
+            return fused(logits, ROWS)
         return mtp._argmax_sharded(logits)  # per-shard argmax + device-only winner pick
     return argmax_last(logits)  # full-vocab gathered row: untilize + argmax
 
 
+def drafter_fc_progcfg(dim, num_devices, grid_w):
+    """The drafter fc's program for one tile of rows: [rows, 2*dim] x [2*dim, dim/tp] as a 1D mcast_in0 matmul on 20
+    cores with 32-tile K blocks. The auto-configured program streams K in 2-tile blocks; on Blackhole at TP=8 the
+    fc took about 29 us with this program and 139 us with the auto one (device profile)."""
+    return tpc.create_matmul_1d_decode_progcfg(
+        ttnn.TILE_SIZE,
+        2 * dim,
+        dim // num_devices,
+        num_cores=20,
+        grid_w=grid_w,
+        max_in0_block_w=32,
+    )
+
+
 class Qwen36MTP:
-    """Single-layer MTP drafter head. Reuses the parent model's embedding + LM head."""
+    """Single-layer MTP drafter head. Reuses the parent model's embedding + LM head; under TP its per-shard draft
+    logits read its own bfloat4_b copy of the LM head (draft_head)."""
 
     # --- per-shard drafter argmax (QWEN36_DRAFT_SHARDED_ARGMAX) constants ------------------- #
     # Lanes each device contributes to the two winner-pick all-gathers. 32 = one tile column, so the
@@ -79,10 +100,19 @@ class Qwen36MTP:
         self.num_devices = getattr(args, "num_devices", 1)
         self.tt_ccl = tt_ccl
 
-        # Shared (no new weights): the main embedding + LM head + final-norm reuse.
+        # Shared with the base model: the embedding and the bfloat8_b LM head.
         self.embd = parent.embd
         self._lm_head = parent._lm_head
         self.lm_head_weight = parent.lm_head_weight
+        # The per-shard draft logits read the drafter's own bfloat4_b, DRAM-sharded head copy (tt/draft_head.py)
+        # when the head is vocab-sharded and the copy's program takes the shape; the verify keeps lm_head_weight.
+        self.draft_head = None
+        if self.num_devices > 1 and parent._lmhead_vocab_sharded:
+            self.draft_head = build_draft_head(
+                state_dict["output.weight"],
+                mesh_device,
+                tensor_cache_path / "output.weight.vshard.draft_bfp4" if tensor_cache_path is not None else None,
+            )
 
         mtp_cache = (tensor_cache_path / "mtp") if tensor_cache_path is not None else None
 
@@ -99,6 +129,9 @@ class Qwen36MTP:
             from models.demos.blackhole.qwen36.tt import tp_common as tpc
 
             self._fc_compute_cfg = tpc.COMPUTE_HIFI2
+            self._fc_1d_progcfg = drafter_fc_progcfg(
+                args.dim, self.num_devices, mesh_device.compute_with_storage_grid_size().x
+            )
             # Column-parallel: transpose to [2*dim, dim] then shard dim=-1 -> [2*dim, dim/tp] per device.
             self.fc = tpc.shard_w(
                 fc_w,
@@ -110,6 +143,7 @@ class Qwen36MTP:
             )
         else:
             self._fc_compute_cfg = None
+            self._fc_1d_progcfg = None
             self.fc = ttnn.as_tensor(
                 fc_w.T.contiguous(),  # [2*dim, dim]
                 dtype=ttnn.bfloat8_b,
@@ -151,14 +185,15 @@ class Qwen36MTP:
         self.attention.decode_sdpa_max_cores = 64
 
         # QWEN36_DRAFT_SHARDED_ARGMAX=1: the DRAFTER stops all-gathering its full-vocab fp32 logit
-        # row. Each device argmaxes its own [1,1,1,vocab/tp] shard and the global winner is picked
-        # on device from two 32-lane gathers (_argmax_sharded). Default off; the gathered
+        # row. Each device argmaxes its own [1,1,B,vocab/tp] shard and the global winner is picked
+        # on device from two 32-lane gathers (_argmax_sharded). The gathered
         # _lm_head(out_dtype=float32) + argmax_last path stays the fallback and is what runs
         # whenever this resolves to False. The attributes are always defined so draft_argmax can
         # test `mtp._sharded_argmax` without a getattr dance.
         self._sharded_argmax = False
-        self._shard_off = None  # [1,1,1,_LANES] int32, per device: d * vocab_shard in every lane
-        self._sel_lane = None  # [1,1,1,_LANES*num_devices] int32 replicated: lane j holds j
+        self._fused_argmax = None  # FusedShardArgmax over the drafter's logit shards (set by _init_sharded_argmax)
+        self._shard_off = None  # [1,1,B,_LANES] int32, per device: d * vocab_shard in every lane
+        self._sel_lane = None  # [1,1,B,_LANES*num_devices] int32 replicated: lane j holds j
         self._fp32_cfg = None
         self._vocab_shard = 0
         self._maxval_c = 0
@@ -171,6 +206,8 @@ class Qwen36MTP:
 
     def _init_sharded_argmax(self, parent):
         """Resolve QWEN36_DRAFT_SHARDED_ARGMAX and allocate the two persistent constants it needs.
+        The constants are pre-expanded over B = args.max_batch_size rows, so every binary op in
+        _argmax_sharded is a plain or a column broadcast.
 
         Runs at model-build time, i.e. long before any begin_trace_capture, which is what makes the
         constants usable from inside the traced draft body: the trace bakes in their ADDRESSES and
@@ -190,9 +227,10 @@ class Qwen36MTP:
             logger.warning(f"QWEN36_DRAFT_SHARDED_ARGMAX ignored: vocab {vocab} >= sentinel {self._SENTINEL}")
             return
         shard = vocab // nd
+        B = int(self.args.max_batch_size)
         self._vocab_shard = shard
         # Multi-core max over one vocab shard: ttnn.max(dim=-1) parallelises over tile ROWS, so fold
-        # the shard into a tall/narrow [R, C=32] grid (R/32 cores) instead of reducing one 1-row,
+        # each row's shard into a tall/narrow [R, C=32] grid (R/32 cores per row) instead of reducing a
         # shard-wide tensor on a single core. Verbatim from demo/text_demo.py's greedy path.
         self._maxval_c = 32
         self._maxval_r = (((shard + self._maxval_c - 1) // self._maxval_c) + 31) // 32 * 32
@@ -209,8 +247,8 @@ class Qwen36MTP:
         # Device d's vocab shard covers [d*shard, (d+1)*shard): the LM-head weight is sharded with
         # ShardTensorToMesh(dim=-1) (Qwen36Model.__init__) and ShardTensorToMesh(dim=0) here walks
         # the mesh in the same order, so row d lands on the device that owns vocab block d. The
-        # offset is broadcast across all lanes so the id side never needs a ttnn.pad.
-        off = (torch.arange(nd, dtype=torch.int32) * shard).reshape(nd, 1, 1, 1).repeat(1, 1, 1, lanes)
+        # offset is broadcast across all B rows and lanes so the id side never needs a ttnn.pad.
+        off = (torch.arange(nd, dtype=torch.int32) * shard).reshape(nd, 1, 1, 1).repeat(1, 1, B, lanes)
         self._shard_off = ttnn.from_torch(
             off.contiguous(),
             dtype=ttnn.int32,
@@ -222,7 +260,7 @@ class Qwen36MTP:
         # Lane index of the gathered row, replicated: compared against the winning lane to build the
         # select mask. int32 so that compare is integer-exact (see _argmax_sharded).
         self._sel_lane = ttnn.from_torch(
-            torch.arange(nd * lanes, dtype=torch.int32).reshape(1, 1, 1, nd * lanes),
+            torch.arange(nd * lanes, dtype=torch.int32).reshape(1, 1, 1, nd * lanes).repeat(1, 1, B, 1),
             dtype=ttnn.int32,
             layout=ttnn.TILE_LAYOUT,
             device=self.device,
@@ -230,13 +268,14 @@ class Qwen36MTP:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
         )
         self._sharded_argmax = True
+        self._fused_argmax = FusedShardArgmax(self.mesh_device, vocab, nd)
         logger.info(
-            f"MTP drafter: per-shard argmax enabled (vocab {vocab} = {nd} x {shard}, "
+            f"MTP drafter: per-shard argmax enabled (B={B}, vocab {vocab} = {nd} x {shard}, "
             f"maxval grid {self._maxval_r}x{self._maxval_c})"
         )
 
     def _maxval_dev(self, shard):
-        """Max over ONE device's [1,1,1,vocab/tp] fp32 logit shard -> [1,1,1,1] fp32 TILE.
+        """Max over ONE device's [1,1,B,vocab/tp] fp32 logit shard -> [1,1,B,1] fp32 TILE (per row).
 
         Ported from the plain greedy demo path (demo/text_demo.py _maxval_dev) with one addition:
         compute_kernel_config. fp32_dest_acc_en=True is what selects the ACCURATE SFPU reduce for a
@@ -246,28 +285,32 @@ class Qwen36MTP:
         the fp32 logits it exists to rank. The demo path passes no config because its logits are
         bfloat16, which survives that truncation intact.
         """
-        R, C = self._maxval_r, self._maxval_c
+        R, C, B = self._maxval_r, self._maxval_c, self.args.max_batch_size
         cfg = self._fp32_cfg
         padded = ttnn.pad(shard, [(0, 0), (0, 0), (0, 0), (0, R * C - self._vocab_shard)], value=self._NEG_FLOOR)
-        grid = ttnn.reshape(padded, (1, 1, R, C))
-        part = ttnn.max(grid, dim=-1, compute_kernel_config=cfg)
-        part_row = ttnn.reshape(part, (1, 1, 1, R))
-        val = ttnn.max(part_row, dim=-1, keepdim=True, compute_kernel_config=cfg)
+        grid = ttnn.reshape(padded, (1, B, R, C))  # one [R, C] grid per row
+        part = ttnn.max(grid, dim=-1, compute_kernel_config=cfg)  # [1,B,R]
+        part_row = ttnn.reshape(part, (1, 1, B, R))
+        val = ttnn.max(part_row, dim=-1, keepdim=True, compute_kernel_config=cfg)  # [1,1,B,1]
+        # Each reshape is a metadata alias or a copy; deallocate is a no-op on an already-freed
+        # buffer, so freeing every handle frees each buffer once.
         for t in (padded, grid, part, part_row):
             ttnn.deallocate(t)
         return val
 
     def _argmax_sharded(self, logits_shard):
-        """Global vocab argmax from this device's LOGIT SHARD -> [1,1,1] uint32 ROW_MAJOR.
+        """Global vocab argmax from this device's LOGIT SHARD -> [1,1,B,1] uint32 ROW_MAJOR.
 
-        Same contract as the gathered argmax_last — same output shape, dtype, layout and tie-break —
-        but the full vocab row is never materialised. Each device argmaxes its own
-        [1,1,1,vocab/tp] fp32 shard; the winner is then picked from two _LANES-wide all-gathers
-        (2 x 32 x 4 B per device) instead of one vocab-wide fp32 one (248320 x 4 B = 993 KB).
+        Same contract as the gathered argmax_last — same output shape, dtype, layout and tie-break
+        (per row) — but the full vocab row is never materialised. Each device argmaxes its own
+        [1,1,B,vocab/tp] fp32 shard (B = args.max_batch_size rows); the winner of each row is then
+        picked from two _LANES-wide all-gathers (2 x B x 32 x 4 B per device) instead of one
+        vocab-wide fp32 one (B x 248320 x 4 B = B x 993 KB).
         Every step is a fixed-shape device op with no host readback, so this runs in the eager
         chain and captures inside the traced draft body alike.
 
-        B=1 only (all three need_logits=True callers are single-row draft steps).
+        Rows are independent: reductions are over the last dim and binary ops broadcast a column or an
+        identically-shaped constant, so row r's id depends on row r's logits alone.
         The caller owns ``logits_shard``; this never frees it.
 
         Exactness, step by step:
@@ -290,33 +333,30 @@ class Qwen36MTP:
         # 1. Local argmax over this device's shard. ttnn.argmax needs ROW_MAJOR for the multicore
         #    last-dim path (a TILE input falls back to a single-core internal untilize).
         rm = ttnn.to_layout(logits_shard, ttnn.ROW_MAJOR_LAYOUT)
-        lidx = ttnn.argmax(rm, dim=-1, keepdim=False)  # [1,1,1] uint32 ROW_MAJOR, LOCAL index
+        lidx4 = ttnn.argmax(rm, dim=-1, keepdim=True)  # [1,1,B,1] uint32 ROW_MAJOR, LOCAL index per row
         ttnn.deallocate(rm)
 
-        # 2. This shard's max VALUE — the only thing the other devices need in order to rank it.
-        val = self._maxval_dev(logits_shard)  # [1,1,1,1] fp32 TILE
+        # 2. This shard's max VALUE per row — the only thing the other devices need in order to rank it.
+        val = self._maxval_dev(logits_shard)  # [1,1,B,1] fp32 TILE
 
-        # 3. Candidate GLOBAL id = d * vocab_shard + local index, int32, in every lane. The reshape
-        #    is a metadata ALIAS (the last dim stays 1), so lidx and lidx4 are one buffer and
-        #    exactly one of them may be deallocated.
-        lidx4 = ttnn.reshape(lidx, (1, 1, 1, 1))
-        lidx_t = ttnn.to_layout(lidx4, ttnn.TILE_LAYOUT)  # uint32 TILE [1,1,1,1]
+        # 3. Candidate GLOBAL id = d * vocab_shard + local index, int32, in every lane.
+        lidx_t = ttnn.to_layout(lidx4, ttnn.TILE_LAYOUT)  # uint32 TILE [1,1,B,1]
         ttnn.deallocate(lidx4)
         lidx_i = ttnn.typecast(lidx_t, ttnn.int32)
         ttnn.deallocate(lidx_t)
-        gid = ttnn.add(self._shard_off, lidx_i)  # [1,1,1,lanes] int32, broadcast over W
+        gid = ttnn.add(self._shard_off, lidx_i)  # [1,1,B,lanes] int32, column broadcast over W
         ttnn.deallocate(lidx_i)
 
-        # 4. One tile-wide value block: lane 0 carries the real max, the rest a floor that can never
-        #    win. ttnn.pad is pure data movement, so the fp32 max survives bit-exact.
-        valp = ttnn.pad(val, [(0, 0), (0, 0), (0, 0), (0, lanes - 1)], value=self._NEG_FLOOR)
-        ttnn.deallocate(val)
+        # 4. One tile-wide value block per row: lane 0 carries the real max, the rest a floor that can
+        #    never win. ttnn.pad is pure data movement, so the fp32 max survives bit-exact.
+        valp = ttnn.pad(val, [(0, 0), (0, 0), (0, 0), (0, lanes - 1)], value=self._NEG_FLOOR)  # [1,1,B,lanes]
+        tpc.free_unless_view(val, valp)
 
         # 5. The two gathers, issued back to back so they overlap. Mirrors Qwen36Model._lm_head's
         #    call exactly (same helper, same tt_ccl, same topology). dtype is passed explicitly
         #    because tt_all_gather defaults its CCL dtype to bfloat16 and TYPECASTS anything else on
         #    the way in — which would put the bf16 ties straight back into the values and destroy
-        #    the ids outright.
+        #    the ids outright. Both come out [1,1,B,nd*lanes].
         vg = tt_all_gather(
             valp, self.mesh_device, self.tt_ccl, cluster_axis=None, dim=3, topology=topo, dtype=ttnn.float32
         )
@@ -326,24 +366,23 @@ class Qwen36MTP:
         ttnn.deallocate(valp)
         ttnn.deallocate(gid)
 
-        # 6. Winning LANE. Device d's block starts at lane d*lanes and only that lane holds a real
-        #    value, so the argmax's lowest-index tie-break resolves a cross-device tie to the lowest
-        #    device, hence the lowest global id — what the gathered path returns for the same tie.
+        # 6. Winning LANE per row. Device d's block starts at lane d*lanes and only that lane holds a
+        #    real value, so the argmax's lowest-index tie-break resolves a cross-device tie to the
+        #    lowest device, hence the lowest global id — what the gathered path returns for the same tie.
         vg_rm = ttnn.to_layout(vg, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(vg)
-        cw = ttnn.argmax(vg_rm, dim=-1, keepdim=False)  # [1,1,1] uint32 ROW_MAJOR, winning lane
+        cw4 = ttnn.argmax(vg_rm, dim=-1, keepdim=True)  # [1,1,B,1] uint32 ROW_MAJOR, winning lane
         ttnn.deallocate(vg_rm)
-        cw4 = ttnn.reshape(cw, (1, 1, 1, 1))
         cw_t = ttnn.to_layout(cw4, ttnn.TILE_LAYOUT)
         ttnn.deallocate(cw4)
         cw_i = ttnn.typecast(cw_t, ttnn.int32)
         ttnn.deallocate(cw_t)
 
         # 7. Read the winning lane's id out of gg without ever leaving int32: push every LOSING lane
-        #    past every real id by the sentinel, then take the row min. Exactly one lane is left
-        #    alone. The 0/1 mask goes through bfloat16 for the multiply (2**24 is exact there, and
+        #    past every real id by the sentinel, then take the row min. Exactly one lane per row is
+        #    left alone. The 0/1 mask goes through bfloat16 for the multiply (2**24 is exact there, and
         #    it is the combination tt_sampling.py validated on device) and back to int32 for the add.
-        nw = ttnn.ne(self._sel_lane, cw_i)  # [1,1,1,lanes*nd] int32 1/0, broadcast over W
+        nw = ttnn.ne(self._sel_lane, cw_i)  # [1,1,B,lanes*nd] int32 1/0, cw_i column-broadcast over W
         ttnn.deallocate(cw_i)
         nw_b = ttnn.typecast(nw, ttnn.bfloat16)
         ttnn.deallocate(nw)
@@ -354,16 +393,15 @@ class Qwen36MTP:
         masked = ttnn.add(gg, off_i)
         ttnn.deallocate(gg)
         ttnn.deallocate(off_i)
-        win = ttnn.min(masked, dim=-1, keepdim=True)  # [1,1,1,1] int32, SFPU reduce, exact
+        win = ttnn.min(masked, dim=-1, keepdim=True)  # [1,1,B,1] int32, SFPU reduce, exact
         ttnn.deallocate(masked)
 
-        # 8. Back to the argmax_last contract: [1,1,1] uint32 ROW_MAJOR, ready for the chain's
-        #    reshape(idx, (1,1)) into the next step's embedding lookup.
+        # 8. The argmax_last contract: [1,1,B,1] uint32 ROW_MAJOR.
         win_u = ttnn.typecast(win, ttnn.uint32)
         ttnn.deallocate(win)
-        out4 = ttnn.to_layout(win_u, ttnn.ROW_MAJOR_LAYOUT)  # [1,1,1,1] uint32 ROW_MAJOR
+        out = ttnn.to_layout(win_u, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(win_u)
-        return ttnn.reshape(out4, (1, 1, 1))  # metadata alias of out4: ONE buffer, ONE deallocate
+        return out
 
     def _make_norm(self, state_dict, weight_key, cache, ag_key):
         """RMSNorm (zero-centered) wrapped in DistributedNorm under TP; plain RMSNorm otherwise."""
@@ -413,9 +451,40 @@ class Qwen36MTP:
         ttnn.deallocate(e)
         ttnn.deallocate(h)
         kw = dict(compute_kernel_config=self._fc_compute_cfg) if self._fc_compute_cfg is not None else {}
+        # The program has per_core_M 1: more rows (a reseed past B*T = 32, prefill) keep the auto config.
+        if self._fc_1d_progcfg is not None and mode == Mode.DECODE and cat.shape[-2] <= ttnn.TILE_SIZE:
+            kw["program_config"] = self._fc_1d_progcfg
         fused = ttnn.linear(cat, self.fc, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kw)  # [1,1,*,dim/tp]
         ttnn.deallocate(cat)
         return fused
+
+    def _embed_rows(self, token_ids):
+        """The token embedding of ``token_ids`` ([B,1] or [1,B] uint32) as [1,1,B,dim/tp] TILE in DRAM: a row-major
+        lookup viewed as one [1,1,B,dim/tp] row block, zero-padded to whole 32-row tiles in row major (a pad of B < 32
+        rows inside the tilize takes a slow path), tilized, and viewed back to B logical rows (a metadata view). A TILE
+        lookup would pad every id to a tile of its own and need a reshape copy to gather the rows; both give the same
+        bf16 rows (pure data movement)."""
+        rows = int(token_ids.shape[0]) * int(token_ids.shape[-1])
+        rm = ttnn.embedding(
+            token_ids, self.embd.weights, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        width = int(rm.shape[-1])
+        view = ttnn.reshape(rm, (1, 1, rows, width))
+        pad_rows = -rows % ttnn.TILE_SIZE
+        if pad_rows:
+            full = ttnn.pad(view, [(0, 0), (0, 0), (0, pad_rows), (0, 0)], value=0.0)
+            tiled = ttnn.to_layout(full, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            out = ttnn.reshape(tiled, ttnn.Shape([1, 1, rows, width]), ttnn.Shape([1, 1, rows + pad_rows, width]))
+            if out is not tiled and not tpc.aliases(out, tiled):
+                ttnn.deallocate(tiled)
+            ttnn.deallocate(full)
+        else:
+            out = ttnn.to_layout(view, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # A reshape is a metadata alias or a copy; deallocate is a no-op on an already-freed buffer, so freeing both
+        # handles frees each buffer once.
+        ttnn.deallocate(view)
+        ttnn.deallocate(rm)
+        return out
 
     def forward_decode(
         self,
@@ -428,24 +497,29 @@ class Qwen36MTP:
         sharded_lm_head=False,
         need_logits=True,
         alias_kv_write=False,
+        spec_n_users=1,
     ):
         """One MTP draft step, or ONE batched KV-maintenance step over B rows.
         ``hidden_states`` [1,1,B,dim/tp] fractured: the base's drafter feed (spec_feed_rows:
         fractured final-norm output), or the previous step's next_hidden when chaining.
         ``token_ids`` [B,1] uint32: token just before what we predict. ``position_idxs`` [B] int32:
         KV write index (base cur_pos + step). ``cos``/``sin``: partial-RoPE. ``page_table`` [B, blocks]
-        for the MTP layer's own paged KV. ``alias_kv_write``: B rows belong to ONE sequence at
-        consecutive positions (batched reseed), so KV writes share physical blocks and must go row
-        by row (TPAttention.forward_decode). Returns (logits, next_hidden), both fractured
+        for the MTP layer's own paged KV. ``alias_kv_write``: the B rows are NOT independent users,
+        so their KV writes can share physical blocks and must not go out as one batched call
+        (TPAttention._write_kv_aliased). ``spec_n_users``: with alias_kv_write, how many real users
+        those rows carry (rows are user-major, u*T + i); the batched reseed passes B, so the write
+        goes out as T calls of B rows. 1 keeps the per-row loop. Returns (logits, next_hidden), both fractured
         [1,1,B,dim/tp]. need_logits=True: next_hidden is mtp.norm's output re-fractured to dim/tp
-        (chain value). need_logits=False skips the head norm and returns RAW block output — KV maintenance only (reseed / catch-up); callers discard it, so it is not a valid chain value.
+        (chain value). need_logits=False is KV maintenance only (reseed / catch-up): under TP with a page table the
+        layer stops after its paged KV write and this returns (None, None); otherwise it skips the head norm and
+        returns the RAW block output, which callers discard (not a valid chain value).
         """
         mode = Mode.DECODE
-        tok_emb = self.embd(token_ids)  # [B,1,dim/tp]
-        tok_emb = ttnn.reshape(tok_emb, (1, 1, tok_emb.shape[0] * tok_emb.shape[1], tok_emb.shape[-1]))
+        tok_emb = self._embed_rows(token_ids)  # [1,1,B,dim/tp]
         fused = self._fuse(tok_emb, hidden_states, mode)
         ttnn.deallocate(tok_emb)
 
+        kv_only = not need_logits and self.num_devices > 1 and page_table is not None
         next_hidden = self.decoder.forward(
             fused,
             cos=cos,
@@ -454,8 +528,12 @@ class Qwen36MTP:
             position_tensor=position_idxs,
             page_table=page_table,
             alias_kv_write=alias_kv_write,
+            n_users=spec_n_users,
+            kv_only=kv_only,
         )
         ttnn.deallocate(fused)
+        if kv_only:
+            return None, None
 
         if not need_logits:
             # KV-maintenance step (reseed / catch-up): the caller only needs the drafter's KV written
@@ -483,7 +561,12 @@ class Qwen36MTP:
             # turns it into the global id with two 32-lane gathers instead of one 993 KB one. Same
             # matmul math as the _lm_head fp32 branch below (HiFi2 + fp32 dest accumulation), minus
             # the collective, so the drafter keeps the fp32 tie-breaking it was given fp32 for.
-            logits = ttnn.linear(normed, self.lm_head_weight, dtype=ttnn.float32, compute_kernel_config=self._fp32_cfg)
+            if self.draft_head is not None and self.draft_head.applies(normed):
+                logits = self.draft_head.linear(normed, self._fp32_cfg)
+            else:
+                logits = ttnn.linear(
+                    normed, self.lm_head_weight, dtype=ttnn.float32, compute_kernel_config=self._fp32_cfg
+                )
         elif sharded_lm_head or getattr(self, "_ondev_argmax", False):
             logits = ttnn.linear(normed, self.lm_head_weight)  # vocab-sharded shard
         else:
@@ -494,7 +577,17 @@ class Qwen36MTP:
         ttnn.deallocate(normed)
         return logits, next_hidden
 
-    def forward_prefill(self, hidden_states, token_ids, cos, sin, page_table, chunk_page_table=None, chunk_start_idx=0):
+    def forward_prefill(
+        self,
+        hidden_states,
+        token_ids,
+        cos,
+        sin,
+        page_table,
+        chunk_page_table=None,
+        chunk_start_idx=0,
+        chunk_start_idx_tensor=None,
+    ):
         """Warm the MTP paged KV cache over the prompt (one forward, all positions).
 
         hidden_states : [1,1,S,dim/tp] fractured — the base's per-position drafter feed
@@ -502,7 +595,8 @@ class Qwen36MTP:
         token_ids     : [1,S] uint32 device — MTP input tokens for the prompt.
         page_table / chunk_page_table : the MTP layer's own paged KV page table.
         Returns the fractured decoder-block output [1,1,S,dim/tp] (raw, before mtp.norm — only the
-        KV write matters here; callers free it).
+        KV write matters here; callers free it). Under TP with a page table the layer stops after its paged KV fill
+        and this returns None (the K and V come from the same operations); a forward without a page table runs whole.
         """
         S = token_ids.shape[-1]
         tok_emb = self.embd(token_ids)  # [1,S,dim/tp]
@@ -518,6 +612,8 @@ class Qwen36MTP:
             page_table=page_table,
             chunk_page_table=chunk_page_table if chunk_page_table is not None else page_table,
             chunk_start_idx=chunk_start_idx,
+            chunk_start_idx_tensor=chunk_start_idx_tensor,
+            kv_only=self.num_devices > 1 and page_table is not None,
         )
         ttnn.deallocate(fused)
         return out

@@ -96,13 +96,14 @@ jobs:
     outputs:
       do-full-scan: ${{ steps.compute-outputs.outputs.do-full-scan }}
       do-scan: ${{ steps.compute-outputs.outputs.do-scan }}
+      api-headers-changed: ${{ steps.find-changes.outputs.tt-metalium-api-headers-changed }}
     steps:
       - name: Check out repo
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
         with:
-          fetch-depth: 0
-          fetch-tags: true
+          fetch-depth: 1
+          sparse-checkout: .github
 
       - name: Configure git safe.directory
         run: git config --global --add safe.directory ${{ github.workspace }}
@@ -264,3 +265,125 @@ jobs:
       prereq-targets: 'tt_metal ttnn'
       scan-targets: ''
       post-pr-suggestions: ${{ inputs.post-pr-suggestions || false }}
+
+  # Gate: every tt_metal public header must include exactly what it uses
+  # (clang-tidy misc-include-cleaner, no missing and no unused includes). Any
+  # finding, or any header that cannot be analyzed, fails the job and with it the
+  # PR / merge-queue gate. Runs whenever a tt_metal/api header or the check itself
+  # changes, and always sweeps all public headers (about 40 s), so effects of one
+  # header on another are caught. The check only reports on a translation unit's
+  # main file, so each header is analyzed as its own main file (-x c++-header)
+  # with the flags of its CMake header-verification TU; only configure and the
+  # generated API headers are needed, no build. The step summary lists every
+  # finding and the commands to reproduce and fix it locally. See
+  # .github/scripts/utils/run_api_header_include_cleaner.py.
+  include-cleaner-api-headers:
+    name: "🔍 Include cleaner (tt_metal API headers)"
+    needs: [resolve-docker-pull-refs, determine-scan-type]
+    if: >-
+      ${{ !cancelled() &&
+          needs.resolve-docker-pull-refs.result == 'success' &&
+          needs.determine-scan-type.outputs.api-headers-changed == 'true' }}
+    # Configure and flatc are mostly single-threaded and the sweep takes about 40 s
+    # on this size; medium is the smallest self-hosted size that already runs
+    # CPU-only container jobs.
+    runs-on: tt-ubuntu-2204-medium-stable
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    container:
+      # The ci-build image the clang-tidy jobs above already use: it has
+      # clang-tidy-23, cmake and ninja, so no extra image is needed.
+      image: ${{ needs.resolve-docker-pull-refs.outputs.ci-build-docker-image }}
+      volumes:
+        - ${{ github.workspace }}:/work
+      options: --tmpfs /tmp
+    defaults:
+      run:
+        shell: bash
+        working-directory: /work # https://github.com/actions/runner/issues/878
+    steps:
+      - name: Check out repo
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory /work
+
+      - name: 🧪 Unit tests for the include-cleaner script
+        run: python3 .github/scripts/utils/test_run_api_header_include_cleaner.py
+
+      - name: 📦 Compute CPM cache key
+        id: cpm-key
+        run: |
+          # Same key as build-artifact.yaml (tracy on, tt-train on). Keep the two in sync.
+          echo "key=cpm-z9l-tracy-on-tttrain-on-${{ hashFiles(
+            'cmake/CPM.cmake',
+            'third_party/CMakeLists.txt',
+            'third_party/*.patch',
+            'tt_metal/third_party/CMakeLists.txt',
+            'tt_metal/third_party/tracy/cmake/CPM.cmake',
+            'tt_metal/third_party/tracy/cmake/vendor.cmake',
+            'tt_metal/third_party/umd/cmake/CPM.cmake',
+            'tt_metal/third_party/umd/third_party/CMakeLists.txt',
+            'tt-train/cmake/CPM.cmake',
+            'tt-train/cmake/dependencies.cmake',
+            'tt-train/sources/examples/mnist_mlp/CMakeLists.txt') }}" >> "$GITHUB_OUTPUT"
+
+      - name: 📦 Restore CPM source cache (Garage S3)
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false }}
+        env:
+          CACHE_KEY: ${{ steps.cpm-key.outputs.key }}
+          AWS_ACCESS_KEY_ID: ${{ vars.GARAGE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_S3_SECRET_KEY }}
+        run: |
+          set -u
+          # Restore only: the iwyu preset fetches fewer packages than the shared key holds.
+          URL="http://garage.garage.svc.cluster.local:3900/cpm/cpm/tt-metal/${CACHE_KEY}.tar.zst"
+          echo "Restoring CPM cache from: ${URL}"
+          rc=0
+          http_code=$(curl -sS --noproxy '*' --retry 5 --retry-delay 2 --retry-connrefused --max-time 120 \
+               --aws-sigv4 "aws:amz:garage:s3" --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" \
+               -w '%{http_code}' -o .cpmcache.tar.zst "${URL}") || rc=$?
+          if [ "${rc}" -eq 0 ] && [ "${http_code}" = "200" ]; then
+            echo "CPM cache HIT (key=${CACHE_KEY})"
+          elif [ "${rc}" -eq 0 ] && [ "${http_code}" = "404" ]; then
+            echo "CPM cache MISS (key=${CACHE_KEY}, HTTP 404); configure fetches sources"
+            rm -f .cpmcache.tar.zst
+          else
+            echo "::warning::CPM cache restore failed (curl exit=${rc}, HTTP ${http_code:-none})"
+            rm -f .cpmcache.tar.zst
+          fi
+
+      - name: Unpack CPM cache
+        run: |
+          if [ -f .cpmcache.tar.zst ] && ! tar -I 'zstd -T0' -xf .cpmcache.tar.zst; then
+            rm -rf .cpmcache
+            echo "::warning::CPM cache unpack failed; configure fetches sources."
+          fi
+
+      - name: 🔧 CMake configure
+        run: cmake --preset iwyu
+
+      - name: 🛠️ Generate API headers
+        run: cmake --build .build/iwyu --target metalium_GeneratedHeaders
+
+      - name: 🔍 Include cleaner on all tt_metal public headers
+        run: |
+          .github/scripts/utils/run_api_header_include_cleaner.py .build/iwyu --all --fail-on-findings \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload include-cleaner results
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: include-cleaner-api-headers-results
+          path: |
+            /work/.build/iwyu/report-api-include-cleaner/include-cleaner.txt
+            /work/.build/iwyu/report-api-include-cleaner/findings.json
+            /work/.build/iwyu/report-api-include-cleaner/clang-tidy-version.txt
+            /work/.build/iwyu/report-api-include-cleaner/exit-code.txt
+          retention-days: 30

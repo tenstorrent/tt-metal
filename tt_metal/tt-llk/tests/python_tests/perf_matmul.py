@@ -7,51 +7,43 @@ import pytest
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
+    ALL_MATH_FIDELITIES,
     DestAccumulation,
     DestSync,
-    MathFidelity,
-    PerfRunType,
     Transpose,
 )
-from helpers.matmul_sweep import (
-    DEST_HALF_BFP_PACK_HANG_REASON,
-    DEST_RT_CT_BLOCKS,
-    PERF_RING_TILES,
-    generate_tile_dims,
-    is_dest_half_bfp_pack_hang,
-    mid_fill_rt_ct_pairs,
-    unpack_matmul_fits_perf_ring,
-)
+from helpers.matmul_sweep import dest_corner_mn, generate_tile_dims, matmul_fits_l1
 from helpers.param_config import (
-    DEST_SYNC_TILE_LIMITS,
+    flat_axes,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
-from helpers.perf.core import PerfConfig
+from helpers.perf.blaze import compile_only
+from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
+    DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
+    NUM_BLOCKS,
     NUM_FACES,
+    NUM_TILES_IN_BLOCK,
+    PARTIAL_FACE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
+    UNPACK_TRANS_WITHIN_FACE,
 )
 
-# Cold start, functional-max inner dim, and reuse/bandwidth.
-KT_DIMS = [1, 4, 32]
+# Long K only: perf_math_matmul times kt 1 and 4 through the same kernel. kt=32 is
+# perf-only, and only the shapes whose matrices fit in L1 are swept.
+KT_DIMS = [32]
 DEST_SYNC_MODES = [DestSync.Half, DestSync.Full]
-
-
-def dest_corner_mn(max_tiles: int) -> List[tuple]:
-    """1×1, dest-fill vectors/square, dest occupancy blocks, and half-dest mid-fill when they fit."""
-    square = int(max_tiles**0.5)
-    corners = [(1, 1), (1, max_tiles), (max_tiles, 1), (square, square)]
-    corners.extend((rt, ct) for rt, ct in DEST_RT_CT_BLOCKS if rt * ct <= max_tiles)
-    corners.extend(mid_fill_rt_ct_pairs(max_tiles))
-    return list(dict.fromkeys(corners))
 
 
 def generate_dest_corner_combinations(max_tiles: int, kt_dims=KT_DIMS) -> List[tuple]:
@@ -62,7 +54,6 @@ def generate_dest_corner_combinations(max_tiles: int, kt_dims=KT_DIMS) -> List[t
         )
         for mt_dim, nt_dim in dest_corner_mn(max_tiles)
         for kt_dim in kt_dims
-        if unpack_matmul_fits_perf_ring(mt_dim, nt_dim, kt_dim)
     ]
 
 
@@ -75,16 +66,13 @@ def matmul_combos(
     def _acc_modes(fmt: FormatConfig) -> List[DestAccumulation]:
         return dest_acc(fmt) if callable(dest_acc) else dest_acc
 
-    def _dest_bank_max_tiles(
-        format: FormatConfig, dest_acc: DestAccumulation, dest_sync: DestSync
-    ):
-        capacity_divisor = (
-            2 if is_dest_acc_needed(format) or dest_acc == DestAccumulation.Yes else 1
+    def _max_tiles(fmt: FormatConfig, acc: DestAccumulation, sync: DestSync) -> int:
+        return max_dest_tiles(
+            is_dest_acc_needed(fmt) or acc == DestAccumulation.Yes, sync
         )
-        return DEST_SYNC_TILE_LIMITS[dest_sync] // capacity_divisor
 
     unique_max_tiles = set(
-        _dest_bank_max_tiles(fmt, acc, sync)
+        _max_tiles(fmt, acc, sync)
         for fmt in formats
         for acc in _acc_modes(fmt)
         for sync in DEST_SYNC_MODES
@@ -95,81 +83,93 @@ def matmul_combos(
     }
 
     return [
-        (format, accumulation, dest_sync, dims)
+        (
+            format,
+            accumulation,
+            dest_sync,
+            matrix_b[1] // TILE_DIM,
+            matrix_a[0] // TILE_DIM,
+            matrix_a[1] // TILE_DIM,
+        )
         for format in formats
         for accumulation in _acc_modes(format)
         for dest_sync in DEST_SYNC_MODES
-        for dims in dimensions[_dest_bank_max_tiles(format, accumulation, dest_sync)]
+        for matrix_a, matrix_b in dimensions[
+            _max_tiles(format, accumulation, dest_sync)
+        ]
+        if matmul_fits_l1(
+            format,
+            matrix_a[0] // TILE_DIM,
+            matrix_b[1] // TILE_DIM,
+            matrix_a[1] // TILE_DIM,
+        )
     ]
+
+
+MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
 @pytest.mark.perf
 @parametrize(
-    combos=matmul_combos(
-        formats=input_output_formats(
-            [
-                DataFormat.Float16_b,
-                DataFormat.Float16,
-                DataFormat.Float32,
-                DataFormat.Bfp8_b,
-            ]
-        ),
-        dest_acc=lambda formats: (
-            [DestAccumulation.Yes]
-            if is_dest_acc_needed(formats)
-            else [DestAccumulation.No, DestAccumulation.Yes]
+    **flat_axes(
+        MATMUL_AXIS_NAMES,
+        matmul_combos(
+            formats=input_output_formats(
+                [
+                    DataFormat.Float16_b,
+                    DataFormat.Float32,
+                    DataFormat.Bfp8_b,
+                ]
+            ),
+            dest_acc=lambda formats: (
+                [DestAccumulation.Yes]
+                if is_dest_acc_needed(formats)
+                else [DestAccumulation.No, DestAccumulation.Yes]
+            ),
         ),
     ),
-    math_fidelity=[
-        MathFidelity.LoFi,
-        MathFidelity.HiFi2,
-        MathFidelity.HiFi3,
-        MathFidelity.HiFi4,
-    ],
+    math_fidelity=ALL_MATH_FIDELITIES,
 )
 def test_perf_matmul(
     perf_report,
-    combos,
+    formats,
+    dest_acc,
+    dest_sync,
+    ct_dim,
+    rt_dim,
+    kt_dim,
     math_fidelity,
 ):
-
-    formats, dest_acc, dest_sync, (matrix_a, matrix_b) = combos
-
-    if is_dest_half_bfp_pack_hang(dest_sync, dest_acc, formats):
-        pytest.skip(DEST_HALF_BFP_PACK_HANG_REASON)
-
-    run_types = [
-        PerfRunType.L1_TO_L1,
-        PerfRunType.UNPACK_ISOLATE,
-        PerfRunType.MATH_ISOLATE,
-        PerfRunType.PACK_ISOLATE,
-        PerfRunType.L1_CONGESTION,
-    ]
-
-    # Calculate all matmul dimensions using helper function
-    dims = generate_tile_dims((matrix_a, matrix_b))
-
-    variant_tile_count = dims.rt_dim * dims.ct_dim * dims.kt_dim
-    # PERF_ADDRESS rings are PERF_RING_TILES (tests/helpers/include/perf.h).
-    # Cap L1 stimuli so K=32 dest-fill Float32 does not overflow Tensix L1.
-    # Unpack MOP occupancy is filtered in generate_dest_corner_combinations.
-    stimuli_tiles = min(variant_tile_count, PERF_RING_TILES)
-
+    matmul_dims = generate_tile_dims(
+        (
+            [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
+            [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
+        )
+    )
+    # matmul_test.cpp also reads the dest index, block, tile-shape and partial-face params; the report has no
+    # columns for them, so they stay compile-only. Parameters with one value per variant are templates.
     configuration = PerfConfig(
         "sources/matmul_test.cpp",
         formats,
-        run_types,
+        run_types=ALL_PERF_RUN_TYPES,
         templates=[
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
-        ],
-        runtimes=[
+            compile_only(MATMUL_ROW_MOP()),
+            LOOP_FACTOR(64),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
-            LOOP_FACTOR(64),
-            TILE_COUNT(variant_tile_count),
-            CRK_TILE_DIMM(dims.ct_dim, dims.rt_dim, dims.kt_dim),
+            compile_only(DEST_INDEX()),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
         ],
         variant_stimuli=StimuliConfig(
             None,
@@ -177,9 +177,9 @@ def test_perf_matmul(
             None,
             formats.input_format,
             formats.output_format,
-            tile_count_A=stimuli_tiles,
-            tile_count_B=stimuli_tiles,
-            tile_count_res=min(dims.rt_dim * dims.ct_dim, PERF_RING_TILES),
+            tile_count_A=matmul_dims.tile_cnt_in0,
+            tile_count_B=matmul_dims.tile_cnt_in1,
+            tile_count_res=matmul_dims.output_tile_cnt,
         ),
         dest_acc=dest_acc,
     )

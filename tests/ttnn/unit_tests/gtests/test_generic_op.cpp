@@ -3,23 +3,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gmock/gmock.h>
-#include <tt_metal/api/tt-metalium/core_coord.hpp>
-#include <tt_metal/api/tt-metalium/work_split.hpp>
-#include <tt_metal/api/tt-metalium/host_api.hpp>
+#include <tt_metal/api/tt-metalium/vocabulary/core_coord.hpp>
+#include <tt_metal/api/tt-metalium/utils/work_split.hpp>
+#include <tt_metal/api/tt-metalium/workload/legacy/host_api.hpp>
 #include <tt_metal/impl/buffers/semaphore.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/mesh_program_descriptor.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include <tt-logger/tt-logger.hpp>
 #include "hostdevcommon/fabric_common.h"
 #include "ttnn_test_fixtures.hpp"
-#include "tt_metal/api/tt-metalium/cluster.hpp"
+#include "tt_metal/api/tt-metalium/discovery/cluster.hpp"
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -34,15 +33,17 @@
 #include "ttnn/operations/point_to_point/device/host/point_to_point_device_op.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/graph/graph_processor.hpp"
 #include "ttnn/distributed/api.hpp"
 #include "ttnn/tensor/unit_mesh/unit_mesh_utils.hpp"
 #include <ttnn/distributed/distributed_tensor.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "ttnn/tensor/shape/shape.hpp"
 #include <llrt/tt_cluster.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/hw/inc/tt_fabric_status.h"
@@ -105,8 +106,8 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpArgmaxSingleCore) {
     // Create output CB based on the output shape's last dimension
     const tt::CBIndex src_cb_idx = tt::CBIndex::c_0;
     const tt::CBIndex dst_cb_idx = tt::CBIndex::c_1;
-    const uint32_t src_page_size = round_up_to_mul32(red_dim_units * unit_size);
-    const uint32_t dst_page_size = round_up_to_mul32(output_last_dim * unit_size);
+    const uint32_t src_page_size = tt::round_up(red_dim_units * unit_size, 32u);
+    const uint32_t dst_page_size = tt::round_up(output_last_dim * unit_size, 32u);
 
     CBFormatDescriptor input_format_descriptor = {
         .buffer_index = src_cb_idx,
@@ -129,8 +130,8 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpArgmaxSingleCore) {
         .format_descriptors = {output_format_descriptor},
     };
 
-    auto* const src_buffer = device_input_tensor.buffer();
-    auto* const dst_buffer = device_output_tensor.buffer();
+    const auto& src_tensor = device_input_tensor.mesh_tensor();
+    const auto& dst_tensor = device_output_tensor.mesh_tensor();
 
     const auto inner_dim_units = output_last_dim;
     const auto outer_dim_units = input_tensor.logical_volume() / inner_dim_units / red_dim_units;
@@ -145,12 +146,12 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpArgmaxSingleCore) {
         red_dim_units,
         (uint32_t)(reduce_all),
     };
-    TensorAccessorArgs(*src_buffer).append_to(compile_time_args);
-    TensorAccessorArgs(*dst_buffer).append_to(compile_time_args);
+    TensorAccessorArgs(src_tensor).append_to(compile_time_args);
+    TensorAccessorArgs(dst_tensor).append_to(compile_time_args);
 
     const KernelDescriptor::CoreRuntimeArgs runtime_args = {
-        src_buffer->address(),
-        dst_buffer->address(),
+        src_tensor.address(),
+        dst_tensor.address(),
     };
     const KernelDescriptor::RuntimeArgs runtime_args_per_cores = {{{0, 0}, runtime_args}};  // single-core
 
@@ -231,7 +232,7 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpUnaryReluSharded) {
 
     uint32_t buffering_factor = 1;  // data is already fully buffered in the CBs since its sharded
     uint32_t aligned_input_tile_nbytes =
-        round_up_to_mul32(input_tile_size);  // will have issue if the page is not multiple of 32
+        tt::round_up(input_tile_size, 32u);  // will have issue if the page is not multiple of 32
     uint32_t in_cb_pagesize = aligned_input_tile_nbytes;
     uint32_t in_cb_npages = num_tile_per_core * buffering_factor;
 
@@ -251,13 +252,13 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpUnaryReluSharded) {
         .total_size = in_cb_npages * in_cb_pagesize,
         .core_ranges = all_cores,
         .format_descriptors = {in_format_descriptor},
-        .buffer = device_input_tensor.buffer(),
+        .tensor = &device_input_tensor.mesh_tensor(),
     };
     CBDescriptor output_cb_descriptor = {
         .total_size = in_cb_npages * in_cb_pagesize,
         .core_ranges = all_cores,
         .format_descriptors = {out_format_descriptor},
-        .buffer = device_output_tensor.buffer(),
+        .tensor = &device_output_tensor.mesh_tensor(),
     };
 
     const KernelDescriptor::CompileTimeArgs reader_ct_args = {(std::uint32_t)in_cb_id};
@@ -367,11 +368,11 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpBinaryEltwiseAdd) {
 
     bool block_or_width_sharded = false;
     KernelDescriptor::CompileTimeArgs reader_compile_time_args = {(uint32_t)block_or_width_sharded};
-    TensorAccessorArgs(*device_input_tensor_a.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(*device_input_tensor_b.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(device_input_tensor_a.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(device_input_tensor_b.mesh_tensor()).append_to(reader_compile_time_args);
 
     KernelDescriptor::CompileTimeArgs writer_compile_time_args = {dst_cb_index};
-    TensorAccessorArgs(*device_output_tensor.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(device_output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
     // setup runtime arguments for data movement kernels
     uint32_t num_cores_total = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
@@ -516,8 +517,8 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpMatmul) {
                 input_tensor_a.memory_config())),
         input_tensor_a.device());
 
-    tt::tt_metal::Buffer* src0_buffer = input_tensor_a.buffer();
-    tt::tt_metal::Buffer* src1_buffer = input_tensor_b.buffer();
+    const auto& src0_tensor = input_tensor_a.mesh_tensor();
+    const auto& src1_tensor = input_tensor_b.mesh_tensor();
 
     ttnn::Shape cshape = output.logical_shape();  // C=A*B, N1MK*11KN->N1MN
 
@@ -539,8 +540,8 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpMatmul) {
         !core_group_2.ranges().empty(),
         "Core group 2 for matmul generic test is empty. We should never hit this case.");
 
-    tt::tt_metal::Buffer* dst_buffer = output.buffer();
-    TT_FATAL(dst_buffer != nullptr, "Output buffer should be allocated on device!");
+    TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
+    const auto& dst_tensor = output.mesh_tensor();
 
     const auto &ashape = input_tensor_a.logical_shape(), bshape = input_tensor_b.logical_shape();
     uint32_t B = get_batch_size(ashape);
@@ -551,9 +552,9 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpMatmul) {
     uint32_t MtKt = Mt * Kt;
     uint32_t MtNt = Mt * Nt;
 
-    uint32_t src0_addr = src0_buffer->address();
-    uint32_t src1_addr = src1_buffer->address();
-    uint32_t dst_addr = dst_buffer->address();
+    uint32_t src0_addr = src0_tensor.address();
+    uint32_t src1_addr = src1_tensor.address();
+    uint32_t dst_addr = dst_tensor.address();
 
     auto src0_cb_index = tt::CBIndex::c_0;
     auto src1_cb_index = tt::CBIndex::c_1;
@@ -605,11 +606,11 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpMatmul) {
     uint32_t last_ktile_w = input_tensor_a.logical_shape()[-1] % tt::constants::TILE_WIDTH;
     uint32_t last_ktile_h = 0;
     KernelDescriptor::CompileTimeArgs reader_compile_time_args = {last_ktile_w, last_ktile_h};
-    TensorAccessorArgs(*src0_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(*src1_buffer).append_to(reader_compile_time_args);
+    TensorAccessorArgs(src0_tensor).append_to(reader_compile_time_args);
+    TensorAccessorArgs(src1_tensor).append_to(reader_compile_time_args);
 
     KernelDescriptor::CompileTimeArgs writer_compile_time_args = {(uint32_t)output_cb_index};
-    TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
+    TensorAccessorArgs(dst_tensor).append_to(writer_compile_time_args);
 
     log_info(tt::LogTest, "num_cores: {}, num_core_x: {}, num_core_y: {}", num_cores, num_cores_x, num_cores_y);
     KernelDescriptor::RuntimeArgs reader_rt_args_per_core;
@@ -783,9 +784,9 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpEltwiseSFPU) {
     };
 
     KernelDescriptor::CompileTimeArgs reader_compile_time_args;
-    TensorAccessorArgs(*device_input_tensor.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(device_input_tensor.mesh_tensor()).append_to(reader_compile_time_args);
     KernelDescriptor::CompileTimeArgs writer_compile_time_args = {(std::uint32_t)cb_out_id};
-    TensorAccessorArgs(*device_output_tensor.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(device_output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
     // only core (0, 0) is used
     const KernelDescriptor::CoreRuntimeArgs reader_rt_args = {
@@ -874,9 +875,9 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramCache) {
     };
 
     KernelDescriptor::CompileTimeArgs reader_ct_args;
-    TensorAccessorArgs(*device_input_tensor_1.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(device_input_tensor_1.mesh_tensor()).append_to(reader_ct_args);
     KernelDescriptor::CompileTimeArgs writer_ct_args = {(uint32_t)cb_out_id};
-    TensorAccessorArgs(*device_output_tensor_1.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(device_output_tensor_1.mesh_tensor()).append_to(writer_ct_args);
 
     ProgramDescriptor program_descriptor = {
         .kernels =
@@ -989,9 +990,9 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramCacheCommonRuntimeArgs) {
     };
 
     KernelDescriptor::CompileTimeArgs reader_ct_args;
-    TensorAccessorArgs(*device_input_tensor_1.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(device_input_tensor_1.mesh_tensor()).append_to(reader_ct_args);
     KernelDescriptor::CompileTimeArgs writer_ct_args = {(uint32_t)cb_out_id};
-    TensorAccessorArgs(*device_output_tensor_1.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(device_output_tensor_1.mesh_tensor()).append_to(writer_ct_args);
 
     // Use common_runtime_args on the reader kernel — the kernel reads per-core
     // args for the buffer address, and the common args are unused padding, but
@@ -1054,14 +1055,10 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpProgramCacheCommonRuntimeArgs) {
     Tensor device_output_tensor_2 = ttnn::create_device_tensor(device_input_tensor_2.tensor_spec(), this->device_);
 
     // Update both per-core and common runtime args with new addresses
-    program_descriptor.kernels[0].runtime_args[0].second = {
-        device_input_tensor_2.buffer()->address(), num_tiles, 0};
-    program_descriptor.kernels[0].common_runtime_args = {
-        device_input_tensor_2.buffer()->address(), num_tiles, 0};
-    program_descriptor.kernels[1].runtime_args[0].second = {
-        device_output_tensor_2.buffer()->address(), num_tiles, 0};
-    program_descriptor.kernels[1].common_runtime_args = {
-        device_output_tensor_2.buffer()->address(), num_tiles, 0};
+    program_descriptor.kernels[0].runtime_args[0].second = {device_input_tensor_2.buffer()->address(), num_tiles, 0};
+    program_descriptor.kernels[0].common_runtime_args = {device_input_tensor_2.buffer()->address(), num_tiles, 0};
+    program_descriptor.kernels[1].runtime_args[0].second = {device_output_tensor_2.buffer()->address(), num_tiles, 0};
+    program_descriptor.kernels[1].common_runtime_args = {device_output_tensor_2.buffer()->address(), num_tiles, 0};
 
     ttnn::generic_op(std::vector{device_input_tensor_2, device_output_tensor_2}, program_descriptor);
     Tensor golden_2 = ttnn::exp(device_input_tensor_2);
@@ -1097,7 +1094,7 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorValidId) {
         .cbs = {},
     };
 
-    EXPECT_NO_THROW({ tt::tt_metal::Program program(program_descriptor); });
+    EXPECT_NO_THROW({ tt::tt_metal::Program program(*this->device_, program_descriptor); });
 }
 
 TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorInvalidIdExceedsMax) {
@@ -1121,7 +1118,7 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorInvalidIdExceedsMa
         .cbs = {},
     };
 
-    EXPECT_THROW({ tt::tt_metal::Program program(program_descriptor); }, std::exception);
+    EXPECT_THROW({ tt::tt_metal::Program program(*this->device_, program_descriptor); }, std::exception);
 }
 
 TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorDuplicateIdOnOverlappingCores) {
@@ -1151,7 +1148,7 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorDuplicateIdOnOverl
         .cbs = {},
     };
 
-    EXPECT_THROW({ tt::tt_metal::Program program(program_descriptor); }, std::exception);
+    EXPECT_THROW({ tt::tt_metal::Program program(*this->device_, program_descriptor); }, std::exception);
 }
 
 TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorSameIdNonOverlappingCores) {
@@ -1180,7 +1177,7 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpSemaphoreDescriptorSameIdNonOverlappi
         .cbs = {},
     };
 
-    EXPECT_NO_THROW({ tt::tt_metal::Program program(program_descriptor); });
+    EXPECT_NO_THROW({ tt::tt_metal::Program program(*this->device_, program_descriptor); });
 }
 
 class MeshDevice1x4FabricFixture : public MeshDeviceFixtureBase {
@@ -1230,7 +1227,7 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
     // Configuration - hardcoded for this test case
     // =========================================================================
     tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(tt::tt_metal::DataType::BFLOAT16);
-    const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes();
+    const size_t packet_size_bytes = tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(*mesh_device_);
     const uint32_t page_size = tensor_spec.compute_page_size_bytes();
     const uint32_t num_pages_per_packet = static_cast<uint32_t>(packet_size_bytes / page_size);
     const uint32_t num_tiles_to_write_per_packet = std::min(4u, num_pages_per_packet);
@@ -1256,16 +1253,6 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
     const uint32_t chunks_per_sync =
         std::min(std::max(tile_end / num_tiles_to_write_per_packet, 1u), HEURISTIC_MAX_CHUNKS_PER_SYNC);
 
-    const uint32_t l1_unreserved_base =
-        mesh_device_->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    tt::tt_fabric::FabricMuxConfig mux_config(
-        1,  // num_workers_per_direction
-        0,  // num_header_only_channels
-        1,  // num_buffers_per_channel
-        0,  // num_buffers_header_only_channel
-        packet_size_bytes,
-        l1_unreserved_base);
-
     auto sd_id = mesh_device_->get_sub_device_ids().at(0);
     auto available_cores = mesh_device_->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
     std::vector<ttnn::GlobalSemaphore> global_semaphores = {
@@ -1288,8 +1275,6 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
     auto mux_bwd_virtual = mesh_device_->worker_core_from_logical_core(mux_bwd_core);
     auto worker_fwd_virtual = mesh_device_->worker_core_from_logical_core(worker_fwd_core);
     auto worker_bwd_virtual = mesh_device_->worker_core_from_logical_core(worker_bwd_core);
-
-    auto mux_ct_args = mux_config.get_fabric_mux_compile_time_args();
 
     // =========================================================================
     // Build MeshProgramDescriptor for each device in the 1x4 line
@@ -1317,6 +1302,45 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
             .format_descriptors = {{sender_cb_index, df, page_size}},
         };
 
+        // Semaphores - 5 per worker core
+        ProgramDescriptor::SemaphoreDescriptors semaphores;
+        for (uint32_t i = 0; i < 5; i++) {
+            semaphores.push_back(
+                {.id = i,
+                 .core_type = tt::CoreType::WORKER,
+                 .core_ranges = CoreRangeSet({CoreRange(worker_fwd_core)}),
+                 .initial_value = 0});
+        }
+        for (uint32_t i = 0; i < 5; i++) {
+            semaphores.push_back(
+                {.id = i,
+                 .core_type = tt::CoreType::WORKER,
+                 .core_ranges = CoreRangeSet({CoreRange(worker_bwd_core)}),
+                 .initial_value = 0});
+        }
+
+        ProgramDescriptor program_desc = {.kernels = {}, .semaphores = semaphores, .cbs = {cb_desc}};
+
+        // The mux map goes in program-local L1 on this device's mux cores, so the config's addresses are offsets.
+        // The writer waits for the address the mux publishes and adds it to them.
+        tt::tt_fabric::FabricMuxConfig mux_config(
+            *mesh_device_,
+            1,  // num_workers_per_direction
+            0,  // num_header_only_channels
+            1,  // num_buffers_per_channel
+            0,  // num_buffers_header_only_channel
+            packet_size_bytes,
+            0);  // base_l1_address
+        std::set<CoreRange> active_mux_cores;
+        if (has_forward) {
+            active_mux_cores.insert(CoreRange(mux_fwd_core));
+        }
+        if (has_backward) {
+            active_mux_cores.insert(CoreRange(mux_bwd_core));
+        }
+        mux_config.place_in_program_local_l1(program_desc, CoreRangeSet(active_mux_cores));
+        const auto mux_ct_args = mux_config.get_fabric_mux_compile_time_args();
+
         // Common CT args for reader/writer
         std::vector<uint32_t> common_ct_args = {
             ring_size,
@@ -1341,8 +1365,8 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
 
         // Reader CT args
         std::vector<uint32_t> reader_ct_args = common_ct_args;
-        tt::tt_metal::TensorAccessorArgs(*input_tensor.buffer()).append_to(reader_ct_args);
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(reader_ct_args);
+        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_ct_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(reader_ct_args);
 
         // Writer CT args
         std::vector<uint32_t> writer_ct_args = common_ct_args;
@@ -1354,7 +1378,7 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
         writer_ct_args.push_back(mux_config.get_num_buffers(tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL));
         writer_ct_args.push_back(
             mux_config.get_buffer_size_bytes(tt::tt_fabric::FabricMuxChannelType::FULL_SIZE_CHANNEL));
-        writer_ct_args.push_back(mux_config.get_status_address());
+        writer_ct_args.push_back(mux_config.get_l1_base_semaphore_id());
         writer_ct_args.push_back(mux_config.get_termination_signal_address());
         writer_ct_args.push_back(1);  // num_workers_per_direction
 
@@ -1373,24 +1397,19 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
         } else {
             writer_ct_args.insert(writer_ct_args.end(), {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});  // no target
         }
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_ct_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);
 
-        // Semaphores - 5 per worker core
-        ProgramDescriptor::SemaphoreDescriptors semaphores;
-        for (uint32_t i = 0; i < 5; i++) {
-            semaphores.push_back(
-                {.id = i,
-                 .core_type = tt::CoreType::WORKER,
-                 .core_ranges = CoreRangeSet({CoreRange(worker_fwd_core)}),
-                 .initial_value = 0});
-        }
-        for (uint32_t i = 0; i < 5; i++) {
-            semaphores.push_back(
-                {.id = i,
-                 .core_type = tt::CoreType::WORKER,
-                 .core_ranges = CoreRangeSet({CoreRange(worker_bwd_core)}),
-                 .initial_value = 0});
-        }
+        // Keep this manual descriptor in sync with minimal_default_reader.cpp / minimal_default_writer.cpp.
+        // Tensor addresses and semaphores are common RT args laid out by ttnn::ccl::AllGatherCommonArgs;
+        // each kernel picks its direction's semaphore as semaphore_0 + direction.
+        using AllGatherArgs = ttnn::ccl::AllGatherCommonArgs;
+        tt::tt_metal::KernelDescriptor::RTArgList common_rt_args;
+        common_rt_args.reserve(AllGatherArgs::count);
+        common_rt_args.push_back(input_tensor.mesh_tensor());
+        common_rt_args.push_back(output_tensor.mesh_tensor());
+        common_rt_args.push_back(0u);  // barrier_sem (unused: use_barrier_sem = false)
+        common_rt_args.push_back(static_cast<uint32_t>(global_semaphores.at(0).address()));
+        common_rt_args.push_back(static_cast<uint32_t>(global_semaphores.at(1).address()));
 
         // Build worker RT args helper
         auto build_worker_rt_args = [&](uint32_t dir,
@@ -1399,9 +1418,6 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
                                         CoreCoord opposite_virtual,
                                         bool mux_valid) {
             std::vector<uint32_t> reader_rt = {
-                input_tensor.buffer()->address(),
-                output_tensor.buffer()->address(),
-                global_semaphores.at(dir).address(),
                 dir,
                 tile_start,
                 tile_end,
@@ -1411,12 +1427,9 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
             };
 
             std::vector<uint32_t> writer_rt = {
-                output_tensor.buffer()->address(),
                 worker_virtual.x,
                 worker_virtual.y,
-                global_semaphores.at(dir).address(),
                 0u,  // use_barrier_sem = false
-                0u,  // barrier_sem (unused)
                 opposite_virtual.x,
                 opposite_virtual.y,
                 dir,
@@ -1459,9 +1472,6 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
         auto [bwd_reader_rt, bwd_writer_rt] =
             build_worker_rt_args(1, worker_bwd_virtual, mux_bwd_virtual, worker_fwd_virtual, has_backward);
 
-        // Build ProgramDescriptor
-        ProgramDescriptor program_desc = {.kernels = {}, .semaphores = semaphores, .cbs = {cb_desc}};
-
         // MUX RT args
         const auto src_node_id = mesh_device_->get_fabric_node_id(device_coord);
 
@@ -1469,12 +1479,12 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
         if (has_forward) {
             const auto dst_node_id = mesh_device_->get_fabric_node_id(MeshCoordinate(0, ring_index + 1));
             fwd_mux_rt = mux_config.get_fabric_mux_run_time_args<ProgramDescriptor>(
-                src_node_id, dst_node_id, 0, program_desc, mux_fwd_core);
+                *mesh_device_, src_node_id, dst_node_id, 0, program_desc, mux_fwd_core);
         }
         if (has_backward) {
             const auto dst_node_id = mesh_device_->get_fabric_node_id(MeshCoordinate(0, ring_index - 1));
             bwd_mux_rt = mux_config.get_fabric_mux_run_time_args<ProgramDescriptor>(
-                src_node_id, dst_node_id, 0, program_desc, mux_bwd_core);
+                *mesh_device_, src_node_id, dst_node_id, 0, program_desc, mux_bwd_core);
         }
 
         // Kernel Descriptors
@@ -1496,6 +1506,8 @@ TEST_F(MeshDevice1x4FabricFixture, TestGenericOpAllGather) {
             .runtime_args = {{worker_fwd_core, fwd_writer_rt}, {worker_bwd_core, bwd_writer_rt}},
             .config = tt::tt_metal::WriterConfigDescriptor{},
         });
+        program_desc.kernels[0].emplace_common_runtime_args(common_rt_args);
+        program_desc.kernels[1].emplace_common_runtime_args(common_rt_args);
 
         if (has_forward) {
             program_desc.kernels.push_back({
@@ -1612,6 +1624,7 @@ TEST_F(Fabric1DFixtureGeneric, TestLinearFabricUnicastNocUnicastWrite) {
     // Append fabric connection args - this modifies sender_runtime_args and adds semaphores/defines to descriptor
     tt::tt_metal::KernelHandle kernel_id = static_cast<tt::tt_metal::KernelHandle>(0);
     tt::tt_fabric::append_routing_plane_connection_manager_rt_args<ProgramDescriptor>(
+        *sender_device,
         sender_fabric_node_id,
         std::vector<tt::tt_fabric::eth_chan_directions>{tt::tt_fabric::eth_chan_directions::EAST},
         std::vector<uint32_t>{},
@@ -1726,6 +1739,164 @@ TEST_F(TTNNFixtureWithDevice, TestGenericOpPreparationUnderNoDispatchCaptureLeav
         ttnn::experimental::prepare_generic_op(io_tensors, uncached_program_descriptor);
     }
     EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries_before);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpRejectsOverlappingMeshCoordinateRanges) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    const ProgramDescriptor program = make_single_core_program(kEmptyKernelSource);
+    const std::size_t cache_entries_before = this->device_->num_program_cache_entries();
+
+    auto expect_overlap_rejected = [&](ttnn::MeshCoordinateRange left, ttnn::MeshCoordinateRange right) {
+        tt::tt_metal::experimental::MeshProgramDescriptor mesh_program;
+        mesh_program.mesh_programs.emplace_back(std::move(left), program);
+        mesh_program.mesh_programs.emplace_back(std::move(right), program);
+        EXPECT_THAT(
+            [&] { ttnn::experimental::prepare_generic_op(io_tensors, mesh_program); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("overlaps")));
+    };
+
+    expect_overlap_rejected(
+        ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(0, 1)),
+        ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 1), ttnn::MeshCoordinate(0, 2)));
+    expect_overlap_rejected(
+        ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(0, 1)),
+        ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(0, 1)));
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries_before);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpCacheHitRejectsRuntimeArgCountChange) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    ProgramDescriptor cached = make_single_core_program(kEmptyKernelSource);
+    cached.kernels[0].core_ranges = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(0, 1)));
+    cached.kernels[0].runtime_args = {
+        {CoreCoord(0, 0), {1u, 2u, 3u, 4u}},
+        {CoreCoord(0, 1), {5u, 6u, 7u, 8u}},
+    };
+
+    ttnn::experimental::prepare_generic_op(io_tensors, cached);
+    const std::size_t cache_entries = this->device_->num_program_cache_entries();
+
+    ProgramDescriptor longer = cached;
+    longer.kernels[0].runtime_args[0].second = {1u, 2u, 3u, 4u, 90u, 91u, 92u, 93u};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, longer); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Runtime args size mismatch")));
+
+    ProgramDescriptor shorter = cached;
+    shorter.kernels[0].runtime_args[0].second = {1u, 2u};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, shorter); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Runtime args size mismatch")));
+
+    ProgramDescriptor empty_core = cached;
+    empty_core.kernels[0].runtime_args[0].second.clear();
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, empty_core); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Runtime args size mismatch")));
+
+    ProgramDescriptor same_count = cached;
+    same_count.kernels[0].runtime_args[0].second = {9u, 8u, 7u, 6u};
+    same_count.kernels[0].runtime_args[1].second = {4u, 3u, 2u, 1u};
+    ttnn::experimental::prepare_generic_op(io_tensors, same_count);
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpCacheHitRejectsCommonRuntimeArgCountChange) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    // A fixed custom hash keeps common-arg length out of the cache key.
+    constexpr std::uint64_t kSharedProgramHash = 7;
+    ProgramDescriptor cached = make_single_core_program(kEmptyKernelSource);
+    cached.custom_program_hash = kSharedProgramHash;
+    cached.kernels[0].runtime_args = {{CoreCoord(0, 0), {1u, 2u, 3u, 4u}}};
+    cached.kernels[0].common_runtime_args = {10u, 11u};
+
+    ttnn::experimental::prepare_generic_op(io_tensors, cached);
+    const std::size_t cache_entries = this->device_->num_program_cache_entries();
+
+    ProgramDescriptor longer = cached;
+    longer.kernels[0].common_runtime_args = {10u, 11u, 12u};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, longer); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Common runtime args size mismatch")));
+
+    ProgramDescriptor empty_common = cached;
+    empty_common.kernels[0].common_runtime_args.clear();
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, empty_common); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Common runtime args size mismatch")));
+
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpCacheHitAcceptsUnequalRuntimeArgCounts) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    ProgramDescriptor cached = make_single_core_program(kEmptyKernelSource);
+    cached.kernels[0].core_ranges = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(0, 1)));
+    cached.kernels[0].runtime_args = {
+        {CoreCoord(0, 0), {1u, 2u}},
+        {CoreCoord(0, 1), {5u, 6u, 7u, 8u}},
+    };
+
+    ttnn::experimental::prepare_generic_op(io_tensors, cached);
+    const std::size_t cache_entries = this->device_->num_program_cache_entries();
+
+    ProgramDescriptor same_count = cached;
+    same_count.kernels[0].runtime_args[0].second = {3u, 4u};
+    same_count.kernels[0].runtime_args[1].second = {9u, 10u, 11u, 12u};
+    ttnn::experimental::prepare_generic_op(io_tensors, same_count);
+
+    // 2 -> 4 matches the dispatch padding of the longer core and must still be rejected.
+    ProgramDescriptor padded = same_count;
+    padded.kernels[0].runtime_args[0].second = {3u, 4u, 90u, 91u};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, padded); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Runtime args size mismatch")));
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpCacheHitRejectsMissingRuntimeArgCore) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    // Dropping a core changes the default key, so a shared custom hash is what keeps the entry.
+    constexpr std::uint64_t kSharedProgramHash = 13;
+    ProgramDescriptor cached = make_single_core_program(kEmptyKernelSource);
+    cached.custom_program_hash = kSharedProgramHash;
+    cached.kernels[0].core_ranges = CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(0, 1)));
+    cached.kernels[0].runtime_args = {
+        {CoreCoord(0, 0), {1u, 2u, 3u, 4u}},
+        {CoreCoord(0, 1), {5u, 6u, 7u, 8u}},
+    };
+
+    ttnn::experimental::prepare_generic_op(io_tensors, cached);
+    const std::size_t cache_entries = this->device_->num_program_cache_entries();
+
+    ProgramDescriptor missing_core = cached;
+    missing_core.kernels[0].runtime_args = {{CoreCoord(0, 0), {1u, 2u, 3u, 4u}}};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, missing_core); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Runtime args size mismatch")));
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries);
+}
+
+TEST_F(TTNNFixtureWithDevice, TestGenericOpCacheHitAcceptsEmptyCommonRuntimeArgs) {
+    const std::vector<Tensor> io_tensors = make_io_tensors(this->device_);
+    constexpr std::uint64_t kSharedProgramHash = 17;
+    ProgramDescriptor cached = make_single_core_program(kEmptyKernelSource);
+    cached.custom_program_hash = kSharedProgramHash;
+    cached.kernels[0].runtime_args = {{CoreCoord(0, 0), {1u, 2u, 3u, 4u}}};
+
+    ttnn::experimental::prepare_generic_op(io_tensors, cached);
+    const std::size_t cache_entries = this->device_->num_program_cache_entries();
+
+    ProgramDescriptor same = cached;
+    same.kernels[0].runtime_args[0].second = {9u, 8u, 7u, 6u};
+    ttnn::experimental::prepare_generic_op(io_tensors, same);
+
+    ProgramDescriptor nonempty = same;
+    nonempty.kernels[0].common_runtime_args = {1u};
+    EXPECT_THAT(
+        [&] { ttnn::experimental::prepare_generic_op(io_tensors, nonempty); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Common runtime args size mismatch")));
+    EXPECT_EQ(this->device_->num_program_cache_entries(), cache_entries);
 }
 
 // Kernels compile after the workload is created, so a compilation failure exercises the order in which a new workload

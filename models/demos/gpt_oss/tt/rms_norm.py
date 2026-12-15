@@ -5,12 +5,25 @@ from torch import nn
 
 import ttnn
 from models.demos.gpt_oss.config import MeshConfig, ModeConfig
+from models.demos.gpt_oss.settings import flag
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name, get_default_num_links
+
+
+def prefill_norm_compute():
+    """GPT_OSS_PREFILL_NORM_FP32=1 (gpt-oss-20b release settings) gives the (prefill) ttnn.rms_norm FP32 accumulation,
+    HiFi4 and the exact rsqrt; without a compute config the op sums the squares in a BF16 DST and uses approximate math,
+    which underestimates the variance (normed output ~4-5% too large, measured per layer against the reference)."""
+    if not flag("GPT_OSS_PREFILL_NORM_FP32"):
+        return None
+    return ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+    )
 
 
 class RMSNorm(nn.Module):
     def __init__(self, mesh_device, hf_config, state_dict, tensor_cache_path=None, mesh_config=None):
         super().__init__()
+        self.prefill_compute = prefill_norm_compute()
         if state_dict:
             torch_weight = state_dict["weight"].reshape((1, 1, -1, ttnn.TILE_SIZE))
         else:
@@ -26,9 +39,9 @@ class RMSNorm(nn.Module):
             layout=ttnn.ROW_MAJOR_LAYOUT,
             cache_file_name=get_cache_file_name(tensor_cache_path, "weight"),
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=self.mesh_config.shard_mapper(mesh_device, mesh_dims=(None, -2))
-            if self.is_distributed
-            else None,
+            mesh_mapper=(
+                self.mesh_config.shard_mapper(mesh_device, mesh_dims=(None, -2)) if self.is_distributed else None
+            ),
         )
 
         self.eps = hf_config.rms_norm_eps
@@ -86,5 +99,19 @@ class RMSNorm(nn.Module):
                 weight=self.tt_weight,
                 epsilon=self.eps,
                 # program_config=program_config,
+                compute_kernel_config=self.prefill_compute,
             )
             return tt_output
+
+    def forward_sharded(self, x):
+        """Batched decode residual stream (batched_decode.py): width-sharded multi-core norm on the activation's own
+        shards."""
+        from .batched_decode import sharded_norm_program_config
+
+        return ttnn.rms_norm(
+            x,
+            weight=self.tt_weight,
+            epsilon=self.eps,
+            program_config=sharded_norm_program_config(x.memory_config()),
+            memory_config=x.memory_config(),
+        )

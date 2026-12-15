@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include <tt-metalium/core_coord.hpp>
+#include <cstdint>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace tt::tt_metal {
 

@@ -15,7 +15,6 @@ from typing import Optional
 
 from ttnn.decorators import set_golden_comparison_config
 
-
 # Head dims (k_dim, v_dim) are supplied by each test, not baked in here. MASKED_INDEX is the op's sentinel.
 MASKED_INDEX = 0xFFFFFFFF  # sentinel: a masked slot (scores -inf, contributes 0); a contiguous tail per row
 SENTINEL = -1  # masked/invalid block id; contiguous tail per (group, query) row
@@ -928,7 +927,7 @@ def sparse_sdpa_golden(
     )
     if attention_sink is not None and attention_sink.shape[-1] == q.shape[1]:
         attention_sink = attention_sink.permute(0, 3, 1, 2)
-    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink)
+    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink).to(torch.bfloat16)
 
 
 def sparse_attention_ref_msa(
@@ -1045,7 +1044,6 @@ def torch_sdpa_reference(q, k, v, is_causal=False, attention_sink=None):
         return t[:, kv_indices]
 
     if attention_sink is not None:
-        assert is_causal, "attention sink reference is defined for causal attention only"
         # Unlike PyTorch SDPA, the virtual sink key has no V row. Compute the
         # sink-aware softmax explicitly, using compact blocks to keep the
         # full-causal M3 reference bounded in host memory.
@@ -1061,15 +1059,17 @@ def torch_sdpa_reference(q, k, v, is_causal=False, attention_sink=None):
             sink_scores = attention_sink[:, h_start:h_end].float() * scale
             for seq_start in range(0, total_seq, SEQ_CHUNK):
                 seq_end = min(seq_start + SEQ_CHUNK, total_seq)
+                k_end = seq_end if is_causal else k.shape[2]
                 scores = (
-                    q_heads[:, :, seq_start:seq_end].float() @ k_heads[:, :, :seq_end].transpose(-2, -1).float()
+                    q_heads[:, :, seq_start:seq_end].float() @ k_heads[:, :, :k_end].transpose(-2, -1).float()
                 ) * scale
-                q_pos = torch.arange(seq_start, seq_end, device=q.device).unsqueeze(1)
-                k_pos = torch.arange(seq_end, device=q.device).unsqueeze(0)
-                scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+                if is_causal:
+                    q_pos = torch.arange(seq_start, seq_end, device=q.device).unsqueeze(1)
+                    k_pos = torch.arange(seq_end, device=q.device).unsqueeze(0)
+                    scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
                 expanded_sink = sink_scores.expand(B, h_end - h_start, seq_end - seq_start, 1)
                 weights = torch.softmax(torch.cat([scores, expanded_sink], dim=-1), dim=-1)[..., :-1]
-                attn_out[:, h_start:h_end, seq_start:seq_end] = (weights @ v_heads[:, :, :seq_end].float()).to(q.dtype)
+                attn_out[:, h_start:h_end, seq_start:seq_end] = (weights @ v_heads[:, :, :k_end].float()).to(q.dtype)
     elif total_seq <= SEQ_CHUNK and H <= HEAD_CHUNK:
         attn_out = torch.nn.functional.scaled_dot_product_attention(
             q,
@@ -1372,6 +1372,27 @@ def exp_ring_joint_scaled_dot_product_attention_golden(*args, **kwargs):
     return _ring_joint_golden(*args, **kwargs)
 
 
+def _ring_mla_split_kv_global_order(input_tensor_kv, query_length, kv_sources):
+    """Reorder a split-KV cache from source-major shard order into global sequence order.
+
+    Split KV stores global region g, of query_length // kv_sources rows, on source g % kv_sources
+    at local row (g // kv_sources) * region. Composed shards hold whole sources back to back.
+    """
+    import torch
+
+    if query_length % kv_sources != 0:
+        raise ValueError(f"Split-KV query length {query_length} is not divisible by {kv_sources} KV sources")
+    region = query_length // kv_sources
+    rows = input_tensor_kv.shape[-2]
+    if rows % kv_sources != 0 or (rows // kv_sources) % region != 0:
+        raise ValueError(f"Split-KV cache of {rows} rows is not {kv_sources} sources of whole {region}-row regions")
+    source_rows = rows // kv_sources
+    regions = torch.arange(rows // region)
+    starts = (regions % kv_sources) * source_rows + (regions // kv_sources) * region
+    index = (starts.unsqueeze(1) + torch.arange(region)).reshape(-1).to(input_tensor_kv.device)
+    return input_tensor_kv.index_select(-2, index)
+
+
 def ring_mla_golden(
     input_tensor_q,
     input_tensor_kv,
@@ -1385,8 +1406,14 @@ def ring_mla_golden(
     kv_actual_isl_tensor=None,
     kv_cache_num_layers=None,
     kv_cache_layer_idx=None,
+    _ttnn_ring_mla_kv_sources=None,
     **_,
 ):
+    # Split KV: Q composes to the whole chunk in sequence order, while KV composes source-major.
+    if _ttnn_ring_mla_kv_sources is not None:
+        input_tensor_kv = _ring_mla_split_kv_global_order(
+            input_tensor_kv, input_tensor_q.shape[-2], int(_ttnn_ring_mla_kv_sources)
+        )
     input_tensor_kv, _, actual_kv_length = _ring_runtime_cache_selection(
         input_tensor_kv,
         input_tensor_kv,
@@ -1493,40 +1520,52 @@ def recurrent_gated_delta_rule(
     initial_state=None,
     output_final_state: bool = False,
     use_qk_l2norm: bool = False,
+    *,
+    output_per_token_state: bool = False,
+    dtype=None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
-    Token-by-token recurrent gated delta rule. Used for decode (T=1).
+    Token-by-token recurrent gated delta rule (FLA's naive_recurrent_gated_delta_rule, same argument order).
+    Used for decode (T = 1) and speculative verify (T = K + 1).
 
     For each timestep t:
-      1. Decay the state:  h = h * exp(g_t)
+      1. Decay the state:  h = h * exp(g_t)      (g_t a scalar per head, or a vector over K when g has rank 4: KDA)
       2. Read from state:  v_read = sum_k(h * k_t)
       3. Compute delta:    delta = (v_t - v_read) * beta_t
       4. Write to state:   h = h + outer(k_t, delta)
-      5. Query state:      o_t = h @ q_t
+      5. Query state:      o_t = h @ q_t          (the post-update state)
 
     Args:
-        q: [B, T, H, K] query
+        q: [B, T, H, K] query; H may divide HV (GQA: value head hv reads key head hv // (HV // H))
         k: [B, T, H, K] key
-        v: [B, T, H, V] value
-        beta: [B, T, H] write strength (sigmoid output)
-        g: [B, T, H] log-space decay gate
-        scale: attention scale factor, defaults to 1/sqrt(K)
-        initial_state: [B, H, K, V] previous recurrent state
+        v: [B, T, HV, V] value
+        beta: [B, T, HV] write strength (sigmoid output)
+        g: [B, T, HV] log-space decay gate, or [B, T, HV, K] per-key log decays (KDA)
+        scale: query scale, defaults to 1/sqrt(K); applied after the optional L2 norm
+        initial_state: [B, HV, K, V] previous recurrent state
         output_final_state: whether to return the final state
-        use_qk_l2norm: apply L2 normalization to q, k
+        use_qk_l2norm: apply l2_norm (eps 1e-6 inside the root) to q and k, in the compute dtype
+        output_per_token_state: return the state after every token, [B, T, HV, K, V], instead of the final state
+        dtype: compute dtype, torch.float32 by default (torch.float64 for a high-precision reference)
 
     Returns:
-        output: [B, T, H, V]
-        final_state: [B, H, K, V] or None
+        output: [B, T, HV, V]
+        state: [B, HV, K, V] (output_final_state), [B, T, HV, K, V] (output_per_token_state), else None
     """
     import torch
 
+    dtype = torch.float32 if dtype is None else dtype
     if use_qk_l2norm:
-        q = l2_norm(q, dim=-1)
-        k = l2_norm(k, dim=-1)
+        q = l2_norm(q.to(dtype), dim=-1)
+        k = l2_norm(k.to(dtype), dim=-1)
+    num_value_heads = v.shape[2]
+    if q.shape[2] != num_value_heads:
+        groups = num_value_heads // q.shape[2]
+        q = q.repeat_interleave(groups, dim=2)
+        k = k.repeat_interleave(groups, dim=2)
 
-    # Transpose to [B, H, T, D] for head-first processing
-    q, k, v, beta, g = [x.transpose(1, 2).contiguous().to(torch.float32) for x in (q, k, v, beta, g)]
+    # Transpose to [B, H, T, ...] for head-first processing
+    q, k, v, beta, g = [x.transpose(1, 2).contiguous().to(dtype) for x in (q, k, v, beta, g)]
 
     B, H, T, K = k.shape
     V = v.shape[-1]
@@ -1535,10 +1574,12 @@ def recurrent_gated_delta_rule(
         scale = K**-0.5
     q = q * scale
 
-    o = torch.zeros(B, H, T, V, device=v.device, dtype=v.dtype)
-    h = torch.zeros(B, H, K, V, device=v.device, dtype=v.dtype)
+    o = torch.zeros(B, H, T, V, device=v.device, dtype=dtype)
+    h = torch.zeros(B, H, K, V, device=v.device, dtype=dtype)
     if initial_state is not None:
-        h = initial_state.to(torch.float32)
+        h = initial_state.to(dtype)
+    states = torch.zeros(B, T, H, K, V, device=v.device, dtype=dtype) if output_per_token_state else None
+    per_key_decay = g.dim() == 4  # [B, H, T, K]
 
     for i in range(T):
         b_q = q[:, :, i]  # [B, H, K]
@@ -1547,7 +1588,8 @@ def recurrent_gated_delta_rule(
         b_beta = beta[:, :, i]  # [B, H]
 
         # 1. Decay the state
-        h = h.clone() * g[:, :, i].exp()[..., None, None]
+        decay = g[:, :, i].exp()
+        h = h.clone() * (decay[..., :, None] if per_key_decay else decay[..., None, None])
 
         # 2. Read from state: contract over K dimension
         b_v = b_v - (h.clone() * b_k[..., None]).sum(-2)
@@ -1560,12 +1602,19 @@ def recurrent_gated_delta_rule(
 
         # 5. Query the state
         o[:, :, i] = torch.einsum("bhd,bhdm->bhm", b_q, h)
+        if states is not None:
+            states[:, i] = h
 
-    final_state = h if output_final_state else None
+    if output_per_token_state:
+        state = states
+    elif output_final_state:
+        state = h
+    else:
+        state = None
 
     # Transpose back to [B, T, H, V]
     o = o.transpose(1, 2).contiguous()
-    return o, final_state
+    return o, state
 
 
 def chunk_gated_delta_rule(
@@ -1717,6 +1766,7 @@ def chunk_gated_delta_rule_golden(
     chunk_size=64,
     use_qk_l2norm=False,
     output_head_major=False,
+    num_key_heads=None,  # flat-q/k head count for the device op; the golden only takes rank-4 inputs, so ignored
     **_,
 ):
     num_value_heads = v.shape[2]
@@ -1738,6 +1788,114 @@ def chunk_gated_delta_rule_golden(
     if output_head_major:
         output = output.permute(0, 2, 1, 3).reshape(-1, output.shape[1], output.shape[-1])
     return output, final_state
+
+
+def fused_recurrent_gated_delta_rule_golden(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    scale=None,
+    initial_state=None,
+    inplace_final_state=False,
+    output_final_state=False,
+    output_per_token_state=False,
+    use_qk_l2norm_in_kernel=False,
+    output_tensor=None,
+    use_qk_l2norm=False,
+    **_,
+):
+    """Golden of ttnn.transformer.fused_recurrent_gated_delta_rule: the op's argument order (q, k, v, g, beta) over the
+    FLA-ordered recurrence (q, k, v, beta, g), with the served contract in torch:
+    - use_qk_l2norm_in_kernel (the old use_qk_l2norm is accepted as an alias): q and k normalised over K with eps
+      inside the root, then scale;
+    - initial_state [Bs, HV, K, V] with Bs >= B: rows [0:B] are the batch's states (the leading-row form);
+    - inplace_final_state: returns initial_state with rows [0:B] replaced by the final state, the other rows
+      untouched;
+    - output_tensor is the caller's buffer on device and does not change the values, so it is ignored here.
+    Returns (o, state); state is None unless a state output is requested or the state is updated in place."""
+    import torch
+
+    B = q.shape[0]
+    s0 = None
+    if initial_state is not None:
+        s0 = initial_state[:B] if initial_state.shape[0] != B else initial_state
+    want_state = output_final_state or output_per_token_state or inplace_final_state
+    o, state = recurrent_gated_delta_rule(
+        q,
+        k,
+        v,
+        beta,
+        g,
+        scale=scale,
+        initial_state=s0,
+        output_final_state=want_state,
+        use_qk_l2norm=use_qk_l2norm_in_kernel or use_qk_l2norm,
+        output_per_token_state=output_per_token_state,
+    )
+    if inplace_final_state:
+        pool = initial_state.detach().clone().to(torch.float32)
+        pool[:B] = state.to(torch.float32)
+        return o, pool
+    return o, (state if (output_final_state or output_per_token_state) else None)
+
+
+def fused_recurrent_gated_delta_rule_geometry_golden(
+    *, batch_size, num_value_heads, value_dim, grid_size, num_tokens=1, num_slices=None, units_per_core=None
+):
+    """Python mirror of ttnn.transformer.fused_recurrent_gated_delta_rule_geometry: the geometry the op resolves for a
+    call. grid_size is (x, y) or an object with x and y; num_slices and units_per_core are the program config's fields
+    (None: the op's pick). A unit is (b, hv, s): unit u = (b * HV + hv) * NV + s. The N = B * HV * NV units are
+    balanced over the cores 0 .. C - 1 in order, and core c is the core at (c // grid_y, c % grid_y). Returns a dict
+    with the geometry's fields, core_units (the (first unit, unit count) of every core) and units (the (b, hv, s) of
+    every unit)."""
+    grid_x, grid_y = (grid_size.x, grid_size.y) if hasattr(grid_size, "x") else grid_size
+    if min(batch_size, num_value_heads, num_tokens, grid_x, grid_y) < 1:
+        raise ValueError("the batch, the value heads, the tokens and the grid must be at least 1")
+    if value_dim < 32 or value_dim % 32:
+        raise ValueError(f"V must be a non-zero multiple of 32, got {value_dim}")
+    vt = value_dim // 32
+    grid_cores = grid_x * grid_y
+    heads = batch_size * num_value_heads
+    max32 = 2**32 - 1
+    if heads > max32 // 4 or grid_cores > max32:
+        raise ValueError(
+            f"B * HV * 4 and the grid's cores must fit 32 bits, got B {batch_size} HV {num_value_heads} "
+            f"grid {grid_x}x{grid_y}"
+        )
+    if num_slices is not None:
+        if num_slices not in (1, 2, 4):
+            raise ValueError(f"num_slices must be 1, 2 or 4, got {num_slices}")
+        if vt % num_slices:
+            raise ValueError(f"num_slices ({num_slices}) must divide V / 32 ({vt})")
+    if units_per_core is not None and units_per_core < 1:
+        raise ValueError(f"units_per_core must be at least 1, got {units_per_core}")
+    if num_slices is not None:
+        nv = num_slices
+    elif vt % 4 == 0 and heads * 4 <= min(grid_cores, 72):
+        nv = 4  # the op's pick: four slices up to 72 cores, two while they fit the grid, else whole heads
+    elif vt % 2 == 0 and heads * 2 <= grid_cores:
+        nv = 2
+    else:
+        nv = 1
+    n = heads * nv
+    c = -(-n // units_per_core) if units_per_core is not None else min(n, grid_cores)
+    if c > grid_cores:
+        raise ValueError(
+            f"units_per_core ({units_per_core}) puts {n} units on {c} cores, and the grid has {grid_cores}"
+        )
+    q, r = divmod(n, c)
+    return {
+        "num_slices": nv,
+        "units_per_core": -(-n // c),
+        "num_cores": c,
+        "num_units": n,
+        "grid_y": grid_y,
+        "core_units": [(core * q + min(core, r), q + (1 if core < r else 0)) for core in range(c)],
+        "units": [(u // nv // num_value_heads, u // nv % num_value_heads, u % nv) for u in range(n)],
+    }
 
 
 def gated_delta_attn_seq_golden(

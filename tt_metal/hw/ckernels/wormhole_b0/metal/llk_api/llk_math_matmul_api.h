@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+#include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
 #include "sanitizer/api.h"
@@ -11,7 +12,8 @@
  * LLK MATMUL
  *************************************************************************/
 
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
+// ROW_MOP: must be false on Wormhole (see _llk_math_matmul_init_).
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
 inline void llk_math_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -21,13 +23,6 @@ inline void llk_math_matmul_init(
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 
-    const std::uint32_t in0_tile_r_dim = get_operand_tile_r_dim(in0_id);
-    const std::uint32_t in0_tile_c_dim = get_operand_tile_c_dim(in0_id);
-    const std::uint32_t in1_tile_r_dim = get_operand_tile_r_dim(in1_id);
-    const std::uint32_t in1_tile_c_dim = get_operand_tile_c_dim(in1_id);
-
-    const bool partial_face = (in0_tile_r_dim < FACE_R_DIM);
-
     // In0/operandA -> srcB, In1/operandB -> srcA
     SAN_HOOK(init<OperationFpuMatmul>(
         StateVal<OperationFpuMatmul::MathFidelity>(to_underlying(math_fidelity)),
@@ -36,18 +31,23 @@ inline void llk_math_matmul_init(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateVal<Operand<Exu::Fpu>::Format>(unpack_dst_format[in1_id]),
         StateDiscard<std::uint32_t>(transpose),
-        StateDiscard<std::uint32_t>(in0_tile_r_dim),
-        StateDiscard<std::uint32_t>(in0_tile_c_dim),
-        StateDiscard<std::uint32_t>(in1_tile_r_dim),
-        StateDiscard<std::uint32_t>(in1_tile_c_dim),
-        StateDiscard<bool>(partial_face)));
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in0_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_r_dim(in1_id)),
+        StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
+        StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL>(
-        in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, transpose, ct_dim, rt_dim);
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+        get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
 }
 
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, uint32_t num_faces = 4 /*not used*/>
-inline void llk_math_matmul(const uint dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false,
+    std::uint32_t num_faces = 4 /*not used*/>
+inline void llk_math_matmul(
+    const std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
     static_assert(num_faces == 4, "num_faces other than 4 is not supported in llk_math_matmul");
     LLK_ASSERT(
         (ckernel::math::get_dest_max_matmul_tiles(dst_index, ct_dim, rt_dim) <
@@ -69,7 +69,20 @@ inline void llk_math_matmul(const uint dst_index, const std::uint32_t ct_dim = 1
         StateVal<OperationFpuMatmul::ThrottleLevel>(THROTTLE_LEVEL),
         StateVal<OperationFpuMatmul::CtDim>(ct_dim),
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
-        StateDiscard<uint>(dst_index)));
+        StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL>(dst_index, ct_dim, rt_dim);
+    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(dst_index, ct_dim, rt_dim);
+}
+
+// k_steps consecutive K steps into the same output block: the same as k_steps calls without k_steps.
+template <
+    MathFidelity math_fidelity,
+    int THROTTLE_LEVEL = 0,
+    bool ROW_MOP = false,
+    std::uint32_t num_faces = 4 /*not used*/>
+inline void llk_math_matmul(
+    const uint dst_index, const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t k_steps) {
+    for (std::uint32_t k = 0; k < k_steps; k++) {
+        llk_math_matmul<math_fidelity, THROTTLE_LEVEL, ROW_MOP, num_faces>(dst_index, ct_dim, rt_dim);
+    }
 }

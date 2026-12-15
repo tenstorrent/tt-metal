@@ -9,7 +9,7 @@
 #ifdef ARCH_QUASAR
 #include "llk_math_eltwise_ternary_sfpu_where.h"
 #else
-#include "sfpu/ckernel_sfpu_where.h"
+#include "ckernel_sfpu_where.h"
 #include "llk_math_eltwise_ternary_sfpu_macros.h"
 #endif
 #endif
@@ -26,6 +26,8 @@ namespace ckernel {
  *
  * @tparam data_format Template argument specifying the data type.
  * Supported data formats are: DataFormat::Int32, DataFormat::UInt32, DataFormat::UInt16
+ * On Quasar the supported data formats are the float and MX formats (Float16, Float16_b, Float32, Tf32, MxFp8R,
+ * MxFp8P) and DataFormat::Int32; other formats fail a static_assert. Quasar has no UInt32 data format.
  *
  * | Argument              | Description                                                              | Type     | Valid Range                                           | Required |
  * |-----------------------|--------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
@@ -39,6 +41,17 @@ template <DataFormat data_format>
 ALWI void where_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t odst) {
 #ifdef ARCH_QUASAR
     MATH((llk_math_eltwise_ternary_sfpu_where<APPROX, data_format>(idst0, idst1, idst2, odst)));
+#elif defined(ARCH_BLACKHOLE)
+    MATH((SFPU_TERNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        _calculate_where_,
+        (APPROX, data_format, 32 /* ITERATIONS */),
+        idst0,
+        idst1,
+        idst2,
+        odst,
+        VectorMode::None)));
 #else
     MATH((SFPU_TERNARY_CALL(
         DST_SYNC_MODE,

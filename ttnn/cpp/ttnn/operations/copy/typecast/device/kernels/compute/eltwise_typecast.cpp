@@ -6,6 +6,9 @@
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#ifdef OUT_SELF_LOOP
+#include "api/compute/tile_move_copy.h"  // dummy_unpack
+#endif
 
 namespace ckl = compute_kernel_lib;
 
@@ -16,6 +19,8 @@ void kernel_main() {
     // buffer.
     constexpr uint32_t in_data_format = get_arg(args::in_data_format);
     constexpr uint32_t out_data_format = get_arg(args::out_data_format);
+    DataflowBuffer dfb_in_obj(dfb::in);
+    DataflowBuffer dfb_out_obj(dfb::out);
 
     compute_kernel_hw_startup(dfb::in, dfb::out);
 
@@ -27,5 +32,13 @@ void kernel_main() {
     constexpr auto output = ckl::output(
         dfb::out, ckl::ReservePolicy::PerOuter, ckl::PushPolicy::PerOuter, ckl::DataFormatReconfig::Disabled);
     ckl::unary<ckl::Typecast<in_data_format, out_data_format>, input, output>(
-        ckl::IterationShape::grid(per_core_block_cnt, per_core_block_dim));
+        ckl::IterationShape::grid(per_core_block_cnt, per_core_block_dim), dfb_in_obj, dfb_out_obj);
+#ifdef OUT_SELF_LOOP
+    // Sharded output: there is no writer, so this kernel is the output shard's only producer and consumer
+    // (self-loop). Pop everything it pushed so the buffer is left balanced; the tiles stay in place.
+    // dummy_unpack orders the pop after the wait on Quasar (nothing unpacks this buffer).
+    dfb_out_obj.wait_front(per_core_block_cnt * per_core_block_dim);
+    dummy_unpack(dfb::out);
+    dfb_out_obj.pop_front(per_core_block_cnt * per_core_block_dim);
+#endif
 }

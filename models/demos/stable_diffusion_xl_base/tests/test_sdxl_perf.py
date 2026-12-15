@@ -108,17 +108,20 @@ def test_refiner_unet(
 # Format: {test_id: {"wormhole": perf_ns, "blackhole": perf_ns}}
 DEVICE_PERF_EXPECTATIONS = {
     "unet_1024x1024": {
-        "wormhole": 191_201_442 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        # bh_p150 run 2026-09-24 (73.75M) on #55698; previous target from scheduled runs 2026-09-19..09-24 (74.85M..74.96M)
-        "blackhole": 73_753_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (178.68M..180.33M)
+        "wormhole": 179_605_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 3 scheduled bh_p150 runs 2026-10-10..10-12 (70.70M..70.74M); previous target 73.75M (2026-09-24, #55698)
+        "blackhole": 70_724_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "unet_512x512": {
-        "wormhole": 77_800_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,  # Measured: ~77.7–77.9 ms
+        # mean of 7 scheduled wh_n150 runs 2026-11-06..11-23 on 6 VMs (70.62M..71.07M)
+        "wormhole": 70_840_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "refiner_unet_1024x1024": {
         "wormhole": 244_107_203 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
-        "blackhole": 114_154_100 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
+        # mean of 8 scheduled bh_p150 runs 2026-11-06..11-23 on 4 VMs (107.05M..107.22M)
+        "blackhole": 107_150_000 * UNET_DEVICE_TEST_TOTAL_ITERATIONS,
     },
     "refiner_unet_512x512": {
         # mean of 3 scheduled wh_n150 runs 2026-09-19..09-21 (75.30M..75.42M) after #56767 (nlp_create_qkv_heads kernels, 2026-09-18)
@@ -126,31 +129,38 @@ DEVICE_PERF_EXPECTATIONS = {
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_decode_1024x1024": {
-        "wormhole": 663_083_865,
-        # bh_p150 run 2026-09-25 (260.30M) on #55698; previous target 267.50M
-        "blackhole": 260_304_000,
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M)
+        "wormhole": 561_509_000,
+        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (207.91M..208.01M)
+        "blackhole": 207_959_000,
     },
     "vae_decode_512x512": {
-        "wormhole": 167_473_541,
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M)
+        "wormhole": 137_484_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "vae_encode_1024x1024": {
-        "wormhole": 328_968_938,  # Note: this is an average value of 30 test runs due to high variability
-        # bh_p150 run 2026-09-25 (137.84M) on #55698; previous target 141.18M
-        "blackhole": 137_841_000,
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M)
+        "wormhole": 265_525_000,
+        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (109.15M..109.16M)
+        "blackhole": 109_156_000,
     },
     "vae_encode_512x512": {
-        # Mean of two local Wormhole runs on 2026-09-25 after GroupNorm wait reordering (80.60-80.92 ms).
-        "wormhole": 80_760_000,
+        # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M)
+        "wormhole": 63_800_000,
         "blackhole": None,  # Only 1024x1024 tested on Blackhole
     },
     "clip_encoder_1": {
-        "wormhole": 23_745_000,  # Average of 3 main CI runs (Jun 22, 2026); transformers 5.10.2 bump reduced CLIP encoder dispatch
-        "blackhole": 11_720_533,
+        # mean of 3 wh_n150 runs 2026-11-07..11-23 on 3 VMs (18.05M..18.14M)
+        "wormhole": 18_091_000,
+        # mean of 8 scheduled bh_p150 runs 2026-11-06..11-23 on 4 VMs (9.00M..9.01M)
+        "blackhole": 9_004_000,
     },
     "clip_encoder_2": {
-        "wormhole": 88_529_000,  # Average of 3 main CI runs (Jun 22, 2026)
-        "blackhole": 42_895_094,
+        # mean of 3 wh_n150 runs 2026-11-07..11-23 on 3 VMs (60.09M..60.34M)
+        "wormhole": 60_199_000,
+        # mean of 2 scheduled bh_p150 runs 2026-11-28..11-30 on 2 VMs (26.888M..26.892M)
+        "blackhole": 26_890_000,
     },
 }
 

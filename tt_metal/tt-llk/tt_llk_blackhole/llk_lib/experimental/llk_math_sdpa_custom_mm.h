@@ -60,13 +60,6 @@ inline void sdpa_custom_mm_configure_addrmod()
         .dest = {.incr = 8, .clr = 0, .cr = 0},
     }
         .set(ADDR_MOD_4);
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_7);
 }
 
 inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
@@ -82,7 +75,7 @@ inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // 0
         });
 
-    const std::uint32_t mvmul_base      = lltt::replay_insn(ckernel::math::replay_buf_offset + 0, replay_buf_len);
+    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, replay_buf_len, 0, 0);
     const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
     const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
 
@@ -93,6 +86,17 @@ inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim
     tmp.program();
 }
 
+/**
+ * @brief Configure the math thread for sdpa_custom_mm: programs address mods and the MVMUL MOP.
+ *
+ * @tparam transpose: Transpose in1 faces during the multiply.
+ * @param operandB_face_r_dim: Face row count of in0 (SrcB), one of {1, 2, 4, 8}; currently unused (the
+ *        address mods are fixed), kept for symmetry with @ref _llk_unpack_AB_custom_mm_init_.
+ * @param ct_dim: Number of output column tiles.
+ * @note Establishes the operand-driven default Src zero-substitution state, which @ref _llk_math_sdpa_custom_mm_
+ *       asserts under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does).
+ * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_init_.
+ */
 template <bool transpose = false>
 inline void _llk_math_sdpa_custom_mm_init_(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim = 1)
 {
@@ -100,6 +104,9 @@ inline void _llk_math_sdpa_custom_mm_init_(const std::uint32_t operandB_face_r_d
     sdpa_custom_mm_configure_mop(operandB_face_r_dim, ct_dim);
 
     math::reset_counters(p_setrwc::SET_ABD_F);
+
+    // A preceding datacopy leaves the Src zero flag at keep; MVMUL needs the operand-driven value.
+    math::_configure_default_zero_flag_state_();
 }
 
 inline void _llk_math_sdpa_custom_mm_mask_dest_(const std::uint32_t dst_index, const std::uint32_t ct_dim, bool mask_chunk = false)
@@ -132,6 +139,7 @@ inline void _llk_math_sdpa_custom_mm_mask_dest_(const std::uint32_t dst_index, c
     }
 }
 
+// Call _llk_math_sdpa_custom_mm_init_ first; re-run it after any op that leaves the Src zero flag at keep.
 template <std::uint32_t signal_granularity = 1>
 inline void _llk_math_sdpa_custom_mm_(
     const std::uint32_t operandB_face_r_dim,
@@ -141,6 +149,10 @@ inline void _llk_math_sdpa_custom_mm_(
     const bool mask_chunk      = false)
 {
     static_assert(signal_granularity >= 1, "signal_granularity must be >= 1");
+    LLK_ASSERT(
+        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
+        "sdpa_custom_mm: Src zero-substitution flag does not hold the operand-driven value; an op between the init and "
+        "this call left it at keep, so denormal Src operands would not be flushed");
     LLK_ASSERT(ct_dim % signal_granularity == 0, "ct_dim must be divisible by signal_granularity for FPU->SFPU signal counts to balance");
     // dst offset initialized by _llk_math_sdpa_custom_mm_mask_dest_
     _llk_math_sdpa_custom_mm_mask_dest_(dst_index, ct_dim, mask_chunk);
@@ -158,14 +170,14 @@ inline void _llk_math_sdpa_custom_mm_(
     {
         for (std::uint32_t i = 0; i < ct_dim - 1; i++)
         {
-            lltt::replay(ckernel::math::replay_buf_offset, 3);
+            TTI_REPLAY(ckernel::math::replay_buf_offset, 3, 0, 0);
             TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
             if (i % signal_granularity == signal_granularity - 1)
             {
                 t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
             }
         }
-        lltt::replay(ckernel::math::replay_buf_offset, 3);
+        TTI_REPLAY(ckernel::math::replay_buf_offset, 3, 0, 0);
         TTI_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
         t6_semaphore_post<p_stall::MATH>(semaphore::FPU_SFPU);
     }

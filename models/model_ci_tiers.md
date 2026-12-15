@@ -2,7 +2,7 @@
 
 This document aims to explain our new approach to internal testing of supported models. It does not aim to replace the list of supported models in Tenstorrent hardware. Please refer to the main README file for that.
 
-TT-Metal uses a 3-tier system to classify models for CI testing. Each tier defines a different level of test coverage and frequency, allowing us to prioritize CI/CD resources where they matter most while maintaining broad coverage across the model portfolio.
+TT-Metal uses a 3-tier system to classify models for CI testing. Each tier defines a different level of test coverage and frequency, allowing us to prioritize CI/CD resources where they matter most while maintaining broad coverage across the model portfolio. Models that no longer need CI coverage are marked **Deprecated**: they stay in the test registries but do not run in CI.
 
 All models deemed supported by TT-Metal are guaranteed to be compatible with the latest software release, regardless of their tier. If a bug is introduced that breaks model compatibility, it will be addressed in order of priority according to its tier.
 
@@ -12,15 +12,15 @@ The current classification addresses both models and target systems. As such, th
 
 ## Coverage at a Glance
 
-| Test Type | Tier 1 | Tier 2 | Tier 3 |
-|-----------|--------|--------|--------|
-| End-to-End Tests | Full (perf, determinism, accuracy) | Full | Accuracy only |
-| Unit Tests | All required modules | All required modules | Most critical module only |
-| Sweep Tests | Comprehensive | Reduced | — |
-| Device OP Perf Tests | Yes | — | — |
-| vLLM Model Tests | Yes | Yes | Select&nbsp;models* |
-| PR/Merge Gate Tests | Yes | — | — |
-| Stress Tests | Yes | — | — |
+| Test Type | Tier 1 | Tier 2 | Tier 3 | Deprecated |
+|-----------|--------|--------|--------|------------|
+| End-to-End Tests | Full (perf, determinism, accuracy) | Full | Accuracy only | — |
+| Unit Tests | All required modules | All required modules | Most critical module only | — |
+| Sweep Tests | Comprehensive | Reduced | — | — |
+| Device OP Perf Tests | Yes | — | — | — |
+| vLLM Model Tests | Yes | Yes | Select&nbsp;models* | — |
+| PR/Merge Gate Tests | Yes | — | — | — |
+| Stress Tests | Yes | — | — | — |
 
 \* vLLM Model Tests run as a **single pipeline** covering a curated set of models across all tiers at one cadence (see [vLLM Model Tests](#vllm-model-tests)). The tier shown per model there mirrors its End-to-End/Unit tier and does **not** gate execution — so a few Tier 3 models (e.g. Gemma-4-E2B) are included too.
 
@@ -32,6 +32,9 @@ Tier 2 models share most test types with Tier 1 but at reduced scope. Sweep test
 
 ## Tier 3 — Minimum Coverage
 Tier 3 models are compatible with the latest TT-Metal releases but are not optimized for best performance. Testing is kept to the minimum needed to confirm the models remain functional and accurate: an end-to-end accuracy check and a unit test for the most critical module.
+
+## Deprecated — No CI Coverage
+Deprecated models do not run in any CI pipeline. Their test entries stay in the registry YAMLs with `tier: deprecated` on each SKU, so the commands remain available to run by hand. Deprecated models are not guaranteed to work with the latest TT-Metal release. To restore coverage, set the SKU back to a numbered tier.
 
 
 # Current Model Assignments
@@ -63,6 +66,7 @@ it is classified differently on different systems.
 | Llama3.1-8B-DP | WH Galaxy |
 | Llama3.3-70B | WH Galaxy |
 | Qwen3-32B | WH Galaxy, BH Galaxy |
+| GLM-5.3-Flash | BH Galaxy, BH SC1, BH P150b CIv2 (host suites) |
 | Qwen3.6-27B | BH QuietBox 2 |
 | Qwen3.6-35B-A3B | BH QuietBox 2 |
 | GPT-OSS 120B | WH LLMBox, WH Galaxy, BH QuietBox 2, BH Galaxy |
@@ -123,10 +127,10 @@ it is classified differently on different systems.
 | Qwen2.5-7B | WH N300 |
 | Qwen2.5-72B | WH LLMBox |
 | Qwen2.5-VL-32B | WH LLMBox, BH QuietBox 2 |
+| Qwen2.5-VL-7B | WH LLMBox |
 | Qwen3-0.6B | WH N150, BH P150 |
 | Qwen3-1.7B | WH N150, BH P150 |
 | Gemma-4-E2B | WH N150, BH P150 |
-| PaddleOCR-VL-1.6 | BH P150 |
 | Gemma-4-E4B | BH P300, BH QuietBox 2 |
 | Mamba-2.8B | WH N150 |
 | Phi-3-mini | WH N150 |
@@ -150,7 +154,7 @@ it is classified differently on different systems.
 | MobileNetV3 | WH N150 |
 | RetinaNet | WH N150 |
 | SSD512 | WH N150 |
-| VAD v2 | WH N150 |
+| VAD | WH N150 |
 | OpenPDN-MNIST | WH N150 |
 | YuNet | WH N150 |
 | VibeVoice-1.5B | BH P150 |
@@ -236,6 +240,7 @@ Models covered (system · classification tier):
 | Qwen3-32B | WH Galaxy | 1 |
 | Qwen3.6-27B | BH QuietBox 2 | 1 |
 | Qwen2.5-VL-72B | WH LLMBox | 2 |
+| Qwen2.5-VL-7B | WH LLMBox | 3 |
 | Qwen3-VL-32B | WH LLMBox | 2 |
 | GPT-OSS 120B | WH Galaxy | 1 |
 | Gemma-3-27B | WH LLMBox, WH Galaxy | 2 |
@@ -286,6 +291,12 @@ and smaller output budget bound CI runtime; they do not reproduce the separately
 reported full-dataset benchmark. The command saves actual request counts, raw
 responses, scoring inputs and timing definitions.
 
+Gemma4 26B A4B QB2 also uses Tier 3. Its weekly command runs host contract tests,
+live sampling and request-isolation checks, the first 10 of 198 GPQA Diamond
+questions, and fixed 128-input/128-output serving measurements at concurrency 1,
+8, and 16. The checkpoint, scorer, decoding settings, and input hashes are pinned in
+the model-owned benchmark artifacts.
+
 To add a model:
 
 1. Add its command, model identifier, owner, and team to the test YAML.
@@ -295,9 +306,10 @@ To add a model:
    the budget. The QB2 Tier 3 budget is:
 
    - **Llama3.1-8B:** 12 minutes
+   - **Gemma4 26B A4B:** 35 minutes
    - **Gemma4 31B:** 40 minutes
    - **Qwen3.8-27B:** 50 minutes
-   - **Total:** 12 + 40 + 50 = 102 minutes
+   - **Total:** 12 + 35 + 40 + 50 = 137 minutes
 
    The initial Llama allowance came from the following measurement. The [10-minute validation run](https://github.com/tenstorrent/tt-metal/actions/runs/34480800119)
    passed all 24 model tests and completed 54 of 56 serving requests before its
@@ -307,6 +319,13 @@ To add a model:
    periodic metadata snapshots distinguish slow loading from stopped progress.
    Gemma's allowance covers the measured 15½-minute CI setup/checks, about 5½ minutes
    for GPQA, the remaining performance/reporting work, and runner variance.
+
+   Gemma4 26B A4B's [validated run](https://github.com/tenstorrent/tt-metal/actions/runs/39621520314/job/119321611568)
+   took 24m21s for the test command (26m09s including job setup): dependencies and
+   dataset 50s, host checks 18s, device correctness/cache checks 4m31s, server
+   startup 8m08s, API checks 2m27s, C1/C8/C16 benchmarks 11s/65s/118s, GPQA 10
+   4m22s, and cleanup 31s. The 35-minute allowance leaves about 10 minutes for
+   startup, compilation, and runner variance.
 
    Qwen's allowance covers model tests, three server startups, GPQA, API checks,
    and fixed-length performance. Measured CI runs completed in 42–44 minutes,

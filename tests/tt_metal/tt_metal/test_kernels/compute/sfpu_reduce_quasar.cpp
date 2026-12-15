@@ -6,7 +6,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -22,7 +22,8 @@ void kernel_main() {
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);
 
-    unary_op_init_common(dfb_in.get_id(), dfb_out.get_id());
+    compute_kernel_hw_startup(dfb_in.get_id(), dfb_out.get_id());
+    copy_init(dfb_in.get_id());
 
     for (std::uint32_t block = 0; block < num_blocks; ++block) {
         sfpu_reduce_init<REDUCE_POOL_TYPE, REDUCE_FORMAT>();
@@ -34,7 +35,14 @@ void kernel_main() {
         // when the operand unpacks to SrcA: unpacking straight to Dest skips the math-side datacopy
         // loop that advances the Dest index, and every tile lands on Dest tile 0 instead. The host
         // picks the mode, so Int32 -- which has to unpack to Dest -- stays single-tile.
+        // Only Int32 unpacks straight to Dest (the host picks the mode), and only then does the copy need a loan.
+        if constexpr (REDUCE_FORMAT == DataFormat::Int32) {
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        }
         copy_block(dfb_in.get_id(), /* start_in_tile_index */ 0, /* start_dst_tile_index */ 0, tiles_per_block);
+        if constexpr (REDUCE_FORMAT == DataFormat::Int32) {
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        }
 
 #ifdef REDUCE_AXIS_ROW
         sfpu_reduce<REDUCE_POOL_TYPE, REDUCE_FORMAT, ReduceDim::REDUCE_ROW>(/* idst */ 0, block_ct_dim, block_rt_dim);

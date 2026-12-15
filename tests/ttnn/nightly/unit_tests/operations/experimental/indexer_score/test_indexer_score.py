@@ -34,7 +34,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 
 pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_score is Blackhole-only")
@@ -298,6 +298,33 @@ MINI = dict(heads=64, dim=128, sq=64, t=256)  # 64 heads, D=128, Sq=2 tiles, T=8
 def _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, head_group):
     cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk, head_group_size=head_group)
     q, k, w = make_inputs(heads, dim, sq, t)
+    out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
+    ref = indexer_score_dsa_ref(q, k, w, chunk_start)
+    assert_indexer_match(out, ref, sq, t, check_neg=True)
+
+
+def test_indexer_score_dsa_gate_sign_patterns(device):
+    """Gate sign patterns per head on the packer-gate path (16 heads resident, QC=2, KC=10 -> two 5-column
+    passes per head): random, all positive, all negative, row-alternating, zero, and a sign flip at the
+    face boundary (rows 0-15 vs 16-31), so each signed-row sum is skipped, packed whole, or row-selected."""
+    heads, dim, sq, t = 16, 128, 128, 640
+    chunk_start = t - sq
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=320, head_group_size=0)
+    q, k, w = make_inputs(heads, dim, sq, t)
+    rows = torch.arange(sq)
+    for head in range(heads):
+        magnitude = w[0, 0, :, head].abs()
+        pattern = head % 6
+        if pattern == 1:
+            w[0, 0, :, head] = magnitude
+        elif pattern == 2:
+            w[0, 0, :, head] = -magnitude
+        elif pattern == 3:
+            w[0, 0, :, head] = torch.where(rows % 2 == 0, magnitude, -magnitude)
+        elif pattern == 4:
+            w[0, 0, :, head] = 0
+        elif pattern == 5:
+            w[0, 0, :, head] = torch.where(rows % 32 < 16, magnitude, -magnitude)
     out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
     ref = indexer_score_dsa_ref(q, k, w, chunk_start)
     assert_indexer_match(out, ref, sq, t, check_neg=True)
@@ -1182,8 +1209,7 @@ _MATH_UTIL_CASES = [
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        # 100 local BH runs: median 35.97%, range 34.69-36.18%; allow single-dispatch variation.
-        36.0,
+        39.4,
         "LoFi",
         0.04,
     ),
@@ -1203,7 +1229,7 @@ _MATH_UTIL_CASES = [
         "glm5_tp1",
         lambda device: run_indexer_short(device, 32),
         lambda: indexer_mm_flops(short_valid_tiles(), 32),
-        63.70,
+        66.0,
         "LoFi",
         INDEXER_PERF_MARGIN,
     ),

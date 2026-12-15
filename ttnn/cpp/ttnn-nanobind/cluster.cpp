@@ -11,7 +11,8 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <internal/cluster_noc_helpers.hpp>
 
 #include "ttnn/cluster.hpp"
@@ -68,6 +69,7 @@ void bind_ttnn_cluster(nb::module_& mod) {
     mod.def(
         "get_chip_unique_id_from_fabric_node_id",
         &ttnn::cluster::get_chip_unique_id_from_fabric_node_id,
+        nb::arg("mesh_device"),
         nb::arg("mesh_id"),
         nb::arg("chip_id"),
         R"doc(
@@ -78,6 +80,7 @@ void bind_ttnn_cluster(nb::module_& mod) {
             logical device id (ttnn.MeshDevice.get_device_id), which collides across the meshes on a host.
 
             Args:
+                mesh_device (ttnn.MeshDevice): Mesh device used to resolve the node.
                 mesh_id (int): The fabric mesh id of the node.
                 chip_id (int): The fabric chip id of the node within the mesh.
 
@@ -88,7 +91,7 @@ void bind_ttnn_cluster(nb::module_& mod) {
                 >>> import ttnn
                 >>> fnid = mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(r, c))
                 >>> unique_id = ttnn.cluster.get_chip_unique_id_from_fabric_node_id(
-                ...     int(fnid.mesh_id), int(fnid.chip_id))
+                ...     mesh_device, int(fnid.mesh_id), int(fnid.chip_id))
         )doc");
 
     // Raw NOC read/write access to a device core. Coordinates are TRANSLATED NOC
@@ -259,5 +262,62 @@ void py_cluster_module_types(nb::module_& mod) {
 }
 
 void py_cluster_module(nb::module_& mod) { bind_ttnn_cluster(mod); }
+
+void py_experimental_cluster_module(nb::module_& mod) {
+    using tt::tt_metal::internal::DramBankDmabuf;
+
+    nb::class_<DramBankDmabuf>(
+        mod,
+        "DramBankDmabuf",
+        R"doc(
+            A DRAM bank exported as a dma-buf that an RDMA NIC can register.
+
+            Construction exports the bank and reserves an address range of ``size`` bytes at
+            ``address``. Destruction closes the dma-buf descriptor ``fd`` and releases the
+            address range. While open, the export holds a TLB window and prevents device reset.
+
+            Python destroys the object when it is garbage collected. To release at a known
+            point, use a ``with`` statement or call ``close`` after the NIC has deregistered
+            the export.
+        )doc")
+        .def(
+            nb::init<const tt::tt_metal::distributed::MeshDevice&, std::uint32_t, std::uint32_t>(),
+            nb::arg("mesh_device"),
+            nb::arg("device_id"),
+            nb::arg("bank_id"),
+            R"doc(
+                Export DRAM bank ``bank_id`` of device ``device_id``.
+
+                Args:
+                    mesh_device (ttnn.MeshDevice): Mesh device whose context ``device_id`` is looked up in.
+                    device_id (int): Logical ID of an open device.
+                    bank_id (int): DRAM view ID from ``ttnn.cluster.get_dram_bank_table``.
+                        Offset zero in the dma-buf is the start of this view.
+
+                Raises:
+                    RuntimeError: The device is not open, the bank does not exist, the
+                        device is not silicon, or the driver cannot export the bank. The
+                        driver requires an active RDMA port, a driver and kernel with
+                        dma-buf export support, and a free TLB window.
+            )doc")
+        .def_prop_ro("fd", &DramBankDmabuf::fd, "dma-buf descriptor, or -1 after ``close``.")
+        .def_prop_ro(
+            "address",
+            &DramBankDmabuf::address,
+            "Base address for transfer registration. CPU reads and writes to the range fault.")
+        .def_prop_ro("size", &DramBankDmabuf::size, "Bank size in bytes.")
+        .def(
+            "close",
+            &DramBankDmabuf::close,
+            "Close the descriptor and release the address range. Later calls do nothing.")
+        .def(
+            "__enter__", [](DramBankDmabuf& self) -> DramBankDmabuf& { return self; }, nb::rv_policy::reference)
+        .def(
+            "__exit__",
+            [](DramBankDmabuf& self, nb::handle, nb::handle, nb::handle) { self.close(); },
+            nb::arg().none(),
+            nb::arg().none(),
+            nb::arg().none());
+}
 
 }  // namespace ttnn::cluster
