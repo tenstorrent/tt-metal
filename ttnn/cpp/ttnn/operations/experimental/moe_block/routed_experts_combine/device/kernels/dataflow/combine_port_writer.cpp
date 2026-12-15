@@ -292,6 +292,15 @@ void kernel_main() {
     // them (the hand-off), so the ring's occupancy is known here: the grants and the window scan count instead of
     // reading the CB's registers once a page every loop turn (most of a heavy port's hand-off time; it binds with split
     // rows)
+    // When this RISC owns both ends, hpushed already publishes complete
+    // rows and popped tracks the space reclaimed after the write flush.
+    // Keep the CB allocation and skip-ahead order, with no cross-RISC
+    // notification. A separate producer still uses the hardware CB.
+    constexpr bool local_ring = accumulators_on_ports && row_pieces == 2 && row_bytes == 12288 && N == 16;
+    uint32_t front = 0;
+    if constexpr (local_ring) {
+        front = get_read_ptr(cb_inj);
+    }
     uint32_t popped = 0;
     const uint32_t ring_pages = get_local_cb_interface(cb_inj).fifo_num_pages;
     // the hand-off receiver's step (as combine_port_reader): grant ring slots, push rows every writer has landed
@@ -316,9 +325,13 @@ void kernel_main() {
             const uint32_t v = hland[w] - hbase;
             m = v < m ? v : m;
         }
-        while (hpushed < m) {
-            cb_push_back(cb_inj, 1);
-            ++hpushed;
+        if constexpr (local_ring) {
+            hpushed = m;
+        } else {
+            while (hpushed < m) {
+                cb_push_back(cb_inj, 1);
+                ++hpushed;
+            }
         }
     };
     // the accumulator writer's step (as accumulator_writer): one finished token row to the output
@@ -393,10 +406,24 @@ void kernel_main() {
 
     auto flush = [&]() {
         noc_async_writes_flushed();
-        while (sentm & 1u) {
-            cb_pop_front(cb_inj, 1);
-            sentm >>= 1;
-            ++popped;
+        if constexpr (local_ring) {
+            if (sentm & 1u) {
+                // Reclaim just the contiguous prefix. At most one wrap is
+                // possible since those rows were all granted on this ring.
+                const uint32_t n = sentm == 0xffffffffu ? WIN : static_cast<uint32_t>(__builtin_ctz(~sentm));
+                sentm = n == WIN ? 0u : sentm >> n;
+                popped += n;
+                front += n * ISLOT;
+                if (front >= get_local_cb_interface(cb_inj).fifo_limit) {
+                    front -= get_local_cb_interface(cb_inj).fifo_size;
+                }
+            }
+        } else {
+            while (sentm & 1u) {
+                cb_pop_front(cb_inj, 1);
+                sentm >>= 1;
+                ++popped;
+            }
         }
         unflushed = 0;
     };
@@ -600,7 +627,7 @@ void kernel_main() {
             if (accumulators_on_ports ? j >= hpushed - popped : !cb_pages_available_at_front(cb_inj, j + 1)) {
                 break;
             }
-            uint32_t src = get_read_ptr(cb_inj) + j * ISLOT;
+            uint32_t src = (local_ring ? front : get_read_ptr(cb_inj)) + j * ISLOT;
             const uint32_t ilim = get_local_cb_interface(cb_inj).fifo_limit;
             if (src >= ilim) {
                 src -= get_local_cb_interface(cb_inj).fifo_size;
