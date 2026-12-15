@@ -175,9 +175,7 @@ struct ColumnDataflowArgs {
     uint32_t zone_free_word;
     uint32_t final_free_counter_address;
     uint32_t final_block_readers;
-    // then the latent (latent_enabled only): my rows of it, its sources (each other chip's slice of my rows), their
-    // arrival counter
-    uint32_t latent_rows;
+    // Remote slices assigned to this worker and their arrival counter.
     uint32_t latent_sources;
     uint32_t latent_counter_address;
     // then the dispatch prep: its units (chunk-major, as many a chunk), the dispatch buffer, per unit (buffer row,
@@ -267,13 +265,11 @@ ColumnDataflowArgs read_column_dataflow_args() {
     // y base)
     constexpr uint32_t final_chunk_args = reduce_scatter_final_rows ? row_chunks + 4 + row_chunks * row_tiles_per_core
                                                                     : (row_chunks > 1 ? row_chunks + 4 : 0);
-    const uint32_t latent_at = final_chunk_at + final_chunk_args;
+    uint32_t prep_at = final_chunk_at + final_chunk_args;
     if constexpr (latent_enabled) {
-        args.latent_rows = moe_block_args::arg(latent_at);
-        args.latent_sources = moe_block_args::arg(latent_at + 1);
-        args.latent_counter_address = moe_block_args::arg(latent_at + 2);
+        args.latent_sources = moe_block_args::arg(prep_at++);
+        args.latent_counter_address = moe_block_args::arg(prep_at++);
     }
-    uint32_t prep_at = latent_enabled ? final_chunk_at + 3 + final_chunk_args : final_chunk_at + final_chunk_args;
     if constexpr (separate_down) {
         args.down_address = moe_block_args::arg(prep_at++);
     }
@@ -768,8 +764,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     // chunk), the compute's prep may untilize them)
     volatile tt_l1_ptr uint32_t* latent_counter =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.latent_counter_address);
-    const uint32_t latent_chunks =
-        !latent_enabled || args.latent_rows == 0 || args.latent_sources == 0 ? 0 : live_chunks;  // (chunks to signal)
+    const uint32_t latent_chunks = !latent_enabled || args.latent_sources == 0 ? 0 : live_chunks;  // (chunks to signal)
     uint32_t latent_chunks_ready = 0;
     const uint32_t prep_units =
         args.prep_units / row_chunks * live_chunks;  // (prep units: chunk-major, as many a chunk)
@@ -1054,7 +1049,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
                 0u - final_free_credits * args.final_block_readers);
         }
     }
-    if (latent_enabled && args.latent_rows && args.latent_sources) {
+    if (latent_enabled && args.latent_sources) {
         noc_semaphore_inc(
             get_noc_addr(reinterpret_cast<uint32_t>(latent_counter)),
             0u - live_chunks * args.latent_sources);  // (re-arm)

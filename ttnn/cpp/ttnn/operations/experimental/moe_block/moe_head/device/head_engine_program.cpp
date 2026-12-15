@@ -57,8 +57,13 @@ Args ChipProgram::latent_column_dataflow_args(uint32_t core_y) const {
     if (!sizing.latent_tiles) {
         return {};
     }
-    const uint32_t num_latent_rows = sizing.latent_rows(core_y, position).second;
-    return {num_latent_rows, num_latent_rows ? model.tp_size - 1 : 0u, engine_arrival_words[2]};
+    // One arrival per nonempty remote slice, even when it spans two tile rows.
+    uint32_t arrivals = 0;
+    for (uint32_t slot = 0; slot + 1 < sizing.shards; ++slot) {
+        const auto sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
+        arrivals += sizing.latent_rows(sender, position).second != 0;
+    }
+    return {arrivals, engine_arrival_words[2]};
 }
 
 Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t core_y) const {
@@ -140,31 +145,33 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     const uint32_t owner_row_tiles = sizing.rows / 32 / num_shards;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> out;
     if (sizing.latent_tiles) {
-        const auto [first_latent_row, num_latent_rows] = sizing.latent_rows(core_y, position);
         const uint32_t latent_zone_offset = u32(sizing.at("latz") - sizing.at("lat"));
         const uint32_t owner_chunk_row_tiles = sizing.chunk_row_tiles / num_shards;
+        const uint32_t row_bytes = sizing.max_latent_column_tiles * kBf16TileBytes;
         for (uint32_t chunk = 0; chunk < sizing.row_chunks; ++chunk) {
             const uint32_t chunk_offset = u32(chunk * sizing.latent_pages * kBf16TileBytes);
-            const uint32_t owner_row_tile = core_y * row_tiles_per_core + first_latent_row -
-                                            position * owner_chunk_row_tiles + chunk * owner_chunk_row_tiles;
-            for (uint32_t i = 0; i < num_latent_rows; ++i) {
-                const uint32_t row_offset = (first_latent_row + i) * sizing.max_latent_column_tiles * kBf16TileBytes,
-                               column_tiles = sizing.latent_column_tiles[core_x];
-                out.emplace_back(
-                    chunk_offset + row_offset,
-                    column_tiles,
-                    0,
-                    first_row + (owner_row_tile + i) * 32,
-                    (position * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
-                for (uint32_t slot = 0; slot < num_shards - 1; ++slot) {
-                    const uint32_t source_position = slot < position ? slot : slot + 1;
+            for (uint32_t i = 0; i < row_tiles_per_core; ++i) {
+                auto append = [&](uint32_t source, uint32_t sender, uint32_t zone) {
+                    // The sender still determines the token. Only the worker writing it changes.
+                    const uint32_t row = sender * row_tiles_per_core + i;
+                    if (row / owner_chunk_row_tiles != position) {
+                        return;
+                    }
+                    const uint32_t tile = chunk * owner_chunk_row_tiles + row % owner_chunk_row_tiles;
                     out.emplace_back(
-                        chunk_offset + latent_zone_offset +
-                            slot * row_tiles_per_core * sizing.max_latent_column_tiles * kBf16TileBytes + row_offset,
-                        column_tiles,
-                        1,
-                        first_row + (owner_row_tile + i) * 32,
-                        (source_position * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
+                        chunk_offset + zone + i * row_bytes,
+                        sizing.latent_column_tiles[core_x],
+                        source != position,
+                        first_row + tile * 32,
+                        (source * sizing.latent_tiles + sizing.latent_column_first_tile[core_x]) * 64);
+                };
+                append(position, core_y, 0);
+                for (uint32_t slot = 0; slot + 1 < num_shards; ++slot) {
+                    const uint32_t sender = model.config.layout.owner_down ? owner::prep_row(core_y, slot) : core_y;
+                    append(
+                        slot < position ? slot : slot + 1,
+                        sender,
+                        latent_zone_offset + slot * row_tiles_per_core * row_bytes);
                 }
             }
         }

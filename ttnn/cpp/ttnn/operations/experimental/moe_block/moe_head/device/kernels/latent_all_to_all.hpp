@@ -293,7 +293,10 @@ FORCE_INLINE void latent_all_to_all_send(
         const uint32_t zone_slot = args.unit(unit).zone_slot();
         Header header = packet_headers[packets_per_group + 1 + unit];
         const uint32_t first_row = transfer.first_row(), tiles = transfer.num_rows() * tiles_per_row;
-        const uint32_t noc_x = transfer.noc_x(), noc_y = transfer.noc_y();
+        const uint32_t noc_x = transfer.noc_x();
+        const uint32_t noc_y = owner_down
+                                   ? table.words[yt + owner::prep_row(transfer.index() / engine_columns, zone_slot)]
+                                   : transfer.noc_y();
         const uint32_t destination_address = latent_zone_address + (zone_slot * row_tiles_per_core + first_row) *
                                                                        tiles_per_row * moe_block_tiles::kBf16TileBytes;
         for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {

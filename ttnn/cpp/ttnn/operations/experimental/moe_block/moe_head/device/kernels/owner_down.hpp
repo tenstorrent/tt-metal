@@ -85,6 +85,40 @@ static_assert(
     }(),
     "Each gate/up pair must be consumed in its original down K position");
 constexpr uint32_t receiver(uint32_t src, uint32_t g) { return 2 * src + g % 2; }
+
+// Each TP rank owns five tile rows. Each source contributes two full
+// core rows and half of a third. Reflect within a half and/or exchange
+// halves so every core prepares two tiles, including the two centers.
+// Each permutation is its own inverse for the receiver's lookup.
+constexpr uint32_t prep_row(uint32_t row, uint32_t slot) {
+    const uint32_t half = row / lanes;
+    const uint32_t lane = row % lanes;
+    return (slot == 0 ? half : 1 - half) * lanes + (slot == 1 ? lane : lanes - 1 - lane);
+}
+static_assert(rows == 2 * lanes && ranks == 4);
+static_assert(
+    [] {
+        constexpr uint32_t rows_per_rank = rows * tile_rows / ranks;
+        for (uint32_t row = 0; row < rows; ++row) {
+            uint32_t work[ranks] = {};
+            for (uint32_t slot = 0; slot < ranks; ++slot) {
+                const uint32_t sender = slot == ranks - 1 ? row : prep_row(row, slot);
+                if (slot != ranks - 1 && prep_row(sender, slot) != row) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < tile_rows; ++i) {
+                    ++work[(sender * tile_rows + i) / rows_per_rank];
+                }
+            }
+            for (auto count : work) {
+                if (count != tile_rows) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }(),
+    "Latent prep must be reversible and balanced on every rank");
 constexpr uint32_t slot(uint32_t g) { return group_bytes * (g / 2); }
 static_assert(first_column(columns) == output_tiles && banks == 2 * stripes);
 }  // namespace moe_head_owner
