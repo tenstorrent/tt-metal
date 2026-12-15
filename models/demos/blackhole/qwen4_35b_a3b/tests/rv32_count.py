@@ -152,6 +152,10 @@ class Program:
                 W(o[0], R(o[1]) - R(o[2]))
             elif op == "neg":
                 W(o[0], -R(o[1]))
+            elif op == "mul":  # M extension (D-749 R1: the merge kernel's array indexing)
+                W(o[0], R(o[1]) * R(o[2]))
+            elif op == "mulhu":
+                W(o[0], (R(o[1]) * R(o[2])) >> 32)
             elif op == "and":
                 W(o[0], R(o[1]) & R(o[2]))
             elif op == "or":
@@ -200,6 +204,10 @@ class Program:
                 W(o[0], int(lt(R(o[1]), R(o[2]))))
             elif op == "sltu":
                 W(o[0], int(R(o[1]) < R(o[2])))
+            elif op == "sgtu":  # pseudo: sltu with swapped operands
+                W(o[0], int(R(o[1]) > R(o[2])))
+            elif op == "sgt":
+                W(o[0], int(lt(R(o[2]), R(o[1]))))
             elif op == "slti":
                 W(o[0], int(lt(R(o[1]), imm(o[2]) & M32)))
             elif op == "sltiu":

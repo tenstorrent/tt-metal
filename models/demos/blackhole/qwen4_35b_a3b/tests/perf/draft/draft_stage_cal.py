@@ -161,11 +161,24 @@ v16 = zt(1, 1, nk, cfg.topk)
 ix16 = pl.put(torch.zeros(1, 1, nk, cfg.topk, dtype=torch.int32), ttnn.uint16, TILE)
 pk_in = zt(1, 1, nk, 2 * cfg.topk, dt=FP32, lay=RM)
 g_in = zt(1, 1, nk, TP * 2 * cfg.topk, dt=FP32, lay=RM)
+if (
+    dr.mk
+):  # R1: the merge kernel's time depends on its data: a realistic gathered payload (per chip: 16 sorted-desc normal values as fp32 bits | 16 random local ids as raw uint32 words) instead of zeros
+    _rng = np.random.default_rng(1)
+    _w = np.zeros((nk, TP, 2 * cfg.topk), np.uint32)
+    _v = np.sort(_rng.standard_normal((nk, TP, cfg.topk)).astype(np.float32), -1)[:, :, ::-1]
+    _w[:, :, : cfg.topk] = np.ascontiguousarray(_v).view(np.uint32) & np.uint32(
+        0xFFFF0000
+    )  # bf16-exact, sorted descending
+    _w[:, :, cfg.topk :] = _rng.integers(0, cfg.vocab // TP, size=(nk, TP, cfg.topk)).astype(np.uint32)
+    g_in = pl.put(
+        torch.from_numpy(np.ascontiguousarray(_w.reshape(1, 1, nk, TP * 2 * cfg.topk).view(np.float32))), FP32, RM
+    )
 vals_in = zt(1, 1, nk, TP * cfg.topk, dt=FP32)
 gid_in = zt(1, 1, nk, TP * cfg.topk, dt=FP32)
 key_in = zt(1, 1, nk, TP * cfg.topk, dt=FP32)
 dm = dr.dm.get(K, [None])[0]
-if dm is not None:  # the index tensors of the two top-ks (their real dtypes), kept for the gather micros
+if dm is not None and not dr.mk:  # the index tensors of the two top-ks (their real dtypes), kept for the gather micros
     _k1, p1_in = ttnn.topk(ttnn.rsub(gid_in, dm.gid_top), k=TP * cfg.topk, dim=-1, largest=True, sorted=True)
     _k2, pos_in = ttnn.topk(key_in, k=cfg.topk, dim=-1, largest=True, sorted=True)
 taps_slots = [
@@ -381,25 +394,29 @@ if r0.PK is not None:
     micro("unpack_round", lambda: r0.unpack_round())
 if dm is not None:
     d0 = dr.dm[K][0]
-    micro("merge_pack", lambda: free(d0.pack(v16, ix16)))
+    drop = (lambda *t: None) if dr.mk else free  # (the kernel pack returns its persistent buffer: never deallocated)
+    micro("merge_pack", lambda: drop(d0.pack(v16, ix16)))
     micro("merge_all_gather", lambda: free(dr._gather([pk_in])))
     w = TP * cfg.topk
+    stock = (
+        not dr.mk
+    )  # the stock-op chain's pieces (the kernel merge has none: pack, the all_gather and the merge kernel are its three programs)
+    if stock:
 
-    def sort_by_id():
-        key, p1 = ttnn.topk(ttnn.rsub(gid_in, d0.gid_top), k=w, dim=-1, largest=True, sorted=True)
-        free(key, p1)
+        def sort_by_id():
+            key, p1 = ttnn.topk(ttnn.rsub(gid_in, d0.gid_top), k=w, dim=-1, largest=True, sorted=True)
+            free(key, p1)
 
-    micro("merge_topk_k64_sort_by_id", sort_by_id)
-    micro("merge_gather_vals_by_p1", lambda: free(ttnn.gather(vals_in, -1, index=p1_in)))
+        def tie_chain():
+            tie = ttnn.where(ttnn.lt(vals_in, 0.0), d0.iota, ttnn.rsub(d0.iota, float(w - 1)))
+            key2 = ttnn.bitcast(ttnn.bitwise_or(ttnn.bitcast(vals_in, U32), ttnn.typecast(tie, U32)), FP32)
+            free(tie, key2)
 
-    def tie_chain():
-        tie = ttnn.where(ttnn.lt(vals_in, 0.0), d0.iota, ttnn.rsub(d0.iota, float(w - 1)))
-        key2 = ttnn.bitcast(ttnn.bitwise_or(ttnn.bitcast(vals_in, U32), ttnn.typecast(tie, U32)), FP32)
-        free(tie, key2)
-
-    micro("merge_tie_key2_chain", tie_chain)
-    micro("merge_topk16_by_key", lambda: free(*ttnn.topk(key_in, k=cfg.topk, dim=-1, largest=True, sorted=True)))
-    micro("merge_gather_top16", lambda: free(ttnn.gather(vals_in, -1, index=pos_in)))
+        micro("merge_topk_k64_sort_by_id", sort_by_id)
+        micro("merge_gather_vals_by_p1", lambda: free(ttnn.gather(vals_in, -1, index=p1_in)))
+        micro("merge_tie_key2_chain", tie_chain)
+        micro("merge_topk16_by_key", lambda: free(*ttnn.topk(key_in, k=cfg.topk, dim=-1, largest=True, sorted=True)))
+        micro("merge_gather_top16", lambda: free(ttnn.gather(vals_in, -1, index=pos_in)))
     micro("merge_finish_whole", lambda: d0.finish(g_in))
     micro("merge_whole_pack_gather_finish", lambda: d0.finish(dr._gather([d0.pack(v16, ix16)])))
     if traced:
@@ -409,7 +426,10 @@ if dm is not None:
                 for k_, v in M.items()
                 if k_.startswith("merge_")
                 and isinstance(v, dict)
-                and k_ not in ("merge_finish_whole", "merge_whole_pack_gather_finish")
+                and k_ != "merge_whole_pack_gather_finish"
+                and (
+                    dr.mk or k_ != "merge_finish_whole"
+                )  # (stock: the pieces; kernel: pack + all_gather + the merge kernel)
             ),
             4,
         )
