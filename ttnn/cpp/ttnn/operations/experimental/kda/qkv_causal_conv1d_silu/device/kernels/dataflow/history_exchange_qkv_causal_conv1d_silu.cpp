@@ -3,7 +3,7 @@
 
 // Sequence-parallel history exchange of qkv_causal_conv1d_silu, on one core outside the convolution grid.
 //
-// The exchange buffer and the three global semaphores persist across calls. Ranks first meet at an entry barrier,
+// The exchange buffer and global semaphores persist across calls. Ranks first meet at an entry barrier,
 // so no rank writes a peer's buffer before that peer has finished the previous call. Each rank then sends the three
 // rows preceding the next physical rank's segment, which its convolution cores staged, to that rank, and releases its
 // convolution cores once its own predecessor's rows have landed. The owner of the interval's final segment assembles
@@ -14,9 +14,9 @@
 //
 // A history slab is SP-sharded: each rank holds only its slice of every Q/K/V branch of an entry. Only
 // the chronologically first rank reads the old tail, so after the entry barrier every other rank sends its slices of
-// the slot's old tail into that rank's exchange history rows and bumps its history semaphore; the first rank copies
-// its own slices there, waits for the others' and releases its convolution cores (history_ready), which read the old
-// tail from those rows. Each rank then writes back only its own slices of the replacement carry.
+// the slot's old tail into that rank's exchange history rows and bumps its history semaphore. The first rank copies
+// its own slices there and waits for all others. One release covers both predecessor and gathered history rows.
+// Each rank then writes back only its own slices of the replacement carry.
 
 #include "ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/kernels/dataflow/qkv_conv_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/qkv_causal_conv1d_silu/device/hostdevcommon/qkv_causal_conv1d_silu_layout.hpp"
@@ -92,8 +92,7 @@ void kernel_main() {
     const auto exchange_buffer = TensorAccessor(tensor::exchange_buffer);
     const auto final_history = TensorAccessor(tensor::final_history);
     Semaphore staged(sem::staged);
-    Semaphore predecessor_ready(sem::predecessor_ready);
-    Semaphore history_ready(sem::history_ready);
+    Semaphore exchange_ready(sem::exchange_ready);
 
     // Scratch, from an aligned base: a slot for the chronology scalars, then three outgoing rows and three carry rows.
     // Raw: base/offset arithmetic below feeds raw reads/writes into scratch; no handle form yet.
@@ -153,12 +152,11 @@ void kernel_main() {
                 }
             }
         }
-        noc.async_read_barrier();
     };
 
     // The replacement carry, on the owner of the interval's final segment: its last valid rows, preceded by the
     // caller's history or the predecessor's outgoing rows when that segment holds fewer than three.
-    const auto assemble_carry = [&]() {
+    const auto read_carry = [&]() {
         const uint32_t carried = interval.carried_rows();
         for (uint32_t row = 0; row < history_rows; ++row) {
             const uint32_t position = carried + row;
@@ -184,13 +182,13 @@ void kernel_main() {
                 noc.async_read(exchange_buffer, scratch, row_bytes, {.page_id = page}, {.offset_bytes = destination});
             }
         }
-        noc.async_read_barrier();
     };
 
     if constexpr (sp_size == 1) {
         // A single rank owns the whole interval and has no predecessor.
         staged.wait_min(num_convolution_cores);
-        assemble_carry();
+        read_carry();
+        noc.async_read_barrier();
     } else {
         // The host computes the connection arguments without this kernel's semaphore ids; bind them before opening.
         const uint32_t teardown[] = {sem::teardown0.id, sem::teardown1.id, sem::teardown2.id, sem::teardown3.id};
@@ -378,6 +376,13 @@ void kernel_main() {
 
         // Entry barrier: every other rank's arrival.
         multicast_increment(entry_semaphore);
+        // Stage local history while waiting for the outgoing rows and peers. The barrier below
+        // completes both reads before the first send. The two scratch regions are disjoint.
+        if constexpr (slab) {
+            if (!layer_carry.zeros) {
+                stage_own_slices(carry);
+            }
+        }
         staged.wait_min(num_convolution_cores);
         read_rows(outgoing_page, outgoing);
         kda_counter::wait_and_consume(entry_semaphore, sp_size - 1);
@@ -386,8 +391,6 @@ void kernel_main() {
         unicast_rows(outgoing, predecessor_page, predecessor_semaphore);
         if constexpr (slab) {
             if (!layer_carry.zeros) {
-                // The carry rows are free until the carry: stage this rank's slices there.
-                stage_own_slices(carry);
                 if (interval.first_rank == sp_rank) {
                     for (uint32_t b = 0; b < 3; ++b) {
                         for (uint32_t row = 0; row < history_rows; ++row) {
@@ -401,26 +404,23 @@ void kernel_main() {
                     }
                     noc.async_write_barrier();
                     kda_counter::wait_and_consume(history_semaphore, sp_size - 1);
-                    for (uint32_t core = 0; core < num_convolution_cores; ++core) {
-                        history_ready.up(
-                            noc,
-                            get_arg_val<uint32_t>(convolution_core_args + 2 * core),
-                            get_arg_val<uint32_t>(convolution_core_args + 2 * core + 1),
-                            1);
-                    }
                 } else {
                     send_slices_to_first_rank(interval.first_rank);
                 }
             }
         }
         wait_for_arrival(predecessor_semaphore);
+        // The carry reads can overlap the convolution cores' release.
+        if (interval.final_owner == sp_rank) {
+            read_carry();
+        }
         for (uint32_t core = 0; core < num_convolution_cores; ++core) {
             const uint32_t x = get_arg_val<uint32_t>(convolution_core_args + 2 * core);
             const uint32_t y = get_arg_val<uint32_t>(convolution_core_args + 2 * core + 1);
-            predecessor_ready.up(noc, x, y, 1);
+            exchange_ready.up(noc, x, y, 1);
         }
         if (interval.final_owner == sp_rank) {
-            assemble_carry();
+            noc.async_read_barrier();
             multicast_rows(carry, carry_page, carry_semaphore);
         } else {
             wait_for_arrival(carry_semaphore);
@@ -430,27 +430,24 @@ void kernel_main() {
         noc_async_atomic_barrier();
         close_connections(connections);
     }
-    // The replacement carry, three full rows in scratch, goes out in history's layout; the outgoing rows have been
-    // sent, so their scratch gathers its pages.
+    // Write the replacement carry in history's layout. Only the non-slab path needs the outgoing scratch.
     if (layer_carry.writes) {
         if constexpr (slab) {
-            // This rank's slices only: native page native_page(b) + i is stored page stored_page(b) + i.
-            write_tail<token_paged, page_channels>(
-                noc,
-                scratch,
-                final_history,
-                channel_tiles,
-                offset_of(carry),
-                offset_of(outgoing),
-                layer_carry.page_base,
-                [&](uint32_t page) -> uint32_t {
-                    for (uint32_t b = 0; b < 3; ++b) {
-                        if (page >= native_page(b) && page < native_page(b) + own_pages(b)) {
-                            return stored_page(b) + page - native_page(b);
-                        }
+            // Write just this rank's pages from the native rows, skipping the full tail repack.
+            for (uint32_t b = 0; b < 3; ++b) {
+                const uint32_t first_page = layer_carry.page_base + stored_page(b);
+                const uint32_t branch_offset = offset_of(carry) + native_page(b) * page_row_bytes;
+                for (uint32_t i = 0; i < own_pages(b); ++i) {
+                    for (uint32_t row = 0; row < history_rows; ++row) {
+                        noc.async_write(
+                            scratch,
+                            final_history,
+                            page_row_bytes,
+                            {.offset_bytes = branch_offset + row * row_bytes + i * page_row_bytes},
+                            {.page_id = first_page + i, .offset_bytes = row * page_row_bytes});
                     }
-                    return no_page;
-                });
+                }
+            }
         } else {
             write_tail<token_paged, page_channels>(
                 noc,

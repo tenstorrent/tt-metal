@@ -86,11 +86,15 @@ TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
                            ? SlabCarry{0, false, true}
                            : read_slab_carry<slab, slab_index_limit, slab_scale, slab_offset, entry_pages>(noc, rows);
 
-    // A history slab (SP-sharded) holds only this rank's channels: the first rank reads the old tail from the exchange
-    // buffer's history rows, which its exchange core fills from every rank (history_ready), never from the slab.
-    // Read history_rows rows of this channel block's columns into the rows staging area, from the exchange buffer's
-    // full-row pages from `first_page`: the predecessor's rows, or (slab) the gathered old tail.
+    // Wait once, on the first read from the exchange buffer. The exchange core releases us after the
+    // predecessor rows arrive and, on the first rank, the old tail has been gathered from all slab shards.
+    Semaphore exchange_ready(sem::exchange_ready);
+    bool exchange_arrived = false;
     const auto read_exchange_rows = [&](uint32_t ct_start, uint32_t first_page = predecessor_page) {
+        if (!exchange_arrived) {
+            exchange_ready.wait_min(1);
+            exchange_arrived = true;
+        }
         for (uint32_t row = 0; row < history_rows; ++row) {
             noc.async_read(
                 predecessor,
@@ -107,13 +111,6 @@ TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
                 noc, source, scratch, row, ct_start, block_ct, offset_of(rows) + row * block_row_bytes, page_base);
         }
     };
-
-    Semaphore history_ready(sem::history_ready);
-    bool history_arrived = !slab;
-
-    // With the fabric exchange, the exchange core releases this core once the predecessor's rows have landed.
-    Semaphore predecessor_ready(sem::predecessor_ready);
-    bool predecessor_arrived = !exchange;
 
     // Compute turns each tap into a diagonal tile, identity times the tap's row: it needs the identity once.
     eye.reserve_back(1);
@@ -168,10 +165,6 @@ TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
         const bool from_predecessor = segment_start && (initial_from_predecessor || mt != 0);
         const bool from_previous_strip = !segment_start && previous_work + 1 == work;
         if (from_predecessor) {
-            if (!predecessor_arrived) {
-                predecessor_ready.wait_min(1);
-                predecessor_arrived = true;
-            }
             if constexpr (exchange) {
                 read_exchange_rows(ct_start);
             } else {
@@ -183,10 +176,6 @@ TT_KERNEL void reader(uint32_t wi_start, uint32_t wi_count, uint32_t sp_rank) {
                 noc.async_write_zeros(scratch, history_rows * block_row_bytes, {.offset_bytes = offset_of(rows)});
                 noc.write_zeros_l1_barrier();
             } else if constexpr (slab) {
-                if (!history_arrived) {
-                    history_ready.wait_min(1);
-                    history_arrived = true;
-                }
                 read_exchange_rows(ct_start, history_page);
             } else {
                 read_tail(history, ct_start, carry.page_base);

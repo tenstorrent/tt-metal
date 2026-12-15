@@ -37,11 +37,8 @@ namespace {
 using namespace tt::tt_metal;
 using qkv_conv::no_fabric_connection;
 
-const SemaphoreSpecName predecessor_ready_semaphore{"predecessor_ready"};
+const SemaphoreSpecName exchange_ready_semaphore{"exchange_ready"};
 const SemaphoreSpecName staged_semaphore{"staged"};
-// With a history slab: on the chronologically first rank, the exchange core has gathered every rank's channels of the
-// old tail into the exchange buffer's history rows.
-const SemaphoreSpecName history_ready_semaphore{"history_ready"};
 const TensorParamName slab_index_tensor{"slab_index"};
 
 void add_slab_args(KernelSpec& kernel, const QkvCausalConv1dSiluParams& attrs, const QkvCausalConv1dSiluInputs& in) {
@@ -280,8 +277,7 @@ void add_history_exchange(
             .semaphore_bindings =
                 {
                     SemaphoreBinding{staged_semaphore, "staged"},
-                    SemaphoreBinding{predecessor_ready_semaphore, "predecessor_ready"},
-                    SemaphoreBinding{history_ready_semaphore, "history_ready"},
+                    SemaphoreBinding{exchange_ready_semaphore, "exchange_ready"},
                     SemaphoreBinding{teardown[0], "teardown0"},
                     SemaphoreBinding{buffer_index[0], "buffer_index0"},
                     SemaphoreBinding{teardown[1], "teardown1"},
@@ -494,9 +490,7 @@ ttnn::device_operation::MeshWorkloadArtifacts QkvCausalConv1dSiluProgramFactory:
                 DFBBinding{taps_dfb_name, "taps", DFBEndpointType::PRODUCER},
                 DFBBinding{eye_dfb_name, "eye", DFBEndpointType::PRODUCER},
             },
-        .semaphore_bindings =
-            {SemaphoreBinding{predecessor_ready_semaphore, "predecessor_ready"},
-             SemaphoreBinding{history_ready_semaphore, "history_ready"}},
+        .semaphore_bindings = {SemaphoreBinding{exchange_ready_semaphore, "exchange_ready"}},
         .scratchpad_bindings = {{act_window_name, "act_window"}},
         .tensor_bindings =
             {
@@ -623,7 +617,7 @@ ttnn::device_operation::MeshWorkloadArtifacts QkvCausalConv1dSiluProgramFactory:
     tensor_parameters.push_back({.unique_id = actual_start_name, .spec = in.actual_start.mesh_tensor().tensor_spec()});
     tensor_parameters.push_back({.unique_id = predecessor_name, .spec = predecessor.tensor_spec()});
 
-    // The exchange core releases every convolution core on predecessor_ready and waits for their staged increments, so
+    // The exchange core releases every convolution core on exchange_ready and waits for their staged increments, so
     // both semaphores live on all of them.
     CoreRangeSet semaphore_cores = cores;
     if (exchange) {
@@ -635,9 +629,8 @@ ttnn::device_operation::MeshWorkloadArtifacts QkvCausalConv1dSiluProgramFactory:
         .dataflow_buffers = std::move(dfbs),
         .semaphores =
             {
-                SemaphoreSpec{.unique_id = predecessor_ready_semaphore, .target_nodes = semaphore_cores},
+                SemaphoreSpec{.unique_id = exchange_ready_semaphore, .target_nodes = semaphore_cores},
                 SemaphoreSpec{.unique_id = staged_semaphore, .target_nodes = semaphore_cores},
-                SemaphoreSpec{.unique_id = history_ready_semaphore, .target_nodes = semaphore_cores},
             },
         .scratchpads =
             {{.unique_id = act_window_name, .size_per_node = window_bytes},

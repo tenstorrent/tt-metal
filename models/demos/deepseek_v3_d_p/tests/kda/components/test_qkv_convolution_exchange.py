@@ -427,6 +427,15 @@ _SLAB_POSITION = 1
 
 _SHARDED_MESHES = [
     _mesh((4, 4), 0, kda_device_params((4, 4)), "mesh-4x4", "galaxy4x4-SP4xTP4-torus-x", _GALAXY_4X4_SP4XTP4),
+    # K3's 2,560-token subtorus stage keeps the projection and QKV in L1.
+    _mesh(
+        (4, 4),
+        0,
+        kda_device_params((4, 4), wrap_both_axes=True),
+        "mesh-4x4",
+        "galaxy4x4-SP4xTP4-torus-xy",
+        _GALAXY_PER_CHIP,
+    ),
     _mesh(
         (8, 4),
         0,
