@@ -25,12 +25,23 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     _mesh_params,
     build_two_bank_sparse_sdpa_perf_case,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 
 
 def _per_chip(t):
-    return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+    return [ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)]
+
+
+def _bitwise_failure(expected, actual, layer):
+    """Return the first mismatching chip's diagnostic, or None if every chip matches."""
+    for chip, (ref, got) in enumerate(zip(expected, actual, strict=True)):
+        try:
+            assert_equal(ref, got, name=f"layer {layer} chip {chip} vs dense gather", bitwise=True)
+        except AssertionError as error:
+            return str(error)
+    return None
 
 
 def _attention_outputs(stage, presend: bool):
@@ -81,37 +92,40 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params
     recorded = _attention_outputs(stage, presend)
     failures = []
     refs = {}
+    outputs = {}
     for loop_layer in LOOP_LAYERS:
         q_copy, got = recorded[loop_layer]
         ref = _dense_reference(stage, loop_layer, q_copy)
         refs[loop_layer] = _per_chip(ref)
-        pairs = list(zip(_per_chip(got), refs[loop_layer]))
-        if not all(torch.isfinite(b).all() and b.abs().max() > 0 for _, b in pairs):
+        outputs[loop_layer] = _per_chip(got)
+        mismatch = _bitwise_failure(refs[loop_layer], outputs[loop_layer], loop_layer)
+        if not all(torch.isfinite(b).all() and b.abs().max() > 0 for b in refs[loop_layer]):
             failures.append(f"layer {loop_layer}: the dense reference is all zero or not finite")
-        equal = all(torch.equal(a, b) for a, b in pairs)
-        worst = max((a - b).abs().max().item() / max(b.abs().max().item(), 1e-9) for a, b in pairs)
+        worst = max(
+            (a.float() - b.float()).abs().max().item() / max(b.abs().max().item(), 1e-9)
+            for a, b in zip(outputs[loop_layer], refs[loop_layer], strict=True)
+        )
         logger.info(
             f"[two-bank dispatch] top-k L{layer} {'presend' if presend else 'inline'} loop layer {loop_layer}: "
-            f"bit-equal {equal}, worst per-chip max|diff|/max|ref| {worst:.3e}"
+            f"bit-equal {mismatch is None}, worst per-chip max|diff|/max|ref| {worst:.3e}"
         )
         if presend and loop_layer == LOOP_LAYERS[0]:
             cat = lambda ts: torch.cat([t.flatten() for t in ts])  # noqa: E731
             metrics, bar_failures = check(
                 f"two-bank L{loop_layer} beside the pre-send",
-                cat([b for _, b in pairs]),
-                cat([a for a, _ in pairs]),
+                cat(refs[loop_layer]),
+                cat(outputs[loop_layer]),
                 BARS["two_bank.presend_vs_inline"],
             )
             logger.info(f"[two-bank dispatch] beside the pre-send: {metrics}")
             failures.extend(bar_failures)
-        elif not equal:
-            failures.append(f"layer {loop_layer}: differs from the dense gather (worst rel {worst:.3e})")
+        elif mismatch is not None:
+            failures.append(mismatch)
         free([ref, q_copy])
     # Negative control. Swapping the two references must break equality.
     other = dict(zip(LOOP_LAYERS, reversed(LOOP_LAYERS)))
     for loop_layer in LOOP_LAYERS:
-        got = _per_chip(recorded[loop_layer][1])
-        if all(torch.equal(a, b) for a, b in zip(got, refs[other[loop_layer]])):
+        if _bitwise_failure(refs[other[loop_layer]], outputs[loop_layer], loop_layer) is None:
             failures.append(f"layer {loop_layer}: equals layer {other[loop_layer]}'s reference (control)")
     free([recorded[L][1] for L in LOOP_LAYERS])
     stage.free()
