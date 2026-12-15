@@ -15,8 +15,14 @@ Sizes are GiB from `du` at 13:52 PST (sizing/du-*.txt); free space is from `df` 
 | 14:32 | 225.2 G (230,612 MiB) | task 1936's download (fasth3-t1936/v1t.safetensors.part, 36.8 G then) is the writer |
 | 14:40 | 237.2 G (242,920 MiB) | task 1936's raw file complete (37.5 GiB, sha256 equal at 14:34); others freed about 12 G more |
 | 14:42 | 236.2 G (241,819 MiB) | the scorer's build is back (see Mistake) |
+| 15:03 | 232.6 G (238,166 MiB) | before task 1936's leaf |
+| 15:17 | 191.7 G (196,342 MiB) | task 1936's leaf written (39,543 MiB); before step E |
+| 15:18 | 196.0 G (200,718 MiB) | after step E (the coordinator's decision of 15:00 PST: options 3 and 4) |
+| 15:20 | 195.5 G (200,171 MiB) | last read of this task; task 1936's raw file (37.5 G) and its leaf (38.6 G) both on the disk |
 
-This task removed 98.2 G (100,590 MiB): A 11.4 G, B 25.7 G, C 61.2 G. Without it the disk would stand at about 127 G free.
+This task removed 102.6 G (105,039 MiB): A 11.4 G, B 25.7 G, C 61.2 G, step E 4.3 G. Without it the disk would stand
+at about 93 G free. 200 G (204,800 MiB) is 4.5 G away at 15:20 PST and is passed once task 1936 removes its raw file
+(37.5 G, its own file by the coordinator's decision): then about 233 G.
 
 ## Removed (L = /mnt/raid/smarton/fasth3-c21u08)
 | folder | size | class | proof it was stale |
@@ -36,6 +42,8 @@ This task removed 98.2 G (100,590 MiB): A 11.4 G, B 25.7 G, C 61.2 G. Without it
 | L/out/t1617fl, t1617flb, 72 files | 0.84 G | B | same |
 | L/out/t1612-flash 22, t1713-* 45, t1742-h1 6, pe1637 3, pt1637 1 | 0.5 G | B | same |
 | L/models/minimax-h3/transformer_ref, 16 files | 61.7 G | C | raw ref2va transformer of base H3: 14 weight files equal in sha256 and size to public MiniMaxAI/MiniMax-H3 at 12253298adb8 (sizing/C), a copy on blx04; no open task loads it on the box, no KEEP.txt names it, no leaf of it on the box, no process had it open. Refetch about 5 min (65 s + 3 min check, L/t1707/fetch-ref.log), no device job |
+| fasth3-t1735 whole (venv 1,568 MiB, dl-whisper 1,458, dl-ecapa 85, set 21, proof-t1806 2, scripts, hf-home) | 3.1 G | E | the copy task 1806 made of the voice-likeness measure for one night (12-14); tasks 1735, 1806, 1932 done; no open task folder, harness tool, KEEP.txt or process names it; only ours, no mount, no open file, links only inside it and to /usr/bin/python3.10 (sizing/E/chk.txt); venv = pip packages, dl-* = public HF downloads; the 59 small files (26 MB) copied to blx04 /home/smarton/fasth3/data/t1937/t1735-small first, sha256 equal (sizing/E/small-*.sha); original at yyz2-c31u02:/mnt/raid/smarton/fasth3-t1735, remake by tt-project/t1806/copy1806.sh |
+| L/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors | 1.3 G | E | task 1757 done; no leaf of v1.2 on the box, no open task or kit script names it; sha256 c3d4a2cf618e equal to blx04's copy (/home/smarton/models/lightx2v-h3-turbo) and its SHA256SUMS; public on huggingface.co/lightx2v/Minimax-h3-Turbo |
 
 Class D (leaves of unused models): not needed, and there is none: every leaf in L/cache/dit belongs to LightX2V,
 HyperFlow, Flash or the base (text encoder, VAE, vision tower).
@@ -70,10 +78,8 @@ equal`, `RESTORE_END rc=0 build=yes marker=yes`.
 | folder | size | what a proof needs |
 |---|---|---|
 | L/t924/weights (Sol-H3-VAE, study stopped) | 6.2 G | a second copy with equal sha256 |
-| L/uv-cache 3.3 G, fasth3-t1792/uv-cache 1.1 G | 4.4 G | that no venv in use links into them (files with link count over 1) |
-| fasth3-t1735 (venv 1.57 G, dl-whisper 1.46 G; task done) | 3.1 G | that the voice-similarity measure is not run here again |
-| L/cpu1917/dl-lx | 1.3 G | sha256 against the source |
-| L/models/lightx2v-h3-turbo turbo v1.2 adapter | 1.38 G | that no route loads v1.2 (v1.3 is the leaf) |
+| L/uv-cache 3.3 G, fasth3-t1792/uv-cache 1.1 G | 4.4 G, of which only 0.3 G would come free | almost all files are hard-linked into venvs: files with link count 1 are 284 MiB (L) and 38 MiB (t1792) (sizing/E/box-check.txt) |
+| 15 old trees on the lane: L/tree-{0d5718737a0f, 29a433ebbce3, 4d95a9387816, 606bbb2b9876, 6922546cce57, 77a54c85f2b5, b3c81d4fdda5, e6b750851e27, ba296b215de6h1}, L/t1686/tree-{9fba0aeb7d9e, d9649bb06011, ee42344e8464}, L/t1693/tree-d9649bb06011, L/t1700/tree-d9649bb06011, L/t1757/tree-3dba04a274bc | 3.9 G on disk, 2.8 G in files with link count 1 (15:20 PST) | per tree: that no open task, job env or harness tool names it and that no result lies inside (follow-up) |
 
 ## Not FastH3's (not touched)
 /mnt/raid/smarton/cache (102.4 G: tt-metal-cache 90.4 G, tray-test-kcache 11.9 G) is Quad's moved ~/.cache (ledger
@@ -82,6 +88,9 @@ equal`, `RESTORE_END rc=0 build=yes marker=yes`.
 ## Ledger
 Ended, undo not run: 8828. Texts rewritten to say what is gone: 9660, 8515, 8827, 8987, 9086, 9699, 9777
 8507, 9949, 10678, 10727 (ledger-edit2.py, ledger-edit3.py). The texts before: sizing/ledger-list-1355.txt.
+Step E (ledger-edit4.py; the texts before: sizing/E/ledger-list-1520.txt): ended, undo not run: 10112 (folder
+fasth3-t1735 is gone). Rewritten: 9936 (the v1.2 adapter file is gone; L/t1757 stays), 10678 (dl-lx's weight file is
+among the 253 files; the link cpu1917/weights-lxr.safetensors dangles). 10727 already says what went there.
 
 ## After task 1936's leaf (the coordinator's reading of the target, update of 14:36 PST)
 Task 1936's converted leaf of about 41 G is still to be written: 236.2 G less 38-41 G leaves about 195-198 G, so
@@ -91,6 +100,12 @@ Class D proper has no candidate (no leaf of an unused model). Options, none take
 |---|---|---|
 | fasth3-t1936/v1t.safetensors, once task 1936's leaf is built and checked | 37.5 G | public file, sha256 on record (fasth3-t1936/SHA256SUMS); refetch 11 min (14:23-14:34 PST) |
 | L/t924/weights (Sol-H3-VAE; study stopped) | 6.2 G | no second copy on record: a copy elsewhere first, or the files are lost |
-| fasth3-t1735 (venv, whisper download; task done) | 3.1 G | about 10 min of installs and a download |
-| L/cpu1917/dl-lx 1.3 G, turbo v1.2 adapter 1.4 G | 2.7 G | public downloads; sha256 check first |
+| fasth3-t1735 (venv, whisper download; task done) | 3.1 G | DONE 15:18 PST (step E) |
+| turbo v1.2 adapter | 1.3 G | DONE 15:18 PST (step E). L/cpu1917/dl-lx gave nothing: its one 1.3 G file had gone in class B at 14:24 PST (sizing/B/proven.tsv line 613), this table counted it twice at 14:41 PST |
 | one standing leaf: Flash 35.8 G, LightX2V 62.1 G, HyperFlow 62.1 G, text encoder 46.9 G | 36-62 G | one conversion job on the box each, and the route is down meanwhile (keep rule 6) |
+
+## Step E, 15:02-15:20 PST (the coordinator's decision of 15:00 PST)
+Options 3 and 4 taken: fasth3-t1735 whole and the turbo v1.2 adapter, 4.3 G by df (4,449 MiB; removed-E.log).
+Option 2 (L/t924/weights) not taken: no second copy. Option 1 (the raw low-step file) is task 1936's to remove.
+Left: 4.5 G to 200 G until that file goes; then about 233 G. Later gains: task 1939 (fasth3-t1792, up to 8 G after
+task 1895), task 1933 (fasth3-t1841, 1.5 G at 21:30 PST). The scorer's kernel cache takes about 3 G at its next job.

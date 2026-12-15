@@ -97,3 +97,28 @@ T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1
 - Times corrected at 14:49 PST: this section was first headed 14:52 PST by mistake (the clock read 14:48 PST); the
   end notes went out at 14:45 PST. The o950 receipt text says 14:47 PST for them: 14:45 PST is right.
 - df 14:48 PST: 240,235 MiB free (234.6 G), 74 % used; probe rc 1 (3 leaves).
+
+## Run 7708, 15:02-15:35 PST: step E (the coordinator's decision of 15:00 PST), DONE
+Decision: take options 3 and 4 (fasth3-t1735; inside the lane folder cpu1917/dl-lx and the turbo v1.2 adapter), not
+option 2 (t924/weights), not option 1 (task 1936's raw file: that task removes it itself); then the end note and
+hand off done, without waiting for the leaf.
+- Proofs: sizing/E/box-check.txt (mounts, open files, kit scripts, sha256 of the v1.2 adapter, link counts of the
+  uv-caches), sizing/E/chk.txt (chk1937.sh: all 8 paths ok, notours=0 mounts=0 open=0).
+- fasth3-t1735: its 59 small files (set, proof-t1806, scripts; 26 MB) copied to blx04
+  /home/smarton/fasth3/data/t1937/t1735-small first, sha256 equal (sizing/E/small-host.sha = small-box.sha).
+  The link ran at about 33 KB/s: two rsync calls timed out, the third finished the one missing file.
+  yyz2-c31u02 (the measure's original) was not contacted: Quad had it 15:00-15:45 PST.
+- Batch E 15:17:51-15:17:58 PST (removed-E.log): venv 1,568 MiB, dl-whisper 1,458, dl-ecapa 85, set 21, proof-t1806 2,
+  scripts, hf-home; v1.2 adapter 1,319 MiB. Then rmdir of the empty fasth3-t1735. 4,449 MiB by df.
+- cpu1917/dl-lx gave nothing: its one large file went in class B at 14:24 PST (proven.tsv line 613). The 14:41 PST
+  options table counted it twice; said in the end note, TABLE.md and the hand-off. cpu1917/weights-lxr.safetensors is
+  a dangling link since class B (ledger 10678 says so now).
+- df: 196,342 MiB before E (task 1936's leaf, 39,543 MiB, written 15:03-15:17), 200,718 MiB at 15:18:13 PST,
+  200,171 MiB at 15:20 PST. 200 G = 204,800 MiB: 4.5 G short until task 1936 removes its raw file (37.5 G).
+- End note filed 15:20:05 PST (end-note-1518.txt). Ledger (ledger-edit4.py): 10112 ended, undo not run; 9936 and 10678
+  rewritten; 10727 unchanged. Note to sulphur 2ad99eebd9eb4a8f: the copy of the voice-likeness measure on
+  yyz2-c21u08 is gone, the original is on yyz2-c31u02.
+- Measured for a follow-up, nothing removed: 15 old trees on the lane hold 3,962 MiB, 2,892 MiB of it in files with
+  link count 1; uv-caches would free only 0.3 G.
+- Updates of 15:14 and 15:22 PST (order o948, messages 6367 and 6373) are for task 1936: nothing changed here.
+Next step: none for this task. The coordinator reads the disk after task 1936 removes its raw file.

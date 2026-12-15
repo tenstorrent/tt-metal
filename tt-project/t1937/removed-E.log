@@ -1,0 +1,20 @@
+== 2026-12-15 15:17:51 PST batch E: /mnt/raid/smarton/fasth3-t1735/venv /mnt/raid/smarton/fasth3-t1735/dl-whisper /mnt/raid/smarton/fasth3-t1735/dl-ecapa /mnt/raid/smarton/fasth3-t1735/hf-home /mnt/raid/smarton/fasth3-t1735/set /mnt/raid/smarton/fasth3-t1735/proof-t1806 /mnt/raid/smarton/fasth3-t1735/scripts /mnt/raid/smarton/fasth3-c21u08/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors
+PSNAMES 0
+RM GO /mnt/raid/smarton/fasth3-t1735/venv (2026-12-15T23:17:55Z, free before 196342 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/venv rc=0 still-there=no free-after=197910MiB freed=1568MiB at 23:17:56Z
+RM GO /mnt/raid/smarton/fasth3-t1735/dl-whisper (2026-12-15T23:17:56Z, free before 197909 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/dl-whisper rc=0 still-there=no free-after=199367MiB freed=1458MiB at 23:17:56Z
+RM GO /mnt/raid/smarton/fasth3-t1735/dl-ecapa (2026-12-15T23:17:56Z, free before 199366 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/dl-ecapa rc=0 still-there=no free-after=199451MiB freed=85MiB at 23:17:56Z
+RM GO /mnt/raid/smarton/fasth3-t1735/hf-home (2026-12-15T23:17:56Z, free before 199451 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/hf-home rc=0 still-there=no free-after=199451MiB freed=0MiB at 23:17:56Z
+RM GO /mnt/raid/smarton/fasth3-t1735/set (2026-12-15T23:17:57Z, free before 199450 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/set rc=0 still-there=no free-after=199471MiB freed=21MiB at 23:17:57Z
+RM GO /mnt/raid/smarton/fasth3-t1735/proof-t1806 (2026-12-15T23:17:57Z, free before 199471 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/proof-t1806 rc=0 still-there=no free-after=199473MiB freed=2MiB at 23:17:57Z
+RM GO /mnt/raid/smarton/fasth3-t1735/scripts (2026-12-15T23:17:57Z, free before 199473 MiB)
+RM DONE /mnt/raid/smarton/fasth3-t1735/scripts rc=0 still-there=no free-after=199473MiB freed=0MiB at 23:17:57Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors (2026-12-15T23:17:57Z, free before 199472 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors rc=0 still-there=no free-after=200791MiB freed=1319MiB at 23:17:57Z
+RM_END free=200791MiB
+== rc=0 15:17:58 PST

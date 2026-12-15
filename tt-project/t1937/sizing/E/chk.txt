@@ -1,0 +1,18 @@
+CHK ok /mnt/raid/smarton/fasth3-t1735/venv mib=1573 files=29074 notours=0 outlinks=3 mounts=0 open=0 linked=0
+  outlink: /mnt/raid/smarton/fasth3-t1735/venv/bin/python -> /usr/bin/python3.10
+  outlink: /mnt/raid/smarton/fasth3-t1735/venv/bin/python3.10 -> /usr/bin/python3.10
+  outlink: /mnt/raid/smarton/fasth3-t1735/venv/bin/python3 -> /usr/bin/python3.10
+CHK ok /mnt/raid/smarton/fasth3-t1735/dl-whisper mib=1460 files=21 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-t1735/dl-ecapa mib=86 files=33 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-t1735/hf-home mib=1 files=1 notours=0 outlinks=4 mounts=0 open=0 linked=0
+  outlink: /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/classifier.ckpt -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/classifier.ckpt
+  outlink: /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/label_encoder.txt -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/label_encoder.txt
+  outlink: /mnt/raid/smarton/fasth3-t1735/hf-home/hub/models--speechbrain--spkrec-ecapa-voxceleb/snapshots/0f99f2d0ebe89ac095bcc5903c4dd8f72b367286/mean_var_norm_emb.ckpt -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/mean_var_norm_emb.ckpt
+CHK ok /mnt/raid/smarton/fasth3-t1735/set mib=22 files=50 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-t1735/proof-t1806 mib=3 files=3 notours=0 outlinks=5 mounts=0 open=0 linked=0
+  outlink: /mnt/raid/smarton/fasth3-t1735/proof-t1806/work/ecapa-run/hyperparams.yaml -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/hyperparams.yaml
+  outlink: /mnt/raid/smarton/fasth3-t1735/proof-t1806/work/ecapa-run/classifier.ckpt -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/classifier.ckpt
+  outlink: /mnt/raid/smarton/fasth3-t1735/proof-t1806/work/ecapa-run/label_encoder.ckpt -> /mnt/raid/smarton/fasth3-t1735/dl-ecapa/label_encoder.txt
+CHK ok /mnt/raid/smarton/fasth3-t1735/scripts mib=1 files=6 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-c21u08/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors mib=1320 files=1 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK_DONE

@@ -1,0 +1,65 @@
+== KEEP
+/mnt/raid/smarton/fasth3-t1936
+/mnt/raid/smarton/fasth3-c21u08/tree-ba296b215de6
+/mnt/raid/smarton/fasth3-c21u08/build-f1d42f712847
+/mnt/raid/smarton/fasth3-c21u08/venv
+/mnt/raid/smarton/fasth3-c21u08/bin
+/mnt/raid/smarton/fasth3-c21u08/in
+/mnt/raid/smarton/fasth3-c21u08/READY
+/mnt/raid/smarton/fasth3-c21u08/cache/jit
+/mnt/raid/smarton/fasth3-c21u08/models/upscaler/upscaler.safetensors
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/modular_model_index.json
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/transformer/config.json
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vision_tower
+/mnt/raid/smarton/fasth3-c21u08/t1936
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/.comfy_pruned_v1t_40222982712_resident_adaln.t1588-staging
+== jit
+total 16
+drwxrwxr-x 4 smarton smarton 4096 Dec  9 06:12 .
+drwxrwxr-x 4 smarton smarton 4096 Dec 15 22:10 ..
+drwxrwxrwx 3 smarton smarton 4096 Dec  9 06:12 tt-metal-cache
+drwxrwxrwx 3 smarton smarton 4096 Dec  9 06:12 tt-metal-cache13535927564808533182
+20046	/mnt/raid/smarton/fasth3-c21u08/cache/jit
+19718	/mnt/raid/smarton/fasth3-c21u08/cache/jit/tt-metal-cache13535927564808533182/kernels
+19718	/mnt/raid/smarton/fasth3-c21u08/cache/jit/tt-metal-cache13535927564808533182
+328	/mnt/raid/smarton/fasth3-c21u08/cache/jit/tt-metal-cache/pch
+328	/mnt/raid/smarton/fasth3-c21u08/cache/jit/tt-metal-cache
+== builds on lane
+/mnt/raid/smarton/fasth3-c21u08/build-a29b7b89691c
+/mnt/raid/smarton/fasth3-c21u08/build-f1d42f712847
+/mnt/raid/smarton/fasth3-c21u08/t1686/tree-9fba0aeb7d9e
+/mnt/raid/smarton/fasth3-c21u08/t1686/tree-d9649bb06011
+/mnt/raid/smarton/fasth3-c21u08/t1686/tree-ee42344e8464
+/mnt/raid/smarton/fasth3-c21u08/t1693/tree-d9649bb06011
+/mnt/raid/smarton/fasth3-c21u08/t1700/tree-d9649bb06011
+/mnt/raid/smarton/fasth3-c21u08/t1712/tree-2714361fe8e8
+/mnt/raid/smarton/fasth3-c21u08/t1757/tree-3dba04a274bc
+/mnt/raid/smarton/fasth3-c21u08/t1758/build
+/mnt/raid/smarton/fasth3-c21u08/t1823/tree-ec4e4c36866e
+/mnt/raid/smarton/fasth3-c21u08/t1847/tree-bd5ff4ccf50e
+/mnt/raid/smarton/fasth3-c21u08/tasks/build.env
+/mnt/raid/smarton/fasth3-c21u08/tree-0d5718737a0f
+/mnt/raid/smarton/fasth3-c21u08/tree-29a433ebbce3
+/mnt/raid/smarton/fasth3-c21u08/tree-4d95a9387816
+/mnt/raid/smarton/fasth3-c21u08/tree-606bbb2b9876
+/mnt/raid/smarton/fasth3-c21u08/tree-6922546cce57
+/mnt/raid/smarton/fasth3-c21u08/tree-77a54c85f2b5
+/mnt/raid/smarton/fasth3-c21u08/tree-a29b7b89691c
+/mnt/raid/smarton/fasth3-c21u08/tree-b3c81d4fdda5
+/mnt/raid/smarton/fasth3-c21u08/tree-ba296b215de6
+/mnt/raid/smarton/fasth3-c21u08/tree-ba296b215de6h1
+/mnt/raid/smarton/fasth3-c21u08/tree-e6b750851e27
