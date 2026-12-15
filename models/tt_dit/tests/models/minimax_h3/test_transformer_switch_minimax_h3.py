@@ -206,7 +206,7 @@ def test_audio_encoder_beside_a_kept_vae_loads_once(
     log: list = []
     pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
     pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = vae_mode, True, keep
-    pipeline.audio_t_shard = t_shard
+    pipeline._preset_audio_t_shard = t_shard
     monkeypatch.setattr(pm.ttnn, "using_distributed_env", lambda: quad, raising=False)
     monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append("denoise traces released"))
     pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
@@ -230,6 +230,36 @@ def test_audio_encoder_beside_a_kept_vae_loads_once(
         first = job()
         assert [event[:2] for event in first] == [load[:2], ("deallocate", "audio_encoder")]
         assert job() == first
+
+
+@pytest.mark.parametrize("coresident", [True, False])
+def test_audio_encoder_built_for_the_other_split_is_evicted_and_built_again(tmp_path, monkeypatch, coresident):
+    """The pipeline's class was swapped (Flash's `adopt`): the next reference soundtrack evicts the encoder built
+    for the other split as the table says, its `on_evict` run, and loads a new one that has the table's entry."""
+    log: list = []
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
+    pipeline.trace_denoise, pipeline._preset_audio_t_shard = False, True
+    pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
+    built: list = []
+
+    def build():
+        built.append(_Module(f"audio_encoder_{len(built)}", log))
+        pipeline._audio_encoder, pipeline._audio_encoder_t_sharded = built[-1], pipeline.audio_t_shard
+
+    monkeypatch.setattr(pipeline, "_build_audio_encoder", build)
+    split = pipeline._prepare_audio_encoder()
+    assert pipeline._prepare_audio_encoder() is split and split.is_loaded()
+
+    log.clear()
+    pipeline._audio_t_shard_off_meshes = frozenset({(4, 8)})  # as the class Flash's `adopt` swaps in says
+    unsplit = pipeline._prepare_audio_encoder()
+    assert log == [
+        ("deallocate", "audio_encoder_0"),
+        *([] if coresident else [("release",)]),
+        ("load_model", "audio_encoder_1", "audio_encoder"),
+    ]
+    assert unsplit is built[1] and pipeline._prepare_audio_encoder() is unsplit
+    assert unsplit in pipeline.residency._entries and split not in pipeline.residency._entries
 
 
 needs_switch_files = pytest.mark.skipif(

@@ -87,6 +87,20 @@ def test_load_evicts_in_order_and_runs_on_evict_after_each(log):
     ]
 
 
+def test_evict_follows_the_modules_entry(log):
+    pipeline = _StubPipeline(log)
+    a, b = _StubModule("a", log), _StubModule("b", log)
+    pipeline.residency.register(a, {})
+    pipeline.residency.register(b, {}, on_evict=())
+    a._loaded = b._loaded = True
+
+    pipeline.residency.evict(a)
+    pipeline.residency.evict(b)
+    pipeline.residency.evict(a)  # not loaded: nothing
+
+    assert log == [("deallocate", "a"), ("release",), ("deallocate", "b")]
+
+
 def test_evicted_module_is_not_evicted_again(log):
     pipeline = _StubPipeline(log)
     a, b = _StubModule("a", log), _StubModule("b", log)

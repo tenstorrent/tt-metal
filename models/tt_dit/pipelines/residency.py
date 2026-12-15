@@ -77,16 +77,20 @@ class Residency:
             on_evict=(self._pipeline.release_traces,) if on_evict is None else tuple(on_evict),
         )
 
+    def evict(self, module: Module) -> None:
+        """Evict `module` as it was registered, if it is loaded, then run its `on_evict`."""
+        if not module.is_loaded():
+            return
+        entry = self._entries[module]
+        entry.mode.evict(module)
+        for callback in entry.on_evict:
+            callback()
+
     def load(self, module: Module) -> None:
         """Evict what `module` excludes, then make `module` resident."""
         entry = self._entries[module]
         for other in entry.evicts:
-            if not other.is_loaded():
-                continue
-            other_entry = self._entries[other]
-            other_entry.mode.evict(other)
-            for callback in other_entry.on_evict:
-                callback()
+            self.evict(other)
 
         if module.is_transiently_sharded():
             module.gather(entry.mode.ccl_manager)
