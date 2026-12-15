@@ -8,6 +8,14 @@ MERGE_BASE=$(git merge-base origin/main HEAD)
 # Get the list of files changed since the merge-base, ignoring changes on main
 CHANGED_FILES=$(git diff --name-only --diff-filter=ACMRT "${MERGE_BASE}..HEAD")
 
+# TEST ONLY, not for main: replace the list of changed files.
+if [[ -n "${CHANGED_FILES_OVERRIDE:-}" ]]; then
+    CHANGED_FILES="$CHANGED_FILES_OVERRIDE"
+elif [[ -f .github/changed-files-override.txt ]]; then
+    CHANGED_FILES=$(cat .github/changed-files-override.txt)
+fi
+echo "CHANGED_FILES used:"; echo "$CHANGED_FILES"
+
 # Check for specific file patterns
 CMAKE_CHANGED=false
 CLANG_TIDY_CONFIG_CHANGED=false

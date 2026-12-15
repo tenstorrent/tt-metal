@@ -1,0 +1,49 @@
+name: "[test] build-docs filter case"
+
+on:
+  workflow_call:
+    inputs:
+      files:
+        required: true
+        type: string
+
+jobs:
+  find-changed-files:
+    runs-on: ubuntu-slim
+    env:
+      CHANGED_FILES_OVERRIDE: ${{ inputs.files }}
+    outputs:
+      any-code-changed: ${{ steps.find-changes.outputs.any-code-changed }}
+      docs-changed: ${{ steps.find-changes.outputs.docs-changed }}
+      cmake-changed: ${{ steps.find-changes.outputs.cmake-changed }}
+      tt-metalium-changed: ${{ steps.find-changes.outputs.tt-metalium-changed }}
+      tt-nn-changed: ${{ steps.find-changes.outputs.tt-nn-changed }}
+      tt-nn-tests-changed: ${{ steps.find-changes.outputs.tt-nn-tests-changed }}
+      build-workflows-changed: ${{ steps.find-changes.outputs.build-workflows-changed }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github
+      - id: find-changes
+        uses: ./.github/actions/find-changed-files
+
+  asan-build:
+    if: ${{ needs.find-changed-files.outputs.any-code-changed == 'true' }}
+    needs: [find-changed-files]
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "stand-in for asan-build"
+
+  build-docs:
+    if: >-
+      ${{ needs.find-changed-files.outputs.tt-nn-changed == 'true' ||
+          needs.find-changed-files.outputs.tt-metalium-changed == 'true' ||
+          needs.find-changed-files.outputs.cmake-changed == 'true' ||
+          needs.find-changed-files.outputs.tt-nn-tests-changed == 'true' ||
+          needs.find-changed-files.outputs.build-workflows-changed == 'true' ||
+          needs.find-changed-files.outputs.docs-changed == 'true' }}
+    needs: [find-changed-files, asan-build]
+    runs-on: ubuntu-slim
+    steps:
+      - run: echo "build-docs runs for this change"
