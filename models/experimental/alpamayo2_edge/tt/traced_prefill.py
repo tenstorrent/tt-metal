@@ -15,7 +15,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_INPU
 from models.experimental.alpamayo2_edge.tt.text.prefill import prefill_chunks
 from models.experimental.alpamayo2_edge.tt.text.rope import host_prefill_tables
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
-from models.experimental.alpamayo2_edge.tt.trace import PendingToken, TtTrace, copy_to_device
+from models.experimental.alpamayo2_edge.tt.trace import PendingToken, StepOutputs, TtTrace, copy_to_device
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 
 
@@ -144,18 +144,17 @@ class TtTracedPrefill:
         ttnn.deallocate(table)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
-    def forward(self) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def forward(self) -> StepOutputs:
         """Fills the KV cache with the written prompt from index 0. Runs on device only; returns the next
         token's logits ``[1, 1, 1, vocab]`` and the token the sampler draws from them into its ``token``."""
-        return self.language_model.prefill(
-            self.prompt_embeddings(), self.chunks, self.inputs.last_token_selector, self.sampler
-        )
+        logits = self.language_model.prefill(self.prompt_embeddings(), self.chunks, self.inputs.last_token_selector)
+        return StepOutputs(logits, self.sampler(logits))
 
     def launch(self, inputs: ModelInputs, *, seed: int) -> PendingToken:
         """Writes the prompt and prefills it without waiting for it; returns the token drawn with ``seed``,
         which the next decode step reads, on its way to the host."""
         self.write(inputs, seed)
-        return self.trace(lambda outputs: PendingToken(outputs[1]))
+        return self.trace(StepOutputs.read_token)
 
     def queue(self, inputs: ModelInputs, *, seed: int):
         """Writes the prompt and prefills it, reading nothing back."""
@@ -165,7 +164,7 @@ class TtTracedPrefill:
     def read_logits(self, inputs: ModelInputs, *, seed: int) -> torch.Tensor:
         """Writes the prompt, prefills it and waits for the next token's logits, ``[vocab]``."""
         self.write(inputs, seed)
-        return self.trace(lambda outputs: TtLanguageModel.logits_to_torch(outputs[0]))
+        return self.trace(StepOutputs.read_logits)
 
     def release(self):
         """Frees the trace and the inputs; the tower keeps its position embeddings and masks."""

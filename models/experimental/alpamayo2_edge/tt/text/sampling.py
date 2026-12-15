@@ -56,8 +56,9 @@ class TtTokenSampler:
     decode step reads it on device. ``temperature`` 0 draws the most likely token.
 
     The host writes ``seed`` through ``set_seed``, before the first draw of a prompt; each draw then adds
-    one to it on device. ``set_token`` makes a token of the host's own the next step's input. Every device
-    input is allocated here, before any trace that reads it is captured.
+    one to it on device. A decode step passes ``TtDecodePositions.at_anchor``, so the step at the cap takes
+    the anchor in place of its draw. ``set_token`` makes a token of the host's own the next step's input.
+    Every device input is allocated here, before any trace that reads it is captured.
     """
 
     def __init__(self, device, tokens: TokenIds, vocab: int, temperature: float = TEMPERATURE, top_p: float = TOP_P):
@@ -90,45 +91,30 @@ class TtTokenSampler:
         host = _row_major(torch.full((1, DECODE_ROWS), token, dtype=torch.int32), ttnn.uint32)
         ttnn.copy_host_to_device_tensor(host, self.token)
 
-    def __call__(self, logits: ttnn.Tensor) -> ttnn.Tensor:
-        """Writes the token to ``token``, advances ``seed`` and returns a copy of the token ``[1, DECODE_ROWS]``.
-        Does not consume ``logits``."""
+    def __call__(self, logits: ttnn.Tensor, at_anchor: ttnn.Tensor | None = None) -> ttnn.Tensor:
+        """Draws from ``logits``, or takes the anchor where ``at_anchor`` (``TtDecodePositions.at_anchor``) is
+        set; writes the token to ``token``, advances ``seed`` and returns a copy of the token
+        ``[1, DECODE_ROWS]``. Consumes neither input."""
         row = ttnn.add(logits, self.mask, memory_config=DECODE_MEMORY_CONFIG)
         ids = self._draw(row)
         ttnn.deallocate(row)
         ttnn.plus_one(self.seed)
         token = ttnn.repeat(ttnn.reshape(ids, (1, 1)), (1, DECODE_ROWS))
         ttnn.deallocate(ids)
+        if at_anchor is not None:
+            token = self._anchor_where(at_anchor, token)
         ttnn.copy(token, self.token)
         return token
 
-    def anchor_at(self, drawn: ttnn.Tensor, position: ttnn.Tensor, anchor_position: ttnn.Tensor) -> ttnn.Tensor:
-        """``drawn`` with the anchor in its place if ``position`` is ``anchor_position`` (both as
-        ``TtDecodeRope.host_position`` lays them out), also written to ``token``. Consumes ``drawn``."""
-
-        def as_float(t):
-            # fp32 holds every token id and position exactly.
-            tiles = ttnn.to_layout(ttnn.reshape(t, (1, 1, 1, DECODE_ROWS)), ttnn.TILE_LAYOUT)
-            out = ttnn.typecast(tiles, ttnn.float32)
-            ttnn.deallocate(tiles)
-            return out
-
-        position_float, anchor_float = as_float(position), as_float(anchor_position)
-        at_anchor = ttnn.eq(position_float, anchor_float)
-        ttnn.deallocate(position_float)
-        ttnn.deallocate(anchor_float)
-        drawn_float = as_float(drawn)
+    def _anchor_where(self, at_anchor: ttnn.Tensor, token: ttnn.Tensor) -> ttnn.Tensor:
+        """``token`` with the anchor where ``at_anchor`` is set; consumes ``token``. ``where`` takes tiles."""
+        drawn = ttnn.to_layout(ttnn.reshape(token, (1, 1, 1, DECODE_ROWS)), ttnn.TILE_LAYOUT)
+        ttnn.deallocate(token)
+        chosen = ttnn.where(at_anchor, float(self.anchor), drawn)
         ttnn.deallocate(drawn)
-        chosen = ttnn.where(at_anchor, float(self.anchor), drawn_float)
-        ttnn.deallocate(at_anchor)
-        ttnn.deallocate(drawn_float)
-        tiles = ttnn.typecast(chosen, ttnn.uint32)
+        ids = ttnn.to_layout(chosen, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(chosen)
-        ids = ttnn.to_layout(tiles, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.deallocate(tiles)
-        token = ttnn.reshape(ids, (1, DECODE_ROWS))
-        ttnn.copy(token, self.token)
-        return token
+        return ttnn.reshape(ids, (1, DECODE_ROWS))
 
     def _draw(self, row):
         """The drawn token ``[1, 1, 1, 1]``: each folded row's top-k, then sampling over all of them."""

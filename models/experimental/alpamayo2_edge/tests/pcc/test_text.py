@@ -23,6 +23,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 from models.experimental.alpamayo2_edge.tt.text.prefill import prefill_chunks
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope, host_prefill_tables
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
+from models.experimental.alpamayo2_edge.tt.trace import logits_to_torch
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.tt_dit.utils.check import assert_quality
@@ -62,23 +63,23 @@ def test_language_model(device, cfg, sample_inputs, official):
     cos, sin = host_prefill_tables(cfg.text, inputs.position_ids[:, 0], rows)
     chunks = prefill_chunks(rows, [ttnn.to_device(c, device) for c in cos], [ttnn.to_device(s, device) for s in sin])
     selector = ttnn.to_device(TtLanguageModel.host_last_token_selector(seq, rows), device)
-    logits, _ = model.prefill(
-        _prompt_embeddings(model, inputs, official["vision"], rows, device), chunks, selector, sampler
-    )
-    logits = [TtLanguageModel.logits_to_torch(logits)]
+    logits = [
+        logits_to_torch(
+            model.prefill(_prompt_embeddings(model, inputs, official["vision"], rows, device), chunks, selector)
+        )
+    ]
 
     rope = TtDecodeRope(device, cfg.text, MAX_CACHE_LEN)
     # The anchor is decoded too, for its K/V row; nothing reads the logits after it.
     for i, token in enumerate(forced):
         index = seq + i
         sampler.set_token(token)
-        step_logits, _ = model.decode(
+        step_logits = model.decode(
             model.embed(sampler.token, DECODE_MEMORY_CONFIG),
             *rope.cos_sin(ttnn.to_device(TtDecodeRope.host_position(index + rope_delta), device)),
             ttnn.to_device(TtLayerKVCache.host_index(index), device),
-            sampler,
         )
-        logits.append(TtLanguageModel.logits_to_torch(step_logits))
+        logits.append(logits_to_torch(step_logits))
     logits = torch.stack(logits[:-1])
 
     pccs = torch.tensor([pcc(golden_logits[t], logits[t]) for t in range(steps)])

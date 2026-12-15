@@ -5,6 +5,9 @@
 """Alpamayo 2 Edge driving inference on device: vision tower and LM prefill -> CoT decode -> expert flow ->
 trajectory.
 
+The chain of thought (CoT) ends at the anchor, ``cfg.tokens.future_start``: the expert's action tokens
+follow it and attend over the cache up to and including it.
+
 Each stage replays a trace: the prefill (``TtTracedPrefill``), one decode step (``TtTracedDecode``) and
 the expert's whole flow (``TtTracedFlow``). The host writes a prompt's inputs, the sampling seed, the decode
 positions and the flow's noise before the prefill starts. Every token of the chain of thought is then drawn
@@ -150,12 +153,12 @@ class Alpamayo2EdgeTT:
         # once the prefill starts, the host writes nothing but the tokens of a forced CoT.
         self.flow.set_noise(noise[0])
         # Step i decodes at cache row n + i and draws token i + 1, so the anchor takes the place of token `cap`.
-        self.positions.write(n, int(inp.rope_deltas.reshape(-1)[0]), anchor_index=n + cap - 1)
+        self.positions.write(n, int(inp.rope_deltas.reshape(-1)[0]), anchor_row=n + cap - 1)
         if forced_cot is not None:
             tokens = forced_cot.tolist()
             cot_logits = self._decode_forced(inp, sampling_seed, tokens, read_cot_logits)
         else:
-            tokens, cot_logits = self._decode_sampled(inp, sampling_seed), None
+            tokens, cot_logits = self._decode_sampled(inp, sampling_seed, max_new_tokens), None
         actions = self.flow()[None]
         xyz, rot = action_to_traj(actions, inp.ego_history_xyz, inp.ego_history_rot, self.cfg.action)
         return TtRun(
@@ -204,7 +207,7 @@ class Alpamayo2EdgeTT:
         self.decode_step.queue(tokens[-1])
         return torch.stack(logits)[None]
 
-    def _decode_sampled(self, inp: ModelInputs, seed: int) -> list[int]:
+    def _decode_sampled(self, inp: ModelInputs, seed: int, max_new_tokens: int) -> list[int]:
         """Prefills `inp` and decodes the drawn tokens until the anchor, which is decoded too and which the
         device draws itself at the cap.
 
@@ -218,6 +221,9 @@ class Alpamayo2EdgeTT:
         pending: PendingToken = self.decode_step.launch()
         tokens = [first.result()]
         while tokens[-1] != anchor:
+            if len(tokens) > max_new_tokens:
+                # The cache holds no more rows than that for the chain of thought.
+                raise RuntimeError(f"the device drew no anchor after {max_new_tokens} tokens")
             queued = self.decode_step.launch()
             tokens.append(pending.result())
             pending = queued

@@ -2,14 +2,18 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Callable
+from typing import Callable, NamedTuple
+
+import torch
 
 import ttnn
 
 
 class TtTrace:
     """A device-only ``step`` that returns a tensor or a tuple of them, replayed from a trace. Each call
-    queues the step and returns ``read`` of its outputs; ``read`` runs before anything else is queued.
+    queues the step and returns ``read`` of its outputs; ``read`` runs before anything else is queued, and
+    must take what it needs to the host or queue its read there, since the first call frees the outputs
+    right after it and each replay overwrites them.
 
     ``step`` reads its inputs from device tensors that its owner overwrites from the host between calls,
     or that the step itself updates in place: each call runs it exactly once, since the capture records
@@ -66,6 +70,27 @@ class TtTrace:
     def reset(self):
         self.release()
         self.compiled = False
+
+
+def logits_to_torch(logits: ttnn.Tensor) -> torch.Tensor:
+    """Logits ``[1, 1, 1, vocab]`` as float32 ``[vocab]`` on host."""
+    return ttnn.to_torch(logits).reshape(-1).float()
+
+
+class StepOutputs(NamedTuple):
+    """What a prefill or a decode step returns: the next token's logits ``[1, 1, 1, vocab]`` row-major, and
+    the token the sampler draws from them ``[1, DECODE_ROWS]``. The two readers take them to the host."""
+
+    logits: ttnn.Tensor
+    token: ttnn.Tensor
+
+    @staticmethod
+    def read_token(outputs: "StepOutputs") -> "PendingToken":
+        return PendingToken(outputs.token)
+
+    @staticmethod
+    def read_logits(outputs: "StepOutputs") -> torch.Tensor:
+        return logits_to_torch(outputs.logits)
 
 
 class PendingToken:

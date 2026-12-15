@@ -4,7 +4,8 @@
 
 """`TtTokenSampler` replayed from a trace: on the logits of the official processor chain's capture every draw is a
 token the official chain keeps, a seed the host writes before a replay takes effect, and the drawn token is left as
-the next step's input; on two-token logits the temperature and top-p settings decide what it draws."""
+the next step's input; on two-token logits the temperature and top-p settings decide what it draws; at the step
+`TtDecodePositions` marks it takes the anchor, and at any other step it keeps its draw."""
 
 import pytest
 import torch
@@ -12,6 +13,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, traced_model
 from models.experimental.alpamayo2_edge.tests.capture import load
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler, logits_mask
 from models.experimental.alpamayo2_edge.tt.trace import TtTrace
 from models.experimental.alpamayo2_edge.validation import cases
@@ -97,3 +99,37 @@ def test_token_sampler_settings(device, cfg):
         flat_trace.release()
     assert default == {leader}, f"the default settings drew {default}, top-p keeps only {leader}"
     assert flat == {leader, runner_up}, f"temperature 1 without top-p drew {flat}, expected both {leader, runner_up}"
+
+
+# Weight-independent.
+@checkpoint_only
+@traced_model
+def test_token_sampler_anchor(device, cfg):
+    """The step that decodes the anchor row takes the anchor; every other step keeps the largest unmasked id it
+    draws, which tests the uint32 select on an id as large as the vocabulary allows."""
+    vocab, anchor = cfg.text.vocab, cfg.tokens.future_start
+    largest = int((logits_mask(cfg.tokens, vocab) == 0).nonzero().max())
+    logits = torch.full((vocab,), -100.0)
+    logits[largest] = 10.0
+    device_logits = _device_logits(logits, device)
+    sampler = TtTokenSampler(device, cfg.tokens, vocab, temperature=0)
+    positions = TtDecodePositions(device, cfg.action.n_waypoints)
+
+    def step():
+        at_anchor = positions.at_anchor()
+        token = sampler(device_logits, at_anchor)
+        ttnn.deallocate(at_anchor)
+        return token
+
+    trace = TtTrace(device, step)
+    row, delta = 100, -3
+    try:
+        # Op by op, then captured and replayed, then replayed: each with the anchor and without it.
+        for _ in range(3):
+            for anchor_row, expected in ((row, anchor), (row + 1, largest), (None, largest)):
+                positions.write(row, delta, anchor_row=anchor_row)
+                token = trace(lambda token: ttnn.to_torch(token).reshape(-1))
+                assert (token == expected).all(), f"anchor row {anchor_row}: drew {token.tolist()}, not {expected}"
+                assert (ttnn.to_torch(sampler.token) == expected).all(), "the token is not the next step's input"
+    finally:
+        trace.release()
