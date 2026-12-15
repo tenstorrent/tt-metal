@@ -15,8 +15,9 @@ namespace sfpu {
 
 inline void heaviside_init() {
     // The row's last SFPSTORE steps dest by one SFPU row (SFP_DESTREG_STRIDE counter rows, the step
-    // sfpi's dst_reg++ takes), so the body needs no TTINCRWC. Same ADDR_MOD_6 value as typecast_init.
-    // Blackhole has no addr_mod base: the body names ADDR_MOD_7 (no increment) and ADDR_MOD_6 directly.
+    // sfpi's dst_reg++ takes), so the body needs no TTINCRWC. This is main's ADDR_MOD_6 invariant (dest += 2),
+    // re-asserted here. Blackhole has no addr_mod base: the body names ADDR_MOD_7 (no increment) and ADDR_MOD_6
+    // directly.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = sfpi::SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
@@ -27,15 +28,11 @@ template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_heaviside(std::uint32_t value) {
     // heaviside(v) = `value` at v == 0 (either zero), 0.0 for a set sign bit, 1.0 otherwise.
     //
-    // Raw SFPU body, 7 instructions per row. The sfpi form (copysgn + add, then an
-    // sfpi::abs(v) == 0 arm) cost 12 on Blackhole: two SFPLOADIs, SFPABS + SFPSETCC for the zero
-    // test, two SFPMOVs to merge the arms, a TTINCRWC and a RISC loop. Here the row is three stores:
-    // an unpredicated store of `value` to every lane; then 1.0 to the lanes SFPLZ with NOSGN|CC_NE0
-    // enables, those with (bits & 0x7fffffff) != 0 -- the same |v| != 0 test as before, so -0.0
-    // keeps `value`; then 0.0 to those of them that SFPSETCC LT0 leaves enabled, the ones whose sign
-    // bit is set (SFPSETCC only writes the flags of enabled lanes). Both forms dispatch on the sign
-    // bit rather than a float compare, so NaN lands where it did: a NaN with a clear sign bit is 1.0,
-    // with a set one 0.0.
+    // Raw SFPU body, 7 instructions per row, three stores: an unpredicated store of `value` to every
+    // lane; then 1.0 to the lanes SFPLZ with NOSGN|CC_NE0 enables, those with (bits & 0x7fffffff) != 0,
+    // so -0.0 keeps `value`; then 0.0 to those of them that SFPSETCC LT0 leaves enabled, the ones
+    // whose sign bit is set (SFPSETCC only writes the flags of enabled lanes). It dispatches on the
+    // sign bit rather than a float compare: a NaN with a clear sign bit is 1.0, with a set one 0.0.
     _sfpu_load_imm32_(p_sfpu::LREG4, value);
 
 #pragma GCC unroll 8
