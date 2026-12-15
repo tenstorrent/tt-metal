@@ -1456,7 +1456,7 @@ Next step, exactly:
 4. From the worktree root: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`; `ttp note` the launch; hand off `waiting` with the printed `retry_when` (standard wake).
 5. Next wake: read `tt-project/t1926/proof.log` and `rows/`; then the land commit's message, the tell-first note, the review, checks and the push (NOTES above).
 
-## Chain launched, review done (18:57 PST 12-14, run 7576, after compaction 8)
+## Chain launched, review done (18:56 PST 12-14, run 7576, after compaction 8)
 
 - Staged: `tt-project/t1926/stage.sh` ran (rc 0). Box folder `/mnt/raid/smarton/fasth3-d30u08/t1926`
   (tree-6e3ab229be9b, bin/, job.env with build-91b739f8f40b). Ledger entry #10718 on yyz2-d30u08
