@@ -527,3 +527,14 @@ Still to come (unchanged): R4 fed-in device job once R4 fp32 has four forwards (
 yyz2-d30u08, kit + device-lint, 600 s); the twin's rows (forward 1 about 21:24 PST); R3 forwards 2 to 4 and the final
 latent three ways (about 02:55 PST 12-15), then pixels; fl243; R5; the table and the side-by-side sheet under
 /home/smarton/fasth3/private/t1917/; the o942 receipt. No `done` before R1-R4 exist.
+
+## 18:56 PST 12-14: the text-encoder run goes on; its watcher was started again
+
+- The first watcher (`t1917-te-bf16`) ended with 3 at 18:48 PST: the launch ssh did not return within 60 s, and the
+  script took that for a failed launch. The run itself was launched and goes on (yyz2-c21u08, CPUs 32-39; slice figure:
+  64 layers, 4.1 s a layer, one pass about 5 min). `te1917.sh` skips the launch when `$O/launched` exists, so the same
+  script runs again as `t1917-te-bf16b` (run 7574) and only watches and pulls. `wake1917b.sh` follows that name
+  (commit 102e22f21e19). The old `t1917-te-bf16.rc` (3) means nothing.
+- NEXT, in order: (1) the text-encoder rows from `/home/smarton/fasth3/data/t1917/te-bf16/embeds.pt` (steps in the
+  section above), then `touch /home/smarton/fasth3/private/t1917/wake-state-b/seen-te`; (2) the Flash row-63 line;
+  (3) the R5 rig from R5-PLAN.md, fl243, the times note once they have a box and a start time.
