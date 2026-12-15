@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from helpers.format_config import DataFormat
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
@@ -9,10 +10,11 @@ from helpers.llk_params import (
     format_tile_sizes,
 )
 from helpers.param_config import max_dest_tiles
-from helpers.perf.blaze import execute_llk
+from helpers.perf.blaze import compile_only, execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    BFP_OUTPUT,
     DEST_INDEX,
     IN_TILE_DIMS,
     L1_ACC,
@@ -24,6 +26,8 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
 )
 from helpers.tile_constants import calculate_tile_size_bytes, get_tile_params
+
+BFP_FORMATS = (DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b)
 
 TILE_DIMS = [
     (1, 16),
@@ -104,7 +108,10 @@ def run_pack_tiny_tile(
         test_config_kwargs=dict(
             test_name=test_name,
             formats=formats,
-            templates=[PACK_BLOCK_METHOD(pack_block_method)],
+            templates=[
+                PACK_BLOCK_METHOD(pack_block_method),
+                compile_only(BFP_OUTPUT(formats.output_format in BFP_FORMATS)),
+            ],
             runtimes=[
                 DEST_INDEX(dest_index),
                 TILE_COUNT(tile_cnt_A),

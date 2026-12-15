@@ -282,15 +282,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, tile_c_dim, num_faces);
         _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, false /* skip_packer_strides */>(
             formats.pack_src, face_r_dim, tile_c_dim, num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
-        // As in metal, the output format picks the MOP.
-        if (IS_BFP_FORMAT(formats.pack_dst))
-        {
-            _llk_pack_block_contiguous_mop_config_<false /* zero_output */, true /* bfp_output */>(face_r_dim, num_faces);
-        }
-        else
-        {
-            _llk_pack_block_contiguous_mop_config_<false /* zero_output */, false /* bfp_output */>(face_r_dim, num_faces);
-        }
+        _llk_pack_block_contiguous_mop_config_<false /* zero_output */, BFP_OUTPUT>(face_r_dim, num_faces);
 #else
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, TILE_C_DIM, num_faces);
@@ -299,16 +291,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
         PROFILER_SYNC();
     }
-    if (IS_BFP_FORMAT(formats.pack_dst))
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<true /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block);
-        PROFILER_SYNC();
-    }
-    else
-    {
-        START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<false /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block);
+        pack_blocks<BFP_OUTPUT>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block);
         PROFILER_SYNC();
     }
 }

@@ -6,10 +6,9 @@
 from conftest import skip_for_wormhole
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.format_config import DataFormat
-from helpers.pack_tiny_tile import TILE_DIMS, run_pack_tiny_tile
+from helpers.pack_tiny_tile import BFP_FORMATS, TILE_DIMS, run_pack_tiny_tile
 from helpers.param_config import input_output_formats, parametrize
 from helpers.utils import passed_test, result_tensor
-from test_pack_tiny_tile_block import BFP_FORMATS
 
 # 32x32 is the tile the packer starts configured for, so it has nothing to reconfigure.
 RECONFIG_TILE_DIMS = TILE_DIMS[:-1]

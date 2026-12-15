@@ -2632,6 +2632,16 @@ class PACK_BLOCK_METHOD(TemplateParameter):
 
 
 @dataclass
+class BFP_OUTPUT(TemplateParameter):
+    """The pack output is a block floating point format: picks the BFP path of the block-contiguous pack at compile time, as metal does."""
+
+    bfp_output: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool BFP_OUTPUT = {str(self.bfp_output).lower()};"
+
+
+@dataclass
 class NUM_ROWS_TO_PACK(RuntimeParameter):
     num_rows_to_pack: int = 0
 

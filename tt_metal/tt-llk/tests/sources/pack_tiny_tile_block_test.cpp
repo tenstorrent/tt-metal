@@ -328,30 +328,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PACK_BLOCK_METHOD != PackBlockMethod::PerTile)
         {
             // Replaces the per-tile MOP; the execute call supplies the tile count at runtime.
-            if (IS_BFP_FORMAT(formats.pack_dst))
-            {
-                _llk_pack_block_contiguous_mop_config_<false, true>(face_r_dim, num_faces);
-            }
-            else
-            {
-                _llk_pack_block_contiguous_mop_config_<false, false>(face_r_dim, num_faces);
-            }
+            _llk_pack_block_contiguous_mop_config_<false /* zero_output */, BFP_OUTPUT>(face_r_dim, num_faces);
         }
 #endif
         PROFILER_SYNC();
     }
-    // Resolved outside the timed zone, as metal resolves the output format at compile time.
     const std::uint32_t res_tile_size = L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]);
-    if (IS_BFP_FORMAT(formats.pack_dst))
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<true /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size, dst_index);
-        PROFILER_SYNC();
-    }
-    else
-    {
-        START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<false /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size, dst_index);
+        pack_blocks<BFP_OUTPUT>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size, dst_index);
         PROFILER_SYNC();
     }
 }

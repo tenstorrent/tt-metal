@@ -26,11 +26,9 @@ from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat
 from helpers.llk_params import PackBlockMethod
-from helpers.pack_tiny_tile import TILE_DIMS, run_pack_tiny_tile
+from helpers.pack_tiny_tile import BFP_FORMATS, TILE_DIMS, run_pack_tiny_tile
 from helpers.param_config import input_output_formats, parametrize
 from helpers.utils import fp32_bits_as_int32, passed_test, result_tensor
-
-BFP_FORMATS = (DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b)
 
 
 def _tile_dims_for_format(formats):
