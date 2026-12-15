@@ -7,8 +7,8 @@
 #include <initializer_list>
 #include <string_view>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include "ttnn/operations/ccl/common/host/ccl_topology_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
@@ -61,9 +61,10 @@ void check_on_full_mesh(const Tensor& t, const distributed::MeshDevice* mesh, st
 // The same per-bank range of the same bank kind: an allocation, or a view of one (a view wraps the address in a buffer
 // of its own, so comparing Buffer pointers misses it).
 bool shares_memory(const Tensor& a, const Tensor& b) {
-    const Buffer* x = a.buffer();
-    const Buffer* y = b.buffer();
-    return x->buffer_type() == y->buffer_type() && x->address() < y->address() + y->aligned_size_per_bank() &&
+    const auto* x = &a.mesh_buffer();
+    const auto* y = &b.mesh_buffer();
+    return x->device_local_config().buffer_type == y->device_local_config().buffer_type &&
+           x->address() < y->address() + y->aligned_size_per_bank() &&
            y->address() < x->address() + x->aligned_size_per_bank();
 }
 
@@ -75,7 +76,8 @@ void validate_output(const MatmulReduceScatterPrefillParams& attrs, const Matmul
     }
     const Tensor& output = *t.output_tensor;
     check_on_full_mesh(output, t.input_tensor.device(), "output_tensor");
-    const TensorSpec expected = MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(attrs, t);
+    TT_FATAL(attrs.split_width == 0, "matmul_reduce_scatter_prefill: a split output cannot be preallocated");
+    const TensorSpec expected = MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(attrs, t)[0];
     TT_FATAL(
         output.logical_shape() == expected.logical_shape(),
         "matmul_reduce_scatter_prefill: output_tensor shape {} does not match {}",
@@ -105,54 +107,6 @@ void validate_output(const MatmulReduceScatterPrefillParams& attrs, const Matmul
         !shares_memory(output, t.input_tensor) && !shares_memory(output, t.weight),
         "matmul_reduce_scatter_prefill: output_tensor must not share a buffer with input_tensor or weight (in place is "
         "refused)");
-}
-
-// The staging the call writes: the op's own (allocate_staging) or the caller's staging_tensor. The kernels use it as
-// raw bf16 tile slots at one address on every matmul core of every chip, so it must be an L1 height-sharded bf16 tile
-// tensor over the full grid on every device of the mesh, with at least the plan's tiles per core (a larger one, e.g.
-// sized for another shape, serves too). The key holds its spec, so a hit rechecks only what can change per call.
-void validate_staging(const MatmulReduceScatterPrefillParams& attrs, const MatmulReduceScatterPrefillInputs& t) {
-    const Tensor& staging = t.staging;
-    distributed::MeshDevice* mesh = t.input_tensor.device();
-    check_on_full_mesh(staging, mesh, "staging_tensor");
-    const MemoryConfig& mc = staging.memory_config();
-    const CoreCoord g = mesh->compute_with_storage_grid_size();
-    const CoreRange full_grid(CoreCoord(0, 0), CoreCoord(g.x - 1, g.y - 1));
-    TT_FATAL(
-        mc.buffer_type() == BufferType::L1 && mc.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
-            mc.shard_spec().has_value() && mc.shard_spec()->grid.contains(full_grid),
-        "matmul_reduce_scatter_prefill: staging_tensor must be L1 height-sharded over the full {}x{} grid, got {}",
-        g.x,
-        g.y,
-        mc);
-    TT_FATAL(
-        staging.dtype() == DataType::BFLOAT16 && staging.layout() == Layout::TILE &&
-            staging.tensor_spec().tile() == Tile(),
-        "matmul_reduce_scatter_prefill: staging_tensor must be bfloat16 in default 32x32 tiles, got {} {}",
-        staging.dtype(),
-        staging.layout());
-    const uint32_t staging_tiles = detail::staging_tiles(attrs.plan());
-    const uint64_t needed = static_cast<uint64_t>(staging_tiles) * tt::tile_size(tt::DataFormat::Float16_b);
-    TT_FATAL(
-        staging.buffer()->aligned_size_per_bank() >= needed,
-        "matmul_reduce_scatter_prefill: staging_tensor holds {} bytes per core; this call needs {} ({} tiles; "
-        "ttnn.experimental.matmul_reduce_scatter_prefill_staging sizes one)",
-        staging.buffer()->aligned_size_per_bank(),
-        needed,
-        staging_tiles);
-}
-
-// Per call: the staging is on this mesh and shares no memory with what the call reads or writes.
-void validate_staging_placement(const MatmulReduceScatterPrefillInputs& t) {
-    TT_FATAL(
-        t.staging.device() == t.input_tensor.device(),
-        "matmul_reduce_scatter_prefill: staging_tensor must be on the input_tensor's mesh");
-    const bool aliases = shares_memory(t.staging, t.input_tensor) || shares_memory(t.staging, t.weight) ||
-                         (t.output_tensor.has_value() && shares_memory(t.staging, *t.output_tensor));
-    TT_FATAL(
-        !aliases,
-        "matmul_reduce_scatter_prefill: staging_tensor must not share a buffer with input_tensor, weight or "
-        "output_tensor");
 }
 
 }  // namespace
@@ -211,9 +165,15 @@ void check_operands(
     TT_FATAL(a_shape[-1] == w_shape[0], "matmul_reduce_scatter_prefill: K mismatch, A {} vs W {}", a_shape, w_shape);
     check_interleaved_tile(input_tensor, "input_tensor");
     check_interleaved_tile(weight, "weight");
+    check_output_memory_config(memory_config);
+}
+
+void check_output_memory_config(const std::optional<MemoryConfig>& memory_config) {
     TT_FATAL(
-        !memory_config.has_value() || memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED,
-        "matmul_reduce_scatter_prefill: a sharded output memory_config is not supported");
+        !memory_config.has_value() ||
+            (memory_config->memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+             (memory_config->buffer_type() == BufferType::DRAM || memory_config->buffer_type() == BufferType::L1)),
+        "matmul_reduce_scatter_prefill: an output memory_config must be DRAM or L1 interleaved");
 }
 
 uint32_t check_group(const Tensor& input_tensor, const Tensor& weight, int32_t cluster_axis, int32_t scatter_dim) {
@@ -235,6 +195,20 @@ uint32_t check_group(const Tensor& input_tensor, const Tensor& weight, int32_t c
     return G;
 }
 
+void check_split(const Tensor& weight, int32_t scatter_dim, uint32_t group, uint32_t split_width) {
+    if (split_width == 0) {
+        return;
+    }
+    const uint32_t n = weight.logical_shape()[-1];
+    const uint32_t width = scatter_dim == -2 ? n : n / group;
+    TT_FATAL(
+        split_width % tt::constants::TILE_WIDTH == 0 && split_width < width,
+        "matmul_reduce_scatter_prefill: split_width {} must be a multiple of {} below the output width {}",
+        split_width,
+        tt::constants::TILE_WIDTH,
+        width);
+}
+
 MatmulReduceScatterPrefillDeviceOperation::program_factory_t
 MatmulReduceScatterPrefillDeviceOperation::select_program_factory(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& /*tensor_args*/) {
@@ -253,14 +227,11 @@ void MatmulReduceScatterPrefillDeviceOperation::validate_on_program_cache_miss(
         std::nullopt);
     check_operands(t.input_tensor, t.weight, attrs.output_memory_config);
     check_group(t.input_tensor, t.weight, static_cast<int32_t>(attrs.cluster_axis), attrs.scatter_dim);
-    validate_staging(attrs, t);
-    validate_staging_placement(t);
     validate_output(attrs, t);
 }
 
 void MatmulReduceScatterPrefillDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
-    validate_staging_placement(t);
     validate_output(attrs, t);
 }
 
@@ -269,6 +240,9 @@ MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     const uint32_t group = t.input_tensor.device()->shape()[attrs.cluster_axis];
     TT_FATAL(group > 0, "matmul_reduce_scatter_prefill: cluster_axis {} has no devices", attrs.cluster_axis);
+    // The framework builds and allocates the outputs before it validates: check their placement here, so no output is
+    // allocated somewhere the writer cannot address.
+    check_output_memory_config(attrs.output_memory_config);
     ttnn::Shape out_shape = t.input_tensor.logical_shape();
     const uint32_t n = t.weight.logical_shape()[-1];
     out_shape[-1] = n;
@@ -277,8 +251,20 @@ MatmulReduceScatterPrefillDeviceOperation::compute_output_specs(
     } else {
         out_shape[-1] = n / group;
     }
-    return TensorSpec(
-        out_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), attrs.output_memory_config));
+    const auto spec = [&](uint32_t width, const MemoryConfig& memory_config) {
+        ttnn::Shape shape = out_shape;
+        shape[-1] = width;
+        return TensorSpec(shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), memory_config));
+    };
+    if (attrs.split_width == 0) {
+        return {spec(out_shape[-1], attrs.output_memory_config)};
+    }
+    // Check the split here too, so the second width cannot underflow.
+    check_split(t.weight, attrs.scatter_dim, group, attrs.split_width);
+    check_output_memory_config(attrs.split_memory_config);
+    return {
+        spec(attrs.split_width, attrs.output_memory_config),
+        spec(out_shape[-1] - attrs.split_width, attrs.split_memory_config)};
 }
 
 std::vector<TensorTopology> MatmulReduceScatterPrefillDeviceOperation::compute_output_topologies(
@@ -296,35 +282,38 @@ std::vector<TensorTopology> MatmulReduceScatterPrefillDeviceOperation::compute_o
         t.input_tensor.device()->shape(),
         static_cast<uint32_t>(t.input_tensor.logical_shape().rank()),
         attrs.scatter_dim);
-    return {std::move(output_topology).value_or(std::move(mm_topology))};
+    TensorTopology topology = std::move(output_topology).value_or(std::move(mm_topology));
+    return std::vector<TensorTopology>(attrs.split_width == 0 ? 1 : 2, topology);
 }
 
 MatmulReduceScatterPrefillDeviceOperation::tensor_return_value_t
 MatmulReduceScatterPrefillDeviceOperation::create_output_tensors(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     if (t.output_tensor.has_value()) {
-        return *t.output_tensor;
+        return {*t.output_tensor};
     }
-    return create_device_tensor(compute_output_specs(attrs, t), t.input_tensor.device());
+    std::vector<Tensor> outputs;
+    for (const TensorSpec& spec : compute_output_specs(attrs, t)) {
+        outputs.push_back(create_device_tensor(spec, t.input_tensor.device()));
+    }
+    return outputs;
 }
 
 }  // namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill
 
 namespace ttnn::prim {
 
-Tensor matmul_reduce_scatter_prefill(
+std::vector<Tensor> matmul_reduce_scatter_prefill(
     const Tensor& input_tensor,
     const Tensor& weight,
     const std::optional<Tensor>& output_tensor,
-    const Tensor& staging,
     const ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill::MatmulReduceScatterPrefillParams&
         params) {
     using OperationType =
         ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill::MatmulReduceScatterPrefillDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
         params,
-        OperationType::tensor_args_t{
-            .input_tensor = input_tensor, .weight = weight, .output_tensor = output_tensor, .staging = staging});
+        OperationType::tensor_args_t{.input_tensor = input_tensor, .weight = weight, .output_tensor = output_tensor});
 }
 
 }  // namespace ttnn::prim

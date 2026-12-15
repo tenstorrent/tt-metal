@@ -11,7 +11,7 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "tt_metal/tt_metal/deployment/deployment_common.hpp"
 #include "impl/program/program_impl.hpp"
-#include "tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt_metal/test_utils/stimulus.hpp"
 #include "command_queue_fixture.hpp"
@@ -798,6 +798,7 @@ static std::string get_locinfo(
         get_connector(sdev, score));
 }
 
+[[maybe_unused]]
 static bool ensure_links(std::span<std::shared_ptr<distributed::MeshDevice>> devices) {
     bool pass = true;
 

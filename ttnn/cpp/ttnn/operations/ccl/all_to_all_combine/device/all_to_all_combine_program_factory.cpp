@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <vector>
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "cpp/ttnn/operations/ccl/all_to_all_combine/device/all_to_all_combine_device_operation.hpp"
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/sub_device.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/global_semaphore.hpp"
 
 namespace ttnn::operations::ccl {
@@ -69,14 +70,15 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
     const auto& mapping_spec = mapping_tensor.tensor_spec();
     const auto& metadata_spec = metadata_tensor.tensor_spec();
 
-    const bool input_is_dram = input_tensor.buffer()->buffer_type() == BufferType::DRAM;
+    const bool input_is_dram = input_tensor.memory_config().buffer_type() == BufferType::DRAM;
 
     const auto input_page_size_bytes = input_spec.compute_page_size_bytes();
     const auto mapping_page_size_bytes = mapping_spec.compute_page_size_bytes();
     const auto metadata_page_size_bytes = metadata_spec.compute_page_size_bytes();
 
-    const auto l1_alignment = hal::get_l1_alignment();
-    const auto dram_alignment = hal::get_dram_alignment();
+    const auto device_properties = tt::tt_metal::experimental::get_device_properties(*mesh_device);
+    const auto l1_alignment = device_properties.node_local_mem_alignment();
+    const auto dram_alignment = device_properties.dram_alignment();
 
     const auto aligned_input_page_size_bytes = tt::align(input_page_size_bytes, input_is_dram? dram_alignment:l1_alignment);
     const auto aligned_mapping_page_size_bytes = tt::align(mapping_page_size_bytes, l1_alignment);
@@ -189,9 +191,9 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         metadata_page_size_bytes,
         operation_attributes.locally_reduced,
     };
-    TensorAccessorArgs(input_tensor.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(mapping_tensor.buffer()).append_to(reader_compile_time_args);
-    TensorAccessorArgs(metadata_tensor.buffer()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(mapping_tensor.mesh_tensor()).append_to(reader_compile_time_args);
+    TensorAccessorArgs(metadata_tensor.mesh_tensor()).append_to(reader_compile_time_args);
 
     const auto& axis = operation_attributes.axis;
 
@@ -219,7 +221,7 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         (uint32_t)topology,
         operation_attributes.locally_reduced,
     };
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args);
+    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_compile_time_args);
 
     // fabric routing info — enumerated for every device in the mesh in row-major order to
     // build the DEST_CHIP_ID / DEST_MESH_ID define arrays consumed by the writer kernel.
@@ -283,9 +285,9 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         tokens_per_core_start = token_range_end;
 
         KernelDescriptor::RTArgList reader_rt_args;
-        reader_rt_args.push_back(mapping_tensor.buffer());
-        reader_rt_args.push_back(metadata_tensor.buffer());
-        reader_rt_args.push_back(input_tensor.buffer());
+        reader_rt_args.push_back(mapping_tensor.mesh_tensor());
+        reader_rt_args.push_back(metadata_tensor.mesh_tensor());
+        reader_rt_args.push_back(input_tensor.mesh_tensor());
         reader_rt_args.push_back(token_range_start);
         reader_rt_args.push_back(token_range_end);
         desc.kernels[ternary_reader_kernel_id].emplace_runtime_args(sender_core, reader_rt_args);
@@ -296,7 +298,7 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         // a BufferBinding for the cache-hit fast path.  All other positions remain
         // plain uint32_t (semaphores stable across cache hits).
         std::vector<uint32_t> writer_runtime_args = {
-            output_tensor.buffer()->address(),  // placeholder; replaced via Buffer* below
+            output_tensor.mesh_buffer().address(),  // placeholder; replaced via Buffer* below
             (uint32_t)cross_device_semaphore.address(),
             (uint32_t)init_semaphore.address(),
             token_range_start,
@@ -313,12 +315,12 @@ tt::tt_metal::ProgramDescriptor build_combine_program_descriptor(
         for (const auto& neighbor_coordinate : neighbors) {
             const auto neighbor_fabric_id = mesh_device->get_fabric_node_id(neighbor_coordinate);
             append_fabric_connection_rt_args<ProgramDescriptor>(
-                fabric_node_id, neighbor_fabric_id, link_id, desc, sender_core, writer_runtime_args);
+                *mesh_device, fabric_node_id, neighbor_fabric_id, link_id, desc, sender_core, writer_runtime_args);
         }
 
         KernelDescriptor::RTArgList writer_rt_args_builder;
         writer_rt_args_builder.reserve(writer_runtime_args.size());
-        writer_rt_args_builder.push_back(output_tensor.buffer());
+        writer_rt_args_builder.push_back(output_tensor.mesh_tensor());
         for (size_t i = 1; i < writer_runtime_args.size(); ++i) {
             writer_rt_args_builder.push_back(writer_runtime_args[i]);
         }

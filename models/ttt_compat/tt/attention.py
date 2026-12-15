@@ -12,7 +12,7 @@ from models.common.rmsnorm import RMSNorm
 from models.common.utility_functions import copy_to_buffer, nearest_32
 from models.ttt_compat.tt.ccl import tt_all_gather, tt_all_reduce
 from models.ttt_compat.tt.common import Mode
-from models.ttt_compat.tt.model_config import OpGroup, TensorGroup, num_to_corerange
+from models.ttt_compat.tt.model_config import OpGroup, TensorGroup, qk_fused_core_ranges
 
 
 class Attention(LightweightModule):
@@ -321,8 +321,11 @@ class Attention(LightweightModule):
                 x = ttnn.to_memory_config(x, mem_cfg, dtype=x.dtype)
             return x
 
+        self._q_norm_module: RMSNorm | None = None
+        self._k_norm_module: RMSNorm | None = None
+
         if f"{q_norm_str}.weight" in state_dict:
-            fn_q_norm = RMSNorm(
+            self._q_norm_module = RMSNorm(
                 device=self.mesh_device,
                 dim=self.head_dim,
                 eps=configuration.norm_eps,
@@ -335,12 +338,13 @@ class Attention(LightweightModule):
                 is_distributed=False,
                 tt_ccl=self.tt_ccl,
             )
+            fn_q_norm = self._q_norm_module
             self.q_norm = lambda x, mode, norm_config: norm_reshard(x, fn_q_norm, mode, norm_config)
         else:
             self.q_norm = lambda x, mode, norm_config: x
 
         if f"{k_norm_str}.weight" in state_dict:
-            fn_k_norm = RMSNorm(
+            self._k_norm_module = RMSNorm(
                 device=self.mesh_device,
                 dim=self.head_dim,
                 eps=configuration.norm_eps,
@@ -353,6 +357,7 @@ class Attention(LightweightModule):
                 is_distributed=False,
                 tt_ccl=self.tt_ccl,
             )
+            fn_k_norm = self._k_norm_module
             self.k_norm = lambda x, mode, norm_config: norm_reshard(x, fn_k_norm, mode, norm_config)
         else:
             self.k_norm = lambda x, mode, norm_config: x
@@ -630,12 +635,11 @@ class Attention(LightweightModule):
         raise NotImplementedError("wqkv_bias update is not yet implemented")
 
     def _update_qk_norm(self, which: str, weight: ttnn.Tensor) -> None:
-        """In-place replace the optional Q-/K-RMSNorm gamma. Not yet implemented:
-        ``self.q_norm``/``self.k_norm`` are lambdas closing over an internal
-        ``RMSNorm`` not exposed on ``self``, so we can't delegate to
-        ``RMSNorm.update`` without a small refactor.
-        """
-        raise NotImplementedError(f"{which} update is not yet implemented")
+        """In-place replace the optional Q-/K-RMSNorm gamma via ``RMSNorm.update``."""
+        module = self._q_norm_module if which == "q_norm" else self._k_norm_module
+        if module is None:
+            raise ValueError(f"Attention was constructed without a {which}, but an update was requested.")
+        module.update(weight=weight)
 
     def update(
         self,
@@ -753,11 +757,9 @@ class Attention(LightweightModule):
         k_batch = k_tensor.shape[1]
         assert q_batch == k_batch
 
-        row_size = 8  # We assume a row size of 8 cores
-        k_start_core = ttnn.CoreCoord(q_batch % row_size, q_batch // row_size)
-
-        q_core_grid = ttnn.CoreRangeSet({num_to_corerange(q_batch)})
-        k_core_grid = ttnn.CoreRangeSet({num_to_corerange(k_batch, start_core=k_start_core)})
+        q_range, k_range = qk_fused_core_ranges(q_batch)
+        q_core_grid = ttnn.CoreRangeSet({q_range})
+        k_core_grid = ttnn.CoreRangeSet({k_range})
 
         q_mem_config = ttnn.create_sharded_memory_config(
             shape=(nearest_32(n_q_heads), self.head_dim),
@@ -871,6 +873,7 @@ class Attention(LightweightModule):
         # QKV matmuls
         # Use HiFi2 for DRAM-sharded matmuls as they are otherwise flop-bound. Loses 1 bit of activation precision.
         ###
+        qkv_bias_fused = False
         if self.TG and self.prefetcher is None:
             x_interleaved = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
             xqkv_fused_sharded = ttnn.linear(
@@ -883,18 +886,28 @@ class Attention(LightweightModule):
             )
             ttnn.deallocate(x_interleaved)
         else:
+            qkv_program_config = self.args.get_attn_qkv_program_config(Mode.DECODE, 1, self.prefetcher)
+            # The DRAM-sharded decode matmul adds the QKV bias itself: the [1, N] row that prefill broadcasts,
+            # read from interleaved DRAM and broadcast over the batch rows. The separate add below stays for
+            # Galaxy (the branch above), the prefetcher's ring matmul, and the multi-core pipeline, which takes
+            # no bias (given one, the matmul would run as the single-reader program instead).
+            qkv_bias_fused = (
+                self.wqkv_bias_prefill is not None
+                and self.prefetcher is None
+                and not getattr(qkv_program_config, "use_multicore_pipeline", False)
+            )
             xqkv_fused_sharded = ttnn.linear(
                 x,
                 self.wqkv,
+                bias=self.wqkv_bias_prefill if qkv_bias_fused else None,
                 memory_config=self.args.get_attn_qkv_mm_mem_config(Mode.DECODE, self.prefetcher),
-                program_config=self.args.get_attn_qkv_program_config(Mode.DECODE, 1, self.prefetcher),
+                program_config=qkv_program_config,
                 compute_kernel_config=self.li_qkv_decode_compute_kernel_cfg,
                 dtype=self.ccl_dtype if self.TG else self.activation_dtype or ttnn.bfloat16,
                 global_cb=self.prefetcher.global_cb if self.prefetcher is not None else None,
                 sub_device_id=self.prefetcher.worker_sub_device_id if self.prefetcher is not None else None,
             )
-        # FIXME: File bug against dram-sharded matmuls with bias
-        if self.wqkv_bias_decode:
+        if self.wqkv_bias_decode and not qkv_bias_fused:
             # select the bias tensor based on the number of tiles in the rows
             # WARNING: must not change the batch size between compiling and executing a trace
             num_tiles = int(math.ceil(xqkv_fused_sharded.shape[-2] / self.tile_size))
@@ -1104,19 +1117,22 @@ class Attention(LightweightModule):
             return dense_out_sharded
 
         else:
-            attn_output = tt_all_gather(
-                attn_output_cat,
-                self.mesh_device,
-                self.tt_ccl,
-                dim=2,
-                cluster_axis=1,
-                memory_config=self.args.get_attn_gather_users_mem_config(
-                    Mode.DECODE, list(self.mesh_device.shape)[1], self.prefetcher
-                ),
-                sharded=True,
-                subdevice_id=self.prefetcher.worker_sub_device_id if self.prefetcher is not None else None,
-                # dtype=self.ccl_dtype,  # Running bf16 until we have SDPA output bfp8 df; otherwise we have two sharded to interleaved/interleaved to sharded conversions
-            )
+            # Users are partitioned across columns only on a 2D mesh.
+            attn_output = attn_output_cat
+            if 1 not in self.mesh_device.shape:
+                attn_output = tt_all_gather(
+                    attn_output_cat,
+                    self.mesh_device,
+                    self.tt_ccl,
+                    dim=2,
+                    cluster_axis=1,
+                    memory_config=self.args.get_attn_gather_users_mem_config(
+                        Mode.DECODE, list(self.mesh_device.shape)[1], self.prefetcher
+                    ),
+                    sharded=True,
+                    subdevice_id=self.prefetcher.worker_sub_device_id if self.prefetcher is not None else None,
+                    # dtype=self.ccl_dtype,  # Running bf16 until we have SDPA output bfp8 df; otherwise we have two sharded to interleaved/interleaved to sharded conversions
+                )
             if self.TG:
                 attn_output = ttnn.to_memory_config(attn_output, ttnn.L1_MEMORY_CONFIG)
                 # user_selection_matrix = [1, 1, 32, 128]

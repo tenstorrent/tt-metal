@@ -9,15 +9,15 @@
 #include <cstdlib>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 
 #include <algorithm>
 
 #include "tests/tt_metal/multihost/fabric_tests/socket_send_recv_utils.hpp"
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
-#include <tt-metalium/host_api.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-logger/tt-logger.hpp>
 
@@ -160,7 +160,7 @@ bool test_socket_send_recv(
                 mesh_core_coords.insert(connection.sender_core);
                 auto sender_core = connection.sender_core.core_coord;
                 WriteShard(
-                    mesh_device_->mesh_command_queue(),
+                    mesh_device_->mesh_command_queue(0),
                     sender_data_buffer,
                     src_vec,
                     connection.sender_core.device_coord);
@@ -194,15 +194,21 @@ bool test_socket_send_recv(
 
                 std::vector<uint32_t> sender_rtas;
                 tt_fabric::append_fabric_connection_rt_args(
-                    sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, {sender_core}, sender_rtas);
+                    *mesh_device_,
+                    sender_fabric_node_id,
+                    recv_fabric_node_id,
+                    0,
+                    sender_program,
+                    {sender_core},
+                    sender_rtas);
 
                 tt_metal::SetRuntimeArgs(sender_program, sender_kernel, sender_core, sender_rtas);
                 sender_mesh_workload.add_program(
                     MeshCoordinateRange(connection.sender_core.device_coord), std::move(sender_program));
             }
             // Run workload performing Data Movement over the socket
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), sender_mesh_workload, false);
-            Finish(mesh_device_->mesh_command_queue());
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), sender_mesh_workload, false);
+            Finish(mesh_device_->mesh_command_queue(0));
         } else {
             auto recv_data_shard_params = ShardSpecBuffer(
                 recv_core_range, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {recv_core_range_set.num_cores(), 1});
@@ -244,21 +250,23 @@ bool test_socket_send_recv(
 
                 std::vector<uint32_t> recv_rtas;
                 tt_fabric::append_fabric_connection_rt_args(
-                    recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_core}, recv_rtas);
+                    *mesh_device_, recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, {recv_core}, recv_rtas);
                 tt_metal::SetRuntimeArgs(recv_program, recv_kernel, recv_core, recv_rtas);
                 recv_mesh_workload.add_program(
                     MeshCoordinateRange(connection.receiver_core.device_coord), std::move(recv_program));
             }
             // Run receiver workload using the created socket
-            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(), recv_mesh_workload, false);
+            EnqueueMeshWorkload(mesh_device_->mesh_command_queue(0), recv_mesh_workload, false);
             const auto& core_to_core_id =
-                recv_data_buffer->get_backing_buffer()->get_buffer_page_mapping()->core_to_core_id;
+                recv_data_buffer->get_device_buffer(mesh_device_->get_view().get_local_mesh_coord_range().start_coord())
+                    ->get_buffer_page_mapping()
+                    ->core_to_core_id;
             for (const auto& connection : socket.get_config().socket_connection_config) {
                 std::vector<uint32_t> recv_data_readback;
                 if (mesh_device_->is_local(connection.receiver_core.device_coord)) {
                     // Only read back data on devices owned by this host
                     ReadShard(
-                        mesh_device_->mesh_command_queue(),
+                        mesh_device_->mesh_command_queue(0),
                         recv_data_readback,
                         recv_data_buffer,
                         connection.receiver_core.device_coord);

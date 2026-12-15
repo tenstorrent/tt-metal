@@ -36,15 +36,17 @@
  */
 
 #include <cstdint>
+#include <optional>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
+#include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 // Writer always populates compute's reduce-scalar / epsilon / trans_mat CBs
 // (shared helper, used by both writers) so the reader starts input reads ASAP.
 #include "dit_rmsnorm_scalar_setup.hpp"
@@ -69,7 +71,7 @@ void kernel_main() {
     // map (tile_row, col_tile) → (head, t_row, t_col_in_head) to address the
     // right page in the 4D output.
     constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(11);
-    constexpr uint32_t total_num_tile_rows = get_compile_time_arg_val(12);
+    constexpr uint32_t num_workers = get_compile_time_arg_val(12);
     constexpr auto output_args = TensorAccessorArgs<13>();
 
     // Scalar/eps/trans_mat population args (appended after the output accessor).
@@ -90,14 +92,24 @@ void kernel_main() {
     // which takes the index by reference and advances it past the fabric rt args.
     size_t arg_idx = 0;
     const uint32_t output_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t tile_row_start = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t tile_row_end = get_arg_val<uint32_t>(arg_idx++);
     // trans_mat base address for the writer-side scalar/trans_mat population
     // (only read when fuse_rope). 0 when no RoPE.
     const uint32_t transformation_mat_addr = get_common_arg_val<uint32_t>(1);
+    // Live folded tile-row count: the head-split output stride and this worker's row range.
+    const uint32_t total_num_tile_rows = get_common_arg_val<uint32_t>(2);
+    const uint32_t worker_index = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t rows_per_worker = ttnn::runtime_length::div_up(total_num_tile_rows, num_workers);
+    const uint32_t tile_row_start =
+        ttnn::runtime_length::core_start(worker_index, rows_per_worker, total_num_tile_rows);
+    const uint32_t tile_row_end = ttnn::runtime_length::core_end(worker_index, rows_per_worker, total_num_tile_rows);
 
     Noc noc;
-    CircularBuffer cb_output(output_cb);
+    DataflowBuffer sum_dfb(reduce_scalar_sum_cb), avg_dfb(reduce_scalar_avg_cb);
+    DataflowBuffer eps_dfb(epsilon_cb), transmat_dfb(transformation_mat_cb);
+    DataflowBuffer cb_output(output_cb);
+    std::optional<DataflowBufferAnyPattern> cb_pkt_hdr_opt;
+    std::optional<DataflowBufferAnyPattern> cb_stats_local_opt;
+    std::optional<DataflowBufferAnyPattern> cb_stats_gathered_opt;
 
     const uint32_t output_tile_bytes = cb_output.get_tile_size();
     const auto output_accessor = TensorAccessor(output_args, output_addr);
@@ -114,7 +126,8 @@ void kernel_main() {
         epsilon_cb,
         transformation_mat_cb,
         reduce_factor,
-        static_cast<bool>(fuse_rope)>(epsilon_bits, TensorAccessor(transmat_args, transformation_mat_addr));
+        static_cast<bool>(fuse_rope)>(
+        sum_dfb, avg_dfb, eps_dfb, transmat_dfb, epsilon_bits, TensorAccessor(transmat_args, transformation_mat_addr));
 
     // =================== TP>1: stats fabric AG ===================
     if constexpr (is_tp_1 == 0) {
@@ -132,9 +145,9 @@ void kernel_main() {
             FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
                 arg_idx);
 
-        CircularBuffer cb_pkt_hdr(reserved_packet_header_cb);
-        CircularBuffer cb_stats_local(stats_local_cb);
-        CircularBuffer cb_stats_gathered(stats_gathered_cb);
+        auto& cb_pkt_hdr = cb_pkt_hdr_opt.emplace(reserved_packet_header_cb);
+        auto& cb_stats_local = cb_stats_local_opt.emplace(stats_local_cb);
+        auto& cb_stats_gathered = cb_stats_gathered_opt.emplace(stats_gathered_cb);
 
         // Reserve two packet header slots, one for each direction.
         cb_pkt_hdr.reserve_back(1);

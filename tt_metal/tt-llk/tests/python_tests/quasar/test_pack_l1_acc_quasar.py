@@ -14,11 +14,13 @@ from helpers.golden_generators import (
 )
 from helpers.llk_params import (
     DestAccumulation,
+    L1Accumulation,
     PerfRunType,
     ReluConfig,
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
+    flat_axes,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -28,10 +30,11 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import generate_stimuli
+from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import BootMode
 from helpers.test_variant_parameters import (
     DEST_SYNC,
+    L1_ACC,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -105,22 +108,51 @@ def generate_qsr_pack_l1_acc_combinations(
     return combinations
 
 
+# Column names of the tuples ``generate_qsr_pack_l1_acc_combinations`` returns.
+PACK_L1_ACC_FLAT_NAMES = (
+    "formats",
+    "dest_acc",
+)
 ALL_PACK_L1_ACC_COMBINATIONS = generate_qsr_pack_l1_acc_combinations(
     PACK_L1_ACC_FORMATS
 )
+# Yes: the first block overwrites the output and later blocks accumulate onto it. No: every
+# block overwrites, so the output holds the last block. Shared with the perf module.
+L1_ACC_MODES = [L1Accumulation.No, L1Accumulation.Yes]
+
+
+def narrowing_int_spec(formats: FormatConfig, num_blocks: int):
+    """Int32 stimuli for an 8-bit integer output whose sum over *num_blocks* still fits it.
+
+    The default Int32 range saturates every packed 8-bit value, which makes the l1_acc=No
+    golden equal to the accumulated one. With every partial and the running sum in range,
+    nothing saturates and the two goldens differ. UInt8 stays non-negative: its packer keeps
+    the magnitude, so a negative partial would not subtract. Other pairs keep the default.
+    """
+    if formats.input_format != DataFormat.Int32:
+        return None
+    if formats.output_format == DataFormat.Int8:
+        bound = 127 // num_blocks  # sign-magnitude Int8 holds [-127, 127]
+        return StimuliSpec.uniform(low=-bound, high=bound)
+    if formats.output_format == DataFormat.UInt8:
+        return StimuliSpec.uniform(low=0, high=255 // num_blocks)
+    return None
 
 
 @pytest.mark.quasar
 @parametrize(
-    formats_dest_acc=ALL_PACK_L1_ACC_COMBINATIONS,
-    dest_sync_mode=lambda: quasar_dest_sync_modes(is_perf=False),
+    **flat_axes(PACK_L1_ACC_FLAT_NAMES, ALL_PACK_L1_ACC_COMBINATIONS),
+    dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
+    l1_acc=L1_ACC_MODES,
     input_dimensions=runtime(INPUT_DIMENSIONS),
     run_types=[[PerfRunType.L1_TO_L1]],
     loop_factor=[1],
 )
 def test_pack_l1_acc_quasar(
-    formats_dest_acc,
-    dest_sync_mode,
+    formats,
+    dest_acc,
+    dest_sync,
+    l1_acc,
     input_dimensions,
     run_types,
     loop_factor,
@@ -129,8 +161,6 @@ def test_pack_l1_acc_quasar(
     is_perf=False,
     perf_report=None,
 ):
-    formats, dest_acc = formats_dest_acc
-
     tile_rows, tile_cols = TILE_DIMENSIONS
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
         [tile_rows, tile_cols]
@@ -141,7 +171,7 @@ def test_pack_l1_acc_quasar(
     tile_cnt = (rows // tile_rows) * (cols // tile_cols)
 
     output_num_blocks, output_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        dest_sync_mode,
+        dest_sync,
         dest_acc,
         formats,
         input_dimensions,
@@ -149,12 +179,15 @@ def test_pack_l1_acc_quasar(
         BlocksCalculationAlgorithm.Standard,
     )
 
+    stimuli_spec = narrowing_int_spec(formats, output_num_blocks)
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
         input_dimensions_A=input_dimensions,
         stimuli_format_B=formats.input_format,
         input_dimensions_B=input_dimensions,
         tile_dimensions=TILE_DIMENSIONS,
+        spec_A=stimuli_spec,
+        spec_B=stimuli_spec,
     )
 
     if not is_perf:
@@ -184,6 +217,8 @@ def test_pack_l1_acc_quasar(
             full_golden[block * elements_per_block : (block + 1) * elements_per_block]
             for block in range(output_num_blocks)
         ]
+        if l1_acc == L1Accumulation.No:
+            partials = partials[-1:]
         golden_tensor = generate_golden.accumulate_l1(
             partials, data_format=formats.output_format
         )
@@ -197,7 +232,8 @@ def test_pack_l1_acc_quasar(
         "test_name": "sources/quasar/pack_l1_acc_quasar_test.cpp",
         "formats": formats,
         "templates": [
-            DEST_SYNC(dest_sync_mode),
+            LOOP_FACTOR(loop_factor),
+            DEST_SYNC(dest_sync),
         ],
         "runtimes": [
             generate_input_dim(input_dimensions, input_dimensions),
@@ -215,7 +251,7 @@ def test_pack_l1_acc_quasar(
             ),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
             RELU_CONFIG(ReluConfig.NoRelu.value),
-            LOOP_FACTOR(loop_factor),
+            L1_ACC(l1_acc),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,

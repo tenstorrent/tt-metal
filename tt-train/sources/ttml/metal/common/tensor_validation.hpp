@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <optional>
 #include <string_view>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <vector>
 
 #include "metal/ttnn_all_includes.hpp"
@@ -40,12 +40,12 @@ inline void check_device_tensor(
     TT_FATAL(tensor.is_allocated(), "{}: {} buffer is null", op, name);
     if (req.buffer_type.has_value()) {
         TT_FATAL(
-            tensor.buffer()->buffer_type() == *req.buffer_type,
+            tensor.memory_config().buffer_type() == *req.buffer_type,
             "{}: {} must be in {}. Got: {}",
             op,
             name,
             enchantum::to_string(*req.buffer_type),
-            enchantum::to_string(tensor.buffer()->buffer_type()));
+            enchantum::to_string(tensor.memory_config().buffer_type()));
     }
     TT_FATAL(
         tensor.layout() == req.layout,
@@ -69,6 +69,21 @@ inline void check_device_tensor(
             enchantum::to_string(*req.memory_layout),
             enchantum::to_string(tensor.memory_config().memory_layout()));
     }
+}
+
+// Checks that `tensor` uses the default 32x32 tiles. Kernels that count 32x32 tiles and walk the tensor's own pages
+// agree on the tile count only then.
+inline void check_default_tile(const ttnn::Tensor& tensor, std::string_view op, std::string_view name) {
+    const auto& tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
+        "{}: {} tiles must be {}x{}, got {}x{}",
+        op,
+        name,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        tile.get_height(),
+        tile.get_width());
 }
 
 // Checks that `tensor` is padded only up to whole tiles. Kernels that take tile counts from the padded shape and masks

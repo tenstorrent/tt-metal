@@ -6,19 +6,18 @@
 
 #include <algorithm>
 #include <filesystem>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 static const uint32_t max_read_size = 2048;  // max read size in bytes for reader and writer kernels
 
@@ -71,13 +70,14 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
     auto stick_size_padded = W_padded * a.element_size();
     auto stick_size_padded_front = front_pad[-1] * a.element_size();
     auto stick_size_padded_end = stick_size_padded - stick_size - stick_size_padded_front;
-    uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, hal::get_l1_alignment());
-    uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, hal::get_dram_alignment());
+    const auto props = tt::tt_metal::experimental::get_device_properties(*a.device());
+    uint32_t stick_size_padded_aligned = tt::align(stick_size_padded, props.node_local_mem_alignment());
+    uint32_t stick_size_padded_DRAM_aligned = tt::align(stick_size_padded, props.dram_alignment());
 
     // Input page-based addressing
     uint32_t num_input_pages_in_row = 1;
-    uint32_t input_page_size = a.buffer()->page_size();
-    uint32_t size_of_valid_data_in_last_input_page_in_row = a.buffer()->page_size();
+    uint32_t input_page_size = a.mesh_buffer().page_size();
+    uint32_t size_of_valid_data_in_last_input_page_in_row = a.mesh_buffer().page_size();
     if (a.is_sharded()) {
         uint32_t shard_width =
             a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
@@ -87,8 +87,8 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
 
     // Output page-based addressing
     uint32_t num_output_pages_in_row = 1;
-    uint32_t output_page_size = output.buffer()->page_size();
-    uint32_t size_of_valid_data_in_last_output_page_in_row = output.buffer()->page_size();
+    uint32_t output_page_size = output.mesh_buffer().page_size();
+    uint32_t size_of_valid_data_in_last_output_page_in_row = output.mesh_buffer().page_size();
     if (output.is_sharded()) {
         uint32_t output_shard_width = output.shard_spec().has_value() ? output.shard_spec().value().shape[1]
                                                                       : output.nd_shard_spec().value().shard_shape[-1];
@@ -130,7 +130,7 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
         packed_pad_value = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
     }
 
-    bool unaligned = stick_size_padded_aligned % hal::get_dram_alignment() != 0;
+    bool unaligned = stick_size_padded_aligned % props.dram_alignment() != 0;
     bool has_pad_align = (stick_size_padded_front != 0) || unaligned;
 
     uint32_t num_sticks_per_barrier = get_num_stick_per_barrier(stick_size_padded_aligned);

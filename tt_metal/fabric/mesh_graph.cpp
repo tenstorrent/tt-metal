@@ -3,16 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include "experimental/fabric/routing_table_generator.hpp"
 #include "fabric_host_utils.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
 
 #include <enchantum/enchantum.hpp>
 #include <yaml-cpp/yaml.h>
 #include <algorithm>
 #include <array>
-#include <fstream>
-#include <iomanip>
 #include <optional>
 
 #include <tt_stl/fmt.hpp>
@@ -23,13 +19,10 @@
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 #include <tt_stl/indestructible.hpp>
-#include <tt_stl/caseless_comparison.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
 #include "protobuf/mesh_graph_descriptor.pb.h"
 #include <numeric>
-#include <set>
 #include <cmath>
 #include <utility>
 
@@ -811,10 +804,10 @@ void MeshGraph::load_intermesh_connections(const AnnotatedIntermeshConnections& 
         auto src_port = std::get<0>(connection).second;
         auto dst_port = std::get<1>(connection).second;
         auto src_port_dir = src_port.first;
-        auto src_chip = mesh_edge_ports_to_chip_id_[src_mesh].at(src_port);
-        auto dst_chip = mesh_edge_ports_to_chip_id_[dst_mesh].at(dst_port);
+        auto src_chip = mesh_edge_ports_to_chip_id_[*src_mesh].at(src_port);
+        auto dst_chip = mesh_edge_ports_to_chip_id_[*dst_mesh].at(dst_port);
 
-        this->add_to_connectivity(MeshId{src_mesh}, src_chip, MeshId{dst_mesh}, dst_chip, src_port_dir);
+        this->add_to_connectivity(src_mesh, src_chip, dst_mesh, dst_chip, src_port_dir);
     }
 }
 

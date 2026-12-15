@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const Operand& buffer_A                = params.buffer_A;
@@ -72,25 +71,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 if constexpr (BROADCAST_TYPE == BroadcastType::NONE)
                 {
-                    // SrcA plus a SrcB zerosrc dvalid every face, including dest_acc=No (tenstorrent/budabackend#1230).
-                    _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(tile_iters * num_faces /*iterations*/);
+                    // SrcA plus a zeroed SrcB every face, including dest_acc=No, as _llk_unpack_A_ (BroadcastType::NONE) posts them.
+                    _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(tile_iters * num_faces /*iterations*/);
                 }
                 else if constexpr (BROADCAST_TYPE == BroadcastType::ROW)
                 {
-                    _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tile_iters * num_faces /*iterations*/);
+                    _perf_unpack_stream_set_valid<false /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(tile_iters * num_faces /*iterations*/);
                 }
                 else if constexpr (BROADCAST_TYPE == BroadcastType::COL)
                 {
                     // Interleave per tile; bulk posting deadlocks on the 2-deep src banks.
-                    for (std::uint32_t i = 0; i < tile_iters; ++i)
-                    {
-                        _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(1 /*iterations*/);
-                        _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(1 /*iterations*/);
-                    }
+                    _perf_unpack_stream_ab_then_b<PERF_RUN_TYPE>(1 /*paired*/, 1 /*b_only*/, tile_iters /*tiles*/);
                 }
                 else
                 {
-                    _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(tile_iters /*iterations*/);
+                    _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, PERF_RUN_TYPE>(tile_iters /*iterations*/);
                 }
             }
         }
@@ -155,7 +150,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // A 32-bit mixed pair hangs: unpack-to-dest waits on a handshake the B unpack skips.
     static_assert(!(mixed_src_formats && unpack_to_dest), "mixed src formats cannot unpack to dest");
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -192,7 +186,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::L1_CONGESTION)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             if constexpr (unpack_to_dest)
             {
@@ -220,23 +214,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else if constexpr (BROADCAST_TYPE == BroadcastType::NONE)
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(tile_iters * num_faces /*iterations*/);
+                _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(tile_iters * num_faces /*iterations*/);
             }
             else if constexpr (BROADCAST_TYPE == BroadcastType::ROW)
             {
-                _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tile_iters * num_faces /*iterations*/);
+                _perf_math_stream_clear_valid<false /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(tile_iters * num_faces /*iterations*/);
             }
             else if constexpr (BROADCAST_TYPE == BroadcastType::COL)
             {
-                for (std::uint32_t i = 0; i < tile_iters; ++i)
-                {
-                    _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(1 /*iterations*/);
-                    _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(1 /*iterations*/);
-                }
+                _perf_math_stream_ab_then_b<PERF_RUN_TYPE>(1 /*paired*/, 1 /*b_only*/, tile_iters /*tiles*/);
             }
             else
             {
-                _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(tile_iters /*iterations*/);
+                _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, PERF_RUN_TYPE>(tile_iters /*iterations*/);
             }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -334,7 +324,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res              = params.buffer_Res;
@@ -351,7 +340,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::L1_CONGESTION)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
@@ -365,6 +354,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         const std::uint32_t result_tile = block * NUM_TILES_IN_BLOCK + tile;
                         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[result_tile]));
+                    }
+                    // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
+                    if constexpr (PERF_PACK_SECTION_RELEASE)
+                    {
+                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                     }
                 }
             }

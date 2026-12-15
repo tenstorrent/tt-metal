@@ -50,6 +50,15 @@ nb::list create_prefetcher_pipes_for_tensor_prefetcher_py(
 }  // namespace
 
 void bind_tensor_prefetcher(nb::module_& mod) {
+    nb::enum_<tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode>(
+        mod,
+        "TensorPrefetcherSelectorMode",
+        "How a queue_tensor_prefetcher_request selector picks a grouped weight's groups: NONZERO_MASK streams, "
+        "in ascending order, the groups whose mask entry is non-zero; INDEX_LIST streams the groups the selector "
+        "lists, in list order.")
+        .value("NONZERO_MASK", tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode::NonzeroMask)
+        .value("INDEX_LIST", tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode::IndexList);
+
     ttnn::bind_function<"is_tensor_prefetcher_supported", "ttnn.experimental.">(
         mod,
         R"doc(
@@ -82,9 +91,8 @@ void bind_tensor_prefetcher(nb::module_& mod) {
 
             On Blackhole, the GDDR Memory Controller Multi-Port Front End (MPFE) uses
             weighted round-robin arbitration. Weights are in [0, 7], and higher relative
-            values receive more service. The hardware slots P1/P2/P3 correspond to DRAM
-            tiles D0/D1/D2; the arguments below name traffic roles, which Metal maps to
-            each bank's D tiles using its worker_endpoint assignment.
+            values receive more service. The arguments below name traffic roles, which
+            Metal maps to each bank's D tiles using its worker_endpoint assignment.
 
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device to launch on.
@@ -124,11 +132,12 @@ void bind_tensor_prefetcher(nb::module_& mod) {
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher to queue on.
                 tensors (List[Tuple[ttnn.Tensor, int] | Tuple[ttnn.Tensor, int, List[int]] |
-                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor]]): the full, flattened list of
-                    weights to prefetch (at least one), streamed in list order. Each item is
-                    (weight, block_count), (weight, block_count, rotation) to enable per-tensor
-                    streaming, or (weight, block_count, rotation, selector) for a grouped weight
-                    (see selector below; pass rotation=[] for batched delivery). block_count is the number of
+                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor] |
+                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor, TensorPrefetcherSelectorMode]]): the
+                    full, flattened list of weights to prefetch (at least one), streamed in list order.
+                    Each item is (weight, block_count), (weight, block_count, rotation) to enable
+                    per-tensor streaming, or (weight, block_count, rotation, selector[, mode]) for a
+                    grouped weight (see selector below; pass rotation=[] for batched delivery). block_count is the number of
                     K-blocks to divide that tensor's K dimension into (the consumer matmul
                     waits on block_count pages per layer). Pass distinct tensors for distinct
                     layers, or repeat a tensor to replay it.
@@ -147,15 +156,24 @@ void bind_tensor_prefetcher(nb::module_& mod) {
                     [1, E, K, N] expert stack. The prefetcher reads it on device and streams, in
                     ascending group order, only the groups whose mask entry is non-zero, which is
                     what ttnn.sparse_matmul consumes for the same mask. ROW_MAJOR BFLOAT16 or UINT16
-                    of shape [..., num_groups] (num_groups <= 256), DRAM interleaved or on one L1
-                    core. The mask must be written before this request is queued (fence the writing
-                    queue with wait_for_cq_on_tensor_prefetcher) and must not change until the
-                    consuming sparse_matmul has run, else the prefetcher and the matmul disagree on
-                    which experts arrive and deadlock. Reading it on device is what keeps a
-                    captured request correct when the mask changes between trace replays.
-                    wait_for_cq_on_tensor_prefetcher cannot be captured into a trace, so a mask
-                    written by an op inside the same trace is not fenced on replay: the mask must
-                    be written, and fenced, before execute_trace. A grouped weight without a
+                    of shape [..., num_groups] (num_groups <= 256), DRAM interleaved, L1 interleaved,
+                    or sharded onto one L1 core.
+
+                    With mode=TensorPrefetcherSelectorMode.INDEX_LIST the selector is instead the list
+                    of group ids to stream, in list order (unsorted, duplicates stream a group again):
+                    UINT16 of shape [..., k], 1 <= k <= 256, ROW_MAJOR, or TILE when k is no wider than
+                    a tile face (16) and the tile is not transposed within its faces, e.g. the indices
+                    ttnn.topk returns for one token. That is what
+                    ttnn.sparse_matmul consumes for the same `indices`: output slot i holds group
+                    ids[i]. An out-of-range id streams group 0. Placement and ordering rules are those
+                    of a mask. The mask must be written before the prefetcher reaches this request and
+                    must not change until the consuming sparse_matmul has run, else the prefetcher
+                    and the matmul disagree on which experts arrive and deadlock. Order the
+                    prefetcher after a host-enqueued write with wait_for_cq_on_tensor_prefetcher,
+                    or after an op that writes the mask on device, inside a trace included, with
+                    queue_tensor_prefetcher_wait_for_signal and a signal that op raises (or
+                    signal_tensor_prefetcher run after it). Reading the mask on device is what keeps a captured request correct
+                    when the mask changes between trace replays. A grouped weight without a
                     selector streams every group.
                 prefetcher_pipes (List[PrefetcherPipe]): the DRAM-sender PrefetcherPipes (created via
                     ttnn.experimental.create_prefetcher_pipes_for_tensor_prefetcher) to deliver into.
@@ -213,6 +231,84 @@ void bind_tensor_prefetcher(nb::module_& mod) {
         nb::arg("cq_id") = nb::none(),
         nb::kw_only(),
         nb::arg("device_subset") = nb::none());
+
+    ttnn::bind_function<"get_tensor_prefetcher_signal_address", "ttnn.experimental.">(
+        mod,
+        R"doc(
+            Return the L1 address of a Tensor prefetcher op signal, for a device kernel to raise
+            with experimental::tensor_prefetcher_signal (api/dataflow/tensor_prefetcher_signal.h).
+            The address is the same on every device of the mesh and stays valid until the
+            prefetcher stops.
+
+            Args:
+                mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher is running.
+                signal_id (int): which op signal, in [0, 8). Defaults to 0.
+
+            Returns:
+                int: the signal's L1 address.
+        )doc",
+        &get_tensor_prefetcher_signal_address,
+        nb::arg("mesh_device"),
+        nb::arg("signal_id") = 0);
+
+    ttnn::bind_function<"queue_tensor_prefetcher_wait_for_signal", "ttnn.experimental.">(
+        mod,
+        R"doc(
+            Queue a wait on a Tensor prefetcher op signal. Every prefetch request queued after it
+            waits until each device has received the signal that pairs with it. Waits and signals
+            on one id pair up in order, counted per device from start_tensor_prefetcher: the n-th
+            wait proceeds once the n-th signal has arrived, and a signal that arrives first is
+            kept. Every device waits, so every device must signal; a signal with no matching wait
+            releases a later wait early. A NO_DISPATCH graph capture queues no wait, since no op
+            it runs raises a signal.
+
+            Use it to order the prefetcher after device work that has no host-side fence, e.g. a
+            mask an op writes inside a trace. Either that op's kernel raises the signal itself
+            (experimental::tensor_prefetcher_signal at get_tensor_prefetcher_signal_address), or
+            signal_tensor_prefetcher runs after the op. Queue this wait ahead of the request that
+            reads the mask: for ttnn.sparse_matmul over prefetcher pipes, which queues its own
+            request, that is before the sparse_matmul call, with capture_into_trace=True inside a
+            trace.
+
+            Args:
+                mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher waits.
+                signal_id (int): which op signal, in [0, 8). Defaults to 0.
+                capture_into_trace (bool): same rule as queue_tensor_prefetcher_request. When True
+                    and the current command queue is mid trace-capture, the wait is captured and
+                    re-sent on every execute_trace, and each replay waits for one further signal.
+                    Defaults to False.
+
+            Returns:
+                None
+        )doc",
+        &queue_tensor_prefetcher_wait_for_signal,
+        nb::arg("mesh_device"),
+        nb::arg("signal_id") = 0,
+        nb::kw_only(),
+        nb::arg("capture_into_trace") = false);
+
+    ttnn::bind_function<"signal_tensor_prefetcher", "ttnn.experimental.">(
+        mod,
+        R"doc(
+            Raise a Tensor prefetcher op signal once on every device of the mesh. Runs on the
+            current command queue after the work already enqueued there, so whatever that work
+            wrote is in place before the prefetcher passes the wait this signal releases. Can be
+            captured into a trace, in which case every execute_trace raises it again.
+
+            Args:
+                mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher to signal.
+                signal_id (int): which op signal, in [0, 8). Defaults to 0.
+                core (ttnn.CoreCoord): the logical worker core that issues the signal. Defaults
+                    to (0, 0).
+
+            Returns:
+                None
+        )doc",
+        &signal_tensor_prefetcher,
+        nb::arg("mesh_device"),
+        nb::arg("signal_id") = 0,
+        nb::kw_only(),
+        nb::arg("core") = tt::tt_metal::CoreCoord{0, 0});
 
     ttnn::bind_function<"stop_tensor_prefetcher", "ttnn.experimental.">(
         mod,

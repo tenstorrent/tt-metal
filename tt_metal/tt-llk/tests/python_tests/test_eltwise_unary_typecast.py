@@ -16,9 +16,7 @@ import struct
 import torch
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import (
-    BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-    QUASAR_DATA_FORMAT_ENUM_VALUES,
-    WORMHOLE_DATA_FORMAT_ENUM_VALUES,
+    ARCH_DATA_FORMAT_ENUM_VALUES,
     DataFormat,
     InputOutputFormat,
 )
@@ -32,7 +30,7 @@ from helpers.llk_params import (
     StableSort,
     Transpose,
 )
-from helpers.param_config import parametrize
+from helpers.param_config import parametrize, runtime
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
@@ -48,6 +46,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    SFPLOADMACRO,
     STABLE_SORT,
     TILE_COUNT,
     TYPECAST_FORMATS,
@@ -78,11 +77,7 @@ _EXCLUDED_PAIRS = {
 # Formats the current architecture's data-format enum actually supports. Used to
 # drop unsupported pairs at collection time so we never generate tests we would
 # otherwise have to skip in the test body.
-_ARCH_SUPPORTED_FORMATS = {
-    ChipArchitecture.WORMHOLE: WORMHOLE_DATA_FORMAT_ENUM_VALUES,
-    ChipArchitecture.BLACKHOLE: BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-    ChipArchitecture.QUASAR: QUASAR_DATA_FORMAT_ENUM_VALUES,
-}[get_chip_architecture()]
+_ARCH_SUPPORTED_FORMATS = ARCH_DATA_FORMAT_ENUM_VALUES[get_chip_architecture()]
 
 # Every directed pair ttnn.typecast exercises end-to-end, restricted to pairs
 # whose input and output formats are both supported on the current architecture.
@@ -169,6 +164,10 @@ def test_eltwise_unary_typecast(
     #  * float / block-float input: whole numbers so int conversions are exact and
     #    bf16 is lossless; small range when a block-float is involved so the
     #    shared-exponent quantization is (near-)exact per 16-elem block.
+    #
+    # Non-negative Int32 has the same bits in sign-magnitude and two's complement,
+    # so this sweep cannot catch a wrong Int32 encoding. Negatives are covered by
+    # test_eltwise_unary_typecast_int32_negative, which packs two's complement.
     bfp_involved = (
         formats.input_format.is_block_float() or formats.output_format.is_block_float()
     )
@@ -179,7 +178,14 @@ def test_eltwise_unary_typecast(
     else:
         spec_A = _whole_number_float_spec(16 if bfp_involved else 201)
 
-    _run_typecast(formats, dest_acc, approx_mode, input_dimensions, spec_A)
+    _run_typecast(
+        formats,
+        dest_acc,
+        approx_mode,
+        input_dimensions,
+        spec_A,
+        twos_complement=formats.input_format == DataFormat.Int32,
+    )
 
 
 @parametrize(
@@ -501,22 +507,31 @@ def _uint_to_uint8_wide_range_values(input_format: DataFormat, chunk: int) -> li
 
     UInt16 is swept exhaustively (``chunk`` selects the half). Int32/UInt32 get
     every 2^k - 1, 2^k, 2^k + 1, the 256-wrap points, the top of the range and a
-    random fill. Int32 stays non-negative: Wormhole Dest holds Int32 as
-    sign-magnitude, so a negative input reads back as |x| & 0xFF there.
+    random fill. Int32 also takes negatives, including -2**31, packed as two's
+    complement: the kernel keeps the low byte of that word. Quasar still consumes
+    sign-magnitude, so there the Int32 sweep stays non-negative.
     """
     if input_format == DataFormat.UInt16:
         start = chunk * _UINT_TO_UINT8_CHUNK
         return list(range(start, start + _UINT_TO_UINT8_CHUNK))
 
+    signed = (
+        input_format == DataFormat.Int32
+        and get_chip_architecture() != ChipArchitecture.QUASAR
+    )
     top = 2**32 if input_format == DataFormat.UInt32 else 2**31
+    low = -(2**31) if signed else 0
     values = [0, 1, 254, 255, 256, 257, 511, 512, 0xFF00, 0xFFFF, 0x10000, 0x100FF]
     for k in range(1, 32):
-        values += [v for v in ((1 << k) - 1, 1 << k, (1 << k) + 1) if v < top]
+        values += [v for v in ((1 << k) - 1, 1 << k, (1 << k) + 1) if 0 <= v < top]
     values += list(range(top - 256, top))
+    if signed:
+        values += [-v for v in values if v != 0]
+        values.append(-(2**31))
     generator = torch.Generator().manual_seed(62765)
     fill = _UINT_TO_UINT8_CHUNK - len(values)
     values += torch.randint(
-        0, top, (fill,), dtype=torch.int64, generator=generator
+        low, top, (fill,), dtype=torch.int64, generator=generator
     ).tolist()
     return values
 
@@ -527,7 +542,10 @@ def _uint_to_uint8_wide_range_values(input_format: DataFormat, chunk: int) -> li
         for in_fmt in (DataFormat.Int32, DataFormat.UInt32, DataFormat.UInt16)
         if in_fmt in _ARCH_SUPPORTED_FORMATS
     ],
-    chunk=lambda formats: [0, 1] if formats.input_format == DataFormat.UInt16 else [0],
+    # Selects which stimulus slice the host drives; the kernel is the same for every chunk.
+    chunk=runtime(
+        lambda formats: [0, 1] if formats.input_format == DataFormat.UInt16 else [0]
+    ),
 )
 def test_eltwise_unary_typecast_uint_to_uint8_wide_range(
     formats: InputOutputFormat, chunk: int
@@ -559,6 +577,7 @@ def test_eltwise_unary_typecast_uint_to_uint8_wide_range(
         tile_cnt_B,
         src_A=src_A,
         src_B=src_B,
+        twos_complement=formats.input_format == DataFormat.Int32,
     )
     result = [int(v) & 0xFF for v in configuration.run().result]
     assert len(result) == len(
@@ -612,6 +631,7 @@ def _build_typecast_config(
     )
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         APPROX_MODE(approx_mode),
         # Emits SFPU_UNARY_OPERATION = SfpuType::typecast so the kernel goes
         # through the shared unary-SFPU dispatch; TYPECAST_FORMATS supplies the
@@ -621,10 +641,10 @@ def _build_typecast_config(
         ITERATIONS(iterations),
         FAST_MODE(FastMode.No),
         STABLE_SORT(StableSort.No),
+        SFPLOADMACRO(),
     ]
     runtimes = [
         TILE_COUNT(tile_cnt_A),
-        LOOP_FACTOR(loop_factor),
         NUM_FACES(num_faces=faces_to_generate),
         UNPACK_TRANS_FACES(Transpose.No),
         UNPACK_TRANS_WITHIN_FACE(Transpose.No),
@@ -727,3 +747,119 @@ def _run_typecast(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     ), "Assert against golden failed"
+
+
+# Int32 extremes. -2**31 is representable in two's complement and not in sign-magnitude.
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+
+
+def _int32_negative_spec(formats: InputOutputFormat) -> StimuliSpec:
+    """Int32 stimuli with negatives and signed boundaries.
+
+    Block-float outputs stay inside [-15, 15], matching the positive sweep: a wider
+    range is not exact after the packer's shared-exponent quantization. UInt16 clamps.
+    A 65535 result packs as 0xFFFF, and a 32-bit readback word of ones is what
+    Blackhole NOC returns on a timeout, so each saturating lane sits next to a lane
+    under 128. Every other output takes the full signed range, including the values
+    where sign-magnitude and two's complement differ.
+    """
+    if formats.output_format.is_block_float():
+        return StimuliSpec.uniform(-15, 15)
+
+    if formats.output_format == DataFormat.UInt16:
+        # 65535 is the clamp ceiling; 65536 and INT32_MAX are the first and last
+        # inputs that saturate to it. Odd neighbors stay in 0..127, same as
+        # test_eltwise_unary_typecast_int_edges.
+        boundaries = [_INT32_MIN, -65536, -256, -1, 0, 1, 255, 256, 65534]
+        saturating = [65535, 65536, _INT32_MAX]
+
+        def distribution(size, dtype, generator):
+            values = torch.randint(
+                -255, 256, (size,), dtype=torch.int64, generator=generator
+            )
+            values[: len(boundaries)] = torch.tensor(boundaries, dtype=torch.int64)
+            index = (len(boundaries) + 1) & ~1
+            for saturated in saturating:
+                values[index] = saturated
+                values[index + 1] &= 0x7F
+                index += 2
+            return values.to(dtype)
+
+        return StimuliSpec(distribution=distribution, seed=56808)
+
+    random_low, random_high = -512, 512
+    boundaries = [
+        _INT32_MIN,
+        -_INT32_MAX,
+        -65536,
+        -256,
+        -255,
+        -128,
+        -1,
+        0,
+        1,
+        127,
+        128,
+        255,
+        256,
+        65535,
+        65536,
+        _INT32_MAX,
+    ]
+
+    def distribution(size, dtype, generator):
+        values = torch.randint(
+            random_low,
+            random_high + 1,
+            (size,),
+            dtype=torch.int64,
+            generator=generator,
+        )
+        values[: len(boundaries)] = torch.tensor(boundaries, dtype=torch.int64)
+        return values.to(dtype)
+
+    return StimuliSpec(distribution=distribution, seed=56808)
+
+
+@parametrize(
+    # Quasar still consumes sign-magnitude for most integer typecasts; its own
+    # suite selects the encoding per pair.
+    formats=[
+        pair
+        for pair in TYPECAST_PAIRS
+        if pair.input_format == DataFormat.Int32
+        and get_chip_architecture() != ChipArchitecture.QUASAR
+    ],
+    dest_acc=_production_dest_acc,
+    approx_mode=[ApproximationMode.No],
+    input_dimensions=[[32, 32]],
+)
+def test_eltwise_unary_typecast_int32_negative(
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    approx_mode: ApproximationMode,
+    input_dimensions: list[int],
+):
+    """Negative Int32 typecast stimuli, packed as two's complement.
+
+    pack_int32 defaults to sign-magnitude. The Int32 typecast kernels load Dest with a
+    bit-preserving INT32 load and consume two's complement (SFPABS in its integer mode,
+    and a low-byte wrap for UInt8). Non-negative stimuli hide that, because both
+    encodings agree there. See #56808.
+
+    Float16_b uses max_ulp=1. SFP_STOCH_RND nearest rounds ties away from zero and
+    torch rounds ties to even, so with seed 56808 some lanes (257, -449) are one
+    bfloat16 step off golden.
+    """
+    # One bfloat16 step covers the tie-rounding gap; every other output stays exact.
+    max_ulp = 1 if formats.output_format == DataFormat.Float16_b else None
+    _run_typecast(
+        formats,
+        dest_acc,
+        approx_mode,
+        input_dimensions,
+        _int32_negative_spec(formats),
+        max_ulp=max_ulp,
+        twos_complement=True,
+    )

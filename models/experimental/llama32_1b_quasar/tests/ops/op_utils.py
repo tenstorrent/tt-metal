@@ -66,6 +66,11 @@ DECODE_BATCHES = [1, 32]
 DEFAULT_MESH = (1, 1)
 
 
+def xfail_on_quasar(reason):
+    """Expected failure on Quasar only (non-strict, so an XPASS shows when the op starts working)."""
+    return pytest.mark.xfail(condition=ttnn.get_arch_name() == "quasar", reason=reason, strict=False)
+
+
 def with_default_mesh(*shapes):
     """Parametrize the ``ttnn_mesh_device`` fixture (indirect). Default: [(1, 1)]."""
     return pytest.mark.parametrize("ttnn_mesh_device", list(shapes) or [DEFAULT_MESH], indirect=True)

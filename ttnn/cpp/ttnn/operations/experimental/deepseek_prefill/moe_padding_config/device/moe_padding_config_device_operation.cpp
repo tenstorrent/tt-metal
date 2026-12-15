@@ -7,9 +7,9 @@
 #include <cstdint>
 #include <utility>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -74,7 +74,7 @@ void validate_runtime_args(
             name,
             meta.logical_volume());
         TT_FATAL(!meta.is_sharded(), "metadata tensor {} must not be sharded", name);
-        // The kernel resolves meta.buffer()->address() against config.device(); a tensor on a
+        // The kernel resolves meta.mesh_buffer().address() against config.device(); a tensor on a
         // different mesh device would bake the wrong address and fail obscurely on device.
         TT_FATAL(meta.device() == config.device(), "metadata tensor {} must be on the same device as config", name);
     };
@@ -164,7 +164,7 @@ tt::tt_metal::ProgramDescriptor MoePaddingConfigDeviceOperation::ProgramFactory:
 
     // Write the config row a full page at a time (the row may be padded up to the buffer's aligned
     // page size); the kernel zeroes the slot first so the padding bytes are deterministic.
-    const uint32_t out_page_size = config.buffer()->aligned_page_size();
+    const uint32_t out_page_size = config.mesh_buffer().aligned_page_size();
 
     tt::tt_metal::ProgramDescriptor desc;
 
@@ -191,8 +191,8 @@ tt::tt_metal::ProgramDescriptor MoePaddingConfigDeviceOperation::ProgramFactory:
     // Compile args: [0]=cb_out, [1]=cb_meta, [2]=pad_side, [3..]=config accessor, then ONE metadata
     // accessor (both 1-element tensors share an identical layout, so one accessor serves both reads).
     KernelDescriptor::CompileTimeArgs writer_compile_args = {kOutCbIndex, kMetaCbIndex, args.pad_side};
-    TensorAccessorArgs(config.buffer()).append_to(writer_compile_args);
-    TensorAccessorArgs(tensor_args.actual_start.buffer()).append_to(writer_compile_args);
+    TensorAccessorArgs(config.mesh_tensor()).append_to(writer_compile_args);
+    TensorAccessorArgs(tensor_args.actual_start.mesh_tensor()).append_to(writer_compile_args);
 
     KernelDescriptor writer_kernel;
     writer_kernel.kernel_source = kWriterKernelPath;
@@ -207,14 +207,14 @@ tt::tt_metal::ProgramDescriptor MoePaddingConfigDeviceOperation::ProgramFactory:
         my_sp_coord,
         sp_factor,
         args.tokens_per_chip,
-        tensor_args.actual_start.buffer()->address(),  // smuggled-rta-ok: 1-element metadata tensor DRAM
-                                                       // addr; read on-device (trace-safe, unhashed)
-        tensor_args.actual_end.buffer()->address(),    // smuggled-rta-ok: as above
+        tensor_args.actual_start.mesh_buffer().address(),  // smuggled-rta-ok: 1-element metadata tensor DRAM
+                                                           // addr; read on-device (trace-safe, unhashed)
+        tensor_args.actual_end.mesh_buffer().address(),    // smuggled-rta-ok: as above
     });
 
     // The config buffer is passed as a Buffer* binding (not a raw address) so cache hits take the fast
     // path that patches its address and skips create_descriptor.
-    writer_kernel.emplace_runtime_args(core, {config.buffer()});
+    writer_kernel.emplace_runtime_args(core, {config.mesh_tensor()});
 
     desc.kernels.push_back(std::move(writer_kernel));
     return desc;
@@ -240,8 +240,8 @@ void MoePaddingConfigDeviceOperation::MeshWorkloadFactory::override_runtime_argu
     // path does not refresh — patch them on every cached program or the kernel would keep reading a
     // stale (possibly freed) address.
     constexpr uint32_t kWriterKernelHandle = 0;  // the only kernel pushed in create_descriptor
-    const uint32_t start_addr = tensor_args.actual_start.buffer()->address();
-    const uint32_t end_addr = tensor_args.actual_end.buffer()->address();
+    const uint32_t start_addr = tensor_args.actual_start.mesh_buffer().address();
+    const uint32_t end_addr = tensor_args.actual_end.mesh_buffer().address();
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         auto& writer_common = GetCommonRuntimeArgs(program, kWriterKernelHandle);
         TT_FATAL(

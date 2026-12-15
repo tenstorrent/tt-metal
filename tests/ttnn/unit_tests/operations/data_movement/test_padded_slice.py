@@ -193,10 +193,12 @@ def test_padded_slice_rm_block_sharded_unaligned_start(device, begins, ends, sha
     assert passed, message
 
 
-# Last-dim offset, shard width == sliced width: Quasar read bound without the pad writer.
-def test_quasar_padded_slice_rm_last_dim_no_pad(device):
+# On Blackhole, BF16 begins 16/8 (32 B/16 B starts) use the non-aligned reader's NoC copy;
+# the begin-1 cases below exercise its CPU copy.
+@pytest.mark.parametrize("begin, shard_width", ((16, 48), (16, 64), (8, 64)))
+def test_quasar_padded_slice_rm_last_dim_offset(device, begin, shard_width):
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
-    begins, ends, shard_shape = [0, 0, 0, 16], [1, 1, 64, 64], (8, 48)
+    begins, ends, shard_shape = [0, 0, 0, begin], [1, 1, 64, begin + 48], (8, shard_width)
     tt_input, output_mem_config, expected = _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid)
     actual = ttnn.experimental.quasar.padded_slice(
         tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config
@@ -205,13 +207,69 @@ def test_quasar_padded_slice_rm_last_dim_no_pad(device):
     assert passed, message
 
 
-# Sliced last dim narrower than the output shard: Quasar pad-row path is not ported.
-def test_quasar_padded_slice_rm_last_dim_pad_rejected(device, expect_error):
+@pytest.mark.requires_grid_size((2, 1))
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize(
+    "memory_layout, grid_end, shard_height, shard_width",
+    [
+        (ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), 16, 64),
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), 32, 32),
+        pytest.param(
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            (1, 1),
+            16,
+            32,
+            marks=pytest.mark.requires_grid_size((2, 2)),
+        ),
+    ],
+    ids=["height", "width", "block"],
+)
+def test_quasar_padded_slice_rm_unaligned_start(
+    device, dtype, padded, memory_layout, grid_end, shard_height, shard_width
+):
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    torch_input = ((torch.arange(32 * 128) * 37) % 251).reshape(1, 1, 32, 128).to(torch_dtype)
+    expected = torch_input[..., 1:65]
+    if padded:
+        shard_width = shard_width * 3 // 2
+        if memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            expected = torch.nn.functional.pad(expected, (0, shard_width - 64))
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    output_mem_config = ttnn.MemoryConfig(
+        memory_layout,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, (shard_height, shard_width), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    actual = ttnn.experimental.quasar.padded_slice(
+        tt_input, [0, 0, 0, 1], [1, 1, 32, 65], [1, 1, 1, 1], memory_config=output_mem_config
+    )
+    assert_equal(expected, ttnn.to_torch(actual))
+
+
+# Sliced last dim narrower than the output shard: Quasar pad-row path zero-fills the rest of each row.
+@pytest.mark.parametrize(
+    "begins, ends, shard_shape",
+    (
+        ([0, 0, 0, 16], [1, 1, 64, 64], (8, 64)),
+        ([0, 0, 0, 0], [1, 1, 64, 40], (8, 48)),
+    ),
+)
+def test_quasar_padded_slice_rm_last_dim_pads_sliced_row(device, begins, ends, shard_shape):
     core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
-    begins, ends, shard_shape = [0, 0, 0, 16], [1, 1, 64, 64], (8, 64)
-    tt_input, output_mem_config, _ = _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid)
-    with expect_error(RuntimeError, r"pad-row path \(output_row > slice_row\) not yet ported"):
-        ttnn.experimental.quasar.padded_slice(tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config)
+    tt_input, output_mem_config, expected = _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid)
+    actual = ttnn.experimental.quasar.padded_slice(
+        tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config
+    )
+    passed, message = assert_equal(expected, ttnn.to_torch(actual))
+    assert passed, message
 
 
 # The row-major pad writer zero-filled its scratch page only for 2- and 4-byte elements, so a uint8
@@ -251,3 +309,199 @@ def test_padded_slice_rm_uint8_pads_with_zeros(device):
     actual = ttnn.experimental.padded_slice(tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config)
     passed, message = assert_equal(expected, ttnn.to_torch(actual))
     assert passed, message
+
+
+def _pad_value_expected(sliced, shard_width, pad_value):
+    fill = 0.0 if pad_value is None else pad_value
+    expected = torch.full(sliced.shape[:-1] + (shard_width,), fill, dtype=sliced.dtype)
+    expected[..., : sliced.shape[-1]] = sliced
+    return expected
+
+
+# pad_value fills the columns of the output shard past the sliced width; None keeps them zero.
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize("pad_value", (None, 5.0, -3.25))
+def test_padded_slice_rm_pad_value(device, pad_value):
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    begins, ends, shard_shape = [0, 0, 0, 0], [1, 1, 64, 40], (8, 48)
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 64], dtype=torch.bfloat16)
+    expected = _pad_value_expected(torch_input[..., :40], shard_shape[1], pad_value)
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    actual = ttnn.experimental.padded_slice(
+        tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+    )
+    passed, message = assert_equal(expected, ttnn.to_torch(actual))
+    assert passed, message
+
+
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize("pad_value", (None, 5.0))
+def test_padded_slice_rm_float32_pad_value(device, pad_value):
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    begins, ends, shard_shape = [0, 0, 0, 0], [1, 1, 64, 40], (8, 48)
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 64, 64], dtype=torch.float32)
+    expected = _pad_value_expected(torch_input[..., :40], shard_shape[1], pad_value)
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    actual = ttnn.experimental.padded_slice(
+        tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+    )
+    passed, message = assert_equal(expected, ttnn.to_torch(actual))
+    assert passed, message
+
+
+# Width-sharded output from a tiled input: the last core's shard extends past the 96 input columns, and its
+# last 32 columns are padding.
+@pytest.mark.requires_grid_size((2, 1))
+@pytest.mark.parametrize("pad_value", (None, 5.0, -3.25))
+def test_padded_slice_tile_pad_value(device, pad_value):
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    begins, ends, shard_shape = [0, 0, 0, 0], [1, 1, 32, 96], (32, 64)
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 32, 96], dtype=torch.bfloat16)
+    expected = _pad_value_expected(torch_input, 2 * shard_shape[1], pad_value)
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    actual = ttnn.experimental.padded_slice(
+        tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+    )
+    actual_torch = actual.cpu().to_torch_with_padded_shape()
+    passed, message = assert_equal(expected, actual_torch)
+    assert passed, message
+
+
+def _rm_pad_value_setup(device, ttnn_dtype, torch_dtype):
+    """Height-sharded output of a row-major slice, 40 of 48 columns sliced, so 8 columns are padding."""
+    core_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
+    begins, ends, shard_shape = [0, 0, 0, 0], [1, 1, 64, 40], (8, 48)
+    torch.manual_seed(0)
+    torch_input = torch.randint(1, 100, [1, 1, 64, 64]).to(torch_dtype)
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn_dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output_mem_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(core_grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    return torch_input, tt_input, begins, ends, shard_shape, output_mem_config
+
+
+# pad_value is part of the program hash and baked into the kernels, so a new value on the same shapes must
+# compile its own program and still fill the padding with that value.
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize("pad_values", ((5.0, -3.25), (None, 5.0)), ids=["5_then_-3.25", "none_then_5"])
+def test_padded_slice_rm_pad_value_program_cache(device, pad_values):
+    torch_input, tt_input, begins, ends, shard_shape, output_mem_config = _rm_pad_value_setup(
+        device, ttnn.bfloat16, torch.bfloat16
+    )
+    entries = device.num_program_cache_entries()
+    for pad_value in pad_values:
+        expected = _pad_value_expected(torch_input[..., :40], shard_shape[1], pad_value)
+        actual = ttnn.experimental.padded_slice(
+            tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+        )
+        passed, message = assert_equal(expected, ttnn.to_torch(actual))
+        assert passed, f"pad_value={pad_value}: {message}"
+    assert device.num_program_cache_entries() == entries + 2
+
+
+# Integer output dtypes take the pad value as an exact integer of the output type.
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize(
+    "ttnn_dtype, torch_dtype, pad_value",
+    (
+        (ttnn.uint8, torch.uint8, 5.0),
+        (ttnn.int8, torch.int8, -9.0),
+        (ttnn.int8, torch.int8, 0.0),
+        (ttnn.uint16, torch.int32, 7.0),
+        (ttnn.int32, torch.int32, -9.0),
+        (ttnn.uint32, torch.int32, 123456.0),
+    ),
+    ids=["uint8", "int8_negative", "int8_zero", "uint16", "int32", "uint32"],
+)
+def test_padded_slice_rm_integer_pad_value(device, ttnn_dtype, torch_dtype, pad_value):
+    torch_input, tt_input, begins, ends, shard_shape, output_mem_config = _rm_pad_value_setup(
+        device, ttnn_dtype, torch_dtype
+    )
+    expected = _pad_value_expected(torch_input[..., :40].to(torch.int64), shard_shape[1], int(pad_value))
+    actual = ttnn.experimental.padded_slice(
+        tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+    )
+    passed, message = assert_equal(expected, ttnn.to_torch(actual).to(torch.int64))
+    assert passed, message
+
+
+# A float cast to an integer type is undefined for a fractional, non-finite or out-of-range value, so
+# validation rejects them for every integer output dtype.
+@pytest.mark.requires_grid_size((8, 1))
+@pytest.mark.parametrize(
+    "ttnn_dtype, torch_dtype, pad_value",
+    (
+        (ttnn.uint8, torch.uint8, -3.0),
+        (ttnn.uint8, torch.uint8, 256.0),
+        (ttnn.int8, torch.int8, 128.0),
+        (ttnn.int8, torch.int8, -129.0),
+        (ttnn.uint16, torch.int32, 65536.0),
+        (ttnn.int32, torch.int32, 5.5),
+        (ttnn.int32, torch.int32, float("nan")),
+        (ttnn.int32, torch.int32, float("inf")),
+        (ttnn.int32, torch.int32, 1e10),
+        (ttnn.uint32, torch.int32, -1.0),
+    ),
+    ids=[
+        "uint8_neg",
+        "uint8_256",
+        "int8_128",
+        "int8_-129",
+        "uint16_65536",
+        "int32_frac",
+        "int32_nan",
+        "int32_inf",
+        "int32_1e10",
+        "uint32_neg",
+    ],
+)
+def test_padded_slice_rm_integer_pad_value_rejected(device, ttnn_dtype, torch_dtype, pad_value, expect_error):
+    _, tt_input, begins, ends, _, output_mem_config = _rm_pad_value_setup(device, ttnn_dtype, torch_dtype)
+    with expect_error(RuntimeError, "must be a finite integer"):
+        ttnn.experimental.padded_slice(
+            tt_input, begins, ends, [1, 1, 1, 1], memory_config=output_mem_config, pad_value=pad_value
+        )

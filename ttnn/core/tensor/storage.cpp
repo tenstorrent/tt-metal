@@ -11,9 +11,11 @@
 #include <tt_stl/overloaded.hpp>
 #include <ttnn/tensor/layout/layout.hpp>
 #include <ttnn/distributed/types.hpp>
-#include "tt-metalium/mesh_coord.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 
 #include "ttnn/tensor/storage.hpp"
+#include "storage_checks.hpp"
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 
@@ -50,6 +52,11 @@ void validate_mesh_coordinates(
             coord,
             device.shape());
     }
+}
+
+MeshTensor reject_per_core_source(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) {
+    validate_reinterpretable(owning_storage);
+    return reinterpreted_mesh_tensor;
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -138,7 +145,11 @@ DeviceStorage::DeviceStorage(MeshTensor mesh_tensor_, std::vector<tt::tt_metal::
 
 DeviceStorage::DeviceStorage(
     const DeviceStorage& other, std::vector<tt::tt_metal::distributed::MeshCoordinate> coords) :
-    DeviceStorage(other.mesh_tensor_holder_, std::move(coords), other.root_mesh_tensor_holder_) {}
+    DeviceStorage(other.mesh_tensor_holder_, std::move(coords), other.root_mesh_tensor_holder_) {
+    if (coords_ == other.coords_) {
+        tensor_topology_ = other.tensor_topology_;
+    }
+}
 
 DeviceStorage DeviceStorage::single_shard(
     const DeviceStorage& other, const tt::tt_metal::distributed::MeshCoordinate& coord) {
@@ -150,9 +161,18 @@ DeviceStorage DeviceStorage::single_shard(
     return shard;
 }
 
+void validate_reinterpretable(const DeviceStorage& storage) {
+    TT_FATAL(
+        !(storage.is_allocated() && tt::tt_metal::experimental::per_core_allocation::is_per_core_allocation(
+                                        storage.get_mesh_buffer().device_local_config().sharding_args)),
+        "Cannot reinterpret (view / reshape / narrow) a per-core allocated tensor: its shards have per-core "
+        "addresses, which the reinterpreted buffer cannot carry");
+}
+
 DeviceStorage::DeviceStorage(const DeviceStorage& owning_storage, MeshTensor reinterpreted_mesh_tensor) :
     DeviceStorage(
-        std::make_shared<MeshTensorHolder>(std::move(reinterpreted_mesh_tensor)),
+        std::make_shared<MeshTensorHolder>(
+            CMAKE_UNIQUE_NAMESPACE::reject_per_core_source(owning_storage, std::move(reinterpreted_mesh_tensor))),
         owning_storage.coords_,
         owning_storage.get_root_mesh_tensor()) {}
 
@@ -168,7 +188,15 @@ DeviceStorage::DeviceStorage(
     }
 }
 
-Buffer* DeviceStorage::get_buffer() const { return get_mesh_buffer().get_reference_buffer(); }
+Buffer* DeviceStorage::get_buffer() const {
+    const auto& mesh_buffer = get_mesh_buffer();
+    // A storage on one device (a get_device_tensors() shard) gives that device's buffer. A per-core buffer can sit
+    // at a different address on each device, so the reference buffer's address need not be this device's.
+    if (coords_.size() == 1 && mesh_buffer.device()->is_local(coords_.front())) {
+        return mesh_buffer.get_device_buffer(coords_.front());
+    }
+    return mesh_buffer.get_reference_buffer();
+}
 
 const tt::tt_metal::distributed::MeshBuffer& DeviceStorage::get_mesh_buffer() const {
     return std::visit(
@@ -287,7 +315,7 @@ DeviceStorage DeviceStorage::combine_device_storages(
         tt::tt_metal::distributed::MeshShape(vec_coords.size()), shard_dim);
 
     DeviceStorage res(model_storage, std::move(vec_coords));
-    tt::tt_metal::update_tensor_topology(res.get_mesh_tensor(), topology);
+    res.update_tensor_topology(std::move(topology));
     return res;
 }
 

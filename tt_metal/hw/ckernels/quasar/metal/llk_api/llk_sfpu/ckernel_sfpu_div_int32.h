@@ -39,7 +39,7 @@ inline void calculate_div_int32(const uint dst_index_in0, const uint dst_index_i
         }
         v_endif;
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<sfpi::DataLayout::F32>() = result;
         sfpi::dst_reg++;
     }
 }

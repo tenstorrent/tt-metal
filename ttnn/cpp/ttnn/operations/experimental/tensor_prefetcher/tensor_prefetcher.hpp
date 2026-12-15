@@ -12,9 +12,10 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "ttnn/tensor/tensor.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -29,11 +30,18 @@ namespace ttnn::operations::experimental {
 // per-receiver streaming ring-rotation table, indexed by global ring position: it delivers that
 // tensor's K-blocks in host-specified ring-rotated FIFO order for a matching stream_in1 matmul. See
 // TensorPrefetcherInput for the rotation contract. selector is the mask of a grouped weight's
-// TensorPrefetcherGroupSelector: only the groups whose mask entry is non-zero are streamed.
+// TensorPrefetcherGroupSelector: only the groups whose mask entry is non-zero are streamed. A fifth
+// element picks the selector's mode: IndexList makes selector the list of group ids to stream, in order.
 using TensorPrefetcherQueueTensor = std::variant<
     std::pair<ttnn::Tensor, uint32_t>,
     std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>>,
-    std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>, ttnn::Tensor>>;
+    std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>, ttnn::Tensor>,
+    std::tuple<
+        ttnn::Tensor,
+        uint32_t,
+        std::vector<uint32_t>,
+        ttnn::Tensor,
+        tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode>>;
 
 // Thin ttnn-side wrappers around the queueable
 // tt::tt_metal::experimental::Start/Queue/Stop TensorPrefetcher API.
@@ -108,6 +116,28 @@ void wait_for_cq_on_tensor_prefetcher(
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<uint8_t> cq_id = std::nullopt,
     const std::optional<tt::tt_metal::distributed::MeshCoordinateRangeSet>& device_subset = std::nullopt);
+
+// L1 address of op signal `signal_id` (0 <= signal_id < kTensorPrefetcherNumSignals), the same on every
+// device: a device kernel raises the signal by passing it to experimental::tensor_prefetcher_signal.
+// signal_tensor_prefetcher is an op that does only that.
+uint32_t get_tensor_prefetcher_signal_address(tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t signal_id);
+
+// Queue a wait on op signal `signal_id`: every prefetch request queued after it waits until each device has
+// received the signal that pairs with it (waits and signals on one id pair up in order). With
+// `capture_into_trace` the wait follows the same capture rule as queue_tensor_prefetcher_request, and each
+// replay waits for one further signal. A NO_DISPATCH graph capture queues nothing, since no op it runs
+// raises a signal.
+void queue_tensor_prefetcher_wait_for_signal(
+    tt::tt_metal::distributed::MeshDevice* mesh_device, uint32_t signal_id, bool capture_into_trace = false);
+
+// Raise op signal `signal_id` on every device of the mesh, once, from a single worker core. It runs on the
+// current command queue after the work already enqueued there, so whatever that work wrote is in place
+// before the prefetcher passes the wait this signal releases. Traceable: a captured signal is raised on
+// every replay. `core` is the logical worker core that issues the increments.
+void signal_tensor_prefetcher(
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    uint32_t signal_id,
+    const tt::tt_metal::CoreCoord& core = tt::tt_metal::CoreCoord{0, 0});
 
 void stop_tensor_prefetcher(tt::tt_metal::distributed::MeshDevice* mesh_device);
 

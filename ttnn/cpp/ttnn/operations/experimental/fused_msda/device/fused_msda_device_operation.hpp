@@ -13,30 +13,34 @@
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt_stl/small_vector.hpp>
 
 #include "ttnn/operations/experimental/fused_msda/fused_msda.hpp"
+#include "ttnn/operations/experimental/fused_msda/device/kernels/msda_value_layout.hpp"
 
 namespace ttnn::operations::experimental::fused_msda {
 
+using fused_msda_value_layout::ValueLayout;
 using ttnn::experimental::MSDAReferenceMode;
+using ttnn::experimental::MSDAValueLayout;
 
 // Problem geometry, derived once from the tensor shapes + spatial_shapes and
 // shared by validation, the output spec and the program factory. Keeping the
 // derivation in one place is what stops the three from drifting.
 struct MSDAShapes {
-    uint32_t batch = 0;             // B
-    uint32_t num_keys = 0;          // S = sum_l H_l * W_l
-    uint32_t num_heads = 0;         // H
-    uint32_t head_dim = 0;          // D
-    uint32_t num_queries = 0;       // Q
-    uint32_t num_levels = 0;        // L
-    uint32_t num_points = 0;        // P
-    uint32_t num_refs = 0;          // R (V2 only; 0 for V1)
-    bool locations_packed = false;  // sampling_locations/offsets given as (B, Q, H, L*P*2)
-    bool weights_packed = false;    // attention_weights given as (B, Q, H, L*P)
-    bool value_packed = false;      // value given as (B, S, H*D); heads recovered from attention_weights
+    uint32_t batch = 0;                   // B
+    uint32_t num_keys = 0;                // S = sum_l H_l * W_l
+    uint32_t num_heads = 0;               // H
+    uint32_t head_dim = 0;                // D
+    uint32_t num_queries = 0;             // Q
+    uint32_t num_levels = 0;              // L
+    uint32_t num_points = 0;              // P
+    uint32_t num_refs = 0;                // R (V2 only; 0 for V1)
+    bool locations_packed = false;        // sampling_locations/offsets given as (B, Q, H, L*P*2) or (B, Q, H*L*P*2)
+    bool locations_heads_packed = false;  // sampling_locations/offsets given as (B, Q, H*L*P*2)
+    bool weights_packed = false;          // attention_weights given as (B, Q, H, L*P)
+    ValueLayout value_layout = ValueLayout::Canonical;
 };
 
 struct MSDACircularBufferSpec {
@@ -58,6 +62,10 @@ struct FusedMSDAOperation {
         bool locations_in_grid_space = false;
         bool from_offsets = false;
         MSDAReferenceMode reference_mode = MSDAReferenceMode::Level;
+        // HeadMajor is caller-declared (see MSDAValueLayout); Auto resolves to
+        // canonical or packed by value's rank.
+        MSDAValueLayout value_layout = MSDAValueLayout::Auto;
+
         // Per-batch count of queries to compute; empty means all of them unless
         // device_valid_counts.
         ttsl::SmallVector<uint32_t> num_valid_queries;
@@ -78,7 +86,8 @@ struct FusedMSDAOperation {
             "locations_in_grid_space",
             "from_offsets",
             "reference_mode",
-            "device_valid_counts");
+            "device_valid_counts",
+            "value_layout");
         auto attribute_values() const {
             return std::forward_as_tuple(
                 output_memory_config,
@@ -87,7 +96,8 @@ struct FusedMSDAOperation {
                 locations_in_grid_space,
                 from_offsets,
                 reference_mode,
-                device_valid_counts);
+                device_valid_counts,
+                value_layout);
         }
     };
 
@@ -147,7 +157,6 @@ MSDACircularBufferPlan derive_circular_buffer_plan(
     const FusedMSDAOperation::tensor_args_t& args,
     const MSDAShapes& shapes,
     tt::tt_metal::BufferType value_buffer_type,
-    tt::tt_metal::BufferType output_buffer_type,
     DataType output_dtype);
 
 uint64_t circular_buffer_bytes_per_core(const MSDACircularBufferPlan& plan);
@@ -163,7 +172,8 @@ ttnn::Tensor fused_msda(
     const std::vector<std::array<uint32_t, 2>>& spatial_shapes,
     bool align_corners,
     bool locations_in_grid_space,
-    const std::optional<MemoryConfig>& memory_config);
+    const std::optional<MemoryConfig>& memory_config,
+    ttnn::experimental::MSDAValueLayout value_layout);
 
 ttnn::Tensor fused_msda_from_offsets(
     const Tensor& value,
@@ -174,8 +184,9 @@ ttnn::Tensor fused_msda_from_offsets(
     ttnn::experimental::MSDAReferenceMode reference_mode,
     bool align_corners,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<std::vector<uint32_t>>& num_valid_queries = std::nullopt,
-    const std::optional<Tensor>& num_valid_queries_tensor = std::nullopt);
+    const std::optional<std::vector<uint32_t>>& num_valid_queries,
+    const std::optional<Tensor>& num_valid_queries_tensor,
+    ttnn::experimental::MSDAValueLayout value_layout);
 
 bool can_use_fused_msda_from_offsets_l1_value(
     const Tensor& value,
@@ -185,6 +196,7 @@ bool can_use_fused_msda_from_offsets_l1_value(
     const std::vector<std::array<uint32_t, 2>>& spatial_shapes,
     ttnn::experimental::MSDAReferenceMode reference_mode,
     bool align_corners,
-    bool device_valid_counts = false);
+    bool device_valid_counts = false,
+    ttnn::experimental::MSDAValueLayout value_layout = ttnn::experimental::MSDAValueLayout::Auto);
 
 }  // namespace ttnn::prim
