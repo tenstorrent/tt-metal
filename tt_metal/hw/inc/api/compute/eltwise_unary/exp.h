@@ -57,7 +57,7 @@ ALWI void exp_tile_init() {
  * - approx: LREG12..14 (vConstFloatPrgm0..2) and, unless DISABLE_SFPLOADMACRO, the load macros, on
  *   Wormhole and Blackhole;
  * - accurate on a bf16 DEST: LREG12..13 (vConstFloatPrgm0..1), on Wormhole and Blackhole;
- * - accurate on an fp32 DEST: LREG12..14 (vConstFloatPrgm0..2), on Wormhole and Blackhole.
+ * - accurate on an fp32 DEST: LREG12..14 (vConstFloatPrgm0..2), on Wormhole, Blackhole and Quasar.
  * So call exp_tile_init again after any other SFPU init before the next exp_tile. Interleaving ops
  * without their inits silently returns wrong values; there is no assert.
  *
