@@ -368,6 +368,50 @@
   team: models
   budget_type: vllm
 
+# Plain Qwen3.8-27B (models/demos/qwen38_27b_qb2) with structured output and
+# sampling tests, in the serving config of its run_ci.sh at capacity 16.
+# QWEN_VLLM_HOST_COMPATIBILITY=1 lets host-sampled steps, including host
+# grammar, run. No reasoning parser: the structured benchmark sends raw
+# completions with no </think> in the prompt, so the parser would hold the
+# grammar off until the model emits one.
+- name: "Qwen3.8-27B with sampling-tests (QB2)"
+  model: Qwen/Qwen3.8-27B
+  structured-output: true
+  sampling-tests: true
+  sampling-test-filter: structured_output
+  server-timeout: 25
+  benchmark-timeout: 15
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"fabric_config": "FABRIC_1D_RING", "fabric_max_packet_payload_size_bytes": 8192, "l1_small_size": 24576, "sample_on_device_mode": "all", "trace_mode": "decode_only", "trace_region_size": 134217728}'
+  additional-server-args: >-
+    --hf-overrides '{"architectures":["TTQwen38ForCausalLM"]}'
+    --revision 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+    --max_num_seqs 16 --block_size 32
+    --max_model_len 262144 --max_num_batched_tokens 262144
+    --no-enable-prefix-caching --no-enable-chunked-prefill --async-scheduling
+  default-chat-template-kwargs: '{"enable_thinking": false}'
+  # The benchmarks load the tokenizer offline; the cache pins this revision.
+  additional-benchmark-args: "--tokenizer $HF_HUB_CACHE/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
+  extra-env: >-
+    EXTRA_MODELS_DIR=/work/models/demos
+    TT_MESH_GRAPH_DESC_PATH=/work/tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto
+    TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
+    QWEN_DECODE_BUCKETS=1 QWEN_COMPACT_DECODE_RESIDUAL=1 QWEN_COMPACT_DECODE_MLP=1
+    QWEN_BATCHED_DECODE_ROPE=1 QWEN_COMPACT_DECODE_ATTENTION=1
+    QWEN_VLLM_KV_POOL_TOKENS=1050592 QWEN_BATCHED_PREFILL=1
+    QWEN_PREFILL_RESIDUAL_LAYOUT=sharded_replicated_norm QWEN_PREFILL_BATCHED_HEAD=1
+    QWEN_PREFILL_SKIP_INTERMEDIATE_HEAD=1 QWEN_PREFILL_STARTUP_WARMUP=1
+    QWEN_VLLM_HOST_COMPATIBILITY=1
+    VLLM_LOGGING_LEVEL=DEBUG
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+      tier: 3
+  owner_id: U09LTAPEU2U # Viktor Pus
+  team: models
+  budget_type: vllm
+
 # Qwen3.8-27B MTP with the GDN recurrent state in vLLM MambaSpec blocks: prefix
 # caching in mamba_cache_mode align (1024-token blocks), chained speculative
 # verifies (K = 3) under asynchronous scheduling, device-sampled verifies,
