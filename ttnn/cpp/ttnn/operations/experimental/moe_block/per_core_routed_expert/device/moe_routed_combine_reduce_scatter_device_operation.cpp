@@ -28,13 +28,14 @@ constexpr ttnn::experimental::prim::ReduceScatterDescriptorArtifacts kReduceScat
     .reader_kernel_index = 0, .writer_kernel_index = 1};
 constexpr uint32_t RS_DIM = 2;
 
-// MOE_RS_STEP_ORDER=1 (read at program creation, part of the program hash): the combine writes its rows in the order
-// the ring reduce-scatter reads them (per ring step, per batch) and signals each (step, batch) group, so the
-// reduce-scatter starts on the first group instead of the first whole batch.
-// MOE_RS_STEP_ORDER=2: diagnostic only (wrong output), the same with no rows combined (the reduce-scatter's own time).
+// Default (MOE_RS_STEP_ORDER unset or 1; read at program creation, part of the program hash): the combine writes its
+// rows in the order the ring reduce-scatter reads them (per ring step, per batch) and signals each (step, batch)
+// group, so the reduce-scatter starts on the first group instead of the first whole batch.
+// MOE_RS_STEP_ORDER=0: per whole batch (the earlier order). MOE_RS_STEP_ORDER=2: diagnostic only (wrong output), the
+// step order with no rows combined (the reduce-scatter's own time).
 uint32_t step_order_mode() {
     const char* v = std::getenv("MOE_RS_STEP_ORDER");
-    return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+    return v == nullptr ? 1 : v[0] == '0' ? 0 : v[0] == '2' ? 2 : 1;
 }
 bool step_order_enabled() { return step_order_mode() != 0; }
 
