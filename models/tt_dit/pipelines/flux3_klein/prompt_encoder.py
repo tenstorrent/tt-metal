@@ -22,6 +22,10 @@ from .packing import MAX_TEXT_LENGTH, attended_text_length, text_ids
 _ROPE_CACHE_SIZE = 8
 
 
+def _rope_key(attention_mask: torch.Tensor) -> tuple[int, int]:
+    return int(attention_mask.shape[-1]), int(attention_mask.sum())
+
+
 class Flux3KleinPromptEncoder:
     """The FLUX 3 Klein prompt encoder: the Qwen3-VL text encoder's tapped hidden states, concatenated."""
 
@@ -75,8 +79,12 @@ class Flux3KleinPromptEncoder:
         cos, sin = self._encoder.create_rope_tensors(1, int(attention_mask.shape[-1]), attention_mask)
         return cos.to(torch.bfloat16), sin.to(torch.bfloat16)
 
+    def rope_cached(self, attention_mask: torch.Tensor) -> bool:
+        """Whether `encode` finds this prompt's RoPE on device, i.e. allocates nothing that outlives the call."""
+        return _rope_key(attention_mask) in self._rope_cache
+
     def _rope(self, attention_mask: torch.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        key = (int(attention_mask.shape[-1]), int(attention_mask.sum()))
+        key = _rope_key(attention_mask)
         if key in self._rope_cache:
             self._rope_cache.move_to_end(key)
             return self._rope_cache[key]

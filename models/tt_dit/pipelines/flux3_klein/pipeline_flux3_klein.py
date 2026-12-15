@@ -473,6 +473,8 @@ class Flux3KleinPipeline:
         t0 = time.time()
         if not traced:
             self._free_for_eager_request(request.model, size, ref_bucket, prepared.text_rows)
+        elif not self._prompt_encoder.rope_cached(prepared.tokens[1]):
+            self._release_traces()  # the encoder keeps this prompt's RoPE on device, where a replay may write
         text = self._prompt_encoder.encode(prepared.prompt, prepared.text_rows, tokens=prepared.tokens)
         timings["encode"] += time.time() - t0
 

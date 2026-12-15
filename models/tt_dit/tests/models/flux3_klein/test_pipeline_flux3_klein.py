@@ -50,6 +50,33 @@ def test_free_other_plans_keeps_the_request_layout():
     assert list(pipeline._transformer_states) == [key(65536, 1024)] and sorted(freed) == ["cond", "image"]
 
 
+@pytest.mark.parametrize(("rope_cached", "expected"), [(True, ["encode"]), (False, ["release", "encode"])])
+def test_traced_request_releases_the_traces_before_a_new_rope(expect_error, rope_cached, expected):
+    calls = []
+
+    def encode(*args, **kwargs):
+        calls.append("encode")
+        raise InterruptedError
+
+    pipeline = object.__new__(Flux3KleinPipeline)
+    pipeline._trace, pipeline._upsampler = True, None
+    pipeline._release_traces = lambda: calls.append("release")
+    pipeline._prompt_encoder = types.SimpleNamespace(rope_cached=lambda mask: rope_cached, encode=encode)
+    request = Flux3KleinRequest(PROMPT, width=1024, height=1024, seed=0)
+    prepared = types.SimpleNamespace(
+        request=request,
+        references=[],
+        ref_bucket=0,
+        prompt=PROMPT,
+        text_rows=80,
+        tokens=(None, torch.ones(1, 80), 80),
+        timings={"encode": 0.0},
+    )
+    with expect_error(InterruptedError, ""):
+        pipeline._encode_and_denoise(prepared)
+    assert calls == expected
+
+
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
@@ -130,6 +157,31 @@ def test_traced_request_matches_eager(
         assert programs == 0
         assert psnr >= TRACE_MIN_PSNR_DB
         assert eager_after.tobytes() == eager.tobytes()
+    finally:
+        pipeline.close()
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{**ring_params_8k, **_TRACED}], indirect=True)
+def test_traced_prompts_sharing_a_text_bucket_match_eager(*, mesh_device: ttnn.MeshDevice) -> None:
+    """Two prompts with one attended text length (so one step trace) but different real lengths (so different RoPE):
+    the second prompt's RoPE is allocated with no trace captured, and its replayed image matches its eager one."""
+    pipeline = Flux3KleinPipeline.create(mesh_device, sp_axis=1, tp_axis=0, trace=True)
+    try:
+        other = PROMPT + ", wide shot"
+        (_, mask, valid), (_, other_mask, other_valid) = (pipeline._prompt_encoder.tokenize(p) for p in (PROMPT, other))
+        assert valid == other_valid and mask.sum() != other_mask.sum()
+        pipeline.warmup(sizes=(1024,))
+        first, second = (Flux3KleinRequest(p, width=1024, height=1024, seed=0) for p in (PROMPT, other))
+        pipeline.generate(first)
+        pipeline.generate(second)
+        replayed = pipeline.generate(second).image
+        pipeline._trace = False
+        eager = pipeline.generate(second).image
+        psnr = _psnr(replayed, eager)
+        logger.info(f"second prompt replayed vs eager {psnr:.2f} dB")
+        assert psnr >= TRACE_MIN_PSNR_DB
     finally:
         pipeline.close()
 
