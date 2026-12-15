@@ -62,20 +62,11 @@ Args ChipProgram::latent_column_dataflow_args(uint32_t core_y) const {
 }
 
 Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t core_y) const {
-    const auto arrivals = reduce_scatter.arrivals(position, core_x, core_y);
-    const std::vector<std::pair<uint32_t, uint32_t>> zone_slots[] = {
-        reduce_scatter.zone_slots(position, core_x, core_y, ReduceScatterDirection::Forward),
-        reduce_scatter.zone_slots(position, core_x, core_y, ReduceScatterDirection::Backward)};
     auto [first_output_tile, stride, width] = reduce_scatter.final_map(position, core_x, core_y);
-    Args out;
-    for (int d = 0; d < 2; ++d) {
-        out.push_back(u32(arrivals[d].size()));
-        for (const auto& scatter_arrival : arrivals[d]) {
-            out.push_back(
-                moe_head_reduce_scatter_words::kArrivalThreshold.pack(scatter_arrival.threshold) |
-                moe_head_reduce_scatter_words::kArrivalZonePages.pack(zone_slots[d][scatter_arrival.slot].second));
-        }
-    }
+    const uint32_t arrivals[] = {
+        reduce_scatter.arrival_tiles(position, core_x, core_y, ReduceScatterDirection::Forward),
+        reduce_scatter.arrival_tiles(position, core_x, core_y, ReduceScatterDirection::Backward)};
+    Args out{arrivals[0], arrivals[1]};
     const size_t first_output_tile_at = out.size() + 1;  // (its arg below)
     for (const Arg& value : std::initializer_list<Arg>{
              reduce_scatter.count(core_x, core_y, position),
@@ -110,7 +101,7 @@ Args ChipProgram::reduce_scatter_column_dataflow_args(uint32_t core_x, uint32_t 
     }
     const uint32_t link = reduce_scatter.link(reduce_scatter.core_index(core_x, core_y));
     auto facing = [&](int direction_index) -> uint32_t {
-        if (arrivals[direction_index].empty()) {
+        if (arrivals[direction_index] == 0) {
             return 0;
         }
         const auto& port_core =

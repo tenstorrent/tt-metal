@@ -338,15 +338,14 @@ ReduceScatterTransport plan_transport(uint32_t tp_size, ReduceScatterKind kind) 
                  {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
                 auto upstream_position = upstream(position, direction);
                 std::vector<uint32_t> arrival_blocks;
-                for (uint32_t block : chip.entries[half_index]) {
-                    const auto& block_role = chip.roles.at({block, half_index});
-                    // (a block of this direction past its start, or a final block whose upstream sent it this way)
-                    const bool arrives =
-                        (block_role.direction == direction && !block_role.start) ||
-                        (block_role.direction == ReduceScatterDirection::Final && upstream_position &&
-                         out.chips[*upstream_position].roles.at({block, half_index}).direction == direction);
-                    if (arrives) {
-                        arrival_blocks.push_back(block);
+                // The sender walks its entries in order. Pack that same stream into a single
+                // arrival buffer so each notification releases a contiguous prefix.
+                if (upstream_position) {
+                    const auto& sender = out.chips[*upstream_position];
+                    for (uint32_t block : sender.entries[half_index]) {
+                        if (sender.roles.at({block, half_index}).direction == direction) {
+                            arrival_blocks.push_back(block);
+                        }
                     }
                 }
                 chip.arrivals[{half_index, direction}] = arrival_blocks;
@@ -817,28 +816,14 @@ std::vector<std::pair<uint32_t, ReduceScatterDirection>> ReduceScatterPlan::hand
     return out;
 }
 
-std::vector<std::pair<uint32_t, uint32_t>> ReduceScatterPlan::zone_slots(
+uint32_t ReduceScatterPlan::arrival_tiles(
     uint32_t position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection direction) const {
-    const auto& chip_arrivals = transport.chips[position].arrivals;
-    auto found = chip_arrivals.find({half(core_index(core_x, core_y)), direction});
-    std::vector<std::pair<uint32_t, uint32_t>> out;
-    if (found == chip_arrivals.end()) {
-        return out;
+    const auto& blocks = transport.chips[position].arrivals.at({half(core_index(core_x, core_y)), direction});
+    uint32_t tiles = 0;
+    for (uint32_t block : blocks) {
+        tiles += count(core_x, core_y, block);
     }
-    const auto& arrival_blocks = found->second;
-    if (!compact_reduce_scatter_zones) {
-        for (uint32_t slot = 0; slot < arrival_blocks.size(); ++slot) {
-            out.emplace_back(slot * core_block_tiles, core_block_tiles);
-        }
-        return out;
-    }
-    uint32_t offset = 0;
-    for (uint32_t block : arrival_blocks) {
-        uint32_t tiles = count(core_x, core_y, block);
-        out.emplace_back(offset, tiles);
-        offset += tiles;
-    }
-    return out;
+    return tiles;
 }
 
 uint32_t ReduceScatterPlan::zone_tiles(ReduceScatterDirection direction) const {
@@ -849,62 +834,16 @@ uint32_t ReduceScatterPlan::zone_tiles(ReduceScatterDirection direction) const {
     for (uint32_t position = 0; position < tp_size; ++position) {
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
             for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
-                uint32_t tiles = 0;
-                for (const auto& [_, slot_tiles] : zone_slots(position, core_x, core_y, direction)) {
-                    tiles += slot_tiles;
-                }
-                most_tiles = std::max(most_tiles, tiles);
+                most_tiles = std::max(most_tiles, arrival_tiles(position, core_x, core_y, direction));
             }
         }
     }
     return most_tiles;
 }
 
-std::optional<uint32_t> ReduceScatterPlan::up(uint32_t position, ReduceScatterDirection direction) const {
-    int64_t neighbor = direction == ReduceScatterDirection::Forward ? int64_t(position) - 1 : int64_t(position) + 1;
-    if (kind != ReduceScatterKind::Line) {
-        return uint32_t(positive_modulo(neighbor, tp_size));
-    }
-    if (neighbor >= 0 && neighbor < tp_size) {
-        return uint32_t(neighbor);
-    }
-    return std::nullopt;
-}
-
-std::array<std::vector<ReduceScatterPlan::Arrival>, 2> ReduceScatterPlan::arrivals(
-    uint32_t position, uint32_t core_x, uint32_t core_y) const {
-    const uint32_t half_index = half(core_index(core_x, core_y));
-    const auto& chip = transport.chips[position];
-    const auto& chip_entries = chip.entries[half_index];
-    std::array<std::vector<Arrival>, 2> out;
-    for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
-        const auto& arrival_blocks = chip.arrivals.at({half_index, direction});
-        if (arrival_blocks.empty()) {
-            continue;
-        }
-        const uint32_t upstream_position = *up(position, direction);
-        std::vector<uint32_t> upstream_blocks;
-        for (uint32_t block : transport.chips[upstream_position].entries[half_index]) {
-            if (transport.chips[upstream_position].roles.at({block, half_index}).direction == direction &&
-                count(core_x, core_y, block) > 0) {
-                upstream_blocks.push_back(block);
-            }
-        }
-        for (uint32_t slot = 0; slot < arrival_blocks.size(); ++slot) {
-            const uint32_t block = arrival_blocks[slot];
-            out[static_cast<int>(direction)].push_back(
-                {index_of(chip_entries, block),
-                 slot,
-                 count(core_x, core_y, block) > 0 ? index_of(upstream_blocks, block) + 1 : 0});
-        }
-    }
-    return out;
-}
-
 std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
     uint32_t position, ReduceScatterDirection direction) const {
     const auto& chip = transport.chips[position];
-    const auto downstream_position = down(position, direction);
     std::vector<PortUnit> out;
     const auto& chip_entries = chip.entries[0];
     for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
@@ -918,20 +857,13 @@ std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
         if (!mask) {
             continue;
         }
-        uint32_t slots[2] = {0, 0};
-        for (uint32_t half_index = 0; half_index < 2; ++half_index) {
-            if ((mask >> half_index) & 1) {
-                slots[half_index] =
-                    index_of(transport.chips[*downstream_position].arrivals.at({half_index, direction}), block);
-            }
-        }
         bool pieces = pass_major && out.empty();
         for (uint32_t half_index = 0; half_index < 2; ++half_index) {
             if ((mask >> half_index) & 1) {
                 pieces = pieces && role(position, block, half_index).start;
             }
         }
-        out.push_back({entry, block, mask, slots[0], slots[1], pieces});
+        out.push_back({entry, block, mask, pieces});
     }
     return out;
 }
@@ -999,19 +931,6 @@ std::tuple<uint32_t, uint32_t, uint32_t> ReduceScatterPlan::final_map(
         (core_y * row_tiles_per_core + first_row - position * block_row_tiles) * hidden_tiles + column_starts[core_x],
         hidden_tiles,
         column_widths[core_x]};
-}
-
-uint32_t ReduceScatterPlan::prefix_mask(
-    uint32_t position, uint32_t half_index, ReduceScatterDirection direction, uint32_t slot) const {
-    const auto& chip_arrivals = transport.chips[position].arrivals;
-    auto found = chip_arrivals.find({half_index, direction});
-    uint32_t mask = 0;
-    if (found != chip_arrivals.end()) {
-        for (uint32_t i = 0; i < slot && i < found->second.size(); ++i) {
-            mask |= 1u << found->second[i];
-        }
-    }
-    return mask;
 }
 
 uint32_t ReduceScatterPlan::counts_word(uint32_t core_x, uint32_t core_y) const {
@@ -1110,30 +1029,28 @@ std::vector<uint32_t> ReduceScatterPlan::compute_args(uint32_t position, uint32_
     const uint32_t half_index = half(core_index(core_x, core_y));
     const auto& chip_entries = entries(position, half_index);
     const auto hold = hold_offsets(position, core_x, core_y).first;
-    const auto core_arrivals = arrivals(position, core_x, core_y);
-    const auto forward_zones = zone_slots(position, core_x, core_y, ReduceScatterDirection::Forward),
-               backward_zones = zone_slots(position, core_x, core_y, ReduceScatterDirection::Backward);
+    auto arrival_offset = [&](uint32_t block, ReduceScatterDirection direction) -> std::optional<uint32_t> {
+        uint32_t offset = 0;
+        for (uint32_t incoming : transport.chips[position].arrivals.at({half_index, direction})) {
+            if (incoming == block) {
+                return offset;
+            }
+            offset += count(core_x, core_y, incoming);
+        }
+        return std::nullopt;
+    };
     for (uint32_t entry = 0; entry < chip_entries.size(); ++entry) {
         const uint32_t block = chip_entries[entry];
         const ReduceScatterDirection direction = role(position, block, half_index).direction;
-        std::optional<uint32_t> forward_slot, backward_slot;
-        for (const auto& arrival : core_arrivals[0]) {
-            if (arrival.entry == entry && !forward_slot) {
-                forward_slot = arrival.slot;
-            }
-        }
-        for (const auto& arrival : core_arrivals[1]) {
-            if (arrival.entry == entry && !backward_slot) {
-                backward_slot = arrival.slot;
-            }
-        }
+        const auto forward_slot = arrival_offset(block, ReduceScatterDirection::Forward);
+        const auto backward_slot = arrival_offset(block, ReduceScatterDirection::Backward);
         const uint32_t mode =
             (forward_slot ? 1 : 0) | (backward_slot ? 2 : 0) | (direction == ReduceScatterDirection::Final ? 4 : 0);
         auto found = hold.find(entry);
         out.push_back(count(core_x, core_y, block));
         out.push_back(mode);
-        out.push_back(forward_slot ? forward_zones[*forward_slot].first : 0);
-        out.push_back(backward_slot ? backward_zones[*backward_slot].first : 0);
+        out.push_back(forward_slot.value_or(0));
+        out.push_back(backward_slot.value_or(0));
         out.push_back(found != hold.end() ? found->second : 0);
         out.push_back(final_block_offset(position, core_x, core_y, entry));
     }

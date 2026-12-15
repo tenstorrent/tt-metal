@@ -213,22 +213,15 @@ public:
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::optional<uint32_t> down(uint32_t position, ReduceScatterDirection direction) const;
     std::optional<uint32_t> piece_entry(uint32_t position, uint32_t half_index, ReduceScatterDirection direction) const;
-    std::vector<std::pair<uint32_t, uint32_t>> zone_slots(
-        uint32_t position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection direction) const;
+    uint32_t arrival_tiles(uint32_t position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection direction) const;
     uint32_t zone_tiles(ReduceScatterDirection direction) const;
 
     // ---- the device build's tables ----
-    struct Arrival {
-        uint32_t entry, slot, threshold;
-    };
     struct PortUnit {
-        uint32_t entry, block, mask, slot0, slot1;
+        uint32_t entry, block, mask;
         bool pieces;
     };
     uint32_t link(uint32_t core) const;
-    std::optional<uint32_t> up(uint32_t position, ReduceScatterDirection direction) const;
-    // per direction (forward, backward): [(entry, zone slot, threshold)]
-    std::array<std::vector<Arrival>, 2> arrivals(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<PortUnit> port_units(uint32_t position, ReduceScatterDirection direction) const;
     std::pair<uint32_t, uint32_t> producer_range(
         const PortUnit& unit, const std::vector<std::pair<uint32_t, uint32_t>>& cores) const;
@@ -238,7 +231,6 @@ public:
     // (core_x, core_y) of link link_index, in core index order
     std::vector<std::pair<uint32_t, uint32_t>> port_cores(uint32_t link_index) const;
     std::tuple<uint32_t, uint32_t, uint32_t> final_map(uint32_t position, uint32_t core_x, uint32_t core_y) const;
-    uint32_t prefix_mask(uint32_t position, uint32_t half_index, ReduceScatterDirection direction, uint32_t slot) const;
     uint32_t counts_word(uint32_t core_x, uint32_t core_y) const;
     uint32_t final_block_offset(uint32_t position, uint32_t core_x, uint32_t core_y, uint32_t entry) const;
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> pass_bases(

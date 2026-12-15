@@ -20,20 +20,12 @@
 // A unit sends one block from the producers selected by the host.
 struct ReduceScatterUnit {
     uint32_t word;
-    uint32_t slots_and_range;
+    uint32_t range;
     uint32_t entry() const { return moe_head_reduce_scatter_words::kUnitEntry.get(word); }
     uint32_t block() const { return moe_head_reduce_scatter_words::kUnitBlock.get(word); }
-    // (compact zones) the blocks before this unit's in the zone of the half: a core's slot is its tiles of them
-    uint32_t zone_prefix_mask(uint32_t half) const {
-        return moe_head_reduce_scatter_words::unit_zone_prefix_mask(half).get(word);
-    }
+    bool sends_half(uint32_t half) const { return moe_head_reduce_scatter_words::kUnitMask.get(word) & (1u << half); }
     // the cores hand the unit over pass by pass (reduce_scatter_passes pieces a core), else each core whole
     bool in_pieces() const { return moe_head_reduce_scatter_words::kUnitPieces.get(word); }
-    uint32_t zone_slot(uint32_t half) const {
-        return half ? moe_head_reduce_scatter_words::kUnitSlot1.get(slots_and_range)
-                    : moe_head_reduce_scatter_words::kUnitSlot0.get(slots_and_range);
-    }
-
     // The final chunk streams each pass as soon as it is ready. Earlier chunks go out after the
     // next X gather. Wait for all their handoffs and send each core's contiguous tiles together.
     uint32_t send_passes(uint32_t chunk) const {
@@ -55,12 +47,12 @@ struct ReduceScatterCore {
 };
 
 // A fabric port's reduce-scatter block, the same in the stager's and the sender's args (head_gather_program.cpp
-// ChipProgram::reduce_scatter_block): num_units, num_units x (unit word, slots and range), num_cores, num_cores x (core
-// word, counts word), the chip's entry order [tp_size], then the 12 words from final_block_address on. Read once in
+// ChipProgram::reduce_scatter_block): num_units, num_units x (unit word, producer range), num_cores, num_cores x (core
+// word, counts word), the chip's entry order [tp_size], then the 11 words from final_block_address on. Read once in
 // kernel_main (read_reduce_scatter_args).
 struct ReduceScatterArgs {
     uint32_t num_units;
-    volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, slots and range)
+    volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, producer range)
     uint32_t num_cores;
     volatile tt_l1_ptr uint32_t* cores;        // in place: num_cores x (word, counts)
     volatile tt_l1_ptr uint32_t* entry_order;  // in place: the chip's entries [tp_size]
@@ -68,7 +60,6 @@ struct ReduceScatterArgs {
     uint32_t mailbox_address;                  // my hand-off words: x_gather_handoff_bytes apart, by matmul core index
     uint32_t zone_address;                     // the downstream chip's zones of this direction ("arrf" / "arrb")
     uint32_t arrival_counter_address;          // a downstream core's arrival counter of this direction
-    uint32_t zone_slot_tiles;                  // a zone slot's tiles; 0: compact zones
     uint32_t final_free_address;               // a matmul core's FINB-free word
     uint32_t zone_credit_address;              // my zone-credit word (the peer port's credits: chunk m may go)
     uint32_t zone_free_address;                // my zone-free word (my chip's cores read a chunk's zones)
@@ -103,7 +94,6 @@ FORCE_INLINE ReduceScatterArgs read_reduce_scatter_args(uint32_t& arg_index) {
     args.mailbox_address = moe_block_args::arg(arg_index++);
     args.zone_address = moe_block_args::arg(arg_index++);
     args.arrival_counter_address = moe_block_args::arg(arg_index++);
-    args.zone_slot_tiles = moe_block_args::arg(arg_index++);
     args.final_free_address = moe_block_args::arg(arg_index++);
     args.zone_credit_address = moe_block_args::arg(arg_index++);
     args.zone_free_address = moe_block_args::arg(arg_index++);
@@ -134,8 +124,8 @@ template <typename Visit>
 FORCE_INLINE void for_each_reduce_scatter_piece(
     const ReduceScatterArgs& args, ReduceScatterUnit unit, uint32_t passes, Visit&& visit) {
     namespace words = moe_head_reduce_scatter_words;
-    const uint32_t begin = words::kRangeBegin.get(unit.slots_and_range);
-    const uint32_t end = words::kRangeEnd.get(unit.slots_and_range);
+    const uint32_t begin = words::kRangeBegin.get(unit.range);
+    const uint32_t end = words::kRangeEnd.get(unit.range);
     for (uint32_t pass = 0; pass < passes; ++pass) {
         for (uint32_t i = begin; i < end; ++i) {
             const ReduceScatterCore core = args.core(i);
@@ -208,9 +198,8 @@ FORCE_INLINE void reduce_scatter_gather(
     }
 }
 
-// (the sender) my units' packets of chunk `chunk`, in the stager's walk: one fabric packet each into the downstream
-// chip's same core, its zone slot of this direction (by the core's half; compact zones: at the sum of its tiles of the
-// blocks in the unit's prefix mask for its half); a core's last packet carries the fused increment of its arrival
+// Each destination core receives one ordered stream per direction. Pack its blocks in send order,
+// skipping blocks that belong to the other half. Each fused increment adds ready tiles to the arrival
 // counter. Pops the staging buffer at the stager's batch boundaries (packets_popped). Chunk m goes into the zones once
 // the downstream's cores read chunk m - 1's (the peer port's credits on my zone-credit word); with the router's buffers
 // over the zones chunk 0 too, once its router phase is over: credits m + 1. poll_interleaved_sends: the logits /
@@ -250,39 +239,46 @@ FORCE_INLINE void reduce_scatter_send(
         const uint32_t block = unit.block();
         const uint32_t passes = unit.send_passes(chunk);
         for_each_reduce_scatter_piece(
-            args, unit, passes, [&](uint32_t, ReduceScatterCore core, ReduceScatterPiece piece, bool last_piece) {
+            args,
+            unit,
+            passes,
+            [&](uint32_t producer, ReduceScatterCore core, ReduceScatterPiece piece, bool last_piece) {
                 const uint32_t half = core.half(), tiles = piece.tiles;
                 const uint32_t noc_x = core.noc_x(), noc_y = core.noc_y();
-                uint32_t zone_offset;
-                if (args.zone_slot_tiles) {
-                    zone_offset = unit.zone_slot(half) * args.zone_slot_tiles;
-                } else {
-                    const uint32_t prefix_mask = unit.zone_prefix_mask(half);
-                    zone_offset = 0;
-                    for (uint32_t j = 0; j < 4; ++j) {
-                        if ((prefix_mask >> j) & 1) {
-                            zone_offset += (core.counts >> (8 * j)) & 0xFF;
-                        }
+                uint32_t zone_offset = 0;
+                for (uint32_t previous = 0; previous < unit_index; ++previous) {
+                    const auto earlier = args.unit(previous);
+                    if (earlier.sends_half(half)) {
+                        zone_offset += tiles_of_block(core.counts, earlier.block());
                     }
                 }
                 const uint32_t destination_address =
                     args.zone_address + (zone_offset + piece.offset) * moe_block_tiles::kBf16TileBytes;
                 const uint64_t arrival_counter_noc_address = get_noc_addr(noc_x, noc_y, args.arrival_counter_address);
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: no payload)
+                // Overlap the last reduction with the remaining packets on this port. Signal once
+                // the first DEST window is ready. Signalling every packet stalls the fabric.
+                const bool tail = chunk + 1 == x_gather_num_live_chunks && unit_index + 1 == args.num_units &&
+                                  producer + 1 == moe_head_reduce_scatter_words::kRangeEnd.get(unit.range);
+                constexpr uint32_t window = get_named_compile_time_arg_val(moe_head_named_args::kSharedExpertDestTiles);
+                constexpr uint32_t prefix = (window + tiles_per_packet - 1) / tiles_per_packet * tiles_per_packet;
+                const uint32_t early_tiles = live && tail && passes == 1 && tiles > prefix ? prefix : 0;
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
                     const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
                     const uint32_t packet_tiles =
                         tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
-                    const bool carries_increment = last_piece && first_tile + tiles_per_packet >= tiles;
+                    const bool last_packet = last_piece && first_tile + packet_tiles == tiles;
+                    const uint32_t ready = last_packet ? piece.offset + tiles - early_tiles
+                                                       : (first_tile + packet_tiles == early_tiles ? early_tiles : 0);
                     if (live) {
                         const uint64_t destination_noc_address = get_noc_addr(
                             noc_x, noc_y, destination_address + first_tile * moe_block_tiles::kBf16TileBytes);
                         Header header = packet_headers[next_header];
                         next_header = next_header + 1 == packets_per_group ? 0 : next_header + 1;
-                        if (carries_increment) {
+                        if (ready) {
                             header->to_noc_fused_unicast_write_atomic_inc(
                                 tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                                    destination_noc_address, arrival_counter_noc_address, 1, true},
+                                    destination_noc_address, arrival_counter_noc_address, ready, true},
                                 packet_tiles * moe_block_tiles::kBf16TileBytes);
                         } else {
                             header->to_noc_unicast_write(
@@ -294,9 +290,9 @@ FORCE_INLINE void reduce_scatter_send(
                             source_address,
                             packet_tiles * moe_block_tiles::kBf16TileBytes,
                             reinterpret_cast<uint32_t>(header));
-                    } else if (carries_increment) {  // (only the arrival count)
+                    } else if (ready) {  // (only the arrival count)
                         packet_headers[packets_per_group]->to_noc_unicast_atomic_inc(
-                            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{arrival_counter_noc_address, 1, true});
+                            tt::tt_fabric::NocUnicastAtomicIncCommandHeader{arrival_counter_noc_address, ready, true});
                         connection.wait_for_empty_write_slot();
                         connection.send_payload_flush_blocking_from_address(
                             reinterpret_cast<uint32_t>(packet_headers[packets_per_group]), sizeof(PacketHeader));

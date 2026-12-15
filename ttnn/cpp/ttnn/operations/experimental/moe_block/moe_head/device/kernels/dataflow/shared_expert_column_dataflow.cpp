@@ -145,23 +145,19 @@ struct ColumnDataflowArgs {
     ArgTable port_table;
     uint32_t x_loaded_semaphore_id;
     uint32_t router_done_word;  // (router_done_credit only)
-    // the reduce-scatter's arrivals per direction in zone-slot order (a slot's word: its counter threshold | its zone
-    // pages << 16), then the final sub-block to y: its tiles, its first y tile (chunk 0's), its y row stride, its
-    // width, the arrival counters' addresses
-    uint32_t forward_arrival_slots;
-    ArgTable forward_arrival_table;
-    uint32_t backward_arrival_slots;
-    ArgTable backward_arrival_table;
+    // Tiles received per chunk before the final output mapping and counter addresses.
+    uint32_t forward_tiles;
+    uint32_t backward_tiles;
     uint32_t final_tiles;
     uint32_t final_first_y_tile;
     uint32_t final_y_row_stride;
     uint32_t final_width;
     uint32_t forward_arrival_counter_address;
     uint32_t backward_arrival_counter_address;
-    // (row chunks: the counters count up over them - a chunk's thresholds + its index x the arrivals a chunk) then
-    // the final sub-block's first y tile of chunks 1 .. [row_chunks - 1], the ports facing my forward / backward
-    // upstream (NoC x | y << 16), their zone-free word, my final-block-free counter, the ports reading my final block;
-    // reduce_scatter_final_rows: then each (chunk, row tile)'s own first y tile [row_chunks][row_tiles_per_core]
+    // With multiple chunks, read the first output tile for each subsequent chunk, the ports facing my forward /
+    // backward upstream (NoC x | y << 16), their zone-free word, my final-block-free counter, the ports reading my
+    // final block; reduce_scatter_final_rows: then each (chunk, row tile)'s own first y tile
+    // [row_chunks][row_tiles_per_core]
     ArgTable final_chunk_table;
     uint32_t forward_upstream_port;
     uint32_t backward_upstream_port;
@@ -198,8 +194,6 @@ struct ColumnDataflowArgs {
     uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
     uint32_t port_noc_x(uint32_t port) const { return port_table[2 * port]; }
     uint32_t port_noc_y(uint32_t port) const { return port_table[2 * port + 1]; }
-    uint32_t forward_arrival(uint32_t slot) const { return forward_arrival_table[slot]; }
-    uint32_t backward_arrival(uint32_t slot) const { return backward_arrival_table[slot]; }
     uint32_t final_chunk_first_y_tile(uint32_t chunk) const { return final_chunk_table[chunk - 1]; }  // (chunk >= 1)
     uint32_t final_row_first_y_tile(uint32_t chunk, uint32_t row_tile) const {  // (reduce_scatter_final_rows only)
         return final_chunk_table[row_chunks + 4 + chunk * row_tiles_per_core + row_tile];
@@ -242,12 +236,9 @@ ColumnDataflowArgs read_column_dataflow_args() {
         args.router_done_word = moe_block_args::arg(ports_at + 3 + 2 * args.ports);
     }
     const uint32_t forward_arrivals_at = ports_at + 4 + 2 * args.ports;  // (past the tail)
-    args.forward_arrival_slots = moe_block_args::arg(forward_arrivals_at);
-    args.forward_arrival_table = moe_block_args::arg_pointer(forward_arrivals_at + 1);
-    const uint32_t backward_arrivals_at = forward_arrivals_at + 1 + args.forward_arrival_slots;
-    args.backward_arrival_slots = moe_block_args::arg(backward_arrivals_at);
-    args.backward_arrival_table = moe_block_args::arg_pointer(backward_arrivals_at + 1);
-    const uint32_t final_at = backward_arrivals_at + 1 + args.backward_arrival_slots;
+    args.forward_tiles = moe_block_args::arg(forward_arrivals_at);
+    args.backward_tiles = moe_block_args::arg(forward_arrivals_at + 1);
+    const uint32_t final_at = forward_arrivals_at + 2;
     args.final_tiles = moe_block_args::arg(final_at);
     args.final_first_y_tile = moe_block_args::arg(final_at + 1);
     args.final_y_row_stride = moe_block_args::arg(final_at + 2);
@@ -277,6 +268,57 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.prep_unit_table = moe_block_args::arg_pointer(prep_at + 2);
     return args;
 }
+
+// One ordered stream per direction. The peer counts tiles across chunks. Publish each
+// new prefix once and pad the last push so compute can release the entire zone at once.
+template <uint32_t cb, uint32_t zone_tiles>
+struct ArrivalStream {
+    volatile tt_l1_ptr uint32_t* counter;
+    uint32_t tiles;
+    uint32_t consumed = 0;
+    uint32_t published = 0;
+    bool needs_credit = false;
+
+    bool pending(uint32_t chunks) const { return consumed < chunks * tiles; }
+
+    void poll(uint32_t chunks, uint32_t upstream, uint32_t zone_free_word) {
+        if (!pending(chunks)) {
+            return;
+        }
+        if (needs_credit) {
+            if (!cb_pages_reservable_at_back(cb, zone_tiles)) {
+                return;
+            }
+            noc_semaphore_inc(
+                get_noc_addr(
+                    moe_head_port_words::kNocXyX.get(upstream),
+                    moe_head_port_words::kNocXyY.get(upstream),
+                    zone_free_word),
+                1);
+            needs_credit = false;
+        }
+        const uint32_t arrived = *counter;
+        if (arrived > consumed + published) {
+            const bool complete = arrived >= consumed + tiles;
+            const uint32_t pages = complete ? zone_tiles : arrived - consumed;
+            cb_reserve_back(cb, pages - published);
+            cb_push_back(cb, pages - published);
+            if (complete) {
+                consumed += tiles;
+                published = 0;
+                needs_credit = true;
+            } else {
+                published = pages;
+            }
+        }
+    }
+
+    void reset() const {
+        if (consumed) {
+            noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(counter)), 0u - consumed);
+        }
+    }
+};
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 // The CB and both weight semaphores run continuously across row blocks. WVALID counts every
@@ -635,36 +677,14 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         prefetch_rounds = w_rounds;
     }
     uint32_t send_index = 0, send_round = first_round, credited_rounds = early_credit ? 1 : 0;
-    // (down + reduce-scatter) arrivals per direction in zone-slot order: slot i credited (its pages pushed - the
-    // word's high half: P, or with compact zones my tiles of its block) once my arrival counter reached its threshold
-    // (the low half; 0: nothing comes - a block I hold no tile of); the final sub-block to y
-    volatile tt_l1_ptr uint32_t* forward_arrival_counter =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.forward_arrival_counter_address);
-    volatile tt_l1_ptr uint32_t* backward_arrival_counter =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.backward_arrival_counter_address);
-    const uint32_t forward_arrival_slots = args.forward_arrival_slots,
-                   backward_arrival_slots = args.backward_arrival_slots, final_tiles = args.final_tiles,
-                   final_width = args.final_width;
-    // (forward / backward slots credited; final tiles written to y)
-    uint32_t forward_slots_done = 0, backward_slots_done = 0, final_tiles_written = 0;
+    ArrivalStream<reduce_scatter_arrival_forward_cb, reduce_scatter_zone_tiles_forward> forward{
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.forward_arrival_counter_address), args.forward_tiles};
+    ArrivalStream<reduce_scatter_arrival_backward_cb, reduce_scatter_zone_tiles_backward> backward{
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.backward_arrival_counter_address), args.backward_tiles};
+    const uint32_t final_tiles = args.final_tiles, final_width = args.final_width;
     const uint32_t final_free_credits =
         reduce_scatter_final_rows ? live_chunks - 1 : (row_chunks > 1 ? live_chunks - 1 : 0);
-    // (the thresholds' max; the zone pages my slots take)
-    uint32_t forward_threshold_max = 0, backward_threshold_max = 0, forward_zone_pages = 0, backward_zone_pages = 0;
-    for (uint32_t slot = 0; slot < forward_arrival_slots; ++slot) {
-        const uint32_t arrival = args.forward_arrival(slot);
-        const uint32_t threshold = moe_head_reduce_scatter_words::kArrivalThreshold.get(arrival);
-        forward_threshold_max = threshold > forward_threshold_max ? threshold : forward_threshold_max;
-        forward_zone_pages += moe_head_reduce_scatter_words::kArrivalZonePages.get(arrival);
-    }
-    for (uint32_t slot = 0; slot < backward_arrival_slots; ++slot) {
-        const uint32_t arrival = args.backward_arrival(slot);
-        const uint32_t threshold = moe_head_reduce_scatter_words::kArrivalThreshold.get(arrival);
-        backward_threshold_max = threshold > backward_threshold_max ? threshold : backward_threshold_max;
-        backward_zone_pages += moe_head_reduce_scatter_words::kArrivalZonePages.get(arrival);
-    }
-    // (zone-free signals sent a direction; final-block-free credits pushed)
-    uint32_t forward_zone_free_signals = 0, backward_zone_free_signals = 0, final_free_pushed = 0;
+    uint32_t final_tiles_written = 0, final_free_pushed = 0;
     volatile tt_l1_ptr uint32_t* final_free_counter =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.final_free_counter_address);
     // (latent_enabled: once every other chip's slice of my rows has landed (latent_counter: latent_sources arrivals a
@@ -715,85 +735,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             cb_pop_front(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
             ++prep_units_written;
         }
-        if (forward_slots_done < live_chunks * forward_arrival_slots) {
-            const uint32_t slot = forward_slots_done % forward_arrival_slots,
-                           arrival_chunk = forward_slots_done / forward_arrival_slots;
-            if (row_chunks > 1 && slot == 0 &&
-                arrival_chunk > forward_zone_free_signals) {  // (chunk arrival_chunk's first slot: chunk
-                                                              // arrival_chunk - 1's zone all read (popped) - +1 on
-                // the zone-free word of the port facing my forward upstream: it credits the upstream's sends)
-                if (cb_pages_reservable_at_back(reduce_scatter_arrival_forward_cb, reduce_scatter_zone_tiles_forward)) {
-                    // (only a core something lands on signals: one with only "nothing comes" slots runs ahead of
-                    // the credit - its signals would count for a slower one's)
-                    if (forward_threshold_max) {
-                        noc_semaphore_inc(
-                            get_noc_addr(
-                                moe_head_port_words::kNocXyX.get(args.forward_upstream_port),
-                                moe_head_port_words::kNocXyY.get(args.forward_upstream_port),
-                                args.zone_free_word),
-                            1);
-                    }
-                    ++forward_zone_free_signals;
-                }
-            } else {
-                const uint32_t arrival = args.forward_arrival(slot),
-                               threshold = moe_head_reduce_scatter_words::kArrivalThreshold.get(arrival),
-                               zone_pages = moe_head_reduce_scatter_words::kArrivalZonePages.get(arrival);
-                if (threshold == 0 || *forward_arrival_counter >= arrival_chunk * forward_threshold_max + threshold) {
-                    if (zone_pages) {
-                        cb_reserve_back(reduce_scatter_arrival_forward_cb, zone_pages);
-                        cb_push_back(reduce_scatter_arrival_forward_cb, zone_pages);
-                    }
-                    ++forward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
-                        reduce_scatter_zone_tiles_forward > forward_zone_pages) {  // (the chunk padded to the whole
-                        // zone: the compute pops it all, the next chunk's slots from the zone's start again)
-                        cb_reserve_back(
-                            reduce_scatter_arrival_forward_cb, reduce_scatter_zone_tiles_forward - forward_zone_pages);
-                        cb_push_back(
-                            reduce_scatter_arrival_forward_cb, reduce_scatter_zone_tiles_forward - forward_zone_pages);
-                    }
-                }
-            }
-        }
-        if (backward_slots_done < live_chunks * backward_arrival_slots) {
-            const uint32_t slot = backward_slots_done % backward_arrival_slots,
-                           arrival_chunk = backward_slots_done / backward_arrival_slots;
-            if (row_chunks > 1 && slot == 0 && arrival_chunk > backward_zone_free_signals) {
-                if (cb_pages_reservable_at_back(
-                        reduce_scatter_arrival_backward_cb, reduce_scatter_zone_tiles_backward)) {
-                    if (backward_threshold_max) {
-                        noc_semaphore_inc(
-                            get_noc_addr(
-                                moe_head_port_words::kNocXyX.get(args.backward_upstream_port),
-                                moe_head_port_words::kNocXyY.get(args.backward_upstream_port),
-                                args.zone_free_word),
-                            1);
-                    }
-                    ++backward_zone_free_signals;
-                }
-            } else {
-                const uint32_t arrival = args.backward_arrival(slot),
-                               threshold = moe_head_reduce_scatter_words::kArrivalThreshold.get(arrival),
-                               zone_pages = moe_head_reduce_scatter_words::kArrivalZonePages.get(arrival);
-                if (threshold == 0 || *backward_arrival_counter >= arrival_chunk * backward_threshold_max + threshold) {
-                    if (zone_pages) {
-                        cb_reserve_back(reduce_scatter_arrival_backward_cb, zone_pages);
-                        cb_push_back(reduce_scatter_arrival_backward_cb, zone_pages);
-                    }
-                    ++backward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
-                        reduce_scatter_zone_tiles_backward > backward_zone_pages) {
-                        cb_reserve_back(
-                            reduce_scatter_arrival_backward_cb,
-                            reduce_scatter_zone_tiles_backward - backward_zone_pages);
-                        cb_push_back(
-                            reduce_scatter_arrival_backward_cb,
-                            reduce_scatter_zone_tiles_backward - backward_zone_pages);
-                    }
-                }
-            }
-        }
+        forward.poll(live_chunks, args.forward_upstream_port, args.zone_free_word);
+        backward.poll(live_chunks, args.backward_upstream_port, args.zone_free_word);
         auto output_tile = [&](uint32_t index) {
             const uint32_t final_chunk = index / final_tiles, final_tile = index % final_tiles;
             uint32_t row, column;
@@ -866,8 +809,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     // Keep polling during later gate/up projections because the previous
     // chunk can still have a relay waiting for its input.
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
-           forward_slots_done < live_chunks * forward_arrival_slots ||
-           backward_slots_done < live_chunks * backward_arrival_slots ||
+           forward.pending(live_chunks) || backward.pending(live_chunks) ||
            final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
            latent_chunks_ready < latent_chunks || prep_units_written < prep_units) {
         invalidate_l1_cache();
@@ -956,16 +898,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     }
     noc_async_write_barrier();
     {  // re-arm my arrival counters (every increment of the call landed: each was waited to its final count)
-        if (forward_threshold_max) {
-            noc_semaphore_inc(
-                get_noc_addr(reinterpret_cast<uint32_t>(forward_arrival_counter)),
-                0u - live_chunks * forward_threshold_max);
-        }
-        if (backward_threshold_max) {
-            noc_semaphore_inc(
-                get_noc_addr(reinterpret_cast<uint32_t>(backward_arrival_counter)),
-                0u - live_chunks * backward_threshold_max);
-        }
+        forward.reset();
+        backward.reset();
         if (final_free_credits && args.final_block_readers) {
             noc_semaphore_inc(
                 get_noc_addr(reinterpret_cast<uint32_t>(final_free_counter)),

@@ -53,20 +53,11 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     namespace words = moe_head_reduce_scatter_words;  // (the unit / core words' fields, shared with the kernels)
     Args out = {u32(units.size())};
     for (const auto& unit : units) {
-        const uint32_t prefix_mask0 = reduce_scatter.compact_reduce_scatter_zones
-                                          ? reduce_scatter.prefix_mask(*downstream, 0, scatter_direction, unit.slot0)
-                                          : 0;
-        const uint32_t prefix_mask1 = reduce_scatter.compact_reduce_scatter_zones
-                                          ? reduce_scatter.prefix_mask(*downstream, 1, scatter_direction, unit.slot1)
-                                          : 0;
         out.push_back(
-            words::kUnitEntry.pack(unit.entry) | words::kUnitBlock.pack(unit.block) |
-            words::unit_zone_prefix_mask(0).pack(prefix_mask0) | words::unit_zone_prefix_mask(1).pack(prefix_mask1) |
+            words::kUnitEntry.pack(unit.entry) | words::kUnitBlock.pack(unit.block) | words::kUnitMask.pack(unit.mask) |
             words::kUnitPieces.pack(static_cast<uint32_t>(unit.pieces)));
         const auto [begin, end] = reduce_scatter.producer_range(unit, cores);
-        out.push_back(
-            words::kUnitSlot0.pack(unit.slot0) | words::kUnitSlot1.pack(unit.slot1) | words::kRangeBegin.pack(begin) |
-            words::kRangeEnd.pack(end));
+        out.push_back(words::kRangeBegin.pack(begin) | words::kRangeEnd.pack(end));
     }
     out.push_back(u32(cores.size()));
     for (const auto& [core_x, core_y] : cores) {
@@ -91,13 +82,7 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     }
     const int direction_index = static_cast<int>(direction);
     auto lands = [&](uint32_t at_position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection arrival_direction) {
-        const auto arrivals = reduce_scatter.arrivals(at_position, core_x, core_y);
-        for (const auto& scatter_arrival : arrivals[static_cast<int>(arrival_direction)]) {
-            if (scatter_arrival.threshold) {
-                return true;
-            }
-        }
-        return false;
+        return reduce_scatter.arrival_tiles(at_position, core_x, core_y, arrival_direction) != 0;
     };
     const uint32_t router_overlay_flag = sizing.router_overlays_zones ? 1 : 0;
     const ReduceScatterDirection opposite_direction = scatter_direction == ReduceScatterDirection::Forward
@@ -123,7 +108,6 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
              mailbox,
              direction_index == 0 ? arena_arg("arrf") : arena_arg("arrb"),
              engine_arrival_words[direction_index],
-             reduce_scatter.compact_reduce_scatter_zones ? 0u : reduce_scatter.core_block_tiles,
              engine_arrival_words.size() > 3 ? engine_arrival_words[3] : Arg(0u),
              zone_free + kZoneCreditWord,
              zone_free + kZoneFreeWord,
@@ -345,6 +329,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
         {names::kXGatherSteps, model.x_gather_steps()},
         {names::kTilesPerPacket, model.tiles_per_packet},
+        {names::kSharedExpertDestTiles, kDestTiles},
         {names::kChunkRowTiles, sizing.chunk_row_tiles},
         {names::kRowChunks, sizing.row_chunks},
         {names::kGatherLinks, model.gather_links},

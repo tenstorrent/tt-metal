@@ -80,18 +80,11 @@ using moe_head_words::Field;
 // index field; head_plan.cpp checks the cores a link)
 inline constexpr uint32_t kMaxPortCores = 128;
 
-// (a unit word: entry | block << 8 | zone prefix masks << 20 (4 bits a half) | pieces << 28)
-inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8};
-inline constexpr uint32_t kUnitZonePrefixMaskShift = 20, kUnitZonePrefixMaskBits = 4;
-constexpr Field unit_zone_prefix_mask(uint32_t half) {
-    return Field{kUnitZonePrefixMaskShift + kUnitZonePrefixMaskBits * half, kUnitZonePrefixMaskBits};
-}
-inline constexpr Field kUnitPieces{unit_zone_prefix_mask(2).shift, 1};
-// Each zone has at most one slot per TP block. Store both slots and
-// the half-open producer range in the same runtime argument.
-inline constexpr Field kUnitSlot0{0, 8}, kUnitSlot1{kUnitSlot0.end(), 8}, kRangeBegin{kUnitSlot1.end(), 8},
-    kRangeEnd{kRangeBegin.end(), 8};
-static_assert(kRangeEnd.end() == 32 && kMaxPortCores < kRangeEnd.limit());
+// One unit selects a block and the ring halves which send it. The second word bounds its producers.
+inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8}, kUnitMask{kUnitBlock.end(), 2},
+    kUnitPieces{kUnitMask.end(), 1};
+inline constexpr Field kRangeBegin{0, 8}, kRangeEnd{kRangeBegin.end(), 8};
+static_assert(kMaxPortCores < kRangeEnd.limit());
 
 // (a core word: NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27)
 inline constexpr Field kCoreNocX{0, 8}, kCoreNocY{kCoreNocX.end(), 8}, kCoreHalf{kCoreNocY.end(), 1};
@@ -117,11 +110,6 @@ inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.e
 // (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
 inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
 
-// (a matmul core's arrival slot word, per direction - head_engine_program.cpp reduce_scatter_column_dataflow_args,
-// shared_expert_column_dataflow.cpp: its threshold | its zone pages << 16)
-inline constexpr Field kArrivalThreshold{0, 16}, kArrivalZonePages{kArrivalThreshold.end(), 16};
-
-static_assert(kUnitBlock.end() <= kUnitZonePrefixMaskShift && kUnitPieces.shift == 28, "the unit word's layout");
 static_assert(kCoreHalf.end() <= kCoreIndex.shift && kCorePassColumns.end() == 32, "the core word's layout");
 static_assert(kCoreIndex.limit() == kMaxPortCores, "a core word's index: every port core");
 static_assert(kCountsBlocks == 4 && kPairCount1.end() == 32 && kCountsNoBlock == 0xFF, "the counts word's layout");
