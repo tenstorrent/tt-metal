@@ -769,26 +769,34 @@ What changed (all in tt-project/t1917/):
   WAIT_S (33600 s, so about 13:21 PST) is over: code 75.
 - Old watchers t1917-fw2-r3 and t1917-fw2-twin (run 7574) stopped with `ttp detach --stop` (rc 137, expected).
   New: `7644/t1917-fw3-r3` (K0 3, pid 3911542) and `7644/t1917-fw3-twin` (K0 1, pid 3913373).
-- `beat1917.sh` fixed (it died at 03:02 PST: "LIVE: unbound variable"); runs as `7644/t1917-beat2` (pid 3927805),
-  a progress note every 100 minutes, ends after 10 h or on `touch /home/smarton/fasth3/private/t1917/beat.stop`.
+- `beat1917.sh` fixed (it died at 03:02 PST: "LIVE: unbound variable"); runs as `7644/t1917-beat3` (pid 191816;
+  beat2 was stopped for a second fix: a waiter's 75 with a live restart job reads "not yet"), a progress note every
+  100 minutes (first about 05:46 PST), ends after 10 h or on `touch /home/smarton/fasth3/private/t1917/beat.stop`.
+- `again1917.sh <stem> <until> <command...>`: the same restart for the feed-check sender (`7644/t1917-r5d2`, pid 97191,
+  behind 7630/t1917-r5d, cap 09:15 PST) and the sheet job (`7644/t1917-sheetw2`, pid 98354, behind 7596/t1917-sheetw,
+  cap 09:44 PST): on 75 only, the same command again with a wait until 13:20 PST. sendr5d.sh sends no second job: it
+  ends with 75 only before its send, and `broker/r5d.rec` guards the rest.
+- 7547/t1917-mir-twin (the mirror of the twin's block state, 794 MB a pull, last good 00:36 PST) stopped with
+  `ttp detach --stop`: in route windows of minutes it could not end a pull and took the lane from the 26 MB
+  forward files. The twin's run on yyz2-c31u02 has no fresh state copy here; its box holds its own checkpoints.
 - `r5c2.sh` (`7644/t1917-r5c2`, pid 3914765): when the fl243 sender r5c (run 7596) ends with 75 at 07:36 PST it
   starts `sendr5.sh c` again with a wait until 13:20 PST; any other code of r5c is its own code.
 - `wake1917d.sh <soft> <hard>`: the wake probe now. New events: `rc-fw3-r3`, `dead-fw3-r3`, `rc-fw3-twin`,
-  `dead-fw3-twin`, `rc-r5c2`, `dead-r5c2`, `r3f4` (R3 forward 4 posted three ways, or half against fp32 posted 45
+  `dead-fw3-twin`, `rc-r5c2`, `dead-r5c2`, `rc-r5d2`, `dead-r5d2`, `rc-sheetw2`, `dead-sheetw2`, `r3f4` (R3 forward 4 posted three ways, or half against fp32 posted 45
   minutes ago), `all2`; then it runs wake1917c.sh. Switched off in wake-state-b (seen files): mir-r3, rc-r3, dead-r3,
-  rc-twin, dead-twin, table, all, stale-r3, rc-r5c.
-- Still alive from earlier runs: 7547/t1917-mir-twin, 7581/t1917-r5-start, 7596/t1917-r5c, 7596/t1917-sheetw (cap
-  09:44 PST, then 75), 7630/t1917-r5d (cap 09:15 PST, then 75).
+  rc-twin, dead-twin, table, all, stale-r3, rc-r5c, dead-r5c, rc-r5d, dead-r5d, rc-sheetw, dead-sheetw.
+- Still alive from earlier runs: 7581/t1917-r5-start, 7596/t1917-r5c (cap 07:36 PST), 7596/t1917-sheetw (cap
+  09:44 PST), 7630/t1917-r5d (cap 09:15 PST); each cap ends in 75 and its restart job takes over.
 - Notes: 04:04 PST times note (`$P/note-times-7644.txt`). ROWS.md has a state note of 04:05 PST.
 
 Next step (when the probe passes):
-1. `for n in fw3-r3 fw3-twin r5c2 beat2; do tail -3 tt-project/state/runs/7644/t1917-$n.log; done`, the tails of
+1. `for n in fw3-r3 fw3-twin r5c2 r5d2 sheetw2 beat3; do tail -3 tt-project/state/runs/7644/t1917-$n.log; done`, the tails of
    `runs/7596/t1917-{r5c,sheetw}.log` and `runs/7630/t1917-r5d.log`; `ls -t /home/smarton/fasth3/private/t1917 | head -20`.
 2. Event r3f4: put R3 forward 4 (and the final latent, three ways) into ROWS.md, bring the reading up to date (three
    readings per job, no verdict), `touch wake-state-b/seen-r3f4`. The pixel row of R3's decode (`pix-r3-half.txt`) and
    the sheet's third column come from sheetwait1917.sh when yyz2-c21u08 answers.
-3. r5d or sheetw ended with 75 (about 09:15 / 09:44 PST): start it again with a longer WAIT (see its header) and
-   switch its event off; a wake at the hard cap (09:20 PST) does this.
+3. The hard cap of the wait is 11:30 PST (the twin's forward 4 is due on its box about 11:05 PST): then write the
+   table with what is here; a row still out goes on waiting until at most 13:20 PST (the restart jobs' cap).
 4. When R1-R4 are whole (R4 needs the twin's forwards 2-4, forward 4 due about 11:05 PST on its box): final ROWS.md,
    ROWS note(s), rows-only reply to ltx-rt-mac, `ttp obligation receipt o942`, `touch .../beat.stop`, hand off done
    with the eight cells or `continue:` follow-ups. Due 14:00 PST 12-15.

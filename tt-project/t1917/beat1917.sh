@@ -11,18 +11,23 @@ P=/home/smarton/fasth3/private/t1917; D=/home/smarton/fasth3/data/t1917; R=tt-pr
 END=$(( $(date +%s) + ${BEAT_S:-36000} ))
 now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
 have() { [ -s "$1" ] && echo "$2" || echo "not yet"; }
-ended() { [ -e "$1.rc" ] && echo "$2 (code $(tr -dc 0-9 < "$1.rc"))" || echo "not yet"; }
+ended() {  # ended STEM TEXT [STEM of its restart job (again1917.sh, r5c2.sh)]: a 75 with a live restart job reads "not yet"
+  local x=$1
+  [ -e "$1.rc" ] || { echo "not yet"; return; }
+  if [ "$(tr -dc 0-9 < "$1.rc")" = 75 ] && [ -n "${3:-}" ]; then [ -e "$3.rc" ] || { echo "not yet (its wait was started again)"; return; }; x=$3; fi
+  echo "$2 (code $(tr -dc 0-9 < "$x.rc"))"
+}
 line() {
   local up="" down="" b w gone="" live=0
   for b in yyz2-d30u08 yyz2-c21u08 yyz2-d35u02 yyz2-c31u02; do
     if timeout 45 ssh -o BatchMode=yes -o ConnectTimeout=25 $b true 2> /dev/null; then up="$up $b"; else down="$down $b"; fi
   done
-  for w in 7644/t1917-fw3-r3 7644/t1917-fw3-twin 7596/t1917-sheetw 7596/t1917-r5c 7581/t1917-r5-start 7630/t1917-r5d; do
+  for w in 7644/t1917-fw3-r3 7644/t1917-fw3-twin 7596/t1917-sheetw 7596/t1917-r5c 7581/t1917-r5-start 7630/t1917-r5d 7644/t1917-r5c2 7644/t1917-r5d2 7644/t1917-sheetw2; do
     [ -e $R/$w.rc ] && continue
     if [ -s $R/$w.started ] && [ -d /proc/$(tr -dc 0-9 < $R/$w.started) ]; then live=$(( live + 1 )); else gone="$gone ${w#*/t1917-}"; fi
   done
   :
-  echo "ROWS per-forward read, progress: $(now), a timed note with no model run. Route from the project host, one ssh a box: answering:${up:- none}; not answering:${down:- none}. On the project host: lxr-fl half precision forward 4 $(have $D/r3/forward03.pt here), its sheet column $(ended $R/7596/t1917-sheetw ended); ErosMax stream half-precision bar $(have $P/note-r5-half.txt posted), its feed check (job r5d) $(have $P/note-r5d.txt posted); fl243 row $(ended $R/7596/t1917-r5c "sender ended"); fl107 half precision forwards 2-4 $(have $D/r4h/forward03.pt here). Each row posts by itself when its file arrives. Watchers alive: $live${gone:+; GONE with no exit code:$gone}."
+  echo "ROWS per-forward read, progress: $(now), a timed note with no model run. Route from the project host, one ssh a box: answering:${up:- none}; not answering:${down:- none}. On the project host: lxr-fl half precision forward 4 $(have $D/r3/forward03.pt here), its sheet column $(ended $R/7596/t1917-sheetw ended $R/7644/t1917-sheetw2); ErosMax stream half-precision bar $(have $P/note-r5-half.txt posted), its feed check (job r5d) $(have $P/note-r5d.txt posted); fl243 row $(ended $R/7596/t1917-r5c "sender ended" $R/7644/t1917-r5c2); fl107 half precision forwards 2-4: $(ls $D/r4h/forward0[123].pt 2> /dev/null | wc -l) of 3 here. Each row posts by itself when its file arrives. Watchers alive: $live${gone:+; GONE with no exit code:$gone}."
 }
 if [ "${BEAT_ONCE:-0}" = 1 ]; then line; exit 0; fi
 while :; do
