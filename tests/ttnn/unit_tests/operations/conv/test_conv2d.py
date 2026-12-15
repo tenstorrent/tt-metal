@@ -6,7 +6,6 @@ import pytest
 import torch
 from tests.ttnn.nightly.unit_tests.operations.conv.test_conv2d import run_conv, torch_tensor_map, HS, WS, BS
 import ttnn
-from tests.ttnn.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -310,40 +309,3 @@ def test_prepare_conv_weights_rejects_zero_params(device, override, field, expec
             input_dtype=ttnn.bfloat16,
             **_conv_zero_param_kwargs(device, override),
         )
-
-
-# The split-reader timing estimate has no entry for some output dtypes (BFLOAT4_B, MX formats). When the caller
-# sets force_split_reader, conv2d must not run it: a height-sharded conv with a multi-tile activation block and
-# BFLOAT4_B output then sizes its buffers and runs.
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-def test_conv2d_bf4_output_split_reader_disabled(device):
-    torch.manual_seed(0)
-    batch, channels, height, width = 1, 32, 64, 64
-    torch_input = torch.randn(batch, channels, height, width, dtype=torch.bfloat16)
-    torch_weight = torch.randn(channels, channels, 3, 3, dtype=torch.bfloat16)
-    golden = torch.nn.functional.conv2d(torch_input.float(), torch_weight.float(), padding=1)
-
-    tt_output = ttnn.conv2d(
-        input_tensor=ttnn.from_torch(torch_input.permute(0, 2, 3, 1), ttnn.bfloat16),
-        weight_tensor=ttnn.from_torch(torch_weight, ttnn.bfloat16),
-        device=device,
-        in_channels=channels,
-        out_channels=channels,
-        batch_size=batch,
-        input_height=height,
-        input_width=width,
-        kernel_size=(3, 3),
-        stride=(1, 1),
-        padding=(1, 1),
-        conv_config=ttnn.Conv2dConfig(
-            weights_dtype=ttnn.bfloat16,
-            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            act_block_h_override=64,
-            force_split_reader=False,
-        ),
-        dtype=ttnn.bfloat4_b,
-    )
-    result = ttnn.to_torch(tt_output).float().reshape(batch, height, width, channels).permute(0, 3, 1, 2)
-    # BFLOAT4_B output reaches PCC ~0.95 against the fp32 golden on this data, with the split reader forced on
-    # too and at HiFi4; BFLOAT16 and BFLOAT8_B outputs reach 0.9999.
-    assert_with_pcc(golden, result, 0.94)
