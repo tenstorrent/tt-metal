@@ -44,8 +44,8 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     v_endif;
 
     // IEEE sqrt(-inf) = NaN, where the pass-through above yields -inf. Opt-in because it is not
-    // free (always-on costs erfinv ~1.13x) and no production consumer can reach a -inf; only the
-    // test-only calculate_sqrt_custom wrapper turns it on.
+    // free and no production consumer can reach a -inf; only the test-only calculate_sqrt_custom
+    // wrapper turns it on.
     //
     // Exact bit pattern, and a literal +qNaN: `val < 0.0f` would claim -0.0 too (SFPSETCC reads
     // the sign bit) and a sign-carrying NaN would be negative, which a bf16 pack makes -inf.

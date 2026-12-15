@@ -15,6 +15,7 @@ from tests.ttnn.utils_for_testing import (
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     bf16_binade_samples,
     generate_float32_bits,
+    generate_bfloat16_bits_in_range,
     generate_float32_bits_in_range,
     flush_to_zero,
     to_float32_tt_tensor,
@@ -459,6 +460,23 @@ def test_erfinv(device):
         assert_allclose(expected_result=golden, actual_result=result, atol=3.4e-3, rtol=1.7e-3)
     else:
         assert_allclose(expected_result=golden, actual_result=result, atol=1e-7, rtol=1e-5)
+
+
+def test_erfinv_error_bound(device):
+    # Every bf16 in [-0.95, 0.95] as float32 input against the float64 erfinv, |err| <= max(1e-3, 2e-3 * |ref|)
+    # (Quasar: max |err| 6.2e-4, max relative err 4.5e-4 for |ref| > 0.05). ±1 return signed inf, NaN returns NaN.
+    x = generate_bfloat16_bits_in_range(-0.95, 0.95).float()
+    ref = torch.erfinv(x.double())
+    result = ttnn.to_torch(ttnn.erfinv(to_float32_tt_tensor(x, device))).double()
+    err = (result - ref).abs()
+    assert torch.all(err <= torch.clamp(2e-3 * ref.abs(), min=1e-3)), err.max()
+
+    edges = torch.tensor([[1.0, -1.0, float("nan"), -float("nan")] * 8], dtype=torch.float32)
+    edge_result = ttnn.to_torch(ttnn.erfinv(to_float32_tt_tensor(edges, device)))
+    assert torch.all(torch.isposinf(edge_result[:, 0::4])), edge_result
+    assert torch.all(torch.isneginf(edge_result[:, 1::4])), edge_result
+    assert torch.all(torch.isnan(edge_result[:, 2::4])), edge_result
+    assert torch.all(torch.isnan(edge_result[:, 3::4])), edge_result
 
 
 @pytest.mark.skipif(is_blackhole(), reason="tail accuracy measured on wormhole only")
