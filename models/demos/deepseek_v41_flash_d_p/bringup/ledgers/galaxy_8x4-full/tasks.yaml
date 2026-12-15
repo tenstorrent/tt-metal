@@ -3691,8 +3691,8 @@ tasks:
   - models.demos.deepseek_v41_flash_d_p.tt.indexer:TtIndexer.main_maxima
   - models.demos.deepseek_v41_flash_d_p.tt.indexer:two_level_fits
 - id: LF.1
-  title: 'OWNER 2026-12-15: a standing gate unit: one packed 4x2k-style chunk from the golden with every long-history path forced on (block top-k: main''s
-    maxima + two-level, the gather engine, long hiding), checked against the CPU golden within the existing limits'
+  title: 'OWNER 2026-12-15: two standing gate units for the long-history paths, one model load: (1) a packed chunk from the golden with every long-history
+    path forced on, vs the CPU golden; (2) self-consistency at real 262144 and 1024000 histories: each long path off vs on, every layer compared'
   step: perf
   role: perf
   device: true
@@ -3718,12 +3718,21 @@ tasks:
       (diagnostic: the engine and the gathers move data and must be byte-identical; the block top-k may differ at ties only: report the tie count). It must
       run in the gate''s ACCURACY load (the 40-layer one-load group with determinism / the golden checks), adding no model load. This is a test-only change:
       no model or fork code changes (if a forced path fails, STOP and report it with the evidence: that is a real bug for the overseer, not something to
-      work around). Gate: this test alone (size the gate to the change). results/LF.1_report.md: what is forced and how, the asserts that prove each path
-      ran, the per-segment errors vs limits, the diagnostic diffs, the unit''s run time. Measurement and code rules: NO change to the model''s behaviour
-      beyond what the task names. Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in
-      the report and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do not touch the MoE beyond what the task names (owner). No fork
-      regression suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r, never a dirty-file reset. Native C++ only for new device programs
-      (no prepared programs). At most 110 cores of a chip on matmul at the same time.'
+      work around). SECOND TEST, same task, same gate, the SAME 40-layer accuracy load (owner: no extra model load): tests/packed/test_long_paths_consistency.py:
+      at real histories 262144 and 1024000 (the agentic text at those positions, as the ladder''s 1M cell builds its history; the model switched in-process
+      to the serving mode DECODER_SKIP=decode as other gate units do, FIX.28), run the same chunk (single 8192 request AND a packed 4x2k chunk) twice on
+      the same state: (a) every long-history path OFF (block select off: the plain full top-k; the gather engine off; long hiding off) and (b) the shipped
+      defaults at that history (block top-k, engine, hiding on where their thresholds say). Compare every executed layer''s output and every served cache
+      write: the engine and the gathers move data, so byte-identical; the top-k may differ only at exact score ties: count them, and any difference NOT
+      explained by a tie fails the test. Assert each long path actually ran in (b) and did not in (a). Record lc_<case>_p<pos>_max_abs_diff, lc_<case>_p<pos>_tie_rows,
+      lc_<case>_p<pos>_paths_on. The off side is not ground truth; it is the exact path the golden verifies at short context, so the comparison isolates
+      what the long paths add at real offsets. No CPU golden, no new limit. Both tests together must add no model load to a standing gate''s accuracy group.
+      Gate: these two tests alone (size the gate to the change). results/LF.1_report.md: what is forced and how, the asserts that prove each path ran, the
+      per-segment errors vs limits, the diagnostic diffs, the unit''s run time. Measurement and code rules: NO change to the model''s behaviour beyond what
+      the task names. Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report
+      and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do not touch the MoE beyond what the task names (owner). No fork regression
+      suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r, never a dirty-file reset. Native C++ only for new device programs (no prepared
+      programs). At most 110 cores of a chip on matmul at the same time.'
   paths:
   - models/demos/deepseek_v41_flash_d_p/tests
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
@@ -3734,7 +3743,59 @@ tasks:
     cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
       DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
       DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py
     metrics:
       err_lf_seg*_layer_L*: <= limit
       err_lf_seg*_final_hidden: <= limit
       top5_overlap_lf_seg*: '>= limit'
+      lc_*_paths_on: == 1
+- id: PT.1
+  title: 'OWNER 2026-12-15: the indexer q-chunk probe test (tests/perf/test_iq1_qchunk_probe.py) still compares the strip-major maxima that were deleted:
+    repoint it at the current maxima path or retire it'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - LF.1
+  brief:
+    prior_work: IQ.1 (the q-chunk probe's origin), MW.1 (block_max_compute / block_max_bf16 deleted; main's block_max_output through the batched writer
+      is the default), TK.1.
+    details: 'Test-only. tests/perf/test_iq1_qchunk_probe.py checks ''the block path''s strip rows'', which no longer exist. Either repoint it at today''s
+      path (the q-chunk sweep''s score equality across q chunks plus main''s block maxima equality, the same intent) and run it once on the device, or retire
+      it if another test already covers the same thing (say which). Update the docstring and every reference (the model''s BREADCRUMBS / repo_map; tell
+      the overseer if a page lists it). Gate: the test itself (size the gate to the change); on the resident runner''s held model, no extra load. Measurement
+      and code rules: NO change to the model''s behaviour beyond what the task names. Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41
+      is a NON-MODEL CHANGE: list each in the report and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do not touch the MoE beyond what
+      the task names (owner). No fork regression suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r, never a dirty-file reset. Native
+      C++ only for new device programs (no prepared programs). At most 110 cores of a chip on matmul at the same time.'
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/PT.1_report.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_iq1_qchunk_probe.py
+    metrics: {}
+- id: WD.5
+  title: 'OWNER 2026-12-15: the op breakdown on the current head (WD.4''s method: the chunk time split and the per-op sections, serving path, 4x2k steady,
+    131072 and 1024000) for the calculator page'
+  step: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - PT.1
+  brief:
+    details: 'Measurement only, no code change: WD.4''s probe re-run on the current head (results/WD.4_report.md ''Re-run''); tables with tests/perf/wd2_tables.py
+      against WD.4''s record /scratch/dnijemcevic/wd4/wd4.json.gz. The block top-k is now main''s two-level call; block_gather / block_keys / block_max_bf16
+      no longer exist.'
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode WD1_POS=131072,1024000 WD1_CASES=4x2k WD1_KINDS=steady WD1_ENTRY=harness,serving WD1_PROF=4
+      WD1_OUT=/scratch/dnijemcevic/wd5/wd5.json.gz scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_wd1_chunk_time.py
+    metrics: {}
