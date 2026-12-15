@@ -680,7 +680,8 @@ def _export_from_entries(
     patch_hf_config: ConfigPatcher | None,
     model: Any | None = None,
 ) -> Path:
-    resolved = resolve_spec(spec, tuple(entries), model=model)
+    param_names = tuple(key for key, entry in entries.items() if entry.role == "param")
+    resolved = resolve_spec(spec, param_names, model=model)
     written = _validate_export(resolved.rules, entries, dtype, source=source, caller=caller)
     ordered_spec = HfSpec(
         rules=_order_rules(resolved.rules),
@@ -722,13 +723,13 @@ def export(
     """
     _check_rank_zero("export")
     check_spec_kind(model, spec)
-    infos = dcp.inspect_model(model, roles=("param",))
+    infos = dcp.inspect_model(model, roles=("param", "buffer"))
     return _export_from_entries(
         infos,
         spec,
         out_dir,
         lambda ordered_names: dcp.canonical_parameters(
-            model, names=ordered_names, roles=("param",), preserve_order=True
+            model, names=ordered_names, roles=("param", "buffer"), preserve_order=True
         ),
         source="model",
         caller="export",
@@ -750,8 +751,9 @@ def export_from_checkpoint(
     dtype: np.dtype | type | None = None,
     patch_hf_config: ConfigPatcher | None = None,
 ) -> Path:
-    """Write the model parameters of the DCP checkpoint at *ckpt_dir* as a HuggingFace model directory, on the host
-    with no device: the offline counterpart of :func:`export`, for runs sharded over many devices or hosts.
+    """Write the model parameters (and any mapped buffers) of the DCP checkpoint at *ckpt_dir* as a HuggingFace model
+    directory, on the host with no device: the offline counterpart of :func:`export`, for runs sharded over many devices
+    or hosts.
 
     *spec* is an :class:`HfSpec`, a ``(ModelClass, config)`` pair where ``ModelClass`` defines ``hf_spec``, or a
     callable ``parameter_names -> HfSpec``. An explicit *patch_hf_config* mutates the copied ``config.json`` dict in
@@ -761,18 +763,28 @@ def export_from_checkpoint(
     _check_rank_zero("export_from_checkpoint")
     check_spec_kind(None, spec)
     index = dcp.read_index(str(ckpt_dir))
-    params = {
+    entries = {
         key[len(_MODEL_PREFIX) :]: entry
         for key, entry in index.entries.items()
-        if key.startswith(_MODEL_PREFIX) and entry.role == "param"
+        if key.startswith(_MODEL_PREFIX) and entry.role in ("param", "buffer")
     }
+    buffer_keys = {
+        live[len(_MODEL_PREFIX) :]
+        for key, entry in entries.items()
+        if entry.role == "buffer"
+        for live in (f"{_MODEL_PREFIX}{key}", *entry.live_keys)
+        if live.startswith(_MODEL_PREFIX)
+    }
+
+    def _make_stream(ordered_names: tuple[str, ...]) -> Iterable[tuple[str, np.ndarray]]:
+        iter_role = None if any(name in buffer_keys for name in ordered_names) else "param"
+        return dcp.iter_canonical(str(ckpt_dir), role=iter_role, names=ordered_names, preserve_order=True, index=index)
+
     return _export_from_entries(
-        params,
+        entries,
         spec,
         out_dir,
-        lambda ordered_names: dcp.iter_canonical(
-            str(ckpt_dir), role="param", names=ordered_names, preserve_order=True, index=index
-        ),
+        _make_stream,
         source="checkpoint",
         caller="export_from_checkpoint",
         dtype=dtype,

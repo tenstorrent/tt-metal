@@ -137,8 +137,8 @@ class DeepSeekBlock(AbstractModuleBase):
         else:
             self.ffn = build_moe_ffn(config)
             self.ffn._debug_layer_id = layer_id
-        self.attn_norm = RMSNormLayer(config.dim)
-        self.ffn_norm = RMSNormLayer(config.dim)
+        self.attn_norm = RMSNormLayer(config.dim, epsilon=config.rms_norm_eps)
+        self.ffn_norm = RMSNormLayer(config.dim, epsilon=config.rms_norm_eps)
 
     def forward(self, x: ttml.autograd.Tensor, mask: ttml.autograd.Tensor = None) -> ttml.autograd.Tensor:
         # `mask` is accepted (and unused) only to satisfy the shared block(input, mask)
