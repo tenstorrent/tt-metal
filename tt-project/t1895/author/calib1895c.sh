@@ -50,6 +50,8 @@ one() {
   [ -e $L/eps.json ] && return 0
   [ -e $L/FAILED ] && return 6
   mkdir -p $L
+  # the lane's dense clip of this scene counts only once its hash check says the four re-made clips equal the frozen ones
+  grep -q "^CHECK1895C $sc: all four clips equal" /home/smarton/fasth3/data/flash-sol/a-fl-acceptance/remake/$sc.check 2>/dev/null || { say "$C: waits, remake/$sc.check does not say all four clips equal"; return 75; }
   bad() { say "$C FAILED: $*"; echo "$(date -u +%FT%TZ) $*" > $L/FAILED; return 6; }
   st=$($SSH $ROWS "if [ -e $DST/eps.json ]; then echo eps; elif [ -e $DST/BOXFAILED ]; then echo failed; elif [ -e $DST/box.lock ] && ! flock -n $DST/box.lock true; then echo running; else echo none; fi" < /dev/null) || return 75
   if [ "$st" = none ] || [ "$st" = failed ]; then

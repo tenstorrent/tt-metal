@@ -685,3 +685,42 @@ After six: `bash author/final1895c.sh run`.
 
 **yyz2-c31u02:** nothing starts before the coordinator passes on Quad's free note; then the two ex5 decodes on cores
 6-31 only (see the 10:55 PST addendum for the commands).
+
+## Addendum 11:20 PST 12-15 (run 7675, last): all 12 clips bit-equal, ex5 decodes started, watch and final step run by themselves
+
+- **Cohort clips made again on yyz2-c21u08 (broker jobs ex4m, ex2m, ex5m, each rc 0, about 200 s):** `remake/ex4.check`,
+  `ex2.check`, `ex5.check` each say all four clips equal to the frozen ones (lossless frames sha256 = frozen
+  frames_sha256, mp4, sound, noise, latent). `note1895c.sh` sent the ROWS note to ltx-rt-mac (68152638d457d357) and set
+  `remake/CHAIN-SEEN`. The lane's `out/t1895<scene>-served/frames/*.yuv` are what the calibration reads.
+- **Rows rig on yyz2-c21u08 proved:** `author/stage1895cal.sh proof` gave `PROOF1895C equal`
+  (`/home/smarton/fasth3/data/t1895-author/rows/proof-c21u08/PROOF.txt`): one calibration of ex4-s45 there equals the
+  frozen calib1.json in every value (the four `path` leaves name the lane folder and are left out of the compare).
+- **Free note for yyz2-c31u02 (Quad 9cd6e51f309d11f3, passed on 11:11 PST):** both ex5 decodes started 11:13 PST as
+  `ref-ex5-s45c` (cores 6-17, 12 threads) and `ref-ex5-s46c` (cores 18-31, 14 threads), detach dir
+  `/mnt/raid/smarton/fasth3-t1895/detach`, mirror in run 7675. Clips expected about 13:15 PST (to 13:30 PST). Quad's next
+  window there: not before about 13:20 PST, with a heads-up and our yes first. Task 1917 runs on cores 0,3,32,35.
+- **Runs by itself now (project host, detached in run 7675):** `calwatch` = `author/calib1895c.sh watch` over the five open
+  cases (ex4-s46 on yyz2-c21u08, ex2 pair on yyz2-d26u08, ex5 pair on yyz2-c31u02): calibrates each case when its clip
+  ends (only when `remake/<scene>.check` says all four equal: guard added in `one`), posts a note and an o937 line every
+  2 h; at most 30 h. `finalwait` = `author/final1895c.sh wait`: once six `rows/<case>/eps.json` are here it freezes
+  RULE-v2-author on the box and writes the six case records and `rows/final/FINAL.txt`; it posts nothing.
+  `copy1895b` still copies each saved forward to `/home/smarton/fasth3/data/t1895-author/state/<case>/`.
+- **Probe (`probe1895.sh <epoch>`):** wakes on a FAILED file; on the end of `finalwait`; on the end of `calwatch` when
+  `finalwait` does not run; on a render job that ended or died while `calwatch` does not run; on a dead copy job; at the
+  epoch. A render's end alone wakes nothing while the watch runs.
+- **Notes sent this run:** plan c95995f52a5addbb, hash rows 68152638d457d357, times 3f0e658e5d2d00d8 (to ltx-rt-mac; the
+  times note was 911 characters, 11 over our 900 limit: keep the next ones shorter and count before sending);
+  2d7e86616e23bf3f to tt-buddy (our CPU renders on yyz2-d26u08 and yyz2-c31u02, a heads-up asked before a reboot).
+- **Times:** ex5 pair about 13:15 PST 12-15; ex4 s46 forwards end about 18:04 PST, clip about 19:15 PST 12-15; ex2 s46
+  forwards about 03:22 PST 12-16, clip about 05:30 PST; ex2 s45 slower in its first blocks (block 4 at 1340 s), between
+  05:30 and 12:00 PST 12-16: read its run.log for a firmer time and send it.
+- **Next wake (first after 12:40 PST):** (1) from `/home/smarton/tt-buddy-work`: `tt-project/harness/bin/box-claim --show`;
+  where no other project holds the box, `box-claim yyz2-d26u08 FastH3 --what other --until <end of the ex2 pair, at most
+  48 h> --note "<the renders>"` and the same for yyz2-c31u02 until the ex5 decodes end; release each when no FastH3 job
+  computes there; never change another project's hold; a refusal is noted, not retried. (2) Read `calwatch.log`,
+  `rows/*/eps.json`; send ltx-rt-mac a short `ROWS a-fl acceptance author, times:` note if a time moved. (3) When
+  `finalwait` has ended: read `rows/final/FINAL.txt`, send the author rows (calibration, frozen author rule, six A-R
+  case rows; no verdict) as notes under 900 characters each via `ttp note --reply 72d013482ae29cd5`, record the o937
+  receipt with the sha256 lists, mark cells author-refs and note-ltx-rt-mac done. (4) A long render moved to yyz2-c31u02
+  needs first a ROWS times note with its end time.
+- Order o948 (ErosMax fast teeth, lips, knit) does not touch this task: nothing changed for it.
