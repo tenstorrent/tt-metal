@@ -196,6 +196,7 @@ def test_cold_vs_restored(mesh_device, tmp_path):
     cold = run(b, True)
     rt.host_prefix = cache
     pages = os.environ.get("DNIJ_RESTORE_PAGES") == "1"  # DS41F-0178 #1: the slot caches restored from their pages
+    xpages = pages and os.environ.get("DNIJ_RESTORE_XPAGES") == "1"  # #1b: the export rows by page copy too
     cold_pages = _slot_pages(rt, kv, len(b)) if pages else None
     run(a, False)
     run([v ^ 1 for v in a], False)  # displace the slot: no accidental success via untouched private rows
@@ -217,6 +218,7 @@ def test_cold_vs_restored(mesh_device, tmp_path):
     hp = rt.host_prefix
     if pages:  # (the pages were captured when a computed the chunks: both restores of b take the paged path)
         assert hp.pages["hit"] == 2 and hp.pages["fallback"] == 0, hp.pages
+        assert hp.pages["xpaged"] == (hp.pages["hit"] if xpages else 0), hp.pages
         _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "warm")
         print(f"restore pages after warm: {hp.pages}; slot pages identical", flush=True)
     else:
@@ -248,6 +250,7 @@ def test_cold_vs_restored(mesh_device, tmp_path):
                 assert got[key] == want[key], ("devcache", boundary, restored, key)
         if pages:
             assert hp.pages["hit"] - ph == 2 and hp.pages["fallback"] == 0, (ph, hp.pages)
+            assert hp.pages["xpaged"] == (hp.pages["hit"] if xpages else 0), hp.pages
             _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "warm2")
             print(f"restore pages after warm2: {hp.pages}; slot pages identical", flush=True)
     if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":

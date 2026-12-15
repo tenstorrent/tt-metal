@@ -23,15 +23,21 @@ stored 32 times; its entries and keys still come from the gathered record (``exp
 
 from __future__ import annotations
 
+import functools
 import os
 
 import ttnn
 
 ENV_PAGES = "DNIJ_RESTORE_PAGES"
+ENV_XPAGES = "DNIJ_RESTORE_XPAGES"  # 1 (with DNIJ_RESTORE_PAGES=1): the CP2 export rows by page copy too (export_paged)
 
 
 def enabled() -> bool:
     return os.environ.get(ENV_PAGES, "0") == "1"
+
+
+def xpages_enabled() -> bool:
+    return os.environ.get(ENV_XPAGES, "0") == "1"
 
 
 def _pc():
@@ -186,3 +192,97 @@ def export_restored(rt, st, kv, slot: int, start: int, xe: dict, xk: dict, nk: d
             if k8 is not None:
                 ttnn.deallocate(k8)
     return nxk
+
+
+# ---- DS41F-0178 #1b (12-15) DNIJ_RESTORE_XPAGES=1: a restored chunk's export rows by page copy as well -----------------
+# export_restored writes each source's CP2 entry halves with update_padded_kv_cache (bf16 ROW_MAJOR; every chip lands on
+# local row r, RmWriter) and its keys with to_layout + typecast + fill_cache_for_user_ (bfp8 TILE): ~45 ops a chunk, after
+# 8 + 4 slices of the gathered record. All are whole-page copies into tensors that hold the same bytes on every chip
+# (kv_export: init_kvpe_cache, replicated): an RM entry row is one 1 KiB page, a key tile row is 4 bfp8 tiles. So the
+# gathered record (``_replicated``'s ``full``: the same rows on every chip) is copied straight into the export pages: the
+# entries from the 512-wide buffer, the keys after ONE tilize + bfp8 typecast of the whole 128-wide buffer (bfp8_b shares an
+# exponent only within a row's 16-value group, so a row encodes alike wherever it sits; every block starts on a tile row).
+
+_T = 32
+
+
+@functools.lru_cache(maxsize=4096)
+def _chip_runs(e0: int, n: int, ic: int, S2: int) -> tuple:
+    from models.demos.deepseek_v3_d_p.tt.v41.kv_export import idx_chip_runs
+
+    return tuple(
+        (int(row), tuple((int(lo), int(hi)) for lo, hi in blocks)) for row, blocks in idx_chip_runs(e0, n, ic, S2)
+    )
+
+
+@functools.lru_cache(maxsize=4096)
+def _block_writes(e0: int, n: int, ic: int, S2: int) -> tuple:
+    from models.demos.deepseek_v3_d_p.tt.v41.kv_export import idx_block_writes
+
+    return tuple((int(lo), int(hi), int(row)) for lo, hi, row in idx_block_writes(e0, n, ic, S2))
+
+
+def _tiles(idx_t, b: int, src_row: int, dst_row: int, rows: int) -> tuple:
+    """(idx tensor, src tile page, dst tile page, tile pages) of ``rows`` key rows at ``src_row`` of the tilized record into
+    rows [dst_row, + rows) of batch ``b`` (TILE pages in row-major tile order: (b TR + tile row) TW + tile column)."""
+    if src_row % _T or dst_row % _T or rows % _T:
+        raise RuntimeError(f"restore xpages: key rows {src_row} -> {dst_row} x {rows} are not on tile rows")
+    TR, TW = int(idx_t.shape[2]) // _T, int(idx_t.shape[3]) // _T
+    return (idx_t, src_row // _T * TW, (b * TR + dst_row // _T) * TW, rows // _T * TW)
+
+
+def export_segments(rt, st, kv, slot: int, start: int, ents: dict, keys: dict, ic: int) -> tuple:
+    """Pure geometry: ([(ent tensor, src row page, dst row page, pages)], [(idx tensor, src tile page, dst tile page,
+    pages)]) of the chunk at ``start``. ``ents`` {("xe", layer, half): (first row, rows)} and ``keys`` {("xk" | "nk",
+    layer): (first row, rows)} place the pieces in the gathered 512- / 128-wide record. Entries: half c of source i into
+    rows [c S2 + e0 / 2, + n / 2) of batch ent_batch(slot, i) (as _write_entry_halves). Keys "xk" (the record's keys in
+    idx_chip_order) one chip run at a time (as _write_keys_runs); keys "nk" (natural order) one block at a time
+    (idx_block_writes: what _write_idx_blocks and _write_keys_cp2's chip-major halves both land)."""
+    exp = kv.export
+    eseg, kseg = [], []
+    for i in rt.sources:
+        ratio = int(st.compress[i].ckv.ratio)
+        n, e0 = rt.chunk_size // ratio, int(start) // ratio
+        if e0 + n > exp.max_seq_len // ratio or e0 % _T or n % (2 * _T):
+            raise RuntimeError(f"restore xpages: layer {i} rows [{e0}, {e0 + n}) (ratio {ratio})")
+        ent, idx_t = (exp.ent2, exp.idx2) if ratio == 2 else (exp.ent1, exp.idx1)
+        b, S2 = int(exp.ent_batch(slot, i)), exp.max_seq_len // ratio // 2
+        R = int(ent.shape[2])
+        for c in (0, 1):
+            o, m = ents[("xe", i, c)]
+            if m != n // 2:
+                raise RuntimeError(f"restore xpages: layer {i} half {c} has {m} rows, want {n // 2}")
+            eseg.append((ent, int(o), b * R + c * S2 + e0 // 2, n // 2))
+        if ("xk", i) in keys:
+            o, m = keys[("xk", i)]
+            off = 0
+            for row, blocks in _chip_runs(e0, n, ic, S2):
+                cnt = sum(hi - lo for lo, hi in blocks)
+                kseg.append(_tiles(idx_t, b, int(o) + off, row, cnt))
+                off += cnt
+        else:
+            o, m = keys[("nk", i)]
+            for lo, hi, row in _block_writes(e0, n, ic, S2):
+                kseg.append(_tiles(idx_t, b, int(o) + lo, row, hi - lo))
+        if m != n:
+            raise RuntimeError(f"restore xpages: layer {i} keys have {m} rows, want {n}")
+    return eseg, kseg
+
+
+def export_paged(rt, st, kv, slot: int, start: int, full512, ents: dict, full128, keys: dict) -> tuple:
+    """The chunk's CP2 export rows from the gathered record (``full512`` / ``full128``: _replicated's buffers, not
+    consumed) by page copy: (page_copy_many calls, sources whose keys came in idx_chip_order)."""
+    from models.demos.deepseek_v3_d_p.tt.v41.kv_export import index_split_chunk
+
+    eseg, kseg = export_segments(rt, st, kv, slot, start, ents, keys, index_split_chunk())
+    calls = _grouped([(full512, t, s0, d0, n) for t, s0, d0, n in eseg], 1)
+    t = ttnn.to_layout(full128, ttnn.TILE_LAYOUT)
+    try:
+        k8 = ttnn.typecast(t, ttnn.bfloat8_b)
+    finally:
+        ttnn.deallocate(t)
+    try:
+        calls += _grouped([(k8, it, s0, d0, n) for it, s0, d0, n in kseg], 1)
+    finally:
+        ttnn.deallocate(k8)
+    return calls, sum(1 for k in keys if k[0] == "xk")

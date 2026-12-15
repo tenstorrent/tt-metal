@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Experimental dnij H2-only retention: each full encoder chunk is an independent restore unit."""
 
+import functools
 import os
 import time
 
@@ -167,6 +168,16 @@ class _DevCache:
         )
 
 
+@functools.lru_cache(maxsize=4096)
+def _chip_order(e0: int, kn: int, ic: int, S2: int):
+    """kv_export.idx_chip_order as a long tensor, memoized (DS41F-0178 12-15: built every restore it cost ~0.1-0.2 ms a
+    source on the host, ~0.8 ms of a 6 ms paged restore; the permutation depends on the chunk's place only). Read-only.
+    """
+    from models.demos.deepseek_v3_d_p.tt.v41.kv_export import idx_chip_order
+
+    return torch.tensor(idx_chip_order(e0, kn, ic, S2), dtype=torch.long)
+
+
 class _Lazy:
     """A host row block built only if it is needed (DNIJ_RESTORE_LAZY, DS41F-0178 12-13): ``shape`` without the copy. A
     device record cache hit reads only the blocks' row counts, so the export carries' chip-major halves (a permute +
@@ -317,7 +328,7 @@ class HostPrefix:
         from . import restore_pages
 
         self._pages = restore_pages.enabled() and self.devcache is not None
-        self.pages = {"hit": 0, "miss": 0, "captured": 0, "full": 0, "fallback": 0}
+        self.pages = {"hit": 0, "miss": 0, "captured": 0, "full": 0, "fallback": 0, "xpaged": 0}
 
     def bind(self, kv):
         # Identity is the live runtime + allocation, not a path or a guessed model name. No persistent/shared cache.
@@ -550,7 +561,7 @@ class HostPrefix:
         rt = self.rt
         if getattr(rt, "_export_windows_restored", None) is None or _model_tt() is None:
             return []
-        from models.demos.deepseek_v3_d_p.tt.v41.kv_export import cp2_split, idx_chip_order, index_split_chunk
+        from models.demos.deepseek_v3_d_p.tt.v41.kv_export import cp2_split, index_split_chunk
 
         if not cp2_split():
             return []
@@ -570,10 +581,10 @@ class HostPrefix:
                 ratio, ic = rt.chunk_size // kn, index_split_chunk()
                 e0, S2 = (end - rt.chunk_size) // ratio, self.kv.export.max_seq_len // ratio // 2
                 if kw == 128 and kn * ratio == rt.chunk_size and not (e0 % (2 * ic) == 0 and kn % (2 * ic) == 0):
-                    order = torch.tensor(idx_chip_order(e0, kn, ic, S2), dtype=torch.long)
+                    oa = (int(e0), int(kn), int(ic), int(S2))  # (12-15: the order is memoized, made on a miss only)
 
-                    def keys(kp=kp, kn=kn, kw=kw, order=order):
-                        return kp.reshape(kn, kw).index_select(0, order).contiguous()
+                    def keys(kp=kp, kn=kn, kw=kw, oa=oa):
+                        return kp.reshape(kn, kw).index_select(0, _chip_order(*oa)).contiguous()
 
                     out.append((("xk", i), _Lazy((kn, kw), keys) if lazy else keys()))
             if lazy:  # (DNIJ_RESTORE_LAZY: the same halves, made by _replicated only on a device record cache miss)
@@ -761,8 +772,8 @@ class HostPrefix:
         self.pages["hit"] += 1
         return {k: self.devcache.get(("pg", h, k)) for k in classes}
 
-    def _bulk_export(self, st, parts, nkv, end, prof=None, rec=None) -> dict:
-        """DNIJ_RESTORE_PAGES: ``_bulk`` of the export's pieces only -- each source's CP2 entry halves ("xe", layer, c),
+    def _export_groups(self, st, parts, nkv, end, rec=None) -> dict:
+        """{width: [(key, host rows, device shape)]} of the export's pieces: each source's CP2 entry halves ("xe", layer, c),
         its keys in the export's chip order ("xk", layer; DNIJ_RESTORE_XK) or else its natural keys ("nk", layer)."""
         lazy = rec is not None and self.devcache is not None and _flag(ENV_LAZY, "0")
         carries = self._export_carries(parts, nkv, [], entries=True, windows=False, lazy=lazy, end=end)
@@ -774,9 +785,34 @@ class HostPrefix:
             if i not in have:
                 p = parts[2 * j + 1]
                 groups.setdefault(int(p.shape[-1]), []).append((("nk", i), p.reshape(-1, p.shape[-1]), tuple(p.shape)))
+        return groups
+
+    def _gather_export(self, st, parts, nkv, end, prof=None, rec=None) -> dict:
+        """DNIJ_RESTORE_XPAGES: {width: (gathered buffer, {key: (first row, rows)})} -- _bulk_export without the slices
+        (restore_pages.export_paged copies the pages straight out of the buffers). Same device record cache keys."""
+        out = {}
+        try:
+            for width, items in self._export_groups(st, parts, nkv, end, rec=rec).items():
+                full, offs = _replicated(
+                    self.rt.mesh_device,
+                    [h for _, h, _ in items],
+                    width,
+                    prof,
+                    cache=self.devcache,
+                    key=None if rec is None else (rec, width, len(items), "x"),
+                )
+                out[width] = (full, {k: (o, int(h.shape[0])) for (k, h, _), o in zip(items, offs)})
+        except BaseException:
+            for full, _ in out.values():
+                ttnn.deallocate(full)
+            raise
+        return out
+
+    def _bulk_export(self, st, parts, nkv, end, prof=None, rec=None) -> dict:
+        """DNIJ_RESTORE_PAGES: ``_bulk`` of the export's pieces only (``_export_groups``), one device tensor a piece."""
         dev = {}
         try:
-            for width, items in groups.items():
+            for width, items in self._export_groups(st, parts, nkv, end, rec=rec).items():
                 full, offs = _replicated(
                     self.rt.mesh_device,
                     [h for _, h, _ in items],
@@ -805,6 +841,16 @@ class HostPrefix:
         from . import restore_pages
 
         rt = self.rt
+        if restore_pages.xpages_enabled():
+            if not self._restore_xpaged(st, kv, slot, start, end, recs, parts, nkv, key, prof):
+                return False
+            for i in rt.layer_ids:
+                if i in rt.decoder_set:
+                    st.window[i].skip(start, end)
+            previous = st.history[:start] if start else ids[:0]
+            st.load_tokens(torch.cat((previous, ids)).long())
+            prof.mark("history")
+            return True
         dev = self._bulk_export(st, parts, nkv, end, prof=prof, rec=key)
         xe, xk, nk = {}, {}, {}
         for k in list(dev):
@@ -839,6 +885,34 @@ class HostPrefix:
         previous = st.history[:start] if start else ids[:0]
         st.load_tokens(torch.cat((previous, ids)).long())
         prof.mark("history")
+        return True
+
+    def _restore_xpaged(self, st, kv, slot, start, end, recs, parts, nkv, key, prof) -> bool:
+        """DNIJ_RESTORE_XPAGES: the slot caches from their pages and the export rows from the gathered record, both by
+        page copy (restore_pages.restore + export_paged). False, with nothing written, when a piece is missing."""
+        from . import restore_pages
+
+        rt = self.rt
+        g = self._gather_export(st, parts, nkv, end, prof=prof, rec=key)
+        try:
+            ents = g[512][1] if 512 in g else {}
+            keys = g[128][1] if 128 in g else {}
+            ok = set(g) == {512, 128} and all(("xe", i, c) in ents for i in rt.sources for c in (0, 1))
+            ok = ok and all(("xk", i) in keys or ("nk", i) in keys for i in rt.sources)
+            ok = ok and all(t.is_allocated() for t in recs.values())
+            if not ok:
+                self.pages["fallback"] += 1
+                return False
+            restore_pages.restore(rt, st, start, end, recs)
+            prof.mark("pages")
+            _, nxk = restore_pages.export_paged(rt, st, kv, slot, start, g[512][0], ents, g[128][0], keys)
+            self.xk_written += nxk
+            self.pages["xpaged"] += 1
+            prof.mark("export")
+        finally:
+            for full, _ in g.values():
+                if full.is_allocated():
+                    ttnn.deallocate(full)
         return True
 
     def _restore_writes(
