@@ -1,0 +1,62 @@
+name: "[test] build-docs filter"
+
+on:
+  push:
+    branches:
+      - "mchiou/0-build-docs-filter-test*"
+
+jobs:
+  skip-models:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: models/demos/llama3/tt/model.py
+  skip-tt-train:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tt-train/sources/ttml/ops/unary_ops.cpp
+  skip-tools:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tools/tracy/process_ops_logs.py
+  skip-metalium-tests:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tests/tt_metal/tt_metal/test_bcast.cpp
+  skip-requirements:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tt_metal/python_env/requirements-dev.txt
+  skip-docs-only:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: docs/source/ttnn/ttnn/api.rst
+  run-ttnn:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: ttnn/cpp/ttnn/operations/eltwise/unary/unary_nanobind.cpp
+  run-metalium:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tt_metal/api/tt-metalium/workload/legacy/host_api.hpp
+  run-llk:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_common_api.h
+  run-cmake:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: ttnn/CMakeLists.txt
+  run-ttnn-tests:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: tests/ttnn/docs_examples/examples_mapping.py
+  run-build-workflow:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: .github/workflows/build-artifact.yaml
+  run-docs-and-models:
+    uses: ./.github/workflows/zz-build-docs-filter-case.yaml
+    with:
+      files: |-
+        docs/source/ttnn/ttnn/api.rst
+        models/demos/llama3/tt/model.py
