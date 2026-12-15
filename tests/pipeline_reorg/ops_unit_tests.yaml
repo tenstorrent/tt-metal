@@ -470,7 +470,9 @@
   category: ccl
 
 - name: Galaxy CCL tests
-  cmd: pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+  cmd: |
+    pytest tests/nightly/tg/ccl --ignore tests/nightly/tg/ccl/moe
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     wh_galaxy:
       timeout: 60
@@ -492,7 +494,10 @@
   category: ccl
 
 - name: BH Galaxy CCL tests
-  cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+  cmd: |
+    pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly tests/ttnn/integration_tests/wan2_2/test_all_gather_minimal_matmul_variable_chunks_bh.py
+    pytest tests/nightly/tg/ccl/test_minimal_matmul_strided_reduce_scatter_async.py -k 4x2_submesh_pair
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='MinimalMatmulStridedReduceScatterProgramsTest.*'
   skus:
     bh_galaxy:
       timeout: 40
@@ -711,6 +716,21 @@
   cmd: |
     TT_MESH_GRAPH_DESC_PATH=tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/bh_qb_1_4_ring_ring.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -v --timeout=600 || exit $?
     TT_MESH_GRAPH_DESC_PATH=tt-train/configs/mgd/bh_1_4_line_line.textproto pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_line_bh.py tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/test_all_to_all_matmul_perf_bh.py -v --timeout=600
+  skus:
+    bh_quietbox_2:
+      timeout: 25
+  owner_id: U0BCCPS862F # Milan Alimpic
+  team: ttnn
+  budget_type: e2e
+  category: dp_op_unit_tests
+
+- name: ttnn indexer_fused tests (QB2)
+  # ttnn.experimental.indexer_fused, the fused sparse MLA indexer stem. The whole QuietBox 2 as a TP group of 4: every
+  # cell the box can run vs a torch reference (FABRIC_2D_TORUS_XY, FABRIC_2D, FABRIC_2D_TORUS_X / _Y; Ring and Linear
+  # along TP), the refusals, the one-row-block L1 limit, and the Kimi K3.1 / GLM-5.3 device-time gates on the TP ring
+  # and the TP line at three chunk sizes (real-time profiler, fail only on a regression). The Galaxy 4x4 layouts run by
+  # hand (indexer_fused/galaxy/run_galaxy_4x4.sh).
+  cmd: pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -v --timeout=600
   skus:
     bh_quietbox_2:
       timeout: 25
