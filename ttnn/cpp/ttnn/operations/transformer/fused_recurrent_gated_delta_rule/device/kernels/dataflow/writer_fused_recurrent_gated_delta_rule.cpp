@@ -30,8 +30,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include "../fused_recurrent_gdn_cb.hpp"
 #include "../fused_recurrent_gdn_units.hpp"
@@ -56,43 +58,35 @@ inline void compiler_fence() { asm volatile("" ::: "memory"); }
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t Kt = get_compile_time_arg_val(0);
-    constexpr uint32_t Vt = get_compile_time_arg_val(1);
-    constexpr uint32_t per_token = get_compile_time_arg_val(2);
-    constexpr uint32_t ring = get_compile_time_arg_val(3);    // per-token state token-major into the ring
-    constexpr uint32_t o_bf16 = get_compile_time_arg_val(4);  // o's dtype (the input dtype)
-    constexpr uint32_t HV = get_compile_time_arg_val(5);
-    constexpr uint32_t NV = get_compile_time_arg_val(6);  // V-slices per head
-    constexpr uint32_t Vs = Vt / NV;                      // the unit's V tile columns
+    constexpr uint32_t Kt = get_arg(args::Kt);
+    constexpr uint32_t Vt = get_arg(args::Vt);
+    constexpr uint32_t per_token = get_arg(args::per_token);
+    constexpr uint32_t ring = get_arg(args::ring);      // per-token state token-major into the ring
+    constexpr uint32_t o_bf16 = get_arg(args::o_bf16);  // o's dtype (the input dtype)
+    constexpr uint32_t HV = get_arg(args::HV);
+    constexpr uint32_t NV = get_arg(args::NV);  // V-slices per head
+    constexpr uint32_t Vs = Vt / NV;            // the unit's V tile columns
 
-    constexpr auto o_a = TensorAccessorArgs<7>();
-    constexpr auto st_a = TensorAccessorArgs<o_a.next_compile_time_args_offset()>();
-
-    const uint32_t T = get_common_arg_val<uint32_t>(0);
-    const uint32_t o_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t st_addr = get_common_arg_val<uint32_t>(2);
-    const uint32_t BH = get_common_arg_val<uint32_t>(3);  // the ring's token-major stride
-    const uint32_t grid_y = get_common_arg_val<uint32_t>(4);
+    const uint32_t T = get_arg(args::T);
+    const uint32_t BH = get_arg(args::BH);  // the ring's token-major stride
+    const uint32_t grid_y = get_arg(args::grid_y);
     const uint32_t core = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    // 5 = N and 6 = C of the unit map.
-    const auto units =
-        gdn_decode_units::core_units(get_common_arg_val<uint32_t>(5), get_common_arg_val<uint32_t>(6), core);
+    const auto units = gdn_decode_units::core_units(get_arg(args::N), get_arg(args::C), core);
     const auto unit = gdn_decode_units::unit_at(units.first, HV, NV);  // one unit per core in this build
     const uint32_t h = unit.b * HV + unit.hv;
     const uint32_t v_col0 = unit.s * Vs;  // the slice's first V tile column
 
-    // o: 32x32 tiles of the output dtype in DRAM, fp32 16x32 tiles in the CB; the state: 32x32 fp32 tiles.
+    // o: 32x32 tiles of the output dtype in DRAM, fp32 16x32 tiles in the buffer; the state: 32x32 fp32 tiles.
     constexpr uint32_t e_o = o_bf16 ? 2u : 4u;
-    constexpr uint32_t o_page_tb = 1024u * e_o;
     constexpr uint32_t o_row_tb = 16u * e_o;               // one face row of the output: the 16 live elements of a face
-    constexpr uint32_t cb_face_tb = cb::face_bytes_16x16;  // the fp32 CB tile's faces
+    constexpr uint32_t cb_face_tb = cb::face_bytes_16x16;  // the fp32 buffer tile's faces
     constexpr uint32_t st_tb = cb::tile_bytes(cb::tile_32x32);
-    const uint32_t o_cb_tb = get_tile_size(cb::out16);  // 16x32 fp32, from the CB's declared dims
-    const auto o_acc = TensorAccessor(o_a, o_addr, o_page_tb);
-    const auto st_acc = TensorAccessor(st_a, st_addr, st_tb);
+    constexpr uint32_t o_cb_tb = cb::tile_bytes(cb::tile_16x32);  // the out16 entry
+    const auto o_acc = TensorAccessor(tensor::o);
+    const auto st_acc = TensorAccessor(tensor::state);
 
     constexpr uint32_t kv = Kt * Vt;   // the head's state tiles: the page arithmetic
-    constexpr uint32_t kvs = Kt * Vs;  // the unit's state tiles: the CB
+    constexpr uint32_t kvs = Kt * Vs;  // the unit's state tiles: the buffer
     constexpr uint32_t group = Vs;     // state tiles per wait: one i row of the compute's (i, j) pack order
     constexpr uint32_t HV_t = (HV + 31u) / 32u;
     const uint32_t b = unit.b;
@@ -100,15 +94,16 @@ void kernel_main() {
     const uint32_t vr = hv % 32u, vpr = hv / 32u;  // o's row within the tile, tile row
 
     Noc noc;
-    CircularBuffer cbout(cb::out16);
-    CircularBuffer cbst(cb::state_out);
-    CircularBuffer cbobf(cb::obf16);
-    auto o_src = use<CircularBuffer::AddrSelector::READ_PTR>(cbout);
-    auto st_src = use<CircularBuffer::AddrSelector::READ_PTR>(cbst);
-    auto obf_src = use<CircularBuffer::AddrSelector::WRITE_PTR>(cbobf);
+    // As a NoC write source a dataflow buffer is its read pointer.
+    DataflowBuffer cbout(dfb::out16);
+    DataflowBuffer cbst(dfb::state_out);
+    // obf16: the bf16 rows of one token's o, writer-private, bound only for a bf16 output.
+    uint32_t obf_base = 0;
     if constexpr (o_bf16) {
-        cbobf.reserve_back(1);  // writer-private: reserved once, never pushed
+        const Scratchpad<uint32_t> obf16(*scratch::get_token_if_present<"obf16">());
+        obf_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(obf16.local_mem()));
     }
+    const CoreLocalMem<uint32_t> obf_src(obf_base);
 
     // Token t's o tiles: wait for all Vs (the vector pass pushes them together), write row 0 of each (its two face
     // rows) into row vr of the slice's output tiles of (b, t). For a bf16 output the rows are rounded into the scratch
@@ -117,9 +112,11 @@ void kernel_main() {
         cbout.wait_front(Vs);
         const uint32_t page0 = ((b * T + t) * HV_t + vpr) * Vt + v_col0;
         if constexpr (o_bf16) {
+            // Released (written back on Quasar DM) before the NoC reads the rows.
+            const auto obf_lock = obf_src.scoped_lock(Vs * 2u * o_row_tb / sizeof(uint32_t));
             const tt_l1_ptr uint32_t* __restrict__ src =
                 reinterpret_cast<const tt_l1_ptr uint32_t*>(cbout.get_read_ptr());
-            tt_l1_ptr uint32_t* __restrict__ dst = reinterpret_cast<tt_l1_ptr uint32_t*>(cbobf.get_write_ptr());
+            tt_l1_ptr uint32_t* __restrict__ dst = reinterpret_cast<tt_l1_ptr uint32_t*>(obf_base);
             for (uint32_t j = 0; j < Vs; j++) {
                 for (uint32_t f = 0; f < 2; f++) {
                     const tt_l1_ptr uint32_t* row = src + (j * o_cb_tb + f * cb_face_tb) / 4;
@@ -143,7 +140,7 @@ void kernel_main() {
                         {.page_id = page0 + j, .offset_bytes = tile_row_off(vr, f, e_o)});
                 } else {
                     noc.async_write(
-                        o_src,
+                        cbout,
                         o_acc,
                         o_row_tb,
                         {.offset_bytes = j * o_cb_tb + f * cb_face_tb},
@@ -160,7 +157,7 @@ void kernel_main() {
             cbst.wait_front((i + 1) * group);
             for (uint32_t j = 0; j < Vs; j++) {
                 noc.async_write(
-                    st_src,
+                    cbst,
                     st_acc,
                     st_tb,
                     {.offset_bytes = (i * Vs + j) * st_tb},
