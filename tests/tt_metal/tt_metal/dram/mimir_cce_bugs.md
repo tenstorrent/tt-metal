@@ -15,7 +15,7 @@ Versions:
 
 | Component | Revision | Where it is cited |
 |---|---|---|
-| tt-metal binary for the 2026-12-07 and 2026-12-09 runs | `build_Debug` built 2026-12-07 from `2fbcb461b44` (`a5864de1032` before the rebase) plus the UMD change later committed as `d334b610c`; HEAD `d9c9ab0e254` differs only in the UMD pin and documentation | all reproductions |
+| tt-metal binary for the 2026-12-07 and 2026-12-09 runs | `build_Debug` built 2026-12-07 from `7a4112f23cb` (`a5864de1032` before the rebases) plus the UMD change later committed as `d334b610c`; HEAD `11ce990ee67` differs only in the UMD pin and documentation | all reproductions |
 | tt-metal binary for the 2026-11-19 run, the 2026-11-23 rerun and the 2026-11-24 bug 1 pair | `e033336c941` | bug 1 results, full-run counts |
 | 2026-11-24 and 2026-11-25 probe runs (bugs 2, 3 and 4) | temporary modified trees, not in the repository | probe evidence |
 | Emulator model | `emu/mimir/26ww36` (`/proj_soc/zebu/released-models/emu/mimir/26ww36`), launched from grendelemulation `5674fe6` | 2026-12-09 runs |
@@ -115,7 +115,7 @@ Within one device open this is the documented behaviour: a hart that wants data 
 
 ### Why it started
 
-The likely change is commit `770a154927b` ("Only reset drisc core for Quasar", authored 2026-10-21). It changed the reset that device open asserts on CCE cores from `RiscType::ALL` to `RiscType::ALL_NEO_DMS`, harts only (`dram_core_reset_riscs()` in `tt_metal/impl/device/firmware/risc_firmware_initializer.cpp:54-58`), and removed the uncore release that followed it. `RiscType::ALL` also resets the uncore, which clears the L2. The commit moved uncore and remap ownership to bring-up (chippy on the Mimir-local path, SMC firmware on full Grendel) and does not mention caches.
+The likely change is commit `75c4735a262` ("Only reset drisc core for Quasar", authored 2026-10-21). It changed the reset that device open asserts on CCE cores from `RiscType::ALL` to `RiscType::ALL_NEO_DMS`, harts only (`dram_core_reset_riscs()` in `tt_metal/impl/device/firmware/risc_firmware_initializer.cpp:54-58`), and removed the uncore release that followed it. `RiscType::ALL` also resets the uncore, which clears the L2. The commit moved uncore and remap ownership to bring-up (chippy on the Mimir-local path, SMC firmware on full Grendel) and does not mention caches.
 
 The affected tests passed on 2026-10-22, 10-23 and 10-26 in the same order, and failed from 2026-11-03 on. The commit existed before the rebase as `3ecb73d1637`, committed 2026-10-23 16:02 UTC, and the 2026-11-03 tree contains it. The 10-26 tree (`3a3d04f9bd2`) no longer exists, so whether it contained the commit cannot be checked. Either the 10-26 pass ran on a tree without it, or that pass counts against this commit as the cause. That makes it the likely change, not a confirmed one.
 
@@ -210,7 +210,7 @@ The Mimir test notes (`README.md`, "Root causes of the 2026-11-03 failures") pre
 This covers the leak across device opens at its source, including a previous process that crashed or was killed. It also covers the firmware case, provided the clear happens before any hart fetches firmware through the cache. It does not make host writes visible inside one process.
 
 Ways to do it:
-- **Reset the uncore on open**, as before `770a154927b`. Bring-up now owns the uncore and the DMRISC remap, which the uncore reset reprograms, so this needs agreement from the bring-up owners (chippy, SMC firmware) and the hardware team.
+- **Reset the uncore on open**, as before `75c4735a262`. Bring-up now owns the uncore and the DMRISC remap, which the uncore reset reprograms, so this needs agreement from the bring-up owners (chippy, SMC firmware) and the hardware team.
 - **`FULLINVALIDATE` from the host**, before the harts leave reset. Whether the host can reach the cache controller registers has not been checked.
 - **`FULLINVALIDATE` from a hart**, before it runs anything cached. `FULLINVALIDATE` works from a hart on `mimir_1x1` (`MimirCacheOps.FullInvalidate`, `kModeWipeFull` in `cce_cache_ops.cpp`). `invalidate_l2_cache()` in `risc_common.h` expects every hart to take part, or one hart to set the other harts' bits. The firmware would have to issue it before running from cached TL1, for example from a boot stub reached through the uncached alias. Whether a hart can execute from the uncached alias has not been checked.
 
