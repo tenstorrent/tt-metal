@@ -12,7 +12,6 @@
 
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/experimental/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -278,8 +277,7 @@ Tensor compute_reshape_mapping_host_tensor(
     const Shape& input_shape,
     const Shape& output_shape,
     const std::array<uint32_t, 2>& tile_shape,
-    const std::array<uint32_t, 2>& face_shape,
-    const uint32_t /*l1_alignment*/) {
+    const std::array<uint32_t, 2>& face_shape) {
     Dims tile_dims_input(input_shape, tile_shape), tile_dims_output(output_shape, tile_shape);
 
     std::vector<std::vector<SegmentMapData>> mapping_vector;
@@ -408,13 +406,7 @@ ttnn::device_operation::ProgramArtifacts ReshapeViewTiledProgramFactory::create_
 
     // Host-compute and upload the input->output page-mapping tensor.
     Tensor mapping_tensor = detail::compute_reshape_mapping_host_tensor(
-                                num_input_pages,
-                                num_output_pages,
-                                input_shape,
-                                output_shape,
-                                tile_shape,
-                                face_shape,
-                                tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment())
+                                num_input_pages, num_output_pages, input_shape, output_shape, tile_shape, face_shape)
                                 .to_device(device);
 
     const uint32_t mapping_page_size = mapping_tensor.logical_shape()[-1];

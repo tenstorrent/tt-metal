@@ -128,6 +128,17 @@ ttnn::device_operation::ProgramArtifacts ConcatS2SMultiProgramFactory::create_pr
                 return tensor.element_size() * tensor.shard_spec().value().shape[1];
             });
         page_size = find_greatest_common_page_size(all_stick_sizes, alignment);
+        // find_greatest_common_page_size aligns each row up first, so an unaligned row can get a page longer than
+        // the row itself, which the reader would read past.
+        for (const uint32_t stick_size : all_stick_sizes) {
+            TT_FATAL(
+                stick_size % page_size == 0,
+                "Sharded RM concat: a shard row of {} bytes is not a multiple of the {}-byte page; shard rows must be "
+                "{}-byte aligned.",
+                stick_size,
+                page_size,
+                alignment);
+        }
         elements_per_page_width = page_size / element_size;
         elements_per_page_height = 1;
     } else {
