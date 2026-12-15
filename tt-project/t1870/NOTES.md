@@ -686,3 +686,7 @@ new `ROWS voice matched ref, times:` note at once. What each box has (read 17:36
 Guard rows and the prompt-row figures as rows, no verdict, 897 characters. The end note (step 3 of the 17:15 PST section)
 then needs only E_D, E_R and `1 - E_R / E_D`, not these again. Hand-off of run 7568: `waiting`, `retry_when`
 `bash tt-project/t1870/probe1870.sh` (0: ended, gone or no answer for 20 min), `next_step` `bash tt-project/t1870/pullmatch1870.sh`.
+- Before a CPU run on yyz2-d30u08: read the lane's `README` and `t1870/quiet.sh` there for how timing jobs pause FastH3's
+  CPU runs, and keep to it (the weight hash of the set-up step is CPU work too).
+- Hand-off wording: the daemon marks a claim like "nothing outside X was touched" as false when the run wrote elsewhere
+  (run 7556). List the paths written outside the task folder instead, in each hand-off.
