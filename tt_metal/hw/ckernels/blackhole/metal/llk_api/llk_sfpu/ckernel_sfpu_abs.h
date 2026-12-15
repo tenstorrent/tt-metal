@@ -41,12 +41,9 @@ inline void calculate_abs_int32() {
     static_assert(
         replay_start + replay_len <= ckernel::math::replay_buf_offset,
         "the row body must stay in the SFPU half of the replay buffer");
-    // Raw TTI on purpose: SFPABS computes int32 abs in a single SFPU op. The sfpi form was the same
-    // three Tensix instructions plus a TTINCRWC and a rolled RISC loop (addi/bnez) per row. The row body
-    // is recorded (and executed) once and replayed for the remaining rows: one RISC issue per row. The
-    // store advances dest by one sfpi row (two dest counter steps) through ADDR_MOD_6.
-    // INT32 load/store is the two's-complement layout the sfpi I32 access used; on Blackhole it is the
-    // same Dest access as INT32_2S_COMP, so the bytes moved are unchanged.
+    // Raw TTI: SFPABS computes the int32 abs in one SFPU op. The row body is recorded (and executed)
+    // once and replayed for the remaining rows; the store advances dest by one row (two dest counter
+    // steps) through ADDR_MOD_6. INT32 load/store is the two's-complement layout.
     lltt::record<lltt::Exec>(replay_start, replay_len);
     TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_7, 0 /*dest_reg_addr*/);
     TTI_SFPABS(0 /*imm12_math*/, p_sfpu::LREG1, p_sfpu::LREG0, sfpi::SFPABS_MOD1_INT);

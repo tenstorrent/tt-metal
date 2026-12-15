@@ -126,7 +126,7 @@ inline void llk_math_eltwise_unary_sfpu_init() {
     // programs only the op's residual state (op-specific ADDR_MOD_6 where needed + counter reset).
     _llk_math_eltwise_unary_sfpu_init_once_();
     if constexpr (sfpu_op == SfpuType::abs || sfpu_op == SfpuType::abs_int32) {
-        // abs_int32 needs the ADDR_MOD_6 abs_init programs (ttnn reaches it through abs_tile_init).
+        // abs_int32 shares abs's ADDR_MOD_6 setup.
         sfpu::abs_init();
     } else if constexpr (sfpu_op == SfpuType::acos) {
         sfpu::acos_init<is_fp32_dest_acc_en>();
