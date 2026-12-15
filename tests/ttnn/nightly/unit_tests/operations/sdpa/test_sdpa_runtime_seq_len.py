@@ -14,6 +14,7 @@ Q heads.
 """
 
 import os
+import random
 from pathlib import Path
 
 import pytest
@@ -84,21 +85,21 @@ def _run(
     def q_buffer_factor(sq: int) -> int:
         return 2 if -(-b * nh * -(-sq // q_chunk) // num_cores) > 1 else 1
 
-    # The JIT cache keeps binaries on disk across runs, so a kernel that an
-    # earlier run compiled per length would add no binary here. The scale is a
-    # compile-time arg of the compute kernel, so the test looks for a scale
-    # whose binary isn't built yet: the first length's new binary is then in
-    # this process's build directory, and no length may add one there. Nothing
-    # in the cache is removed.
-    for attempt in range(32):
-        scale = d**-0.5 * (1 + attempt / 1024)
-        before = _sdpa_kernel_builds()
-        sdpa(*inputs(*lengths[0]), scale)
-        new = {p for p in _sdpa_kernel_builds() - before if p.parent.name == "sdpa"}
-        if new:
-            break
-    else:
-        pytest.skip("every candidate scale is already in the JIT cache")
+    # The JIT cache keeps binaries on disk across runs and commits, so a kernel
+    # that an earlier run compiled per length would add no binary here. The
+    # scale is a compile-time arg of the compute kernel, so the test draws one
+    # of about a million scales, which no earlier run has likely built: its
+    # compute binary is then in this process's build directory, and no length
+    # may add a binary there. That proves that the compute kernel doesn't
+    # compile per length. The reader and writer don't take the scale, so for
+    # them the check holds only where an earlier run hasn't built their
+    # binaries. Nothing in the cache is removed.
+    scale = d**-0.5 * (1 + random.getrandbits(20) / 2**24)
+    before = _sdpa_kernel_builds()
+    sdpa(*inputs(*lengths[0]), scale)
+    new = {p for p in _sdpa_kernel_builds() - before if p.parent.name == "sdpa"}
+    if not new:
+        pytest.skip(f"an earlier run already built the compute kernel for scale {scale}")
     build_dir = next(iter(new)).parents[2]
 
     def builds_here() -> set[Path]:
