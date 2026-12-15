@@ -832,8 +832,8 @@ inline void bitonic_topk_inc_x4_dest(std::uint32_t inc, bool cr) {
 // pack/unpack transport is a bit identity, so later local sorts and merges see canonical data. The 16-bit-DEST
 // engines need no sweep (their bf16 SrcA datacopy already canonicalizes +-0, silicon-
 // probed), uint16-in-fp32-dest values carry no live sign bit after their own strip, and
-// fused packed keys never take the comparator-stable path (their bf16 slab is widened into
-// 32-bit DEST by the same SrcA datacopy, which canonicalizes +-0 before the fuse -- silicon-probed).
+// fused packed keys never take the comparator-stable path (_topk_fuse_tile_ folds -0.0 into +0.0
+// while it builds the keys).
 // Predicate: (x & 0x7FFFFFFF) == 0 (zero magnitude); action: x &= 0x7FFFFFFF (-> +0.0).
 inline void _topk_canonicalize_negzero_value_tiles_() {
     TOPK_SFPENCC_ALL_LANES_ON();

@@ -261,6 +261,17 @@ def filter_params_with_constraints(all_params):
         ):
             continue
 
+        # ACC_TO_DEST + DEST_TO_SRCA puts the operand in SrcB and moves DEST to SrcA, so only an ELWADD
+        # datacopy adds it. acc_to_dest runs this kernel with an FP32 Dst, where the A2D datacopy of an
+        # 8-bit-exponent float now moves SrcA alone with MOVA2D; test_eltwise_binary_reuse_dest.py covers the add.
+        if (
+            acc_to_dest
+            and broadcast_none
+            and reuse_dest == EltwiseBinaryReuseDestType.DEST_TO_SRCA
+            and formats.input_format != DataFormat.Float16
+        ):
+            continue
+
         # Hardware constraint: unpack_to_dest can only be true if acc_to_dest is false
         # But unpack_to_dest = is_32_bit() and acc_to_dest, so we must block
         # any case where is_32_bit() and acc_to_dest are both true
