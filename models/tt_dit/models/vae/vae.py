@@ -163,9 +163,11 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     # T follows the image size, and CCLManager's hyperparameters, whose worker
     # count is compiled into the gather's kernels, change at T = 512, within
     # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shapes uses the
-    # large-row ones at every T; the others keep choosing by T.
+    # large-row ones at every T; the others keep choosing by T. When T is not
+    # whole tiles, runtime_rows gives the composite gather one program for
+    # every T.
     rows = AG_LARGE_ROWS if ctx.runtime_shapes else None
-    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows)
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows, runtime_rows=ctx.runtime_shapes)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:

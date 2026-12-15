@@ -755,9 +755,9 @@ class Attention(Module):
             # keeps one concat program for every spatial row count.
             prompt_rows = add_q.shape[2]
             out = self._ring_sdpa_dynamic(
-                ttnn.concat([add_q, q], dim=2, runtime_shapes=True),
-                ttnn.concat([add_k, k], dim=2, runtime_shapes=True),
-                ttnn.concat([add_v, v], dim=2, runtime_shapes=True),
+                ttnn.concat([add_q, q], dim=2, runtime_rows=True),
+                ttnn.concat([add_k, k], dim=2, runtime_rows=True),
+                ttnn.concat([add_v, v], dim=2, runtime_rows=True),
                 logical_n=total_sequence_length,
             )
             heads, rows, head_dim = out.shape[1], out.shape[2], out.shape[3]

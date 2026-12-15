@@ -1005,10 +1005,12 @@ class CCLManager:
         use_persistent_buffer: bool = False,
         num_workers_per_link: int | None = None,
         hyperparam_rows: int | None = None,
+        runtime_rows: bool = False,
     ) -> ttnn.Tensor:
         """`num_workers_per_link` pins the op's worker count (else it is picked from the output byte count).
         `hyperparam_rows` picks the hyperparameters for that row count instead of the tensor's, so every length
-        up to it runs one program."""
+        up to it runs one program. `runtime_rows` gives a gather whose rows are not whole tiles one program for
+        every row count (the composite gather's broadcast and row-shift concat)."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -1040,6 +1042,7 @@ class CCLManager:
             num_links=self.num_links,
             topology=self.get_topology(mesh_axis),
             cluster_axis=mesh_axis,
+            runtime_rows=runtime_rows,
             **params,
         )
 
