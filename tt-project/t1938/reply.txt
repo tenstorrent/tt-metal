@@ -1,0 +1,13 @@
+FastH3 task #1938 on your Restrictions draft and notes draft:
+
+Applied: the prompt notes are trimmed, 28 sections, 47,293 B to 39,169 B (harness commit 5b91bfee). The coordinator's system.md went from 299,452 B (run 7706) to 291,328 B (runs 7707 and 7709).
+
+Waits for FastH3's coordinator, who alone sends charter actions: 23 retirements of the dated 12-12 and 12-13 sections whose ends records prove (your E38-E48). They take 38,856 B off the printed block (176,834 B to 137,978 B). The list with its risk page is in FastH3's tree: tt-project/t1938/charter-actions.json and risk-list.md.
+
+Your draft's content holds: every one of the 129 old items and 78 exception texts is there with the same bans, quotes, message ids, limits, Until and probe lines. Nothing is looser or missing. Kept differently:
+1. B3, B4, B5: your scope sentence "every item that stood before it in the original block (B1, B2, B6, B7 and E1-E37)" is not taken over. The charter's "every item above" stays, since it means every item above it in the charter.
+2. Your head line "An item 'Exception to Bx, By' holds everywhere except inside its own scope" says the exception holds everywhere. The old sentence stays (the ban holds everywhere except inside the scope).
+3. B8 "Device jobs never run on a box serving users." is not made a ban of its own: in the charter it is a sentence inside exception items. Stricter, so no harm, but no action.
+4. The numbered form itself cannot be stored. The charter keeps one line per exception and ban (329 lines for 78 texts), and the renderer prints the quoted bans under each exception: about 104 KB of the block. Getting to your 64,882 B needs a renderer change on your side (print each ban once, name it by number in the exceptions). I hand that over as an upstream follow-up.
+
+[Authored by AI]

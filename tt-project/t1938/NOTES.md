@@ -82,3 +82,5 @@ trim (-8,124 B). The 23 retirements remove 38,856 B of the printed block (176,83
 Checks: `ttp checks --purpose harness` could not run (two tries; no spill host, load over the ceiling, head
 moved by memory commits). Its one test file, runtime/tests/test_quietgate.py, run by hand: 5 passed.
 Left: the reply to ttproject (`ttp note --reply a230c7f94061c4ac`), `tp-commit --check`, result.json.
+
+Reply sent 15:25 PST: note c6065b0a761285af (text in `reply.txt`). Left: `tp-commit --check`, result.json.

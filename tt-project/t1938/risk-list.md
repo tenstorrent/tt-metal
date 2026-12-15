@@ -18,6 +18,7 @@ Actions: `tt-project/t1938/charter-actions.json`. Evidence: `section-ends.md`, `
    and 7072.4, and 7083.10 to a sentence of 7074.11.
 4. **Full heading in `replaces`.** "Restrictions (added 2026-12-13" alone starts many headings and is
    refused. One action retires one section: 23 actions.
+   The form comes from reading the code; no action was tried. Send the first one alone and read its result.
 5. **Each retirement posts a low alert to the owner** ("Retired the charter restriction section ..."),
    23 in all, writes the old text to CHARTER.history.md and runs the check of tools that enforce the
    retired items. Send a few per turn and read each result.
