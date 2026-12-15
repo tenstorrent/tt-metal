@@ -470,3 +470,60 @@ exist (about 23:20 PST); fl243; R5 sizing; R3 pixels; table and sheet; o942 rece
   only on yyz2-c21u08 (`/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder`). A bf16 pass needs a small variant of
   `ref1917.py --stage text` (`conditioner.text_encoder.to(torch.bfloat16)` after load_components, then `--stage embeds`).
 - Still to do in this run: the text-encoder note, the re-pointed wake probe (`wake1917b.sh`), result.json (waiting).
+
+## 18:50 PST 12-14: run 7574, hand-off after the 8th compaction (updates 7577.6 of 18:20 PST and 7578.7 of 18:35 PST)
+
+Done since the 18:20 PST section (all sent, nothing to redo):
+- Text-encoder note (device runs it in bf16 on the device, the authors' rig in fp32; token rows): coordinator and
+  ltx-rt-mac 5f7049b3bd6857eb, 18:19 PST. Token rows: `/home/smarton/fasth3/private/t1917/j2/token-rows.txt`.
+- Error-direction read of forward 1 (errdir1917.py; `/home/smarton/fasth3/private/t1917/errdir-forward1-fed.txt`):
+  PCC of (bf16 - fp32) with (device - fp32) whole 0.7344; spans 0.2820 / 0.7936 / 0.7520 / 0.5955 / 0.4403; sound
+  0.2846. Sent to the coordinator and ltx-rt-mac b23d6b78705c1c76 (about 18:30 PST).
+- Correction in the same note: the 18:10 PST R3 forward-1 device cells came from job j1's record. With job j2a
+  (`fw-r3-forward1-j2a.txt`): device against fp32 0.8478/0.553, device against the authors' bf16 0.9211/0.396,
+  authors' bf16 against fp32 0.8530/0.545. The watchers use job j2a.
+- cmpfw1917.py gives the final latent three ways at forward 4 (installed on yyz2-d30u08 `$Q/bin`, commit 7e7a47304b4f).
+- Times note of 18:35 PST (906 characters, 6 over the limit; sent once, not resent): 01:00 PST 12-15 withdrawn; R5
+  and fl243 have no start time or box. R3 forwards: 2 about 21:05, 3 about 00:00, 4 about 02:55 PST 12-15.
+
+Update 18:35 PST (7578.7), where its items stand:
+1. The authors' text encoder alone in bfloat16: RUNNING since 18:47 PST on yyz2-c21u08, CPUs 32-39, 8 threads,
+   nice 19 (script `ref1917t.py` = ref1917.py with the cast and a layer timer; launcher and watcher `te1917.sh`,
+   detached as `t1917-te-bf16` in run 7574; remote folder `/mnt/raid/smarton/fasth3-c21u08/cpu1917/text-lxr-fl-bf16`
+   with `log`, `layers.jsonl`, `estimate.txt`, `rc`). Loaded in 23 s, cast to bfloat16, rss 62.7 GB. The script times
+   layers 2 to 4 and stops itself with 76 if one pass is over 90 minutes (the watcher then sends the times note); a
+   hard end at 110 minutes. On rc 0 the watcher pulls `embeds.pt` to `/home/smarton/fasth3/data/t1917/te-bf16/`.
+   NEXT: copy that embeds.pt to yyz2-d30u08 (`$Q/in/te-bf16/embeds.pt`, mkdir first, `ttp copy -- rsync`), then on that
+   box (nice 19, CPUs 60-63) run embrows1917.py / embcmp1917.py for device against bf16, and a bf16-against-fp32 read
+   (both are plain tensors: wrap one as {"embeds": t} or pass through a 3-line variant). Device embeds and fp32 embeds:
+   the files named at the top of `/home/smarton/fasth3/private/t1917/j2/embeds-rows2.txt`. Rows wanted: norms of bf16
+   beside fp32 and the device at rows 0, 34, 58, 62, 64 and the ten listed rows; which <|image_pad|> rows carry the
+   huge norm in each of the three; row-median PCC of bf16 against fp32 and of the device against bf16; no verdict.
+   One `ROWS per-forward read, text encoder:` note to the coordinator and to ltx-rt-mac (under 900 characters).
+   If the log says "again under autocast", say so in the note (mode line in the log).
+2. Flash row-63 line: NOT done. Task 1870's dump under `/home/smarton/fasth3/data/t1870` (read only): find the Flash
+   job where row 63 read about 17,400 on the device against 201 on CPU, rebuild its tokens as tokrows1917.py does
+   (`tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I ...`, tokenizer
+   `/home/smarton/models/minimax-h3/tokenizer`), say what token row 63 is and whether it is <|image_pad|>.
+3. Done (01:00 PST withdrawn).
+
+Update 18:20 PST (7577.6): items 1, 3, 4, 5 done. Open: item 2 (R5 forward 1 of the small pass fed in, fp32 and
+half precision, then fl243 forward 1, on the next whole free cores: yyz2-d35u02 if the serving project names cores
+after 19:30 PST; yyz2-d26u08 after Quad's free note; R3's cores after 02:55 PST 12-15; yyz2-c31u02 after task 1895's
+renders, its own date 09:30-11:30 PST 12-15) and item 6 (one `ROWS per-forward read, times:` note once R5 and fl243
+have a start time and a box).
+
+R5 rig: a subagent's plan, not verified, nothing run: `R5-PLAN.md` and draft loader `v1t1917e.py` (syntax only).
+Route A: authors' Diffusers transformer loaded with v1t through the tree's convert_comfy_minimax_h3.py plus a
+time-path swap; device side a `fede` pass stopping after forward 1 of the small pass. Open unknowns are listed in the
+plan. v1t (40,222,982,712 bytes) is only on yyz2-d30u08 (`/mnt/raid/smarton/fasth3-d30u08/models/v1/v1t.safetensors`)
+and on the project host under /home/sulphur/models/v1/: a CPU host needs a copy first (ttp copy, sha256, ledger).
+
+Wake probe: `wake1917b.sh <cap>` (tested: not-yet line, exit 1). Events and how to switch one off after handling:
+`touch /home/smarton/fasth3/private/t1917/wake-state-b/seen-<event>` with event one of rc-r3, rc-r4, rc-twin,
+dead-r3, dead-r4, dead-twin, twin1, mir-r3, te, dead-te, stale-<r3|r4|twin>, down-<r3|r4|twin>.
+
+Still to come (unchanged): R4 fed-in device job once R4 fp32 has four forwards (about 23:20 PST; one broker job on
+yyz2-d30u08, kit + device-lint, 600 s); the twin's rows (forward 1 about 21:24 PST); R3 forwards 2 to 4 and the final
+latent three ways (about 02:55 PST 12-15), then pixels; fl243; R5; the table and the side-by-side sheet under
+/home/smarton/fasth3/private/t1917/; the o942 receipt. No `done` before R1-R4 exist.
