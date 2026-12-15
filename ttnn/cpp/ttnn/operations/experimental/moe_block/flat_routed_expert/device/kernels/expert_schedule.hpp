@@ -449,6 +449,24 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
         [&](uint32_t expert) { return counts[ids[expert]]; },
         [&](uint32_t expert) { return regions[ids[expert]]; });
     pin_hot_expert(schedule);
+    if constexpr (get_named_compile_time_arg_val("alternate_unpinned_loads") != 0) {
+        // Interleave heavy and light loads. Keep the shortest load at the tail.
+        // Skip split experts. Unsplit loads retire in entry order, so only their payload moves.
+        if (schedule.entries == schedule.loads && schedule.entries > 2) {
+            for (uint32_t a = 1, b = schedule.entries - 2; a < b; a += 2, b -= 2) {
+                auto exchange = [&](auto& field) {
+                    const auto temp = field[a];
+                    field[a] = field[b];
+                    field[b] = temp;
+                };
+                exchange(schedule.tokens);
+                exchange(schedule.first_row);
+                exchange(schedule.expert);
+                exchange(schedule.load_expert);
+                exchange(schedule.sub_blocks);
+            }
+        }
+    }
     assign_ring_regions(schedule);  // (the plain order: always assignable)
 }
 
