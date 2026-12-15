@@ -27,7 +27,10 @@ ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x, uint32_t first_heads = 0);
 // moe_pack_rows of x [..., H, rows, d] (dims before the heads 1) into two tensors in one program: heads
 // [0, split_heads) and [split_heads, H) (0 < split_heads < H), e.g. to move them by separate transports.
 // per_core_routed_expert_moe reads the two (gathered) parts as dispatched_buffer and dispatched_buffer_tail.
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(const ttnn::Tensor& x, uint32_t split_heads);
+// column_heads > 0: x is [..., rows, H * d] (leading dims 1) with the H heads side by side in its columns (no
+// nlp_create_qkv_heads before), split as [1, H, rows, d] would be.
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(
+    const ttnn::Tensor& x, uint32_t split_heads, uint32_t column_heads = 0);
 
 // The gate [d, E] or [H, d, E] (host, FLOAT32) split into bf16 pieces for moe_router: a host TILE BFLOAT16 tensor
 // [H, kGatePieces * d, E] (kGatePieces = 7) to move to the device (or shard like the gate). Once per gate.

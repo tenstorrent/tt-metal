@@ -192,11 +192,20 @@ class CoreMultiHeadMoE(Module):
         lay, hl, d, k = self.layout, self.local_heads, self.d, self.top_k
         ccl, sa = lay.ccl_manager, lay.sp_axis
         self.prepare()
-        x_heads = ttnn.experimental.nlp_create_qkv_heads(x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False)[0]
-        r = x_heads.shape[2]
+        if os.environ.get("MOE_FRONT_COLUMNS") == "1":
+            # the packing and the router read the heads where the split linear wrote them (no head split)
+            r = x.shape[2]
+            x_heads = None
+            x3 = ttnn.reshape(x, [1, r, hl * d])
+            x_a, x_b = moe_ops.moe_pack_rows_split(x, hl // 3, column_heads=hl)
+        else:
+            x_heads = ttnn.experimental.nlp_create_qkv_heads(
+                x, num_heads=hl, num_kv_heads=0, transpose_k_heads=False
+            )[0]
+            r = x_heads.shape[2]
+            x3 = ttnn.reshape(x_heads, [hl, r, d])
+            x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, hl // 3)
         # x's all-gather split by heads: a third travel with the router scores, the rest with the routing index.
-        x3 = ttnn.reshape(x_heads, [hl, r, d])
-        x_a, x_b = moe_ops.moe_pack_rows_split(x_heads, hl // 3)
         hyper = {**ccl.get_ag_hyperparams(x_a.shape), "num_workers_per_link": 2}
         routing, x_a_all = moe_ops.moe_router_packed_all_gather(
             x3, self._gate_pieces, self.expert_bias.data, k, x_a, 2, sa, ccl.get_ag_ping_pong_semaphore(sa),
@@ -205,7 +214,8 @@ class CoreMultiHeadMoE(Module):
         )  # fmt: skip
         ttnn.deallocate(x_a)
         self.last_routing = routing
-        ttnn.deallocate(x_heads)
+        if x_heads is not None:
+            ttnn.deallocate(x_heads)
         routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
                                  use_hyperparams=True)  # fmt: skip
         gate, up, down = self._experts

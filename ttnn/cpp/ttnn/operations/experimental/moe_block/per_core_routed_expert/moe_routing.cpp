@@ -26,9 +26,10 @@ ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x, uint32_t first_heads) {
     return ttnn::prim::moe_pack_rows(x, first_heads, first_heads > 0).front();
 }
 
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(const ttnn::Tensor& x, uint32_t split_heads) {
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(
+    const ttnn::Tensor& x, uint32_t split_heads, uint32_t column_heads) {
     TT_FATAL(split_heads > 0, "moe_pack_rows_split: split_heads must be > 0 (use moe_pack_rows)");
-    auto out = ttnn::prim::moe_pack_rows(x, split_heads);
+    auto out = ttnn::prim::moe_pack_rows(x, split_heads, false, column_heads);
     return {out[0], out[1]};
 }
 

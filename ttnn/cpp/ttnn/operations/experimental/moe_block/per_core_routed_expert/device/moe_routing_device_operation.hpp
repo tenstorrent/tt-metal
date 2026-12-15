@@ -209,8 +209,12 @@ struct MoePackRowsDeviceOperation {
         uint32_t split_heads = 0;
         bool first_only = false;  // with split_heads: only the first part (heads [0, split_heads))
         bool noc_copy = false;    // the tile -> row reorder as 32-byte NoC writes within the core (MOE_PACK_NOC=1)
-        static constexpr auto attribute_names = std::forward_as_tuple("split_heads", "first_only", "noc_copy");
-        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only, noc_copy); }
+        // > 0: x is [..., rows, H * d] (leading dims 1) with H = column_heads heads side by side in its columns (no
+        // nlp_create_qkv_heads before), packed as [1, H, rows, d] would be
+        uint32_t column_heads = 0;
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("split_heads", "first_only", "noc_copy", "column_heads");
+        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only, noc_copy, column_heads); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -313,6 +317,7 @@ ttnn::Tensor moe_routed_combine(
     const tt::tt_metal::MemoryConfig& output_memory_config,
     const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
-std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0, bool first_only = false);
+std::vector<ttnn::Tensor> moe_pack_rows(
+    const ttnn::Tensor& x, uint32_t split_heads = 0, bool first_only = false, uint32_t column_heads = 0);
 
 }  // namespace ttnn::prim

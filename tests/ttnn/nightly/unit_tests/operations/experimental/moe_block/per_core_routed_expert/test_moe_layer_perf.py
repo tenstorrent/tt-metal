@@ -335,6 +335,52 @@ class Layer:
             **hyper,
         )
 
+    @property
+    def x_cols(self):
+        """x [1, H, rows, D] as [1, 1, rows, H * D]: the heads side by side, as the split linear writes them."""
+        if getattr(self, "_x_cols", None) is None:
+            self._x_cols = ttnn.reshape(ttnn.permute(self.x, (0, 2, 1, 3)), [1, 1, self.rows, HEADS_PER_DEVICE * D])
+        return self._x_cols
+
+    def heads(self, x_cols):
+        """The head split the model runs before the MoE (nlp_create_qkv_heads)."""
+        return ttnn.experimental.nlp_create_qkv_heads(
+            x_cols, num_heads=HEADS_PER_DEVICE, num_kv_heads=0, transpose_k_heads=False
+        )[0]
+
+    def front_columns(self, x_cols):
+        """The split front from x with the heads in its columns (no head split): pack and router read it in place."""
+        x_first, x_rest = ops.moe_pack_rows_split(x_cols, 1, column_heads=HEADS_PER_DEVICE)
+        hyper = {**self.ccl.get_ag_hyperparams(x_first.shape), "num_workers_per_link": 2}
+        routing, x_first_all = ops.moe_router_packed_all_gather(
+            ttnn.reshape(x_cols, [1, self.rows, HEADS_PER_DEVICE * D]),
+            self.gate,
+            self.bias,
+            TOP_K,
+            x_first,
+            2,
+            RING_AXIS,
+            self.ccl.get_ag_ping_pong_semaphore(RING_AXIS),
+            barrier_semaphore=self.ccl.get_barrier_semaphore(RING_AXIS),
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            route_scale=ROUTE_SCALE,
+            **hyper,
+        )
+        return routing, x_first_all, x_rest
+
+    def layer_columns(self, x_cols, experts_gather=False):
+        """split_fuse (or split_fuse_eag) from x with the heads in its columns."""
+        routing, x_first_all, x_rest = self.front_columns(x_cols)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        if experts_gather:
+            index = self.index(routing_all)
+            y, _ = self.experts_gather_rest(x_first_all, index, x_rest)
+        else:
+            index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+            y = self.experts(x_first_all, index, x_tail=x_rest_all)
+        return self.combine_reduce_scatter(y, index, routing_all)
+
     def layer_experts_gather(self, x, num_workers_per_link=2, ag_workers=2):
         """split_fuse with x[1:]'s all-gather moved from the index's program to the experts' (heads 1-2 hidden under
         head 0's experts); the index runs alone."""
@@ -759,6 +805,20 @@ VARIANTS["split_fuse_eagix"] = with_env({"MOE_INDEX_OPTS": "1"}, lambda layer, x
 VARIANTS["split_fuse_eagall"] = with_env(
     {"MOE_INDEX_OPTS": "1", "MOE_ROUTER_SELECT_OPTS": "3"}, lambda layer, x: layer.layer_experts_gather(x)
 )
+# x with the heads in its columns (the split linear's output; no nlp_create_qkv_heads): the layer from layer.x_cols
+# (the head split timed separately: "heads" below)
+VARIANTS["heads_fuse"] = lambda layer, x: layer.layer_split_front(
+    layer.heads(layer.x_cols), split=1, num_workers_per_link=2, fuse_back=True
+)
+VARIANTS["heads_eagall"] = with_env(
+    {"MOE_INDEX_OPTS": "1", "MOE_ROUTER_SELECT_OPTS": "3"},
+    lambda layer, x: layer.layer_experts_gather(layer.heads(layer.x_cols)),
+)
+VARIANTS["cols_fuse"] = lambda layer, x: layer.layer_columns(layer.x_cols)
+VARIANTS["cols_eagall"] = with_env(
+    {"MOE_INDEX_OPTS": "1", "MOE_ROUTER_SELECT_OPTS": "3"},
+    lambda layer, x: layer.layer_columns(layer.x_cols, experts_gather=True),
+)
 VARIANTS["split_fuse_gcix"] = with_env(
     {"MOE_ROUTER_SELECT_OPTS": "3", "MOE_INDEX_OPTS": "1"},
     lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
@@ -801,6 +861,7 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix,stages",
         "split_fuse,split_fuse_gcix,split_fuse_eag,split_fuse_eagix,split_fuse_eagall",
         "split_fuse,split_fuse_eag,eagstages",
+        "heads_fuse,cols_fuse,heads_eagall,cols_eagall",
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
         "split_fuse,split_fuse_cp,split_fuse_cpw",
     ],
@@ -821,6 +882,7 @@ def pcc_rmse(got, want):
         "ixstages",
         "eagab",
         "eagst",
+        "colab",
         "back_opt",
         "backpairs",
     ],
@@ -870,7 +932,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         stages = layer.stage_times()
     elif "split_fuse_cp" in names:
         stages = layer.back_stage_times()
-    elif any(n in names for n in ("split_fuse_best", "split_fuse_sspn", "split_fuse_gc", "split_fuse_eag")):
+    elif any(n in names for n in ("split_fuse_best", "split_fuse_sspn", "split_fuse_gc", "split_fuse_eag", "cols_fuse")):
         # layer times only
         stages = {}
     elif "split_fuse_ft" in names:

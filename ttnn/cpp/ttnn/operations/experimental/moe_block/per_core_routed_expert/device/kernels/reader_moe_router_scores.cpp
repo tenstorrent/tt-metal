@@ -50,6 +50,7 @@ void kernel_main() {
     constexpr uint32_t sel_top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t sel_experts = get_named_compile_time_arg_val("num_experts");
     constexpr uint32_t rows_per_head = get_named_compile_time_arg_val("rows_per_head");
+    constexpr uint32_t column_heads = get_named_compile_time_arg_val("column_heads");
     // (writer_moe_router_fused.cpp: the group maxima narrow the scan; the L0 data cache on during it)
     constexpr bool group_max = get_named_compile_time_arg_val("group_max") != 0;
     constexpr bool select_cache = get_named_compile_time_arg_val("select_cache") != 0;
@@ -156,9 +157,11 @@ void kernel_main() {
             current = key;
         }
         cbx.reserve_back(d_tiles);
+        // x [heads, T, d], or (column_heads) [1, T, heads * d]: row tile r of head h at tile column h * d_tiles
+        const uint32_t x_tile0 =
+            column_heads > 0 ? (r * column_heads + h) * d_tiles : (h * row_tiles + r) * d_tiles;
         for (uint32_t c = 0; c < d_tiles; ++c) {
-            noc.async_read(
-                x_acc, cbx, x_page, {.page_id = (h * row_tiles + r) * d_tiles + c}, {.offset_bytes = c * x_page});
+            noc.async_read(x_acc, cbx, x_page, {.page_id = x_tile0 + c}, {.offset_bytes = c * x_page});
         }
         noc.async_read_barrier();
         if constexpr (pack_rest_units > 0) {

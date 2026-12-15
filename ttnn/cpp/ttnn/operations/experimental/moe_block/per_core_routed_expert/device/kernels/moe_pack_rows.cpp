@@ -22,6 +22,9 @@ void kernel_main() {
     constexpr uint32_t risc = get_named_compile_time_arg_val("risc");
     constexpr uint32_t split_units = get_named_compile_time_arg_val("split_units");  // tile-rows of the first output
     constexpr bool noc_copy = get_named_compile_time_arg_val("noc_copy") != 0;      // the reorder by NoC writes
+    // x [1, 1, rows, H * d] with H = column_heads (> 0): tile-row t = h * row_tiles + r at tiles (r * H + h) * DT
+    constexpr uint32_t column_heads = get_named_compile_time_arg_val("column_heads");
+    constexpr uint32_t row_tiles = get_named_compile_time_arg_val("row_tiles");
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto rest_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -49,9 +52,11 @@ void kernel_main() {
     const uint32_t rm_l1 = in_l1 + 2 * IN_BYTES;                      // one tile-row of pages
 
     const auto issue = [&](uint32_t t, uint32_t b) {
+        const uint32_t tile0 =
+            column_heads > 0 ? ((t % row_tiles) * column_heads + t / row_tiles) * DT : t * DT;
         for (uint32_t c = 0; c < DT; ++c) {
             noc.async_read(
-                x_acc, CoreLocalMem<uint32_t>(in_l1 + b * IN_BYTES + c * TB), TB, {.page_id = t * DT + c}, {});
+                x_acc, CoreLocalMem<uint32_t>(in_l1 + b * IN_BYTES + c * TB), TB, {.page_id = tile0 + c}, {});
         }
     };
     issue(start, 0);

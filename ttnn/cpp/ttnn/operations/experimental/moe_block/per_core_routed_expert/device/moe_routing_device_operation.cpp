@@ -5,6 +5,7 @@
 #include "moe_routing_device_operation.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
@@ -53,6 +54,27 @@ Grid compute_grid(const Tensor& t, std::optional<CoreCoord> size = std::nullopt)
         CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1))),
         static_cast<uint32_t>(grid.x * grid.y),
         static_cast<uint32_t>(grid.y)};
+}
+
+// The router's x: [H, T, d], or [1, T, H * d] with the heads side by side in the columns (the split linear's output
+// as it is, without nlp_create_qkv_heads; recognised from the gate's H heads and d, H > 1).
+struct RouterX {
+    uint32_t heads, rows, d;  // rows: T, padded or logical as asked
+    bool columns;
+};
+RouterX router_x(const Tensor& x, const Tensor& gate, bool logical = false) {
+    const auto& xs = logical ? x.logical_shape() : x.padded_shape();
+    const auto& gs = gate.padded_shape();
+    const uint32_t gh = gs.rank() == 3 ? gs[0] : 0;
+    const uint32_t gd = gs.rank() == 3 ? gs[1] / moe_router::kGatePieces : 0;
+    if (xs.rank() == 3 && gh > 1 && xs[0] == 1 && xs[2] == gh * gd) {
+        return {gh, static_cast<uint32_t>(xs[1]), gd, true};
+    }
+    return {
+        xs.rank() == 3 ? static_cast<uint32_t>(xs[0]) : 0,
+        xs.rank() == 3 ? static_cast<uint32_t>(xs[1]) : 0,
+        xs.rank() == 3 ? static_cast<uint32_t>(xs[2]) : 0,
+        false};
 }
 
 uint64_t l1_budget(const Tensor& t) {
@@ -143,19 +165,20 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
     validate_device("bias", t.bias);
     const auto& xs = t.x.padded_shape();
     const auto& gs = t.gate.padded_shape();
+    const RouterX rx = router_x(t.x, t.gate);
     TT_FATAL(
         t.x.layout() == Layout::TILE && t.x.dtype() == DataType::BFLOAT16 && xs.rank() == 3,
-        "x must be a TILE_DIM BFLOAT16 [heads, tokens, d] tensor, got {} {} {}",
+        "x must be a TILE_DIM BFLOAT16 [heads, tokens, d] (or [1, tokens, heads * d]) tensor, got {} {} {}",
         t.x.layout(),
         t.x.dtype(),
         t.x.logical_shape());
     TT_FATAL(
-        t.gate.layout() == Layout::TILE && t.gate.dtype() == DataType::BFLOAT16 && gs.rank() == 3 && gs[0] == xs[0] &&
-            gs[1] == moe_router::kGatePieces * xs[2],
+        t.gate.layout() == Layout::TILE && t.gate.dtype() == DataType::BFLOAT16 && gs.rank() == 3 &&
+            gs[0] == rx.heads && gs[1] == moe_router::kGatePieces * rx.d,
         "gate must be prepare_moe_router_gate's TILE_DIM BFLOAT16 [{}, {} * {}, experts], got {} {} {}",
-        xs[0],
+        rx.heads,
         moe_router::kGatePieces,
-        xs[2],
+        rx.d,
         t.gate.layout(),
         t.gate.dtype(),
         t.gate.logical_shape());
@@ -163,9 +186,9 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(experts % TILE_DIM == 0, "the number of experts ({}) must be a multiple of {}", experts, TILE_DIM);
     TT_FATAL(
         t.bias.layout() == Layout::TILE && t.bias.dtype() == DataType::FLOAT32 &&
-            t.bias.logical_shape() == ttnn::Shape({xs[0], 1, experts}),
+            t.bias.logical_shape() == ttnn::Shape({rx.heads, 1, experts}),
         "bias must be a TILE_DIM FLOAT32 [{}, 1, {}] tensor, got {} {} {}",
-        xs[0],
+        rx.heads,
         experts,
         t.bias.layout(),
         t.bias.dtype(),
@@ -174,7 +197,8 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
 
 MoeRouterScoresDeviceOperation::spec_return_value_t MoeRouterScoresDeviceOperation::compute_output_specs(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    const auto& xs = t.x.logical_shape();
+    const RouterX rx = router_x(t.x, t.gate, true);
+    const std::array<uint32_t, 2> xs{rx.heads, rx.rows};
     if (op.top_k > 0) {
         // the packed routing (moe_router_topk's packed spec), and one unused tile: the program cache patches
         // buffer addresses per tensor slot, so the two slots must not share a buffer
@@ -245,13 +269,14 @@ bool router_topk_fused_supported(
     if (!apply_sigmoid || top_k == 0 || top_k > MAX_TOP_K || xs.rank() != 3 || grid_size.x * grid_size.y == 0) {
         return false;
     }
+    const RouterX rx = router_x(x, gate);
     const uint32_t experts = gate.logical_shape()[-1];
     const uint32_t expert_tiles = experts / TILE_DIM;
     if (experts % TILE_DIM != 0 || expert_tiles % std::min(FUSED_SUB_TILES, expert_tiles) != 0 || top_k >= experts ||
-        xs[0] * experts >= 0xFFFF) {
+        rx.heads * experts >= 0xFFFF) {
         return false;
     }
-    return fused_footprint(xs[2] / TILE_DIM, expert_tiles, top_k, 1) <= l1_budget(x);
+    return fused_footprint(rx.d / TILE_DIM, expert_tiles, top_k, 1) <= l1_budget(x);
 }
 
 namespace {
@@ -274,8 +299,8 @@ ProgramDescriptor router_fused_descriptor(
         op.top_k);
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x, grid_size);
-    const auto& xs = t.x.padded_shape();
-    const uint32_t heads = xs[0], row_tiles = xs[1] / TILE_DIM, d_tiles = xs[2] / TILE_DIM;
+    const RouterX rx = router_x(t.x, t.gate);
+    const uint32_t heads = rx.heads, row_tiles = rx.rows / TILE_DIM, d_tiles = rx.d / TILE_DIM;
     const uint32_t experts = t.gate.logical_shape()[-1];
     const uint32_t expert_tiles = experts / TILE_DIM;
     const uint32_t sub_tiles = std::min(FUSED_SUB_TILES, expert_tiles);
@@ -399,6 +424,8 @@ ProgramDescriptor router_fused_descriptor(
         {"sem_selected", sem_selected},
         {"ids_offset", (ranks ? max_units : 1) * routing_tiles * (TILE_DIM * TILE_DIM * 2)},
         {"score_buffers", buffers},
+        // x [1, T, heads * d]: row tile r of head h is tiles (r * heads + h) * d_tiles ...; 0: x [heads, T, d]
+        {"column_heads", rx.columns ? heads : 0u},
         {"group_max", group_max ? 1u : 0u},
         {"select_cache", (op.select_opts & 1u) != 0 ? 1u : 0u},
         {"cb_gmax", CB_GMAX},
@@ -459,6 +486,7 @@ ProgramDescriptor router_scores_descriptor(
             op, t, std::get<0>(out), std::get<1>(out), grid_size, pack_rest, pack_rest_units);
     }
     TT_FATAL(!pack_rest.has_value(), "moe_router: packing x's rows needs the fused top-k");
+    TT_FATAL(!router_x(t.x, t.gate).columns, "moe_router: x with the heads in its columns needs the fused top-k");
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x, grid_size);
     const auto& xs = t.x.padded_shape();
@@ -521,6 +549,7 @@ ProgramDescriptor router_scores_descriptor(
         {"cb_staging", CB_SCORES},
         {"ids_offset", 0u},
         {"score_buffers", 1u},
+        {"column_heads", 0u},
         {"group_max", 0u},
         {"select_cache", 0u},
         {"cb_gmax", 0u},
@@ -1422,10 +1451,30 @@ ProgramDescriptor routed_combine_descriptor(
     return desc;
 }
 
+namespace {
+// moe_pack_rows' x as [..., H, rows, d]: with column_heads, x [1, 1, rows, H * d] seen as [1, H, rows, d]
+ttnn::Shape pack_rows_view(const MoePackRowsDeviceOperation::operation_attributes_t& op, const Tensor& x) {
+    const auto& s = x.logical_shape();
+    if (op.column_heads == 0) {
+        return s;
+    }
+    return ttnn::Shape({1, op.column_heads, s[-2], s[-1] / op.column_heads});
+}
+}  // namespace
+
 void MoePackRowsDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
     validate_device("x", t.x);
-    const auto& shape = t.x.logical_shape();
+    if (op.column_heads > 0) {
+        const auto& s = t.x.logical_shape();
+        TT_FATAL(
+            s.volume() == static_cast<uint64_t>(s[-2]) * s[-1] && s[-1] % (op.column_heads * TILE_DIM) == 0,
+            "column_heads {}: x must be [..., rows, heads * d] with leading dims 1 and d a multiple of {}, got {}",
+            op.column_heads,
+            TILE_DIM,
+            s);
+    }
+    const auto shape = pack_rows_view(op, t.x);
     TT_FATAL(
         t.x.layout() == Layout::TILE && t.x.dtype() == DataType::BFLOAT16 && shape.rank() >= 2,
         "x must be a TILE BFLOAT16 [..., rows, d] tensor, got {} {} {}",
@@ -1452,7 +1501,7 @@ void MoePackRowsDeviceOperation::validate_on_program_cache_miss(
 
 MoePackRowsDeviceOperation::spec_return_value_t MoePackRowsDeviceOperation::compute_output_specs(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    ttnn::Shape shape = t.x.logical_shape();
+    ttnn::Shape shape = pack_rows_view(op, t.x);
     shape[-2] = shape[-2] * (shape[-1] / TILE_DIM);
     shape[-1] = TILE_DIM;
     const auto spec = [](const ttnn::Shape& s) {
@@ -1488,11 +1537,11 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
     const operation_attributes_t& op, const tensor_args_t& t, tensor_return_value_t& outs) {
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.x);
-    const uint32_t d_tiles = t.x.logical_shape()[-1] / TILE_DIM;
-    const uint32_t all_units = t.x.logical_shape().volume() / (TILE_DIM * TILE_DIM * d_tiles);  // tile-rows
+    const auto view = pack_rows_view(op, t.x);
+    const uint32_t d_tiles = view[-1] / TILE_DIM;
+    const uint32_t all_units = view.volume() / (TILE_DIM * TILE_DIM * d_tiles);  // tile-rows
     // tile-rows [0, split_units) go to the first output, the rest to the second (from its page 0)
-    const uint32_t split_units =
-        op.split_heads == 0 ? all_units : op.split_heads * (t.x.logical_shape()[-2] / TILE_DIM);
+    const uint32_t split_units = op.split_heads == 0 ? all_units : op.split_heads * (view[-2] / TILE_DIM);
     const uint32_t num_units = op.first_only ? split_units : all_units;
     const Tensor& out = outs[0];
     const Tensor& rest = outs.size() > 1 ? outs[1] : outs[0];
@@ -1509,6 +1558,9 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
             {"risc", risc},
             {"split_units", split_units},
             {"noc_copy", op.noc_copy ? 1u : 0u},
+            // x [1, 1, rows, H * d]: tile-row h * row_tiles + r at tiles (r * H + h) * d_tiles ...
+            {"column_heads", op.column_heads},
+            {"row_tiles", static_cast<uint32_t>(view[-2] / TILE_DIM)},
         };
         auto k = risc == 0 ? kernel("moe_pack_rows.cpp", grid, named, ReaderConfigDescriptor{})
                            : kernel("moe_pack_rows.cpp", grid, named, WriterConfigDescriptor{});
@@ -1607,7 +1659,8 @@ ttnn::Tensor moe_routed_combine(
             .combine_pairs = combine_pairs});
 }
 
-std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads, bool first_only) {
+std::vector<ttnn::Tensor> moe_pack_rows(
+    const ttnn::Tensor& x, uint32_t split_heads, bool first_only, uint32_t column_heads) {
     using Op = pc::MoePackRowsDeviceOperation;
     // NoC-write reorder by default; MOE_PACK_NOC=0 restores the RISC copies (read per call; an op attribute, in the
     // program hash)
@@ -1616,7 +1669,8 @@ std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_he
         Op::operation_attributes_t{
             .split_heads = split_heads,
             .first_only = first_only,
-            .noc_copy = noc == nullptr || std::string_view(noc) != "0"},
+            .noc_copy = noc == nullptr || std::string_view(noc) != "0",
+            .column_heads = column_heads},
         Op::tensor_args_t{.x = x});
 }
 

@@ -171,12 +171,18 @@ void bind_ops(::nanobind::module_& mod) {
             x (ttnn.Tensor): TILE BFLOAT16 (..., H, rows, d), the dims before H 1; rows and d as moe_pack_rows.
             split_heads (int): heads in the first part, 0 < split_heads < H.
 
+        Keyword Args:
+            column_heads (int): > 0: x is (..., rows, H * d) with H = column_heads heads side by side in its columns
+                (no nlp_create_qkv_heads before), split as (1, H, rows, d) would be. Defaults to 0.
+
         Returns:
             Tuple[ttnn.Tensor, ttnn.Tensor]: moe_pack_rows of x[..., :split_heads, :, :] and of the rest.
         )doc",
         &moe_pack_rows_split,
         nb::arg("x").noconvert(),
-        nb::arg("split_heads"));
+        nb::arg("split_heads"),
+        nb::kw_only(),
+        nb::arg("column_heads") = 0);
 
     ttnn::bind_function<"prepare_moe_router_gate", NS>(
         mod,
