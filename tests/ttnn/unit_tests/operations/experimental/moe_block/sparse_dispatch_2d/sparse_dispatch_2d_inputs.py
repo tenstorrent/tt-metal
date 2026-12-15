@@ -40,8 +40,9 @@ def _links(ab: int) -> int:
     return (ab & SPAN_MASK) + (ab >> SPAN_BITS)
 
 
-def route_words(R, C, S, num_experts, top_k, num_links, wrap_x, wrap_y, span_entry, gen):
-    """{(r, c): route [1, 1, 1, RW * S] int32}; span_entry(n, wrap, pos, mask, tie) as mesh_routing's."""
+def route_words(R, C, S, num_experts, top_k, num_links, wrap_x, wrap_y, span_entry, gen, column_only=False):
+    """{(r, c): route [1, 1, 1, RW * S] int32}; span_entry(n, wrap, pos, mask, tie) as mesh_routing's. column_only: only
+    destinations in the row's own TP column."""
     N = R * C
     assert num_experts % N == 0
     epc = num_experts // N
@@ -65,6 +66,8 @@ def route_words(R, C, S, num_experts, top_k, num_links, wrap_x, wrap_y, span_ent
                 for e in experts[t].tolist():
                     m |= 1 << (e // epc)
                 m &= ~(1 << me)
+                if column_only:
+                    m &= sum(1 << (rr * C + c) for rr in range(R))
                 if m == 0:
                     words += [0] * RW
                     continue
