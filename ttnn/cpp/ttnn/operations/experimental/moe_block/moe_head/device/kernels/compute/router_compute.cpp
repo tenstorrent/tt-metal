@@ -30,7 +30,9 @@
 #endif
 #include "api/debug/kernel_profiler.hpp"
 
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/routing_placement.hpp"
 // Named compile-time args (head_router_program.cpp, the router's compute kernel)
+constexpr bool owner_down = get_named_compile_time_arg_val(moe_head_owner::enabled) != 0;
 namespace names = moe_head_named_args;
 // (score tiles a token column: router candidates / 32)
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);
@@ -96,6 +98,67 @@ inline void router_topk_key() {
         sfpi::dst_reg++;
     }
 }
+// For the unfolded router the ID is the expert row. Add the bias and
+// construct the key in one pass, leaving the unmodified score in tile 0.
+template <uint32_t id_mask>
+inline void router_biased_key(uint32_t tile) {
+    TOPK_SFPENCC_ALL_LANES_ON();
+    const sfpi::vUInt id_bits = id_mask;
+    const sfpi::vUInt score_bits = ~id_bits;
+    const sfpi::vUInt row = sfpi::as<sfpi::vUInt>(sfpi::vConstTileId >> 4) + tile * 32u;
+#pragma GCC unroll 8
+    for (uint32_t vector = 0; vector < kRouterVectorsPerTile; ++vector) {
+        sfpi::vFloat weight = sfpi::dst_reg[0];
+        sfpi::vFloat bias = sfpi::dst_reg[2 * kRouterVectorsPerTile];
+        sfpi::vUInt score = sfpi::as<sfpi::vUInt>(weight + bias);
+        sfpi::vUInt id = row + (vector / 16 * 16 + vector % 8 / 2 * 4);
+        sfpi::dst_reg[kRouterVectorsPerTile].mode<sfpi::DataLayout::U32>() = (score & score_bits) | (id & id_bits);
+        sfpi::dst_reg++;
+    }
+}
+
+template <uint32_t tile>
+inline void router_max_against() {
+    constexpr uint32_t offset = tile * 32;
+    TTI_SFPLOAD(p_sfpu::LREG4, InstrModLoadStore::INT32, ADDR_MOD_7, offset);
+    TTI_SFPLOAD(p_sfpu::LREG5, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 4);
+    TTI_SFPLOAD(p_sfpu::LREG6, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 8);
+    TTI_SFPLOAD(p_sfpu::LREG7, InstrModLoadStore::INT32, ADDR_MOD_7, offset + 12);
+    TTI_SFPSWAP(0, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG5, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPSWAP(0, p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
+}
+// Merge two runs of 16 in registers, then fold the running winners
+// from DEST tile 2. Only the last pair must return to DEST tile 0.
+inline void router_join16(bool fold, bool last) {
+    bool init = true;
+    for (uint32_t half = 0; half < 2; half++) {
+        for (uint32_t parity = 0; parity < 2; parity++) {
+            uint32_t offset = half * 16 + parity * 2;
+            TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
+            set_dst_write_addr(offset);
+            bitonic_topk_load16<true, true>(4, 8);
+            router_max_against<1>();
+            bitonic_topk_ph3_st4_to_1<false, true>(false, init, 8);
+            bitonic_topk_store16<true, false, true>(4, 8);
+            set_dst_write_addr(offset + 64);
+            bitonic_topk_load16<true, true>(4, 8);
+            router_max_against<1>();
+            bitonic_topk_ph3_st4_to_1<false, true>(true, init, 8);
+            set_dst_write_addr(offset);
+            router_max_against<0>();
+            bitonic_topk_ph3_st4_to_1<false, true>(fold, init, 8);
+            if (fold) {
+                router_max_against<4>();
+                bitonic_topk_ph3_st4_to_1<false, true>(false, init, 8);
+            }
+            set_dst_write_addr(offset + (last ? 0 : 128));
+            bitonic_topk_store16<true, false, true>(4, 8);
+        }
+    }
+    topk_replay_init = 0;
+}
 }  // namespace ckernel::sfpu
 #endif
 
@@ -104,7 +167,9 @@ inline void router_topk_key() {
 template <uint32_t remaining>
 ALWI void add_router_partials(const uint32_t* offsets, uint32_t tile) {
     constexpr uint32_t count = std::min(remaining, uint32_t{3});
-    copy_init(cb_arrivals);
+    if constexpr (!owner_down) {
+        copy_init(cb_arrivals);
+    }
     for (uint32_t i = 0; i < count; ++i) {
         copy_tile(cb_arrivals, offsets[i] + tile, 1 + i);
     }
@@ -219,6 +284,9 @@ void process_row_block(const RouterComputeArgs& args) {
             cb_reserve_back(cb_scores, expert_tiles);
             cb_wait_front(cb_expert_index, expert_tiles);
             pack_reconfig_data_format(cb_logits);
+            if constexpr (owner_down) {
+                reconfig_data_format_srca(cb_logits);
+            }
             uint32_t offsets[tp_size];
             for (uint32_t src = 0; src < remote_sources; ++src) {
                 offsets[src] = args.arrival_order[src] * expert_tiles;
@@ -229,8 +297,12 @@ void process_row_block(const RouterComputeArgs& args) {
             // the operands - the score is kept: packed in score_block in cb_logits, where the joint rows read
             // the picks' weights exactly; the key's low bits are the id)
             for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
-                // Padded rows consume both notifications even when they skip the math.
-                if (logits_prefix_tiles && (!live || tile == logits_prefix_tiles)) {
+                // Padded rows consume every notification even when they skip the math.
+                constexpr uint32_t prefix_parts = owner_down ? 2 : 1;
+                for (uint32_t part = 1; logits_prefix_tiles && part <= prefix_parts; ++part) {
+                    if (live && tile != part * (logits_prefix_tiles / prefix_parts)) {
+                        continue;
+                    }
                     cb_wait_front(cb_ready, 1);
                     cb_pop_front(cb_ready, 1);
                 }
@@ -238,22 +310,24 @@ void process_row_block(const RouterComputeArgs& args) {
                     break;
                 }
                 tile_regs_acquire();
-                reconfig_data_format_srca(cb_logits);
+                if constexpr (!owner_down) {
+                    reconfig_data_format_srca(cb_logits);
+                }
                 copy_init(cb_logits);
                 copy_tile(cb_logits, owner_block * expert_tiles + tile, 0);
                 if constexpr (remote_sources > 0) {
                     reconfig_data_format_srca(cb_logits, cb_arrivals);
                     add_router_partials<remote_sources>(offsets, tile);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
-                   // (bias^T: per row)
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp),
+                   // biased = scores + bias (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
 #elif defined(ROUTER_SOFTMAX)
-                    // (exp(logits): the top-k weights, score / their sum, are the softmax over the top-k; the
+                   // (exp(logits): the top-k weights, score / their sum, are the softmax over the top-k; the
                     // selection is the logits' top-k)
                     exp_tile_init();
                     exp_tile(0);
@@ -261,17 +335,24 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
-                    reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
+                    if constexpr (!owner_down) {
+                        reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
+                    }
                     copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
-                    add_binary_tile_init();
-                    add_binary_tile(0, 2, 1);
-                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile two
-                    // on, DEST 3)
-                    reconfig_data_format_srca(cb_bias, cb_expert_index);
-                    copy_init(cb_expert_index);
-                    copy_tile(cb_expert_index, tile, 3);
-                    router_topk_key_tile<expert_id_bits_mask>(1);
+                    if constexpr (owner_down) {
+                        MATH((_llk_math_eltwise_unary_sfpu_params_(
+                            ckernel::sfpu::router_biased_key<expert_id_bits_mask>, 0, VectorMode::RC_custom, tile)));
+                    } else {
+                        add_binary_tile_init();
+                        add_binary_tile(0, 2, 1);
+                        // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile
+                        // two on, DEST 3)
+                        reconfig_data_format_srca(cb_bias, cb_expert_index);
+                        copy_init(cb_expert_index);
+                        copy_tile(cb_expert_index, tile, 3);
+                        router_topk_key_tile<expert_id_bits_mask>(1);
+                    }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -325,6 +406,11 @@ void process_row_block(const RouterComputeArgs& args) {
                         copy_tile(cb_scores, tile + 1, 1);
                     }
                     key_local_sort(0, 0, log2_sort_run - 1);
+                    if constexpr (owner_down && sort_run == 16 && expert_tiles % 2 == 0) {
+                        MATH((_llk_math_eltwise_unary_sfpu_params_(
+                            ckernel::sfpu::router_join16, 0, VectorMode::RC_custom, fold, tile + 2 == expert_tiles)));
+                        continue;
+                    }
                     for (uint32_t merge = 0; merge + 1 < merge_rounds; ++merge) {
                         key_merge(0, merge, sort_run);
                         key_rebuild(0, false, merge, sort_run, log2_sort_run, false);
@@ -439,6 +525,41 @@ void process_row_block(const RouterComputeArgs& args) {
     }  // (router iterations)
 }
 
+// MATH and PACK have finished their rows. Use their local memory for
+// six experts per token slice, spilling wider partitions to the same
+// per-expert L1 cursor slots as the dataflow processors.
+static void place_rows(uint32_t done_words, uint32_t worker) {
+    namespace plan = routing_planner;
+    auto* word = reinterpret_cast<volatile uint32_t*>(done_words + plan::helper_offset(worker));
+    uint32_t job;
+    while ((job = *word) < plan::no_job) {
+    }
+    if (job != plan::no_job) {
+        asm volatile("fence" ::: "memory");
+        auto* block = reinterpret_cast<plan::Step6Block*>(job);
+        constexpr uint32_t local_size = 6 * 32;
+        alignas(4) uint16_t local[local_size];
+        uint32_t injections[plan::link_port_words] = {};
+        plan::step6_range<local_size>(
+            block->args,
+            block->region_base,
+            block->first_expert,
+            block->first_row,
+            block->expert_regions,
+            block->boundaries[worker],
+            block->boundaries[worker + 1],
+            plan::instances,
+            false,
+            injections,
+            local);
+        for (uint32_t i = 0; i < plan::link_port_words; ++i) {
+            block->helper_injections[worker][i] = injections[i];
+        }
+        asm volatile("fence" ::: "memory");
+    }
+    *word = 0;
+}
+
 void kernel_main() {
     moe_block_args::load();  // (this core's args: the page the reader hands over)
     const RouterComputeArgs args = read_router_compute_args(
@@ -449,6 +570,10 @@ void kernel_main() {
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
+        if constexpr (routing_planner::compute_helpers) {
+            MATH((place_rows(args.done_words, 0)));
+            PACK((place_rows(args.done_words, 1)));
+        }
         row_block::end(block);
     }
 }

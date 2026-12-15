@@ -103,6 +103,7 @@ struct HeadLayout {
     uint32_t router_iterations = 1;
     // the x family sizes divide half the whole K's steps, not half a shard's
     bool whole_k_families = false;
+    bool owner_down = false;  // down weights sharded by output instead of input
     auto operator<=>(const HeadLayout&) const = default;
 };
 

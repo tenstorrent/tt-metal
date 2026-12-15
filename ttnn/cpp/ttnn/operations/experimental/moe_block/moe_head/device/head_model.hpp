@@ -7,6 +7,7 @@
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
 #include "kernels/paired_down.hpp"
+#include "kernels/owner_down.hpp"
 
 #include <array>
 
@@ -55,6 +56,7 @@ struct SendKey {
     }
 };
 
+namespace owner = moe_head_owner;
 namespace pair = moe_head_pair;
 class HeadModel {
 public:
@@ -83,6 +85,9 @@ public:
     }
     bool paired_down = false;
     uint32_t weight_bank_pages() const {
+        if (config.layout.owner_down) {
+            return pair_weight_start + owner::weight_pages_per_bank;
+        }
         return pair_weight_start + (pack_paired_down() ? pair::weight_pages_per_bank : 0);
     }
     // gather

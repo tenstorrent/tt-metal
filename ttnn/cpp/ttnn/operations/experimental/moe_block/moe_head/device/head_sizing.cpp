@@ -1294,14 +1294,19 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             }
             max_down_column_tiles = std::max(max_down_column_tiles, column_tiles);
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-                int64_t sum = 0;
+                int64_t sum = 0, gate_up_tiles = 0;
                 for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
                     sum += block < gate_up_blocks
                                ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
                                : down_k_step_tiles * passes[(block - gate_up_blocks) / down_k_steps].width;
+                    if (block < gate_up_blocks) {
+                        gate_up_tiles = sum;
+                    }
                 }
                 auto& region = weight_region_tiles[column * engine_rows + core_y];
-                region = std::max(region, sum);
+                // Output-sharded down panels follow the gate/up regions in DRAM.
+                // Keep the full L1 allocation for the panel ring during down.
+                region = std::max(region, sizing_args.owner_down ? gate_up_tiles : sum);
                 w_own_tiles = std::max(w_own_tiles, sum);
             }
         }

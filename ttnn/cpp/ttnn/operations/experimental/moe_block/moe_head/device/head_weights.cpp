@@ -65,8 +65,12 @@ HeadDeviceWeights prepare_head_weights(
         const uint32_t ring_position = model.chips.at({mesh_row, mesh_column}).gather_ring.position;
         // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
         // [H, latent / TP] - its position's rows of the latent down, transposed)
+        // Pack gate/up pairs in the order in which the producer columns
+        // finish them. Concatenating their outputs then restores contiguous K.
         auto gate_up_value = [&](uint32_t k_row, uint32_t w_column) {
-            const uint32_t pair_index = w_column / 64, odd = (w_column / 32) % 2, lane = w_column % 32;
+            const uint32_t pair_index =
+                               model.config.layout.owner_down ? owner::pairs.by_column[w_column / 64] : w_column / 64,
+                           odd = (w_column / 32) % 2, lane = w_column % 32;
             const uint32_t row = mesh_column * intermediate_per_chip + pair_index * 32 + lane;
             return (odd ? up : gate)[size_t(row) * hidden_dim + k_row];
         };
@@ -112,13 +116,15 @@ HeadDeviceWeights prepare_head_weights(
                 }
                 latent_column += latent_width;
             }
-            for (const auto& pass : model.reduce_scatter->column_passes(ring_position, core_x)) {
-                const uint32_t pass_width = pass.width;
-                const uint32_t first_column = pass.first_column;
-                for (uint32_t i = 0; i < sizing.down_k_steps; ++i) {
-                    blocks.emplace_back(1, i * sizing.down_k_step_tiles, sizing.down_k_step_tiles, first_column);
-                    widths.push_back(pass_width);
-                    block_latent.emplace_back(0, 0);
+            if (!model.config.layout.owner_down) {
+                for (const auto& pass : model.reduce_scatter->column_passes(ring_position, core_x)) {
+                    const uint32_t pass_width = pass.width;
+                    const uint32_t first_column = pass.first_column;
+                    for (uint32_t i = 0; i < sizing.down_k_steps; ++i) {
+                        blocks.emplace_back(1, i * sizing.down_k_step_tiles, sizing.down_k_step_tiles, first_column);
+                        widths.push_back(pass_width);
+                        block_latent.emplace_back(0, 0);
+                    }
                 }
             }
             for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
@@ -144,6 +150,32 @@ HeadDeviceWeights prepare_head_weights(
                                         source == 0 ? gate_up_value(k_row, w_column)
                                                     : (source == 1 ? down_value(k_row, w_column)
                                                                    : latent_value(k_row, w_column));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (model.config.layout.owner_down) {
+            TT_FATAL(
+                ring_position == mesh_column && banks == owner::banks, "Unexpected output-owner ring or DRAM grid");
+            for (uint32_t x = 0; x < owner::columns; ++x) {
+                const uint32_t width = owner::width(x);
+                for (uint32_t visit = 0; visit < owner::visits; ++visit) {
+                    const uint32_t input =
+                        owner::source(mesh_column, visit) * owner::input_tiles + owner::group(visit) * owner::k_step;
+                    const uint32_t output = mesh_column * owner::output_tiles + owner::first_column(x);
+                    for (uint32_t k = 0; k < owner::k_step; ++k) {
+                        const uint32_t bank = owner::bank(x, visit, k / owner::stripe_rows);
+                        for (uint32_t i = 0; i < width; ++i) {
+                            const uint32_t page =
+                                model.pair_weight_start + owner::page(x, visit) + (k % owner::stripe_rows) * width + i;
+                            for (uint32_t r = 0; r < 32; ++r) {
+                                for (uint32_t l = 0; l < 32; ++l) {
+                                    const uint32_t col = (output + i) * 32 + l, row = (input + k) * 32 + r;
+                                    host[(size_t(page) * 32 + r) * host_columns + bank * 32 + l] =
+                                        down[size_t(col) * intermediate + row];
                                 }
                             }
                         }

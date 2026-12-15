@@ -196,8 +196,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                router_done_gates_latent = reduce_scatter.router_done_gates_latent();
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
-    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles), paired_down> logits_stream{
-        args.logits};
+    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles), paired_down, owner_down ? 2 : 1>
+        logits_stream{args.logits};
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
     // the chips I tell "started" - their latent ports toward me)
     const FabricStartedTargets& latent_started_targets = latent.started_targets;
@@ -466,20 +466,50 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
             if (reduce_scatter_chunks < reduce_scatter_target) {
                 poll_interleaved_sends();
                 for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
+                    if constexpr (owner_down) {
+                        // Even headers stop at the neighbor. Odd headers deliver there
+                        // and continue to the opposite rank on the same physical link.
+                        // The opposite rank must receive half its rows from each side.
+                        const uint32_t rank = latent.rank;
+                        const auto* routing = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+                        const uint32_t x_map = routing->mesh_y_size;
+                        const uint32_t peer = args.neighbour_chip_id % owner::ranks;
+                        const bool east = peer == (rank + 1) % owner::ranks;
+                        noc_async_writes_flushed();
+                        for (uint32_t i = 1; i < packets_per_group; i += 2) {
+                            auto header = packet_headers[i];
+                            header->route_buffer[x_map + peer] =
+                                Routing2DCodec::ACTION_LOCAL_DELIVER |
+                                (east ? Routing2DCodec::ACTION_EAST : Routing2DCodec::ACTION_WEST);
+                            header->route_buffer[x_map + (rank + 2) % owner::ranks] =
+                                Routing2DCodec::ACTION_LOCAL_DELIVER;
+                        }
+                    }
                     latent_all_to_all_send(
+                        args.destination_tables,
+                        args.gather_link,
+                        args.neighbour_chip_id,
                         latent,
                         connection,
                         packet_headers,
                         poll_interleaved_sends,
                         packets_popped,
                         reduce_scatter_chunks);
-                    reduce_scatter_send(
-                        reduce_scatter,
-                        connection,
-                        packet_headers,
-                        poll_interleaved_sends,
-                        packets_popped,
-                        reduce_scatter_chunks);
+                    if constexpr (owner_down) {
+                        noc_async_writes_flushed();
+                        for (uint32_t i = 1; i < packets_per_group; i += 2) {
+                            (void)fabric_set_unicast_route(
+                                packet_headers[i], args.neighbour_chip_id, args.neighbour_mesh_id);
+                        }
+                    } else {
+                        reduce_scatter_send(
+                            reduce_scatter,
+                            connection,
+                            packet_headers,
+                            poll_interleaved_sends,
+                            packets_popped,
+                            reduce_scatter_chunks);
+                    }
                 }
                 if (chunk + 1 < x_gather_num_live_chunks && packets_popped % packets_per_group) {
                     // (more gather follows: the stager's padding to a whole group)

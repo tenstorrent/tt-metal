@@ -19,11 +19,12 @@
 #include "api/debug/kernel_profiler.hpp"
 
 // Named compile-time args (head_router_program.cpp, the router's dataflow kernels)
+constexpr bool owner_down = get_named_compile_time_arg_val(moe_head_owner::enabled) != 0;
 namespace names = moe_head_named_args;
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);  // (score tiles a token column)
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
-constexpr uint32_t logits_parts = get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? 2 : 1;
+constexpr uint32_t logits_parts = get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? (owner_down ? 3 : 2) : 1;
 constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
 // (router iterations: my row tile of each; 1: one)
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
@@ -40,14 +41,14 @@ constexpr uint32_t cb_ready = 12;         // the compute's page: the partials ar
 
 // This kernel's args (head_router_program.cpp input_feeder_rt), read once by kernel_main
 struct InputFeederArgs {
-    uint32_t bias_address;          // [0] bias^T (DRAM)
-    uint32_t expert_index_address;  // [1] the expert index tiles (DRAM)
+    uint32_t bias_address;           // [0] bias^T (DRAM)
+    uint32_t expert_index_address;   // [1] the expert index tiles (DRAM)
     uint32_t arrival_words_address;  // [2] one arrival counter for each remote rank
-    uint32_t done_words;    // the done words (router_common.hpp router_done_words)
-    uint32_t best_page_l1;  // the cb_best page
-    uint32_t rows_l1;       // the joint routing rows
-    uint32_t scale_bits;    // the route scale's fp32 bits
-    uint32_t scores_l1;     // exact scores in HOLD
+    uint32_t done_words;             // the done words (router_common.hpp router_done_words)
+    uint32_t best_page_l1;           // the cb_best page
+    uint32_t rows_l1;                // the joint routing rows
+    uint32_t scale_bits;             // the route scale's fp32 bits
+    uint32_t scores_l1;              // exact scores in HOLD
     uint32_t planner_helper;
     uint32_t engine_done_semaphore_address;  // (common [1])
 };
@@ -150,9 +151,9 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             // The CB gates UNPACK. PACK waits on a separate completion word.
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kPartialsIn) = 1;
         }
-        if constexpr (logits_parts > 1) {
-            wait_for_part(logits_parts);
-            // The second ready page only gates UNPACK. The first holds the metadata.
+        for (uint32_t part = 2; part <= logits_parts; ++part) {
+            wait_for_part(part);
+            // Each further ready page only gates UNPACK. The first holds the metadata.
             cb_reserve_back(cb_ready, 1);
             cb_push_back(cb_ready, 1);
         }

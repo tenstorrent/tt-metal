@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "head_plan.hpp"
+#include "kernels/owner_down.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
@@ -579,6 +580,26 @@ std::pair<double, Parts> head_cost(
     return {total_us, parts};
 }
 
+// A single row chunk can exchange the hidden activations and accumulate
+// down directly on its output rank. The two early W reads must fit before
+// the gate/up queue. The full four-slot ring must stop before local H.
+static bool supports_owner_down(const HeadShape& shape, const HeadLayout& layout, const SharedExpertSizing& sizing) {
+    namespace owner = moe_head_owner;
+    const auto panel_bytes = owner::slot_tiles * sizing.w_tile_bytes;
+    return shape.tp_size == 4 && shape.sp_rows == 4 && shape.ring && shape.sp_ring && !shape.transposed &&
+           shape.links == 2 && shape.rows == 640 && shape.row_blocks == 1 && shape.splits == 1 &&
+           shape.forward_chunks == 1 && shape.hidden_dim == 7168 && shape.shared_expert_dim == 1536 &&
+           shape.latent == 3584 && shape.router_candidates == 896 && shape.fold == 1 && shape.top_k == 16 &&
+           shape.gate_up_holds_dest && shape.w_dtype == WeightDtype::Bf8 && shape.accumulators == 24 &&
+           shape.grid == kHeadGrid && (!shape.row_tokens || shape.row_tokens == shape.rows) &&
+           port_packet_tiles(layout.k_step_tiles, shape.payload) >= 3 && layout.engine_columns == owner::columns &&
+           layout.engine_rows == owner::rows && layout.row_tiles_per_core == owner::tile_rows &&
+           layout.k_step_tiles == 14 && layout.row_chunks == 1 && layout.router_iterations == 1 &&
+           !layout.whole_k_families && !layout.compact_reduce_scatter_zones &&
+           sizing.at("wown") + 2 * panel_bytes <= sizing.at("win") &&
+           sizing.at("wown") + owner::slots * panel_bytes <= sizing.at("hown");
+}
+
 std::vector<HeadPlanned> head_plan_layouts(
     const HeadShape& shape, int64_t arena_max, bool keep_unfit, uint32_t min_router_iterations = 1) {
     const uint32_t engine_columns = engine_width(shape);
@@ -613,6 +634,7 @@ std::vector<HeadPlanned> head_plan_layouts(
                             .whole_k_families = whole_k_families};
                         sized = head_size(shape, layout, arena_max);
                         if (sized.sizing) {
+                            layout.owner_down = supports_owner_down(shape, layout, *sized.sizing);
                             break;
                         }
                     }

@@ -4,6 +4,7 @@
 
 // The shared expert's matrix cores compute the router's logits, then per
 // row chunk gate / up with the activation (h), down + the reduce-scatter's adds, and the dispatch prep's untilize.
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/owner_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/shared_expert.hpp"
@@ -29,6 +30,8 @@ constexpr expert_activation::Kind activation =
 
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
+namespace owner = moe_head_owner;
+constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
 namespace pair = moe_head_pair;
 constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
 constexpr uint32_t pair_base = get_named_compile_time_arg_val(pair::cb_base);
@@ -329,7 +332,7 @@ FORCE_INLINE void pack_gate_up_window(
                 pack_tile<true>(
                     row * dest_row_tiles + column,
                     cb_h_local,
-                    (h_offset + (first_column + column) / 2) * row_tiles_per_core + row);
+                    owner_down ? row : (h_offset + (first_column + column) / 2) * row_tiles_per_core + row);
             }
         }
     }
@@ -443,10 +446,12 @@ void finish_reduce_scatter_entry(
 // Ranks arrive in local, neighbor, neighbor, opposite order. The packed
 // slot permutation selects the two origins, the relay and the final owner.
 static void paired_projection() {
-    constexpr uint32_t h = pair_base + pair::Hidden, w = pair_base + pair::Weights, scratch = pair_base + pair::Scratch,
-                       held = pair_base + pair::Held, packed = pair_base + pair::Packed,
-                       relay = pair_base + pair::Relay, out = pair_base + pair::Output;
-    const uint32_t cols = moe_block_args::arg(gate_up_passes + 1), width = cols == 8 ? 4 : 3;
+    constexpr uint32_t h = owner_down ? cb_h_gathered : pair_base + pair::Hidden, w = pair_base + pair::Weights,
+                       scratch = pair_base + pair::Scratch, held = pair_base + pair::Held,
+                       packed = pair_base + pair::Packed, relay = pair_base + pair::Relay,
+                       out = pair_base + pair::Output;
+    const uint32_t cols = moe_block_args::arg(gate_up_passes + 1),
+                   width = owner_down ? owner::output_batch : (cols == 8 ? 4 : 3);
     const uint32_t order = moe_block_args::arg(gate_up_passes + 2);
     const bool forward = moe_block_args::arg(gate_up_passes + 3);
     constexpr uint32_t k = 16, stride = 8, ranks = 4;
@@ -454,24 +459,59 @@ static void paired_projection() {
     pack_reconfig_data_format(scratch);
     cb_reserve_back(scratch, 2 * cols);
     cb_reserve_back(held, 2 * cols);
-    matmul_block_init<true>(h, w, false, width, 1, 1);
-    for (uint32_t src = 0; src < ranks; src++) {
-        cb_wait_front(h, k * (src + 1));
-        const uint32_t r = (order >> (2 * src)) & 3;
-        const uint32_t dst = r < 2 ? scratch : held;
-        for (uint32_t step = 0; step < k; step += stride) {
-            cb_wait_front(w, (src * k + step + stride) * cols);
-            pack_reconfig_l1_acc(step != 0);
-            for (uint32_t c = 0; c < cols; c += width) {
-                tile_regs_acquire();
-                matmul_block_k<true, 1>(
-                    h, w, src * k + step, (src * k + step) * cols + c, 0, false, width, 1, 1, stride, cols);
-                tile_regs_commit();
-                tile_regs_wait();
-                for (uint32_t i = 0; i < width; i++) {
-                    pack_tile<true>(i, dst, (r % 2) * cols + c + i);
+    if constexpr (owner_down) {
+        const uint32_t n = cols / owner::tile_rows;
+        matmul_block_init<true>(h, w, false, 2, 2, 1);
+        uint32_t initialized = 2;
+        for (uint32_t visit = 0; visit < owner::visits; visit++) {
+            const uint32_t src = visit < owner::groups ? 0 : 1 + visit % (owner::ranks - 1), step = owner::group(visit);
+            const uint32_t r = (order >> (2 * src)) & 3;
+            const uint32_t dst = r < 2 ? scratch : held;
+            cb_wait_front(h, owner::group_tiles);
+            {
+                cb_wait_front(w, owner::slot_tiles);
+                pack_reconfig_l1_acc(step != 0);
+                for (uint32_t c = 0; c < n; c += 2) {
+                    uint32_t live = c + 1 < n ? 2 : 1;
+                    if (initialized != live) {
+                        matmul_block_init<true>(h, w, false, live, 2, 1);
+                        initialized = live;
+                    }
+                    tile_regs_acquire();
+                    matmul_block_k<true, 2>(h, w, 0, c, 0, false, live, 2, 1, stride, n);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t row = 0; row < 2; ++row) {
+                        for (uint32_t i = 0; i < live; ++i) {
+                            pack_tile<true>(row * live + i, dst, (r % 2) * cols + row * n + c + i);
+                        }
+                    }
+                    tile_regs_release();
                 }
-                tile_regs_release();
+                cb_pop_front(w, owner::slot_tiles);
+                cb_pop_front(h, owner::group_tiles);
+            }
+        }
+    } else {
+        matmul_block_init<true>(h, w, false, width, 1, 1);
+        for (uint32_t src = 0; src < ranks; src++) {
+            cb_wait_front(h, k * (src + 1));
+            const uint32_t r = (order >> (2 * src)) & 3;
+            const uint32_t dst = r < 2 ? scratch : held;
+            for (uint32_t step = 0; step < k; step += stride) {
+                cb_wait_front(w, (src * k + step + stride) * cols);
+                pack_reconfig_l1_acc(step != 0);
+                for (uint32_t c = 0; c < cols; c += width) {
+                    tile_regs_acquire();
+                    matmul_block_k<true, 1>(
+                        h, w, src * k + step, (src * k + step) * cols + c, 0, false, width, 1, 1, stride, cols);
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t i = 0; i < width; i++) {
+                        pack_tile<true>(i, dst, (r % 2) * cols + c + i);
+                    }
+                    tile_regs_release();
+                }
             }
         }
     }
@@ -503,12 +543,12 @@ static void paired_projection() {
     cb_reserve_back(relay, cols);
     for (uint32_t c = 0; c < cols; c += width) {
         tile_regs_acquire();
-        for (uint32_t i = 0; i < width; i++) {
+        for (uint32_t i = 0; i < width && c + i < cols; i++) {
             add_tiles(held, packed, c + i, c + i, i);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t i = 0; i < width; i++) {
+        for (uint32_t i = 0; i < width && c + i < cols; i++) {
             pack_tile<true>(i, relay, c + i);
         }
         tile_regs_release();
@@ -520,23 +560,28 @@ static void paired_projection() {
     for (uint32_t c = 0; c < cols; c += width) {
         tile_regs_acquire();
         add_init(held, first);
-        for (uint32_t i = 0; i < width; i++) {
+        for (uint32_t i = 0; i < width && c + i < cols; i++) {
             add_tiles(held, first, cols + c + i, (forward ? 0 : cols) + c + i, i);
         }
         add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(second);
-        for (uint32_t i = 0; i < width; i++) {
+        for (uint32_t i = 0; i < width && c + i < cols; i++) {
             add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(second, (forward ? cols : 0) + c + i, i);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t i = 0; i < width; i++) {
-            pack_tile<true>(i, out, c + i);
+        for (uint32_t i = 0; i < width && c + i < cols; i++) {
+            pack_tile<true>(i, out, owner_down ? i : c + i);
         }
         tile_regs_release();
+        if constexpr (owner_down) {
+            cb_push_back(out, cols - c < width ? cols - c : width);
+        }
     }
-    cb_push_back(out, cols);
-    cb_pop_front(h, k * ranks);
-    cb_pop_front(w, k * ranks * cols);
+    if constexpr (!owner_down) {
+        cb_push_back(out, cols);
+        cb_pop_front(h, k * ranks);
+        cb_pop_front(w, k * ranks * cols);
+    }
     cb_pop_front(scratch, 2 * cols);
     cb_pop_front(held, 2 * cols);
     cb_pop_front(packed, 2 * cols);
@@ -610,7 +655,8 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             uint32_t partial_pages_pushed = 0;
             PendingPass pending = {};
             uint32_t h_column_offset = 0, latent_column_offset = 0;
-            for (uint32_t shard = 0; shard < k_shards; ++shard) {
+            for (uint32_t visit = 0; visit < k_shards + (owner_down ? 2 : 0); ++visit) {
+                const auto [shard, first_pass, stop] = owner::gate_visit(visit, gate_up_passes, owner_down);
                 // The first shard has spilled all partials. Use the free DEST
                 // to relay the previous chunk before starting the next shard.
                 if constexpr (gate_up_holds_dest && defer_output_finishes) {
@@ -620,8 +666,8 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         reconfig_data_format(cb_w, cb_x);
                     }
                 }
-                uint32_t partial_offset = 0;
-                for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                uint32_t partial_offset = first_pass ? partial_pages_pushed : 0;
+                for (uint32_t pass = first_pass; pass < stop; ++pass) {
                     const uint32_t pass_width = args.gate_up_pass_width(pass);
                     const uint32_t pass_tiles = row_tiles_per_core * pass_width;
                     if constexpr (!gate_up_holds_dest) {
@@ -678,6 +724,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                 h_column_offset,
                                 latent_column_offset,
                                 0};
+                            if constexpr (owner_down) {
+                                if (pass_width > latent_width) {
+                                    cb_push_back(cb_h_local, row_tiles_per_core);
+                                }
+                            }
                             h_column_offset += (pass_width - latent_width) / 2;
                             latent_column_offset += latent_width;
                         }
@@ -685,7 +736,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         continue;
                     }
                     if (early_h && shard + 1 == k_shards && pass + 1 == gate_up_passes) {
-                        cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
+                        const uint32_t published = owner_down ? h_column_offset : 0;
+                        if (published < max_column_pairs) {
+                            cb_push_back(cb_h_local, row_tiles_per_core * (max_column_pairs - published));
+                        }
                     }
                     tile_regs_acquire();
                     if (shard + 1 == k_shards && shard > 0) {
@@ -728,6 +782,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     const uint32_t latent_width = latent_enabled ? args.gate_up_pass_latent(pass) : 0;
                     pack_gate_up_window(
                         pass_width, 0, pass_width, pass_width - latent_width, h_column_offset, latent_column_offset);
+                    if constexpr (owner_down) {
+                        if (pass_width > latent_width) {
+                            cb_push_back(cb_h_local, row_tiles_per_core);
+                        }
+                    }
                     h_column_offset += (pass_width - latent_width) / 2;
                     latent_column_offset += latent_width;
                     tile_regs_release();
@@ -745,7 +804,10 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 finish_pending_window(pending);
             }
             if (!early_h) {
-                cb_push_back(cb_h_local, row_tiles_per_core * max_column_pairs);
+                const uint32_t published = owner_down ? h_column_offset : 0;
+                if (published < max_column_pairs) {
+                    cb_push_back(cb_h_local, row_tiles_per_core * (max_column_pairs - published));
+                }
             }
             // (the region's tail: padding, so the next chunk starts at its start)
             if (partial_pages_pushed < shared_expert_accumulator_pages) {
@@ -770,7 +832,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
         {
             DeviceZoneScopedN("SE-DOWNRS");
-            if constexpr (paired_down) {
+            if constexpr (paired_down || owner_down) {
                 paired_projection();
             }
             // (down + reduce-scatter) the host's program of ops: a down pass - wide, over h-gathered and the
@@ -792,7 +854,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 const OperationKind kind =
                     static_cast<OperationKind>(moe_head_reduce_scatter_words::kOperationKind.get(operation));
                 const uint32_t index = moe_head_reduce_scatter_words::kOperationIndex.get(operation);
-                if (paired_down && kind != OperationKind::DispatchPrep) {
+                if ((paired_down || owner_down) && kind != OperationKind::DispatchPrep) {
                     continue;
                 }
                 if (kind == OperationKind::DownPass) {
@@ -988,7 +1050,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
 // This core's args (SharedExpertComputeArgs), once: the views' places in the full list
 SharedExpertComputeArgs read_shared_expert_compute_args() {
     constexpr uint32_t router_width_at = gate_up_passes;
-    constexpr uint32_t operations_at = router_width_at + 1 + (paired_down ? 3 : 0);
+    constexpr uint32_t operations_at = router_width_at + 1 + ((paired_down || owner_down) ? 3 : 0);
     const uint32_t num_operations = moe_block_args::arg(operations_at);
     const uint32_t down_pass_table_at = operations_at + 1 + num_operations;
     const uint32_t entries_at = down_pass_table_at + down_passes * (1 + row_tiles_per_core);

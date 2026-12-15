@@ -16,6 +16,7 @@
 //  - dispatch prep: the compute's rows into the dispatch buffer in DRAM (posted writes, a fence at the end)
 // Note: column multicasts on NoC 1, row multicasts (shared_expert_row_dataflow) on NoC 0: same-NoC row and column
 //  multicasts stall each other
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/owner_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
@@ -26,6 +27,8 @@
 #include "api/debug/kernel_profiler.hpp"
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
+namespace owner = moe_head_owner;
+constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
 namespace pair = moe_head_pair;
 constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
 constexpr uint32_t pair_base = get_named_compile_time_arg_val(pair::cb_base);
@@ -273,6 +276,9 @@ ColumnDataflowArgs read_column_dataflow_args() {
         args.paired = moe_block_args::arg_pointer(prep_at);
         prep_at += 5;
     }
+    if constexpr (owner_down) {
+        args.paired = moe_block_args::arg_pointer(prep_at++);
+    }
     args.prep_units = moe_block_args::arg(prep_at);
     args.dispatch_buffer_address = moe_block_args::arg(prep_at + 1);
     args.prep_unit_table = moe_block_args::arg_pointer(prep_at + 2);
@@ -426,9 +432,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         }
         ++mapped;
     };
-    for (uint32_t rank = 0; rank < gate_up_k_steps / steps_per_shard; ++rank) {
+    for (uint32_t visit = 0; visit < gate_up_k_steps / steps_per_shard + (owner_down ? 2 : 0); ++visit) {
+        const auto [rank, first_pass, stop] = owner::gate_visit(visit, gate_up_passes, owner_down);
         const uint32_t first = args.shard_order(rank) * steps_per_shard;
-        for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+        for (uint32_t pass = first_pass; pass < stop; ++pass) {
             for (uint32_t step = 0; step < steps_per_shard; ++step) {
                 append_round(pass * gate_up_k_steps + first + step);
             }
@@ -477,7 +484,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     // The first chunk is always live. Extend the ring's read window once
     // the row processor has reported any trailing padding. Without a ring
     // the first chunk's weights stay resident for all later chunks.
-    uint32_t prefetch_rounds = paired_down ? gate_up_passes * gate_up_k_steps : w_blocks_per_chunk;
+    uint32_t prefetch_rounds = (paired_down || owner_down) ? gate_up_passes * gate_up_k_steps : w_blocks_per_chunk;
     auto w_own_offset_of = [&](uint32_t w_block) {  // (w_block: one of mine)
         return static_cast<uint32_t>(my_w_block_offset[w_block / engine_rows]);
     };
@@ -734,7 +741,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             invalidate_l1_cache();
         }
     }
-    const uint32_t w_rounds = paired_down ? gate_up_passes * gate_up_k_steps : live_chunks * w_blocks_per_chunk;
+    const uint32_t w_rounds =
+        (paired_down || owner_down) ? gate_up_passes * gate_up_k_steps : live_chunks * w_blocks_per_chunk;
     if constexpr (w_ring) {
         prefetch_rounds = w_rounds;
     }
@@ -797,7 +805,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             cb_pop_front(dispatch_prep_out_cb, dispatch_prep_full_column_tiles);
             ++prep_units_written;
         }
-        if constexpr (paired_down) {
+        if constexpr (paired_down || owner_down) {
             return;
         }
         forward.poll(live_chunks, args.forward_upstream_port, args.zone_free_word);
@@ -873,11 +881,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     // There are no outputs to service before the first down projection.
     // Keep polling during later gate/up projections because the previous
     // chunk can still have a relay waiting for its input.
-    while (
-        router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
-        (!paired_down && (forward.pending(live_chunks) || backward.pending(live_chunks) ||
-                          final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
-                          latent_chunks_ready < latent_chunks || prep_units_written < prep_units))) {
+    while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
+           (!paired_down && !owner_down &&
+            (forward.pending(live_chunks) || backward.pending(live_chunks) ||
+             final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
+             latent_chunks_ready < latent_chunks || prep_units_written < prep_units))) {
         invalidate_l1_cache();
         if (router_out_pending &&
             (iterating ? *args.phase_word(router_go_flag_id) >= router_iterations - 1 : send_round > 0)) {
@@ -949,6 +957,67 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     if constexpr (paired_down) {
         paired_column(args);
         while (prep_units_written < prep_units) {
+            service_outputs();
+        }
+    }
+    if constexpr (owner_down) {
+        constexpr uint32_t w = pair_base + pair::Weights;
+        const uint32_t x = args.paired[0];
+        const uint32_t n = owner::width(x);
+        const uint32_t rank = args.weight_row;
+        const uint32_t nx = args.column_noc_x;
+        const uint32_t ymax = args.column_bottom_noc_y, ymin = args.column_top_noc_y;
+        constexpr uint32_t base_page = get_named_compile_time_arg_val(owner::weight_start);
+        const uint32_t credit = get_semaphore(owner::credit), ready = get_semaphore(owner::ready);
+        constexpr uint32_t slots = owner::slots, tiles = owner::slot_tiles;
+        noc_async_write_barrier();
+
+        cb_reserve_back(w, slots * tiles);
+        const uint32_t base = get_write_ptr(w);
+        auto request = [&](uint32_t i) {
+            if (rank == i % engine_rows) {
+                const uint32_t dst = base + (i % slots) * tiles * w_tile_bytes;
+                const uint32_t page = base_page + owner::page(x, i);
+                const uint32_t bytes = owner::stripe_rows * n * w_tile_bytes;
+                for (uint32_t j = 0; j < owner::stripes; j++) {
+                    uint32_t bank = owner::bank(x, i, j);
+                    noc_async_read(
+                        get_noc_addr_from_bank_id<true>(bank, args.w_address + page * w_tile_bytes, noc_index),
+                        dst + j * bytes,
+                        bytes);
+                }
+            }
+            noc_semaphore_inc(get_noc_addr(nx, args.weight_row_noc_y(i % engine_rows), credit), 1);
+        };
+        request(0);
+        request(1);
+        // Only the first two panels fit before the gate/up W queue.
+        cb_reserve_back(cb_w, w_slots * w_slot_tiles);
+        for (uint32_t i = 0; i < owner::visits; ++i) {
+            if (i > 0 && i + 1 < owner::visits) {
+                cb_reserve_back(w, 2 * tiles);
+                request(i + 1);
+            }
+            if (rank == i % engine_rows) {
+                noc_async_read_barrier();
+                noc_semaphore_wait_min(semaphore_word(owner::credit), engine_rows * (i / engine_rows + 1));
+                const uint32_t dst = get_write_ptr(w);
+                noc_async_write_multicast(
+                    dst,
+                    get_noc_multicast_addr(nx, ymax, nx, ymin, dst),
+                    n * owner::k_step * w_tile_bytes,
+                    engine_rows - 1,
+                    true);
+                *semaphore_word(owner::ready) = i + 1;
+                noc_semaphore_set_multicast(ready, get_noc_multicast_addr(nx, ymax, nx, ymin, ready), engine_rows - 1);
+                noc_async_write_barrier();
+            } else {
+                noc_semaphore_wait_min(semaphore_word(owner::ready), i + 1);
+            }
+            cb_push_back(w, tiles);
+        }
+        while (latent_chunks_ready < latent_chunks || prep_units_written < prep_units) {
+            invalidate_l1_cache();
             service_outputs();
         }
     }

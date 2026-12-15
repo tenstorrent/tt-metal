@@ -336,12 +336,37 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         bf16,
         kBf16TileBytes);
     constexpr uint32_t pair_base = kReduceScatterFinalFreeCb + 1;
-    if (model.paired_down) {
-        auto buffer = [&](pair::Buffer index, uint32_t offset, uint32_t count, tt::DataFormat format, uint32_t bytes) {
-            cbs.push_back(
-                arena_cb(buffers[SOURCE_ARENA], pair_base + index, offset, count * bytes, format, bytes, all_cores));
-            return offset + count * bytes;
-        };
+    auto buffer = [&](pair::Buffer index, uint32_t offset, uint32_t count, tt::DataFormat format, uint32_t bytes) {
+        cbs.push_back(
+            arena_cb(buffers[SOURCE_ARENA], pair_base + index, offset, count * bytes, format, bytes, all_cores));
+        return offset + count * bytes;
+    };
+    if (model.config.layout.owner_down) {
+        // The first two W slots fit entirely in the old W source. Gate/up
+        // drains the input queue before the remaining slots overwrite it.
+        const auto w_start = u32(sizing.at("wown"));
+        const auto w_end = buffer(
+            pair::Weights,
+            w_start,
+            owner::slots * owner::slot_tiles,
+            weight_format(model.config.w_dtype),
+            sizing.w_tile_bytes);
+        TT_FATAL(
+            w_start + 2 * owner::slot_tiles * sizing.w_tile_bytes <= sizing.at("win") && w_end <= sizing.at("hown"),
+            "Output-owner down panel ring overlaps live gate/up data");
+        constexpr uint32_t outputs = owner::tile_rows * owner::max_width;
+        auto offset = u32(sizing.at("xown"));
+        for (auto id : {pair::Scratch, pair::Held}) {
+            offset = buffer(id, offset, 2 * outputs, fp32, kFp32TileBytes);
+        }
+        offset = buffer(pair::Output, offset, outputs, bf16, kBf16TileBytes);
+        TT_FATAL(offset <= w_start, "Output-owner reduction exceeds X storage");
+        offset = buffer(pair::Packed, u32(sizing.at("acc")), 2 * outputs, bf16, kBf16TileBytes);
+        offset = buffer(pair::Relay, offset, outputs, bf16, kBf16TileBytes);
+        TT_FATAL(
+            offset <= sizing.at("words") && sizing.at("arrf") + owner::slot(owner::groups) <= sizing.at("outf"),
+            "Output-owner down exceeds gate/up or arrival storage");
+    } else if (model.paired_down) {
         buffer(pair::Hidden, pair::hidden_offset, 64, bf16, kBf16TileBytes);
         buffer(
             pair::Weights,
@@ -487,6 +512,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(brisc_args, sizing.column_pairs);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
+            if (model.config.layout.owner_down) {
+                add(brisc_args, position);
+            }
             if (model.paired_down) {
                 add(brisc_args,
                     Args{position % 2, pair::first_column(position, core_x), pair::width(position, core_x)});
@@ -559,6 +587,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, tail);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
             add(ncrisc_args, latent_column_dataflow_args(core_y));
+            if (model.config.layout.owner_down) {
+                add(ncrisc_args, core_x);
+            }
             if (model.paired_down) {
                 const auto panel = (core_x + core_y) % engine_rows;
                 const auto page = model.pair_weight_start + pair::first_column(position, core_x) * pair::panel;
@@ -589,6 +620,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
         {pair::enabled, model.paired_down},
         {pair::cb_base, pair_base},
+        {owner::enabled, model.config.layout.owner_down},
+        {owner::weight_start, model.pair_weight_start},
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
         {names::kEngineRows, engine_rows},
@@ -741,7 +774,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[SHARED_EXPERT_CB_PARTIAL_SUMS] =
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        if (model.paired_down) {
+        if (model.paired_down || model.config.layout.owner_down) {
             compute_config.unpack_to_dest_mode[pair_base + pair::Scratch] =
                 tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         }
@@ -758,6 +791,14 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 Args full;
                 add(full, gate_up);
                 add(full, expert_start(column + 1) - expert_start(column));
+                if (model.config.layout.owner_down) {
+                    const bool forward = core_y < owner::lanes;
+                    const bool direct = (position % 2 == 0) == forward;
+                    // Local contribution is held to the end. Reproduce the two
+                    // neighbor and opposite rank BF16 roundings of the ring.
+                    const uint32_t slots = 3 | ((direct ? 1u : 2u) << 2) | ((direct ? 2u : 1u) << 4);
+                    add(full, Args{owner::width(column) * owner::tile_rows, slots, u32(forward)});
+                }
                 if (model.paired_down) {
                     // Recreate the original tree. The opposite rank rounds to BF16
                     // before the relay and the owner sums the forward path first.

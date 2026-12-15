@@ -17,9 +17,11 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
         program_descriptor.semaphores.push_back(
             SemaphoreDescriptor{.id = i, .core_ranges = semaphore_cores, .initial_value = 0});
     }
-    if (model.paired_down) {
+    if (model.paired_down || model.config.layout.owner_down) {
+        static_assert(kNumOwnSemaphores == owner::group_ready && owner::group_ready == pair::hidden_ready);
+        const auto end = model.paired_down ? pair::sem_end : owner::sem_end;
         const auto all = model.engine_cores().merge(cells(model.all_ports()));
-        for (uint32_t i = pair::hidden_ready; i < pair::sem_end; ++i) {
+        for (uint32_t i = pair::hidden_ready; i < end; ++i) {
             program_descriptor.semaphores.push_back(
                 SemaphoreDescriptor{.id = i, .core_ranges = all, .initial_value = 0});
         }

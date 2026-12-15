@@ -339,7 +339,7 @@ class TtMoEBlockFfn:
         the block's plans, so two blocks may need differently packed weights:
         * the head's (prepare_moe_head_weights): its planned layout's GX x GY matmul cores (the regions, GY K blocks
           dealt round-robin over a column's cores), MT (the gate / up and down pass widths) and K step KB (the blocks'
-          K rows), and the shared expert's weight dtype - not NCH or NIT (row chunks / router iterations);
+          K rows), the shared expert weight dtype and which TP rank owns the down weights. Row chunks can change ownership.
         * the routed experts' (flat_gather): the flat plan's _ROUTED_PACKING fields.
         The tail's W' (prepare_moe_tail_weights) is laid out by the engine's columns and K ranges, from the grid and
         the model's dims - the same at every chunk."""
@@ -352,6 +352,7 @@ class TtMoEBlockFfn:
             lay.row_tiles_per_core,
             lay.k_step_tiles,
             str(block.dtypes.shared_weights),
+            lay.owner_down,
         )
         return head, self._routed_key(self._routed_layout(block))
 

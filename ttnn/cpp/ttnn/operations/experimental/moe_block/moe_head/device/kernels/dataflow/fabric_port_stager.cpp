@@ -211,9 +211,16 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
         const uint32_t reduce_scatter_target = paired_down ? 0 : reduce_scatter_chunks_after_gather(chunk);
         if (reduce_scatter_chunks < reduce_scatter_target) {
             for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
-                latent_all_to_all_gather(args.latent_all_to_all, packets_pushed, reduce_scatter_chunks);
-                reduce_scatter_gather(
-                    args.reduce_scatter, packets_pushed, reduce_scatter_chunks, reduce_scatter_handoffs_seen);
+                latent_all_to_all_gather(
+                    args.destination_tables,
+                    args.gather_link,
+                    args.latent_all_to_all,
+                    packets_pushed,
+                    reduce_scatter_chunks);
+                if constexpr (!owner_down) {
+                    reduce_scatter_gather(
+                        args.reduce_scatter, packets_pushed, reduce_scatter_chunks, reduce_scatter_handoffs_seen);
+                }
             }
             if (chunk + 1 < x_gather_num_live_chunks && packets_pushed % packets_per_group) {
                 // (more gather follows: pad to a whole group - the gather writes whole groups; the sender pops it)

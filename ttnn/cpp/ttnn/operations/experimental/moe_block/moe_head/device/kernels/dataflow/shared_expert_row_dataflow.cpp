@@ -14,6 +14,7 @@
 //    the live row chunks to its NCRISC and compute
 // Note: row multicasts on NoC 0, column multicasts (shared_expert_column_dataflow) on NoC 1: same-NoC row and column
 //  multicasts stall each other
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/owner_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
@@ -26,6 +27,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
+namespace owner = moe_head_owner;
+constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
 namespace pair = moe_head_pair;
 constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
 constexpr uint32_t pair_base = get_named_compile_time_arg_val(pair::cb_base);
@@ -156,7 +159,10 @@ RowDataflowArgs read_row_dataflow_args() {
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     uint32_t handoffs_at = ports_at + 5 + 2 * args.ports;  // (past the router-done word and y's address)
-    if constexpr (paired_down) {
+    if constexpr (owner_down) {
+        args.paired = moe_block_args::arg_pointer(handoffs_at - 1);
+        ++handoffs_at;
+    } else if constexpr (paired_down) {
         args.paired = moe_block_args::arg_pointer(handoffs_at - 1);  // Y, side, columns, two hidden strip destinations
         handoffs_at += 3 + 4 * row_tiles_per_core;
     }
@@ -481,6 +487,19 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
         // Columns that project the latent first can hand it off while feeding
         // the last shard. The H exchange drains any remaining handoffs.
+        uint32_t sent_h = 0;
+        auto announce_hidden = [&]() {
+            while (sent_h < args.column_pairs[args.column] &&
+                   cb_pages_available_at_front(cb_h_local, 2 * (sent_h + 1))) {
+                const uint32_t pass = sent_h + owner::first_pass(args.column);
+                const uint32_t dst = get_semaphore(owner::pass_ready + pass);
+                for (uint32_t port = args.row / owner::lanes; port < owner::ranks; port += 2) {
+                    noc_semaphore_inc(get_noc_addr(args.port_noc_x(port), args.port_noc_y(port), dst), 1);
+                }
+                ++sent_h;
+            }
+        };
+
         bool latent_pending = latent_enabled;
         auto send_latent = [&]() {
             DeviceZoneScopedN("SE-LHAND");
@@ -499,8 +518,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 cb_reserve_back(cb_h_gathered, shared_expert_h_slots * h_gathered_tiles);
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
-            for (uint32_t shard = 0; shard < shards; ++shard) {
-                for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+            for (uint32_t visit = 0; visit < shards + (owner_down ? 2 : 0); ++visit) {
+                const auto [shard, first_pass, stop] = owner::gate_visit(visit, gate_up_passes, owner_down);
+                for (uint32_t pass = first_pass; pass < stop; ++pass) {
                     if constexpr (latent_enabled && gate_up_holds_dest) {
                         if (shard + 1 == shards && latent_pending &&
                             cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
@@ -515,13 +535,18 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         }
                     }
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
+                        if constexpr (owner_down) {
+                            if (shard >= 2) {
+                                announce_hidden();
+                            }
+                        }
                         const uint32_t position = shard * steps_per_shard + step;
                         cb_reserve_back(cb_x, row_tiles_per_core * k_step_tiles);
                         // The UNPACK thread consumes the segment once per pass, wrapping
                         // back to its first page. The data stays resident through all passes.
                         // The router has already populated the first local shard.
                         const bool from_router = reuse_x && chunk == 0 && shard == 0;
-                        if (from_router || (pass && x_steps_cached == steps_per_shard)) {
+                        if (from_router || (pass != first_pass && x_steps_cached == steps_per_shard)) {
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
@@ -541,6 +566,71 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                     }
                 }
             }
+        }
+        if constexpr (owner_down) {
+            const uint32_t rank = args.paired[1];
+            constexpr uint32_t out = pair_base + pair::Output;
+
+            cb_reserve_back(cb_x, x_steps_cached * row_tiles_per_core * k_step_tiles);
+            cb_wait_front(cb_h_local, row_tiles_per_core * max_column_pairs);
+            announce_hidden();
+            if (latent_pending) {
+                send_latent();
+            }
+            const uint32_t src = get_read_ptr(cb_h_local);
+            constexpr uint32_t arrival_cb = get_named_compile_time_arg_val(names::kReduceScatterArrivalForwardCb);
+            const uint32_t slot_base = get_read_ptr(arrival_cb);
+            for (uint32_t visit = 0; visit < owner::visits; ++visit) {
+                const uint32_t group = owner::group(visit);
+                const uint32_t source = owner::source(rank, visit);
+                const uint32_t sender = owner::receiver(source, group);
+                constexpr uint32_t tiles = owner::group_tiles;
+                cb_reserve_back(cb_h_gathered, tiles);
+                credit_row(sender);
+                if (args.column == sender) {
+                    uint32_t pos = slot_base + owner::slot(group);
+                    if (visit < owner::groups) {
+                        for (uint32_t z = 0; z < owner::k_step; ++z) {
+                            const uint32_t i = owner::pairs.by_k[group * owner::k_step + z];
+                            const uint32_t x = owner::producer(i);
+                            const uint32_t off = owner::local_index(i);
+                            noc_async_read(
+                                get_noc_addr(args.column_noc_x(x), args.row_noc_y, src + owner::pair_bytes * off),
+                                pos + owner::pair_bytes * z,
+                                owner::pair_bytes);
+                        }
+                        noc_async_read_barrier();
+                    } else {
+                        noc_semaphore_wait_min(
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(owner::group_ready + group)),
+                            1);
+                    }
+                    multicast_row(pos, get_write_ptr(cb_h_gathered), owner::group_bytes, visit % 2);
+                }
+                wait_for_row(visit % 2);
+                cb_push_back(cb_h_gathered, tiles);
+            }
+            const uint32_t n = owner::width(args.column), first = owner::first_column(args.column);
+            const auto output = TensorAccessor(x_args, args.paired[0], moe_block_tiles::kBf16TileBytes);
+            const auto address = get_read_ptr(out);
+            for (uint32_t j = 0; j < owner::tile_rows * n; j += owner::output_batch) {
+                const auto end = std::min(j + owner::output_batch, owner::tile_rows * n);
+                cb_wait_front(out, end);
+
+                for (uint32_t i = j; i < end; i++) {
+                    const uint32_t tile = (owner::tile_rows * args.row + i / n) * owner::output_tiles + first + i % n;
+                    noc_async_write(
+                        address + moe_block_tiles::kBf16TileBytes * i,
+                        output.get_noc_addr(tile),
+                        moe_block_tiles::kBf16TileBytes);
+                }
+            }
+            noc_async_write_barrier();
+
+            cb_pop_front(out, owner::tile_rows * n);
+            cb_pop_front(cb_h_local, row_tiles_per_core * max_column_pairs);
+            noc_async_atomic_barrier();
+            return;
         }
         {  // (its own zone: the hand-offs below are not h exchange)
             DeviceZoneScopedN("SE-HX");
