@@ -189,6 +189,9 @@ inline void _topk_uint16_move_dest_tile_to_pack_half_(std::uint32_t dst_tile_ind
 // Needs 32-bit DEST and raw INT32 loads/stores. Fuse each newly loaded pair of tiles once, after
 // they are transposed into DEST and before their local sort; defuse each output tile once.
 // Called from inside the sfpu wrapper (addr_mod_base already 1, so ADDR_MOD_3 is the incr-0 mod).
+// Instruction count of the _topk_fuse_tile_ replay body; the record and every replay of it use this length.
+constexpr std::uint32_t TOPK_FUSE_BODY_LEN = 15;
+
 template <bool largest>
 inline void _topk_fuse_tile_() {
     // Lanes-on FIRST: the constant programming below goes through the SFPCONFIG path, which is
@@ -201,9 +204,9 @@ inline void _topk_fuse_tile_() {
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // 15-slot body: one 32-lane vector per replay. The XOR complement runs only in lanes selected
-    // by the value-sign test; the AND mask and the OR must be unconditional, hence the bracketing.
-    TTI_REPLAY(0, 15, 1, 1);
+    // One 32-lane vector per replay of the body. The XOR complement runs only in lanes selected by the
+    // value-sign test; the AND mask and the OR must be unconditional, hence the bracketing.
+    TTI_REPLAY(0, TOPK_FUSE_BODY_LEN, 1, 1);
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);    // value [bf16|0x0000]
     TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::INT32, ADDR_MOD_3, 128);  // index [garbage|u16]
     TTI_SFPAND(0, p_sfpu::LREG12, p_sfpu::LREG1, 0);                        // L1 &= 0x0000FFFF (#50215)
@@ -222,13 +225,13 @@ inline void _topk_fuse_tile_() {
     TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
     TTI_INCRWC(0, 2, 0, 0);  // next 32-lane vector (Matrix-unit issue, free vs the SFPU port)
     for (int i = 1; i < 64; i++) {
-        TTI_REPLAY(0, 15, 0, 0);
+        TTI_REPLAY(0, TOPK_FUSE_BODY_LEN, 0, 0);
     }
 
     set_dst_write_addr(0);
     TTI_SETRWC(p_setrwc::CLR_NONE, 0, 0, 0, 0, p_setrwc::SET_D);
 
-    // Slots 0..14 now hold the fuse body; make the network re-record its cached windows.
+    // Slots [0, TOPK_FUSE_BODY_LEN) now hold the fuse body; make the network re-record its cached windows.
     topk_replay_init = 0;
 }
 
