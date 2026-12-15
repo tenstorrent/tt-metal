@@ -135,8 +135,13 @@ void EventSynchronize(const MeshEvent& event) {
     }
     for (const auto& coord : event.device_range()) {
         auto* physical_device = event.device()->impl().get_device(coord);
+        uint32_t spin = 0;
         while (physical_device->sysmem_manager().get_last_completed_event(event.mesh_cq_id()) < event.id()) {
-            ;
+            if (++spin < 64u) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
         }
     }
 }

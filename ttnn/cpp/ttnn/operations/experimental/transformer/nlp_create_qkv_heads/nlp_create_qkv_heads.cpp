@@ -85,3 +85,5 @@ std::tuple<Tensor, Tensor> nlp_create_q_heads_split(
 }
 
 }  // namespace ttnn::experimental
+
+#include "../ct2_ops/ct2_ops_impl.hpp"

@@ -70,6 +70,7 @@ void loop_and_wait_with_timeout(
         auto last_progress_update_time = std::chrono::high_resolution_clock::now();
         auto progress_update_interval = std::chrono::milliseconds(
             tt::tt_metal::MetalContext::instance(context_id).rtoptions().get_dispatch_progress_update_ms());
+        uint32_t spin = 0;
 
         while (true) {
             if (exit_condition != nullptr && exit_condition->load(std::memory_order_acquire)) {
@@ -102,16 +103,29 @@ void loop_and_wait_with_timeout(
                 break;
             }
 
-            // Sleep briefly to avoid busy-waiting
-            std::this_thread::yield();
+            // Hybrid spin-then-sleep so long device waits don't starve host CPU/SMT threads
+            if (++spin < 64u) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
         }
     } else {
-        do {
+        uint32_t spin = 0;
+        while (true) {
             if (exit_condition != nullptr && exit_condition->load(std::memory_order_acquire)) {
                 break;
             }
             func_body();
-        } while (wait_condition());
+            if (!wait_condition()) {
+                break;
+            }
+            if (++spin < 64u) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            }
+        }
     }
 }
 }  // namespace

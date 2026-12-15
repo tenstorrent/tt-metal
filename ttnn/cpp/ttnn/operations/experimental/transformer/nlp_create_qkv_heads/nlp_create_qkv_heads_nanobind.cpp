@@ -14,6 +14,7 @@
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp"
+#include "../ct2_ops/ct2_ops_nanobind_impl.hpp"
 
 namespace ttnn::operations::experimental::transformer::detail {
 
@@ -43,6 +44,7 @@ void bind_nlp_create_qkv_heads(nb::module_& mod) {
         nb::arg("kv_tied").noconvert() = false,
         nb::arg("memory_config").noconvert() = nb::none(),
         nb::arg("output_tensors").noconvert() = nb::none());
+    bind_ct2_ops(mod);
 }
 
 }  // namespace ttnn::operations::experimental::transformer::detail
