@@ -49,6 +49,7 @@ Following TDD, the first step is to write a test for the model:
     import torch_bert
 
     from models.common.utility_functions import torch_random
+    from ttnn.model_preprocessing import preprocess_model_parameters
     from tests.ttnn.utils_for_testing import assert_with_pcc
 
     @pytest.mark.parametrize("model_name", ["phiyodr/bert-large-finetuned-squad2"])
@@ -81,6 +82,8 @@ And finally, the model can be rewritten using functional torch APIs to make the 
 
     # torch_bert.py
 
+    import torch
+
     def bert_intermediate(hidden_states, *, parameters):
         hidden_states = hidden_states @ parameters.dense.weight
         hidden_states = hidden_states + parameters.dense.bias
@@ -111,6 +114,7 @@ Starting off with the test:
     import ttnn_bert
 
     from models.common.utility_functions import torch_random
+    from ttnn.model_preprocessing import preprocess_model_parameters
     from tests.ttnn.utils_for_testing import assert_with_pcc
 
     @pytest.mark.parametrize("model_name", ["phiyodr/bert-large-finetuned-squad2"])
@@ -122,7 +126,7 @@ Starting off with the test:
         config = transformers.BertConfig.from_pretrained(model_name)
         model = transformers.models.bert.modeling_bert.BertIntermediate(config).eval()
 
-        torch_hidden_states = torch_random((batch_size, sequence_size, config.hidden_size), -0.1, 0.1)
+        torch_hidden_states = torch_random((batch_size, sequence_size, config.hidden_size), -0.1, 0.1, dtype=torch.float32)
         torch_output = model(torch_hidden_states)
 
         parameters = preprocess_model_parameters(
@@ -169,9 +173,10 @@ Starting off with the test:
     import transformers
 
     import ttnn
-    import ttnn_bert
+    import ttnn_optimized_bert
 
     from models.common.utility_functions import torch_random
+    from ttnn.model_preprocessing import preprocess_model_parameters
     from tests.ttnn.utils_for_testing import assert_with_pcc
 
     @pytest.mark.parametrize("model_name", ["phiyodr/bert-large-finetuned-squad2"])
@@ -183,17 +188,17 @@ Starting off with the test:
         config = transformers.BertConfig.from_pretrained(model_name)
         model = transformers.models.bert.modeling_bert.BertIntermediate(config).eval()
 
-        torch_hidden_states = torch_random((batch_size, sequence_size, config.hidden_size), -0.1, 0.1)
+        torch_hidden_states = torch_random((batch_size, sequence_size, config.hidden_size), -0.1, 0.1, dtype=torch.float32)
         torch_output = model(torch_hidden_states)
 
         parameters = preprocess_model_parameters(
             initialize_model=lambda: model,
             device=device, # Device to put the parameters on
-            custom_preprocessor=ttnn_bert.custom_preprocessor, # Use custom_preprocessor to set ttnn.bfloat8_b data type for the weights and biases
+            custom_preprocessor=ttnn_optimized_bert.custom_preprocessor, # Use custom_preprocessor to set ttnn.bfloat8_b data type for the weights and biases
         )
 
         hidden_states = ttnn.from_torch(torch_hidden_states, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-        output = ttnn_bert.bert_intermediate(
+        output = ttnn_optimized_bert.bert_intermediate(
             hidden_states,
             parameters=parameters,
         )
@@ -207,15 +212,17 @@ And the optimized model can be something like this:
 
     # ttnn_optimized_bert.py
 
-    import ttnn
     import transformers
+
+    import ttnn
+    from ttnn.model_preprocessing import preprocess_linear_bias, preprocess_linear_weight
 
     def custom_preprocessor(model, name):
 
         parameters = {}
         if isinstance(model, transformers.models.bert.modeling_bert.BertIntermediate):
-            parameters["weight"] = ttnn.model_preprocessing.preprocess_linear_weight(model.weight, dtype=ttnn.bfloat8_b)
-            parameters["bias"] = ttnn.model_preprocessing.preprocess_linear_bias(model.bias, dtype=ttnn.bfloat8_b)
+            parameters["weight"] = preprocess_linear_weight(model.dense.weight, dtype=ttnn.bfloat8_b)
+            parameters["bias"] = preprocess_linear_bias(model.dense.bias, dtype=ttnn.bfloat8_b)
 
         return parameters
 
@@ -223,11 +230,10 @@ And the optimized model can be something like this:
         hidden_states,
         *,
         parameters,
-        num_cores_x,
     ):
         batch_size, *_ = hidden_states.shape
 
-        num_cores_x = 12
+        num_cores_x = 8
         output = ttnn.linear(
             hidden_states,
             parameters.weight,
