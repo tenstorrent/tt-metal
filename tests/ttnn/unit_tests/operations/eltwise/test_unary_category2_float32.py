@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from mpmath import mp, mpf, tanh as mp_tanh
 from tests.ttnn.utils_for_testing import (
     assert_allclose,
@@ -14,6 +15,7 @@ from tests.ttnn.utils_for_testing import (
 )
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     assert_ftz_band,
+    assert_ftz_then_ulp,
     generate_float32_bits,
     generate_float32_bits_in_range,
     to_float32_tt_tensor,
@@ -286,6 +288,10 @@ def test_silu_swish_ops(device, ttnn_op):
 
     The -88.5..-87.5 boundaries come from a full-negative-domain hardware
     sweep, not the analytic exp-underflow limit (~-104).
+
+    BH does not flush -88.5 <= B <= -87.5 band. It computes x * sigmoid(x) in float64 and rounds it to float32 instead
+    of torch's float32 golden whichis 0 below x = -88.72 (exp(-x) overflows). x * sigmoid(x) is a normal
+    float until x = -91.9.
     """
     input_tensor = generate_float32_bits()
 
@@ -301,12 +307,57 @@ def test_silu_swish_ops(device, ttnn_op):
     near_zero_ftz = input_tensor.abs().float() < 2 * SMALLEST_NORMAL_BF16
     assert_ftz_band(result, near_zero_ftz, "near-zero FTZ band")
 
-    # (2) negative sigmoid-underflow sliver: device must FTZ to exactly 0.
-    neg_ftz_band = (input_tensor.float() >= -88.5) & (input_tensor.float() <= -87.5) & ~near_zero_ftz
-    assert_ftz_band(result, neg_ftz_band, "negative sigmoid-underflow sliver")
+    if is_blackhole():
+        x64 = input_tensor.to(torch.float64)
+        reference = x64 / (1.0 + torch.exp(-x64))
+        remaining = ~near_zero_ftz
+        assert_ftz_then_ulp(
+            reference.to(torch.float32)[remaining], result[remaining], ulp_threshold=3, reference=reference[remaining]
+        )
+    else:
+        # (2) negative sigmoid-underflow sliver: device must FTZ to exactly 0.
+        neg_ftz_band = (input_tensor.float() >= -88.5) & (input_tensor.float() <= -87.5) & ~near_zero_ftz
+        assert_ftz_band(result, neg_ftz_band, "negative sigmoid-underflow sliver")
 
-    remaining = ~near_zero_ftz & ~neg_ftz_band
-    assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=3)
+        remaining = ~near_zero_ftz & ~neg_ftz_band
+        assert_with_ulp(expected_result=golden[remaining], actual_result=result[remaining], ulp_threshold=3)
+
+
+@pytest.mark.parametrize(
+    "ttnn_op",
+    [
+        ttnn.silu,
+        ttnn.swish,
+    ],
+)
+@pytest.mark.skipif(
+    not is_blackhole(),
+    reason="only the BH silu kernel keeps x * sigmoid(x) below the sigmoid underflow (#68813)",
+)
+def test_silu_swish_below_sigmoid_underflow(device, ttnn_op):
+    # Consecutive int32 bit patterns of negative floats are consecutive floats running from -80 to -96
+    first = torch.tensor(-80.0, dtype=torch.float32).view(torch.int32).item()
+    last = torch.tensor(-96.0, dtype=torch.float32).view(torch.int32).item()
+    values = torch.arange(first, last + 1, dtype=torch.int32).view(torch.float32)
+    width = 1024
+    rows = -(-values.numel() // width)
+    input_tensor = torch.full((rows * width,), -80.0, dtype=torch.float32)  # the tail pads with -80.0
+    input_tensor[: values.numel()] = values
+    input_tensor = input_tensor.reshape(rows, width)
+
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+
+    x64 = input_tensor.to(torch.float64)
+    reference = x64 / (1.0 + torch.exp(-x64))  # x * sigmoid(x) in float64
+    golden = reference.to(torch.float32)
+
+    result = ttnn.to_torch(ttnn_op(tt_in))
+
+    assert_ftz_then_ulp(golden, result, ulp_threshold=3, reference=reference)
+
+    normal = reference.abs() >= SMALLEST_NORMAL_BF16
+    assert normal.any() and (~normal).any(), "expected the sweep to straddle where the exact result drops below SNB"
+    assert (result[normal] != 0).all(), "silu flushed a normal result to 0"
 
 
 # ─────────────────────────────────────────────────────────────────────────────

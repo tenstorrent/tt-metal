@@ -14,6 +14,8 @@
 
 namespace ckernel::sfpu {
 
+constexpr float SILU_GLU_INV_SCALE = 0x1p-32f;
+
 // One Newton step on SFPARECIP's estimate of a positive normal denominator.
 sfpi_inline sfpi::vFloat _silu_glu_reciprocal_(const sfpi::vFloat a) {
     sfpi::vFloat y = sfpi::approx_recip(a);
@@ -30,9 +32,11 @@ inline void calculate_silu_glu(
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat gate_x = dst_reg[gate_tile_idx * dst_tile_size];
         vFloat gate_a = sfpi::setsgn(gate_x, 0 /*sgn*/);
-        // e^-|z| by the exponent ALU: w_c is its biased exponent, held at 0.5 so e^-|z| underflows to 0;
+        // w = e^-|z| * 2^32 by the exponent ALU: w_c is its biased exponent, held at 0.5 so w underflows to 0;
         // the polynomial in w_f, w_c's fraction, is 2^fraction.
-        vFloat w_c = gate_a * vConstFloatPrgm0 + 127.0f;
+        // e^-|z| alone flushes to 0 from |z| = 87.34, but z * e^-|z| is a normal float until z = -91.9.
+        // w is a normal float until |z| = 109.5 and the factor 2^-32 handles the scale.
+        vFloat w_c = gate_a * vConstFloatPrgm0 + (127.0f + 32.0f);
         vFloat w_z = sfpi::max(w_c, 0.5f);
         vInt w_m = sfpi::exman(w_z, sfpi::MantissaMode::ImplicitOne);
         vInt w_s = sfpi::shft(w_m, sfpi::exexp(w_z), sfpi::ShiftMode::Logical);
@@ -44,10 +48,11 @@ inline void calculate_silu_glu(
         w = w * w_f + 8.286510677635306e-08f;
         w = w * w_f + 1.0f;
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
+        vFloat inv = SILU_GLU_INV_SCALE;
         vFloat gate_n = gate_x;
-        v_if(gate_x < 0.0f) { gate_n = gate_n * w; }
+        v_if(gate_x < 0.0f) { gate_n = (gate_n * w) * inv; }
         v_endif;
-        vFloat w1 = w + 1.0f;
+        vFloat w1 = w * inv + 1.0f;
         vFloat num = gate_n;
         vFloat up_x = dst_reg[up_tile_idx * dst_tile_size];
         // Every input's NaN reaches the product through a multiply-add.

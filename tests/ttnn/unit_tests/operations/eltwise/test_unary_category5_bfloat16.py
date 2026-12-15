@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tt_py_test_utils_common.utility_functions import is_blackhole
 from tests.ttnn.utils_for_testing import assert_with_ulp, assert_with_pcc
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     generate_bfloat16_bits,
@@ -129,6 +130,25 @@ def test_swiglu_op(device, dim):
     result = ttnn.to_torch(tt_result)
 
     assert_with_pcc(golden, result, pcc=0.999)
+
+
+@pytest.mark.skipif(
+    not is_blackhole(),
+    reason="only the Blackhole silu_glu kernel keeps A * silu(B) below the sigmoid underflow (#68813)",
+)
+def test_swiglu_below_sigmoid_underflow(device):
+    gate = torch.arange(-91.5, -87.4, 0.5).to(torch.bfloat16)
+    B = gate.repeat(32 * 32 // gate.numel() + 1)[: 32 * 32].view(32, 32)
+    input_tensor = _build_glu_input(torch.ones_like(B), B)
+
+    result = ttnn.to_torch(ttnn.swiglu(to_tt_tensor(input_tensor, device), dim=-1))
+
+    x64 = B.to(torch.float64)
+    reference = x64 / (1.0 + torch.exp(-x64))
+    assert (result != 0).all(), "swiglu flushed a normal result to 0 for B in [-91.5, -87.5]"
+    assert_with_ulp(
+        expected_result=reference.to(torch.bfloat16).view(result.shape), actual_result=result, ulp_threshold=2
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
