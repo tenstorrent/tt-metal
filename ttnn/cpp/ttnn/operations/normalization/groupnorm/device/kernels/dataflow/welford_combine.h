@@ -138,57 +138,9 @@ inline WelfordStats<float> combine_welford_stats(const float* means, const float
 }
 
 /**
- * @brief Combine ARRAY_SIZE subgroup stats into overall mean and variance (bfloat16 version).
- *        Unified template that handles both volatile and non-volatile pointers.
- * @tparam ARRAY_SIZE Number of subgroups.
- * @tparam COUNT_PER_VALUE Number of elements per subgroup.
- * @tparam STRIDE Stride between elements in input arrays.
- * @tparam T Pointer type (uint16_t* or volatile uint16_t*).
- * @param means Array of subgroup means (bfloat16).
- * @param vars Array of subgroup variances (bfloat16).
- * @return Combined WelfordStats<uint16_t> for all subgroups.
- */
-template <std::uint32_t ARRAY_SIZE, std::uint32_t COUNT_PER_VALUE, std::uint32_t STRIDE, typename T>
-inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
-    static_assert(ARRAY_SIZE > 0, "ARRAY_SIZE must be greater than 0");
-    static_assert(
-        std::is_same_v<std::remove_volatile_t<std::remove_pointer_t<T>>, std::uint16_t>,
-        "T must be uint16_t* or volatile uint16_t*");
-
-    const float base_mean = bf16_to_fp32(means[0]);
-    float mean_delta_sum = 0.0f;
-    float mean_delta_sq_sum = 0.0f;
-    float var_sum = bf16_to_fp32(vars[0]);
-
-    for (std::uint32_t i = 1; i < ARRAY_SIZE; ++i) {
-        const float next_mean = bf16_to_fp32(means[i * STRIDE]);
-        const float delta = next_mean - base_mean;
-        mean_delta_sum += delta;
-        mean_delta_sq_sum += delta * delta;
-        var_sum += bf16_to_fp32(vars[i * STRIDE]);
-    }
-
-    // Equal-sized populations have total variance equal to the average subgroup
-    // variance plus the population variance of their means. Centering the means
-    // around the first value avoids cancellation from their absolute magnitude:
-    // M2(means) = sum(delta^2) - sum(delta)^2 / ARRAY_SIZE.
-    constexpr float inv_size = 1.0f / static_cast<float>(ARRAY_SIZE);
-    const float mean_delta = mean_delta_sum * inv_size;
-    const float means_m2 = mean_delta_sq_sum - (mean_delta_sum * mean_delta);
-
-    WelfordStats<std::uint16_t> result;
-    result.mean = fp32_to_bf16_truncate(base_mean + mean_delta);
-    result.variance = fp32_to_bf16_truncate((var_sum + means_m2) * inv_size);
-    result.count = ARRAY_SIZE * COUNT_PER_VALUE;
-
-    return result;
-}
-
-/**
- * @brief Combines bfloat16 subgroup stats of equal count, with the number of
- *        subgroups and their size given at run time, and returns fp32 stats.
- *        It uses the same arithmetic as the template above but skips its
- *        final rounding to bfloat16. array_size must be at least 1.
+ * @brief Combines bfloat16 statistics of subgroups with equal counts into fp32
+ *        statistics. The number of subgroups and their size are given at run
+ *        time, and array_size must be at least 1.
  */
 template <std::uint32_t STRIDE, typename T>
 inline WelfordStats<float> combine_welford_stats_fp32(
@@ -210,6 +162,10 @@ inline WelfordStats<float> combine_welford_stats_fp32(
         var_sum += bf16_to_fp32(vars[i * STRIDE]);
     }
 
+    // Equal-sized populations have total variance equal to the average subgroup
+    // variance plus the population variance of their means. Centering the means
+    // around the first value avoids cancellation from their absolute magnitude:
+    // M2(means) = sum(delta^2) - sum(delta)^2 / array_size.
     const float inv_size = 1.0f / static_cast<float>(array_size);
     const float mean_delta = mean_delta_sum * inv_size;
     const float means_m2 = mean_delta_sq_sum - (mean_delta_sum * mean_delta);
@@ -220,6 +176,27 @@ inline WelfordStats<float> combine_welford_stats_fp32(
     result.count = array_size * count_per_value;
 
     return result;
+}
+
+/**
+ * @brief Combine ARRAY_SIZE subgroup stats into overall mean and variance (bfloat16 version).
+ *        Unified template that handles both volatile and non-volatile pointers.
+ * @tparam ARRAY_SIZE Number of subgroups.
+ * @tparam COUNT_PER_VALUE Number of elements per subgroup.
+ * @tparam STRIDE Stride between elements in input arrays.
+ * @tparam T Pointer type (uint16_t* or volatile uint16_t*).
+ * @param means Array of subgroup means (bfloat16).
+ * @param vars Array of subgroup variances (bfloat16).
+ * @return Combined WelfordStats<uint16_t> for all subgroups.
+ */
+template <std::uint32_t ARRAY_SIZE, std::uint32_t COUNT_PER_VALUE, std::uint32_t STRIDE, typename T>
+inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
+    static_assert(ARRAY_SIZE > 0, "ARRAY_SIZE must be greater than 0");
+    const WelfordStats<float> result = combine_welford_stats_fp32<STRIDE>(means, vars, ARRAY_SIZE, COUNT_PER_VALUE);
+    return {
+        .mean = fp32_to_bf16_truncate(result.mean),
+        .variance = fp32_to_bf16_truncate(result.variance),
+        .count = result.count};
 }
 
 /**
