@@ -30,9 +30,14 @@ autograd::TensorPtr slice(const autograd::TensorPtr& tensor, int32_t dim, int32_
 // Every entry of `sizes` must be positive and the entries must sum exactly to `tensor`'s extent along `dim` (negative
 // `dim` counts from the end). Invalid arguments throw `std::invalid_argument` (`ValueError` in Python).
 //
-// Backward reconstructs the input gradient with a single `ttnn::concat` along `dim` (preserving the upstream
-// gradients' layout, memory config — falling back to DRAM interleaved if any upstream gradient is sharded — and mesh
-// placement). Any output chunk whose gradient is not initialized contributes zeros.
+// Backward concatenates the chunks' gradients along `dim` into the input gradient, with zeros for any chunk whose
+// gradient is not initialized. When the chunk gradients differ, the input gradient takes:
+// - layout, memory config and mesh placement from the first chunk that has a gradient, except that the memory config
+//   falls back to DRAM interleaved if any chunk gradient is sharded (as in `slice` backward);
+// - dtype FLOAT32 if any chunk gradient is FLOAT32, otherwise BFLOAT16. A BFLOAT16 input can therefore get a FLOAT32
+//   gradient, unlike the equivalent chain of `slice`s. A chunk gradient in any other dtype throws
+//   `std::invalid_argument`.
+// With a single chunk there is no concat: its gradient passes straight through to the input.
 std::vector<autograd::TensorPtr> split(
     const autograd::TensorPtr& tensor, const std::vector<int32_t>& sizes, int32_t dim);
 

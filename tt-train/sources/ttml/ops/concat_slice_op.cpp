@@ -5,6 +5,7 @@
 #include "ops/concat_slice_op.hpp"
 
 #include <fmt/core.h>
+#include <fmt/ranges.h>
 
 #include <array>
 #include <optional>
@@ -48,12 +49,16 @@ ttnn::Tensor slice_dim(const ttnn::Tensor& t, uint32_t dim, uint32_t start, uint
     return ttnn::slice(t, begins, ends, step);
 }
 
-// Zeros of `shape` laid out like `like` (layout, memory config, mesh placement) in `dtype` (default: `like`'s),
-// allocated and filled on its device. Used for TILE front padding in slice backward (`start > 0`, which `ttnn::pad`
-// does not support on device) and for the chunks without a gradient in split backward.
+// Zeros of `shape` laid out like `like` (layout, mesh placement) in `dtype` and `memory_config` (default: `like`'s),
+// allocated and filled on its device. Only `like`'s metadata is read, not its data. Used for TILE front padding in
+// slice backward (`start > 0`, which `ttnn::pad` does not support on device) and for the chunks without a gradient in
+// split backward.
 ttnn::Tensor zeros_like_layout(
-    const ttnn::Tensor& like, const ttnn::Shape& shape, std::optional<ttnn::DataType> dtype = std::nullopt) {
-    const auto& memory_config = like.memory_config();
+    const ttnn::Tensor& like,
+    const ttnn::Shape& shape,
+    std::optional<ttnn::DataType> dtype = std::nullopt,
+    const std::optional<ttnn::MemoryConfig>& memory_config_override = std::nullopt) {
+    const auto memory_config = memory_config_override.value_or(like.memory_config());
     auto zeros = ttnn::empty(shape, dtype.value_or(like.dtype()), like.layout(), like.device(), memory_config);
     zeros = ttnn::fill(zeros, 0.0F, memory_config, zeros);
     zeros.update_tensor_topology(like.tensor_topology());
@@ -212,25 +217,32 @@ std::vector<autograd::TensorPtr> split(
 
     ttsl::SmallVector<int64_t> split_sizes;
     split_sizes.reserve(sizes.size());
-    std::vector<uint32_t> chunk_extents;
-    chunk_extents.reserve(sizes.size());
     uint32_t remaining = shape[d];
     for (const int32_t s : sizes) {
         if (s <= 0) {
-            throw std::invalid_argument(fmt::format("split: every size must be positive, got {}", s));
+            throw std::invalid_argument(
+                fmt::format("split: every size must be positive, got sizes [{}]", fmt::join(sizes, ", ")));
         }
         const auto s_u = static_cast<uint32_t>(s);
         if (s_u > remaining) {
-            throw std::invalid_argument(
-                fmt::format("split: sizes exceed extent {} of dim {} for shape {}", shape[d], d, shape));
+            throw std::invalid_argument(fmt::format(
+                "split: sizes [{}] exceed extent {} of dim {} for shape {}",
+                fmt::join(sizes, ", "),
+                shape[d],
+                d,
+                shape));
         }
         remaining -= s_u;
         split_sizes.push_back(static_cast<int64_t>(s_u));
-        chunk_extents.push_back(s_u);
     }
     if (remaining != 0U) {
         throw std::invalid_argument(fmt::format(
-            "split: sizes must sum to extent {} of dim {} for shape {} (short by {})", shape[d], d, shape, remaining));
+            "split: sizes [{}] must sum to extent {} of dim {} for shape {} (short by {})",
+            fmt::join(sizes, ", "),
+            shape[d],
+            d,
+            shape,
+            remaining));
     }
 
     std::vector<autograd::TensorPtr> outs;
@@ -244,7 +256,7 @@ std::vector<autograd::TensorPtr> split(
         }
     }
 
-    autograd::GradFunction grad = [tensor, outs, shape, chunk_extents, d]() {
+    autograd::GradFunction grad = [tensor, outs, shape, split_sizes, d]() {
         if (!tensor->get_requires_grad()) {
             return;
         }
@@ -258,9 +270,9 @@ std::vector<autograd::TensorPtr> split(
         const ttnn::Tensor* ref_grad = nullptr;
         bool any_sharded = false;
         bool any_fp32 = false;
-        for (const auto& out : outs) {
-            if (out->is_grad_initialized()) {
-                const auto& g = out->get_grad();
+        for (size_t i = 0; i < outs.size(); ++i) {
+            if (outs[i]->is_grad_initialized()) {
+                const auto& g = outs[i]->get_grad();
                 if (ref_grad == nullptr) {
                     ref_grad = &g;
                 }
@@ -269,6 +281,11 @@ std::vector<autograd::TensorPtr> split(
                 }
                 if (g.dtype() == ttnn::DataType::FLOAT32) {
                     any_fp32 = true;
+                } else if (g.dtype() != ttnn::DataType::BFLOAT16) {
+                    throw std::invalid_argument(fmt::format(
+                        "split: backward concatenates BFLOAT16 or FLOAT32 chunk gradients, got {} for chunk {}",
+                        g.dtype(),
+                        i));
                 }
             }
         }
@@ -280,9 +297,8 @@ std::vector<autograd::TensorPtr> split(
         // interleaved if any chunk's gradient is sharded. Promote mixed BF16/FP32 chunk grads to FP32 so concat sees
         // one uniform dtype without losing precision.
         const auto memory_config = any_sharded ? ttnn::DRAM_MEMORY_CONFIG : ref_grad->memory_config();
-        const auto target_dtype = any_fp32 ? ttnn::DataType::FLOAT32 : ref_grad->dtype();
-        const ttnn::Tensor ref_value =
-            ref_grad->memory_config() != memory_config ? ttnn::to_memory_config(*ref_grad, memory_config) : *ref_grad;
+        const auto target_dtype = any_fp32 ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16;
+        const auto target_layout = ref_grad->layout();
 
         std::vector<ttnn::Tensor> parts;
         parts.reserve(outs.size());
@@ -292,8 +308,8 @@ std::vector<autograd::TensorPtr> split(
                 if (g.memory_config() != memory_config) {
                     g = ttnn::to_memory_config(g, memory_config);
                 }
-                if (g.layout() != ref_value.layout()) {
-                    g = ttnn::to_layout(g, ref_value.layout());
+                if (g.layout() != target_layout) {
+                    g = ttnn::to_layout(g, target_layout);
                 }
                 if (g.dtype() != target_dtype) {
                     g = ttnn::typecast(g, target_dtype);
@@ -301,8 +317,8 @@ std::vector<autograd::TensorPtr> split(
                 parts.push_back(std::move(g));
             } else {
                 ttsl::SmallVector<uint32_t> dims(shape.cbegin(), shape.cend());
-                dims[d] = chunk_extents[i];
-                parts.push_back(zeros_like_layout(ref_value, ttnn::Shape(dims), target_dtype));
+                dims[d] = static_cast<uint32_t>(split_sizes[i]);
+                parts.push_back(zeros_like_layout(*ref_grad, ttnn::Shape(dims), target_dtype, memory_config));
             }
         }
         tensor->add_grad(ttnn::concat(parts, static_cast<int>(d), memory_config));
