@@ -13,7 +13,7 @@ from models.demos.strands_agent.serve.batcher import collect_batch, run_batch
 def _open_mesh(device_params):
     """Open a 1x1 mesh like the pytest mesh_device fixture does (no fabric)."""
     import ttnn
-    from tests.scripts.common import get_updated_device_params
+    from tt_py_test_utils_common.device_params import get_updated_device_params
 
     params = get_updated_device_params(dict(device_params))
     return ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), **params)
