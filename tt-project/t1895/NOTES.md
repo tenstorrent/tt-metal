@@ -644,3 +644,44 @@ the plan before the first device job (not waited on). Findings:
   `audio_sha256`; a re-made `.yuv` is the frozen clip only if its sha256 equals `frames_sha256`, and the mp4 only if
   it equals `box-sha256.txt`. Equal: use them. Not equal: rows to ltx-rt-mac, which decides; do not use them.
 - Order: one scene first (ex4: warm clip, then D and A of seeds 45 and 46), check the hashes, then ex2 and ex5.
+
+## Addendum 11:05 PST 12-15 (run 7675): the cohort clips made again on yyz2-c21u08, the rows rig's new home
+
+This section wins over earlier ones where they differ.
+
+**Staged on yyz2-c21u08** (ledger #10826, ends 2026-12-22): `stage1895c.sh` put `t1847/tree-bd5ff4ccf50e` (14915 files,
+list sha256 ed7304a5cd7a..., equal on the box) and the kit in `/mnt/raid/smarton/fasth3-c21u08/t1895` (18 files, list
+sha256 774c3f755536...). The frozen clips ran with tree bd5ff4ccf50e on build-a29b7b89691c; the same pair is used
+(`fasth3-build --key` of that commit gives 7521c0d87053, one tt_metal file apart: not used, the first jobs did not either).
+
+**Plan note** to ltx-rt-mac before the first device job: c95995f52a5addbb (sent as `ttp note --reply 72d013482ae29cd5`;
+plain `--to ltx-rt-mac` is refused on this machine). Rule in it: a re-made clip is used only if the sha256 of its frames
+equals the frozen record's `frames_sha256` and its mp4 equals the frozen mp4; else the rows go to ltx-rt-mac, which decides.
+
+**Chain** `chain1895c.sh` (detached as `chain1895d` in run 7675; the first start `chain1895c` sent nothing: the tag loop
+was not word-split, fixed in f2b7fbdc4201). Per scene (ex4, ex2, ex5): one broker job through
+`templates/broker-box/send.sh run yyz2-c21u08 1895 <scene>m 570 ...` (suffixes m n o on a resend), then
+`check1895c.sh <scene>`: writes `a-fl-acceptance/remake/<scene>.check` (last line `CHECK1895C <scene>: all four clips
+equal ...` or `N of 4 clips DIFFER or are missing`), small records in `remake/clips/`, job logs in `remake/jobs/`.
+The next scene is sent only when all hashes are equal; else `remake/STOPPED`. The frozen `clips/` and `jobs/` are never
+written (never run fetch1895.sh). `probe1895.sh` wakes when the chain ends unless `remake/CHAIN-SEEN` is there:
+touch it once the result is read.
+
+**Rows rig, new home.** `author/calib1895c.sh` and `author/final1895c.sh` are the `a` scripts with the lane
+(`/mnt/raid/smarton/fasth3-c21u08`), the rows box (yyz2-c21u08) and the host check changed, nothing else (the `a`
+scripts keep their STOP line). The lane's venv has the same python 3.10.12, numpy 1.26.4, PyAV 17.1.0 and libav
+versions as the frozen calibration's `dependencies`. `author/stage1895cal.sh [proof]` stages the two pinned tools
+(acc1895author.py bd952714..., acc1895v2.py 7388edfc...), the six frozen pair records (`rows-v2`), R of ex4-s45 (copied
+in the box from `/mnt/raid/smarton/fasth3-t1895/ref-ex4-s45`) and the frozen calibration records of ex4-s45 (so
+`final` finds `author/ex4-s45/eps.json` on the box; it is the frozen one, not a re-run). With `proof`: one calibration
+run of ex4-s45 against the dense clip made again, compared with the frozen calib1.json:
+`t1895-author/rows/proof-c21u08/PROOF.txt` (`PROOF1895C equal` or `DIFFERS`).
+
+**When a render ends** (ex4 s46 about 18:00 PST on yyz2-c21u08; the ex2 pair on yyz2-d26u08 03:00-10:00 PST 12-16;
+the ex5 pair about 2 h after Quad's free note): `bash author/calib1895c.sh one <case> <render host>` (or
+`watch "<case>:<host> ..."` detached with `--idle-ok`); it needs the scene's dense clip made again on the lane
+(`out/t1895<scene>-served/frames/*-d5.yuv` and the mp4), so the chain must have passed that scene's hash check first.
+After six: `bash author/final1895c.sh run`.
+
+**yyz2-c31u02:** nothing starts before the coordinator passes on Quad's free note; then the two ex5 decodes on cores
+6-31 only (see the 10:55 PST addendum for the commands).
