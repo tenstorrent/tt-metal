@@ -20,7 +20,10 @@ namespace work_queue {
 
 // The units in queue order. at() walks forward only (each core's taken indices increase).
 // batch: per expert its batch (nullptr: one batch).
-template <uint32_t unit_tiles>
+// EVEN: an expert's t row tiles are cut into the same ceil(t / unit_tiles) units, but of near-equal size (t / n or
+// t / n + 1) instead of full units and one remainder, so no small unit (whose weight reads cost as much as a full
+// one's) is left for the end; dealt largest first as well.
+template <uint32_t unit_tiles, bool EVEN = false>
 class Units {
 public:
     Units(const uint32_t* tiles, uint32_t count, const uint32_t* batch = nullptr, uint32_t batches = 1) :
@@ -43,7 +46,25 @@ private:
             while (size_ > 0) {
                 while (e_ < count_) {
                     const uint32_t t = in_batch(e_) ? tiles_[e_] : 0;
-                    if (size_ == unit_tiles) {
+                    if constexpr (EVEN) {
+                        if (t > 0) {
+                            const uint32_t n = (t + unit_tiles - 1) / unit_tiles, q = t / n, r = t % n;
+                            if (size_ == q + 1 && k_ < r) {
+                                e_out = e_;
+                                off = k_ * (q + 1);
+                                mt = q + 1;
+                                ++k_;
+                                return true;
+                            }
+                            if (size_ == q && k_ < n - r) {
+                                e_out = e_;
+                                off = r * (q + 1) + k_ * q;
+                                mt = q;
+                                ++k_;
+                                return true;
+                            }
+                        }
+                    } else if (size_ == unit_tiles) {
                         if (k_ < t / unit_tiles) {
                             e_out = e_;
                             off = k_ * unit_tiles;

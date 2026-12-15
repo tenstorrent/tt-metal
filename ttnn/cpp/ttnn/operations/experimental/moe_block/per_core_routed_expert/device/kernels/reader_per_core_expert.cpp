@@ -139,7 +139,7 @@ void kernel_main() {
         expert_first[e] = first;
         expert_tiles[e] = (rows + 31) >> 5;
     }
-    work_queue::Units<unit_tiles> queue(
+    work_queue::Units<unit_tiles, get_named_compile_time_arg_val("even_units") != 0> queue(
         expert_tiles, num_experts, BATCHES > 0 ? expert_batch : nullptr, BATCHES > 0 ? BATCHES : 1);
     // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows,
     // group (the writer counts finished units per group)
