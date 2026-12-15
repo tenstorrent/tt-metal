@@ -92,6 +92,18 @@ REPEATS = {
     "c11-long-2s-again": "c04-long-2s",
     "h07-long-2s-again": "h02-long-2s",
     "h08-male0-10s-again": "h01-male0-10s",
+    "c13-male0-2s": "c04-long-2s",  # `long` starts with male0: these three windows hold the same samples
+    "c14-male0-5s": "c07-long-5s",
+    "c15-male0-3.3s": "c06-long-3.3s",
+}
+# a pad-to-hop encode against the pad-to-max encode of the same window in the same build
+PAD_TWINS = {
+    "h01-male0-10s": "c01-male0-10s",
+    "h02-long-2s": "c04-long-2s",
+    "h03-long-3.3s": "c06-long-3.3s",
+    "h04-long-5s": "c07-long-5s",
+    "h05-long-1.9s": "c08-long-1.9s",
+    "h06-long-10s": "c03-long-10s",
 }
 
 _MESHES = [pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")]
@@ -261,6 +273,9 @@ def test_t1931_voice_split_parity(mesh_device):
                 first_case = REPEATS.get(case)
                 if first_case and (build, first_case) in rows:
                     _compare("repeat", case, f"{build}:{first_case}", f"{build}:{case}", rows[(build, first_case)], kept)
+                twin = PAD_TWINS.get(case)
+                if twin and (build, twin) in rows:
+                    _compare("padpath", case, f"{build}:{twin}", f"{build}:{case}", rows[(build, twin)], kept)
                 base = build.rstrip("2")
                 if build.endswith("2") and (base, case) in rows:  # the same split, built again after the other one
                     _compare("rebuild", case, f"{base}:{case}", f"{build}:{case}", rows[(base, case)], kept)
