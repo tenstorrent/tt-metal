@@ -23,7 +23,6 @@ written by external tools).
 
 For the length of the run, telemetry_record.py records tt-telemetry, with
 telemetry_prom.py diffing each /metrics poll and telemetry_lease.py holding the
-shorter collection interval; reset_notify.py tells the collectors of each reset
-tt-smi does not announce. telemetry_files.py turns a recording into the files a
-person reads, on demand.
+shorter collection interval. telemetry_files.py turns a recording into the files
+a person reads, on demand.
 """
