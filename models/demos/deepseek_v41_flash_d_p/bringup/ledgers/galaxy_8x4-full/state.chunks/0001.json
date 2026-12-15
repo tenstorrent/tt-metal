@@ -287,22 +287,22 @@
   "agent": {
    "defs": {
     "models/demos/common/bringup/agents/bringup-engineer.md": {
-     "blob": "731c7463d21fbb2380efc8c26df4d399f66c50ec",
+     "blob": "9c889be00dec1ce07c0e3b86ba27833801ce117e",
      "dirty": false
     },
     "models/demos/common/bringup/briefs/brief.md": {
-     "blob": "3a81858569143578c4beac9c613747508e11748f",
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
      "dirty": false
     },
     "models/demos/common/bringup/briefs/roles.yaml": {
-     "blob": "dcb033c874cea5d21a17080d74e83e95d53bff57",
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
      "dirty": false
     }
    },
    "model": "claude-opus-5-5",
-   "session_id": "ca22d948-d1e9-4435-b2b9-ddf36c797096"
+   "session_id": "4b2ba0a0-84f9-468e-9ffb-a708a94b37c9"
   },
-  "attempt": 2,
+  "attempt": 4,
   "history": [
    {
     "status": "ABORTED",
@@ -322,9 +322,22 @@
     "role": "overseer",
     "status": "RESUMED",
     "t": "2026-11-13T09:46:08"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T17:15:46",
+    "why": "Overseer 17:2x: started by an unscoped resume by mistake; not part of today's queue. Not a judgement on the work."
+   },
+   {
+    "attempt": 4,
+    "from": "RUNNING",
+    "role": "overseer",
+    "status": "RESUMED",
+    "t": "2026-12-15T17:18:42"
    }
   ],
   "role": "overseer",
+  "started": "2026-12-15T17:16:36",
   "status": "TODO",
   "waiting": null
  },

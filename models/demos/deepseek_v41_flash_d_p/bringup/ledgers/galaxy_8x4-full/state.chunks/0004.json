@@ -232,6 +232,72 @@
   },
   "waiting": null
  },
+ "CP.2": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "9c889be00dec1ce07c0e3b86ba27833801ce117e",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "db3af61e-f98a-40e1-8976-7c51008db10d"
+  },
+  "attempt": 2,
+  "attempts": 0,
+  "duration_s": 419.6,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T17:47:53",
+    "why": "OWNER: the sweep must test whether the sum / count of long histories matters, not assume the longest; see the new note. Your edits are kept: continue from them."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-15T17:48:29"
+   },
+   {
+    "reused": [
+     "CP.2"
+    ],
+    "s": 419.6,
+    "status": "PASS",
+    "t": "2026-12-15T18:52:23"
+   }
+  ],
+  "last_run": "2026-12-15T18:52:21",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/CP.2.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "CP.2"
+   ],
+   "units": {
+    "CP.2": "a49f0ed365eec73b",
+    "CP.2#test_determinism": "0d3972729180a0d3"
+   }
+  },
+  "started": "2026-12-15T18:45:21",
+  "status": "PASS",
+  "units": {
+   "CP.2": "PASS",
+   "CP.2#test_determinism": "PASS"
+  },
+  "waiting": null
+ },
  "EC.1": {
   "ab_pending": null,
   "agent": {

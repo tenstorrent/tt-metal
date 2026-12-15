@@ -803,3 +803,32 @@
 - Per-chunk values (rule 20): none (test only). Re-run: `gate CP.1 --check` (devjob), or `resident submit --cmd
   "<gate env> scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"`.
 - Gotcha: the walls here (88-100 ms) are host-heavy (host enqueue 60-69 ms), so a device-side gain shows only partly.
+
+## FIX.13 (overseer, attempt 4, 2026-12-15): already answered, nothing run
+Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 3. Attempt 1 (2026-10-29) answered the question on the device: rounding, not a bug (DS41-141, known_issues_detail.md "### FIX.13"). The owner closed it by hand (OV-22). FIX.19's per-position limit (DS41-193) passes the L20 check and removed that waiver. No code change, no device run (rule 22), gate not run.
+
+## CP.2 (perf role, measurement only): which history quantity decides basic vs the gather engine (OV-146)
+- Expected saving per chunk: none (device 0 ms, host 0 ms). A probe: no model code, setting or default changes.
+  ab_mode none: no probe record (core/probe.is_perf_pick, F304).
+- Needs every executed layer (0-20 under DECODER_SKIP=decode) because the gathered sources 2 / 8 / 14 feed readers up to
+  layer 19 (as CP.1); one load on the resident runner through the gate. Needs histories up to 1024000 (OV-146 A / B).
+- tests/perf/test_gather_cutoff_probe.py, default CELLS = OV-146's A (equal h 65536..1024000: 4x2k, 8x1k, 1x8k, single),
+  C (`<case>_n<k>|<h>`: k long at h, the rest at 8192) and B (`_n1|1024000`, `_o<r>|<h>`, `_agentx`), in that order;
+  JSON written after every cell (/scratch/$USER/cp2/probe.json; attempt 1's copy: probe_attempt1.json).
+- OV-147 reuse: cells already in the JSON are not re-measured; only a plan they lack (long at 196608 / 262144, paired
+  against a control basic stored as `basic_ctl`) and every plan's device ms (one profiled chunk after one discarded).
+- 1x8k has no plan to switch: a lone segment is PackedChunk.trivial, no gather_hide.Hide (DS41-484): its plans are
+  asserted "none" and the cell is a null A/B. single: basic = single_gather.force(False) (P.75 serial prefetch),
+  engine = GATHER_ENGINE_ALWAYS=on (SINGLE_GATHER_ENGINE's engine), asserted from single_gather.STATS["chunks"].
+- Stop rule (OV-146): a non-basic plan whose paired median is within 1x the IQR of the paired differences after 16
+  rounds gets 16 more (once, the whole cell-kind, so the pairing holds).
+- Gotcha: a gate --check after a passed gate is refused (F348) unless `--rerun-passed "<why>"`.
+- Per-chunk values (rule 20): none (test only). Re-run: `gate CP.2 --check --unit CP.2 --rerun-passed "<why>"` (devjob);
+  CP_REUSE=off measures every cell again.
+- Result (gate CP.2 PASS, 2749 s, 0 builds, 0 wrong plans; results/CP.2_report.md): equal histories cross at 262144 (4x2k,
+  8x1k; 4x1792s 327680); the count of long requests matters (one long among short: engine from 524288, 8x1k 1M); the
+  sum predicts worst. Recommended: engine iff longest >= 393216 or >= 4 segments >= 229376 (regret 0.61 ms / 54 cells;
+  shipped 12.6; one number: 229376, 3.4). single: engine ties 131k..786k, wins at 1M (917504 stays). 1x8k: no Hide
+  (DS41-484): null A/B, |margin| <= 0.67 ms = the method's noise floor.
+- Analysis scripts (offline, not in the tree): regret = sum over cells of max(0, chosen plan - better plan) with the
+  mean of steady / resumed paired medians.

@@ -1,0 +1,77 @@
+{
+ "used": [
+  {
+   "id": "DS41-484",
+   "how": "1x8k (a lone packed segment) runs no gather_hide.Hide: the probe asserts plan 'none' for it and reports it as a null A/B instead of a basic-vs-engine cell; confirmed on the device (every 1x8k chunk, both switch sides)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-577",
+   "how": "CP.2 metrics recorded through _record with BRINGUP_POS_TOKENS unset so the gate's cp2_*_steady_ms glob finds them",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-579",
+   "how": "started from CP.1's finding (longest, not sum) and added OV-146's count cells to test it",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-500",
+   "how": "seeded shuffled plan order per round (kept from CP.1) so bimodal walls do not bias a side",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-579",
+   "evidence": "Partly out of date: at a fixed longest history the basic plan's exposed gathers also grow with the number of long segments (8x1k at 262144: 0.92 / 1.82 / 2.54 / 3.00 ms with 1 / 2 / 4 / 8 long; /scratch/dnijemcevic/cp2/probe.json, results/CP.2_report.md); the cutoff is not on the longest alone (DS41-580)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "how to label sub-ms A/B verdicts: a null A/B (1x8k, same code both sides) gave 'loss' (median > 0 in both kinds) at +0.04..+0.22 ms in 3 of 8 cells",
+  "gate --check after a passed gate is refused (F348) unless --rerun-passed: not in the brief"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "measurement only: no kernel, fork or padding change"
+  },
+  {
+   "id": "OV-146",
+   "answer": "done",
+   "evidence": "CELLS = A (4x2k / 8x1k / 1x8k / single at 65536..1024000, L at 196608 / 262144), C (4x2k n1,n2; 8x1k n1,n2,n4 at 196608 / 262144 (L) / 524288), B (n1|1M, o262144|1M, agentx, o65536|524288 for 4x2k and 8x1k), in order A, C, B; 16 rounds seeded random order, steady and resumed, stop rule (+16 when |margin| <= IQR), exposed ms, device ms from one profiled chunk, 0 builds, plan asserted per chunk; JSON written per cell; one load (gate PASS 2749 s). single's plans: serial prefetch vs SINGLE_GATHER_ENGINE's engine (no long hiding, no gather_hide regions). Fit over all 54 packed cells: longest / sum / count / combinations with misclassified cells and regret; recommended rule longest >= 393216 or >= 4 segments >= 229376 (results/CP.2_report.md)"
+  },
+  {
+   "id": "OV-147",
+   "answer": "done",
+   "evidence": "probe.json kept (copy probe_attempt1.json); its cells reused (CP_REUSE, _load_prior): only their device ms and the long control at 196608 / 262144 (paired against basic_ctl) were measured; every run through the gate's own env (one load, no NeedsFreshProcess)"
+  }
+ ],
+ "cited_only": [
+  "DS41-580"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "CP.2",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T18:45:19",
+  "head": "15d2446f3fa",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/CP.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/CP.2.perf.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"
+  ]
+ }
+}

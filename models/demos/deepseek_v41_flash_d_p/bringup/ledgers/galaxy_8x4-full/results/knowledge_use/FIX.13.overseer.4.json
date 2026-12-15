@@ -1,0 +1,70 @@
+{
+ "used": [
+  {
+   "id": "DS41-141",
+   "how": "the question is already settled on the device by FIX.13 attempt 1 (rounding, not a bug); no re-measurement (rule 22), no code change",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-193",
+   "how": "FIX.19's per-position drift limit already passes the L20 check and removed its waiver (spec.yaml unit_waivers why), so there is no waiver left to keep or remove",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "FIX.13",
+   "answer": "done",
+   "evidence": "answered by attempt 1 (2026-10-29, head 808fb1fabdc): device dumps L0-L20 of the 2536-token prompt, P.9 on vs off; pad tail bit-neutral, on = off per chip at L0-L3, 286 windows on-off PCC mean -0.00005 std 0.0032 (known_issues_detail.md '### FIX.13'); closed by hand by the owner (overseer.yaml OV-22). The L20 waiver was removed by FIX.19 (DS41-193). This attempt was started by the same unscoped resume as attempt 3 (orchestrator.log 17:15, OV-143): no device run and no code change; the gate was not run because it would re-run K.1 / P.10 ladders and profile on a task outside today's queue."
+  },
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no code change"
+  },
+  {
+   "id": "OV-23",
+   "answer": "n/a",
+   "evidence": "no op added or touched"
+  },
+  {
+   "id": "OV-25",
+   "answer": "n/a",
+   "evidence": "no fork suite run"
+  },
+  {
+   "id": "OV-114",
+   "answer": "n/a",
+   "evidence": "no ladder run"
+  },
+  {
+   "id": "OV-115",
+   "answer": "n/a",
+   "evidence": "no perf measurement"
+  },
+  {
+   "id": "OV-143",
+   "answer": "done",
+   "evidence": "read; attempt 4 is the same mistaken resume, so nothing was run"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FIX.13",
+  "role": "overseer",
+  "attempt": 4,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T17:16:34",
+  "head": "f0ba5dfc3cf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FIX.13.overseer.4.json"
+  ]
+ }
+}
