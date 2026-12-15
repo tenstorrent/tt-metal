@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include "tt_metal/tt_fabric/inter_domain/domain_protocol.hpp"
+#include "tt_metal/tt_fabric/inter_domain/domain_traffic.hpp"
 
 namespace {
 using Rank = tt::tt_metal::distributed::multihost::Rank;
@@ -402,6 +402,68 @@ TEST(InterDomainProtocol, ExchangeByDomain) {
         }
         protocol.announce(Lifecycle::Connected);
     }
+}
+
+TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
+    const auto& world = DistributedContext::get_current_world();
+    ASSERT_GE(*world->size(), 2);
+    auto protocol = split_domains(world, *world->size() / 2);
+    for (uint32_t sequence = 1; sequence <= 3; ++sequence) {
+        protocol.begin_attempt();
+        if (sequence == 1) {
+            protocol.announce(Lifecycle::Up);
+        }
+        EXPECT_EQ(protocol.sequence, sequence);
+        const std::vector<SentRecord> mine{{static_cast<uint64_t>(*world->rank()), 1, 2}};
+        const auto plan = protocol.all_gather_by_domain<SentRecord>(RecordKind::Planned, mine).second;
+        protocol.announce(Lifecycle::Connected);
+        auto sent = protocol.all_gather_by_domain<SentRecord>(RecordKind::Sent, mine).second;
+        const std::set<SentRecord> expected(plan.begin(), plan.end());
+        EXPECT_NO_THROW(check_submissions(expected, sent));
+        ASSERT_FALSE(sent.empty());
+        sent.pop_back();
+        EXPECT_THROW(check_submissions(expected, sent), std::runtime_error);
+        protocol.announce(Lifecycle::Finished);
+        protocol.announce(Lifecycle::Drained);
+        protocol.announce(Lifecycle::Disconnected);
+    }
+}
+
+TEST(InterDomainProtocol, RejectReplayedPayload) {
+    DomainProtocol sender{.epoch = 2};
+    sender.begin_attempt();
+    DomainProtocol receiver{.domain = 1, .epoch = 1, .peer_epoch = 2};
+    receiver.begin_attempt();
+    auto payload = [](const DomainProtocol& protocol, uint32_t round) {
+        std::array<uint32_t, 256> words{};
+        for (uint32_t i = 0; i < words.size(); ++i) {
+            words[i] = pattern(protocol, 0, 123, 456, round, i);
+        }
+        return words;
+    };
+    const auto first = payload(sender, 0);
+    EXPECT_EQ(first, payload(receiver, 0));
+    EXPECT_NE(first, payload(receiver, 4096));
+    ++receiver.epoch;
+    EXPECT_NE(first, payload(receiver, 0));
+    --receiver.epoch;
+    ++receiver.peer_epoch;
+    EXPECT_NE(first, payload(receiver, 0));
+    --receiver.peer_epoch;
+    receiver.begin_attempt();
+    EXPECT_NE(first, payload(receiver, 0));
+}
+
+TEST(InterDomainProtocol, RetainIdleCountsUntilClose) {
+    std::optional<CableFlowSnapshot> idle;
+    const CableFlowSnapshot first{{{123, 4}, {7, 8}}};
+    check_idle_cables(idle, first);
+    EXPECT_THROW(check_idle_cables(idle, {{{123, 4}, {7, 9}}}), std::runtime_error);
+    EXPECT_THROW(check_idle_cables(idle, {{{123, 5}, {7, 8}}}), std::runtime_error);
+    EXPECT_THROW(check_idle_cables(idle, {}), std::runtime_error);
+    EXPECT_NO_THROW(check_idle_cables(idle, first));
+    idle.reset();
+    EXPECT_NO_THROW(check_idle_cables(idle, {{{123, 4}, {7, 9}}}));
 }
 
 TEST(InterDomainProtocol, DrainLateEventBeforeTagReuse) {

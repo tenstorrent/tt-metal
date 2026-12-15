@@ -31,7 +31,7 @@ using tt_metal::distributed::multihost::Tag;
 
 enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected };
 enum class Reply { Required, None };
-enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams };
+enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned };
 
 // All-gathers variable-length record spans across `world`, returning one vector per world rank.
 // Collective: every rank of `world` calls it in the same order with the same T (no padding bytes).

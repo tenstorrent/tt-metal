@@ -71,6 +71,7 @@ knobs below is set.
 | Case | What it checks |
 | --- | --- |
 | `Sanity` | Every chip sends to every peer-domain chip, one program at a time; every payload arrives intact. |
+| `RepeatedReconnect` | Three Sanity connections on the same two open meshes, with fresh metadata and send plans and the original idle counts. |
 | `PeerRestart` | Two Sanity rounds with a graceful disconnect between them. Domain 0 closes and reopens its mesh while domain 1 stays open. The domains exchange fresh port and receive metadata before reconnecting. |
 | `AllPairs` | The same sends, launched together in waves. |
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
@@ -84,7 +85,7 @@ knobs below is set.
 | `OUT` | `mktemp -d` | Log directory. |
 | `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
 | `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
-| `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. `PeerRestart` always runs two rounds. |
+| `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. `PeerRestart` always runs two rounds and `RepeatedReconnect` always runs three. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
@@ -141,6 +142,12 @@ sbatch -p bh_110a_sc16 --tt-topo-type=<topology> --time=00:30:00 inter_domain.sb
 Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the files in `OUT` (see Verify).
 
 ## Verify
+
+Each connection in `Sanity`, `AllPairs`, `AllAtOnce`, `RepeatedReconnect` and `PeerRestart` exchanges planned
+transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
+the sequence, both epochs and the round. The first idle flow counts for each local ASIC and channel apply
+until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
+The launcher fails if a rank reports a forced disconnect, even if gtest passes.
 
 A run passes only if all of these hold:
 
