@@ -832,10 +832,10 @@ jobs:
   # test list: ttsim_merge_gate_tests.yaml
   # ===========================================================================
 
-  # Quasar coverage on the ttsim simulator (sim_quasar SKU, no hardware). The impl owns
-  # its test list (tests/pipeline_reorg/ttsim_merge_gate_tests.yaml), so adding or
-  # retiring a leg here is a change to that yaml alone. Its fetch-ttsim job downloads
-  # libttsim_qsr.so and setup-ttsim installs it for the matrix's sim SKU.
+  # Wormhole, Blackhole and Quasar coverage on the ttsim simulator (sim_* SKUs, no hardware).
+  # The impl owns its test list (tests/pipeline_reorg/ttsim_merge_gate_tests.yaml), so adding
+  # or retiring a leg here is a change to that yaml alone. Its fetch-ttsim job downloads each
+  # SKU's libttsim and setup-ttsim installs it for the matrix's sim SKU.
   ttsim-quasar-merge-gate-tests:
     needs: [build, find-changes]
     if: ${{ !cancelled() && needs.build.result == 'success' && (
