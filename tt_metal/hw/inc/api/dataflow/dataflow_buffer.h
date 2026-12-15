@@ -428,23 +428,22 @@ public:
 #if defined(COMPILE_FOR_TRISC) && defined(ARCH_QUASAR) && (defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_PACK))
     // Quasar operand at this hart's current cursor (read cursor on unpack, write cursor on pack), in tile units.
     // The cursor counts DFB entries; an entry may hold several tiles (e.g. one tilize block), so scale by tiles per
-    // entry. Mx formats (tile_words == 0) keep the legacy one-tile-per-entry assumption.
+    // entry.
     template <typename Operand>
     [[nodiscard]] Operand operand_at_cursor() const {
+        static_assert(Operand::tile_words != 0, "DataflowBuffer operand: this format has no L1 tile size");
         const auto& dfb = local_dfb_interface_;
 #ifdef UCK_CHLKC_UNPACK
         std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].rd_entry_idx;
 #else
         std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].wr_entry_idx;
 #endif
-        if constexpr (Operand::tile_words != 0) {
-            const std::uint32_t tiles_per_entry = dfb.entry_size / Operand::tile_words;
-            ASSERT(tiles_per_entry != 0 && tiles_per_entry * Operand::tile_words == dfb.entry_size);
-            // A stride of several multi-tile entries is not one tile step: only contiguous rings may hold more.
-            ASSERT(tiles_per_entry == 1 || dfb.stride_size_tiles == 1);
-            tile_idx *= tiles_per_entry;
-            ASSERT(tile_idx <= 0xFFFF);  // LLKOperand::entry_idx is 16 bits
-        }
+        const std::uint32_t tiles_per_entry = dfb.entry_size / Operand::tile_words;
+        ASSERT(tiles_per_entry != 0 && tiles_per_entry * Operand::tile_words == dfb.entry_size);
+        // A stride of several multi-tile entries is not one tile step: only contiguous rings may hold more.
+        ASSERT(tiles_per_entry == 1 || dfb.stride_size_tiles == 1);
+        tile_idx *= tiles_per_entry;
+        ASSERT(tile_idx <= 0xFFFF);  // LLKOperand::entry_idx is 16 bits
         return Operand{dfb.tc_slots[0].base_addr, tile_idx, dfb.stride_size_tiles};
     }
 #endif

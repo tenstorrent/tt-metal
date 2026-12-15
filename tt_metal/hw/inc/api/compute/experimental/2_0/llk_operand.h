@@ -64,22 +64,35 @@ struct LLKOperand {
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
     static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
 
-    // One tile's L1 size in 16B words, for formats with a fixed datum size; 0 for block-exponent (Mx) formats.
-    // DataflowBuffer::front/back divide a DFB entry by it to turn the entry cursor into a tile index (an entry may
-    // hold several tiles, e.g. a tilize block). 0 keeps the legacy one-tile-per-entry assumption.
-    static constexpr std::uint32_t tile_words = [] {
+    // One tile's L1 size in 16B words, the size the host gives a tile of this format (tt::tile_size). Mx tiles are
+    // [one scale byte per 32-element block, padded to 16 B | elements at the format's storage width]. DataflowBuffer
+    // front/back divide a DFB entry by it to turn the entry cursor into a tile index (an entry may hold several
+    // tiles, e.g. a tilize block). 0 only for the Src-register-only formats, which never sit in L1.
+    static constexpr std::uint32_t tile_words = []() -> std::uint32_t {
+        constexpr std::uint32_t n = Shape.total_tensor_size();
+        constexpr std::uint32_t mx_scale_bytes = round_up_l1_words(n / 32u) * 16u;
         switch (Format) {
             case DataFormat::Float32:
             case DataFormat::Tf32:
-            case DataFormat::Int32: return Shape.total_tensor_size() * 4u / 16u;
+            case DataFormat::Int32: return round_up_l1_words(n * 4u);
             case DataFormat::Float16:
             case DataFormat::Float16_b:
             case DataFormat::Int16:
-            case DataFormat::UInt16: return Shape.total_tensor_size() * 2u / 16u;
+            case DataFormat::UInt16: return round_up_l1_words(n * 2u);
             case DataFormat::Fp8R:
             case DataFormat::Fp8P:
             case DataFormat::Int8:
-            case DataFormat::UInt8: return Shape.total_tensor_size() / 16u;
+            case DataFormat::UInt8: return round_up_l1_words(n);
+            case DataFormat::Int4:
+            case DataFormat::UInt4: return round_up_l1_words(n / 2u);
+            case DataFormat::MxFp8R:
+            case DataFormat::MxFp8P:
+            case DataFormat::MxFp6R:
+            case DataFormat::MxFp6P:
+            case DataFormat::MxInt8: return round_up_l1_words(mx_scale_bytes + n);
+            case DataFormat::MxFp4:
+            case DataFormat::MxInt4: return round_up_l1_words(mx_scale_bytes + n / 2u);
+            case DataFormat::MxInt2: return round_up_l1_words(mx_scale_bytes + n / 4u);
             default: return 0u;
         }
     }();
