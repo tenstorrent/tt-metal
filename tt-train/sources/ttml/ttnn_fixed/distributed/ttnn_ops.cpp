@@ -85,6 +85,22 @@ ttnn::ccl::Topology get_topology(const std::optional<uint32_t>& cluster_axis) {
                                                                    : ttnn::ccl::Topology::Linear;
 }
 
+// CCL settings for one mesh axis: its semaphore pool, link count, and topology.
+struct AxisCCLConfig {
+    ttml::core::distributed::CCLResources& resources;
+    uint32_t num_links;
+    ttnn::ccl::Topology topology;
+};
+
+// Fetches all three from the same cluster_axis, so the ops that use it stay on one axis.
+AxisCCLConfig get_axis_ccl(const std::optional<uint32_t>& cluster_axis) {
+    auto& ctx = ttml::autograd::ctx();
+    return {
+        ctx.get_ccl_resources(cluster_axis),
+        ttnn::operations::ccl::common::get_num_links(ctx.get_device(), cluster_axis),
+        get_topology(cluster_axis)};
+}
+
 }  // namespace
 
 ttnn::Tensor all_gather(const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {
@@ -93,11 +109,7 @@ ttnn::Tensor all_gather(const ttnn::Tensor& tensor, const int dim, const std::op
     if (num_devices == 1U) {
         throw std::logic_error("All gather should not be called for a single device case");
     }
-    auto& ccl_resources = ttml::autograd::ctx().get_ccl_resources(cluster_axis);
-    uint32_t num_links = ttnn::operations::ccl::common::get_num_links(*mesh_device, /* cluster_axis */ cluster_axis);
-
-    // Determine topology based on cluster axis configuration (Ring if torus, Linear otherwise)
-    auto topology = get_topology(cluster_axis);
+    auto [ccl_resources, num_links, topology] = get_axis_ccl(cluster_axis);
 
     // Use cluster_axis overload for 2D mesh
     // Note: Pass topology (not hardcoded Ring) - Ring only works with proper TORUS fabric config
@@ -127,15 +139,10 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
         throw std::logic_error("All reduce supports only 4D tensors");
     }
 
-    auto& ccl_resources = ttml::autograd::ctx().get_ccl_resources(cluster_axis);
+    auto [ccl_resources, num_links, topology] = get_axis_ccl(cluster_axis);
     auto all_reduce_barrier_semaphores = ccl_resources.get_all_reduce_barrier_semaphores();
     auto all_gather_semaphores = ccl_resources.get_all_gather_semaphore();
     auto reduce_scatter_semaphores = ccl_resources.get_reduce_scatter_semaphores();
-
-    uint32_t num_links = ttnn::operations::ccl::common::get_num_links(*mesh_device, /* cluster_axis */ cluster_axis);
-
-    // Determine topology based on cluster axis configuration (Ring if torus, Linear otherwise)
-    auto topology = get_topology(cluster_axis);
 
     if (cluster_axis.has_value()) {
         // Use cluster_axis overload for 2D mesh
@@ -168,12 +175,7 @@ ttnn::Tensor all_reduce(const ttnn::Tensor& tensor, const std::optional<uint32_t
 }
 
 ttnn::Tensor reduce_scatter(const ttnn::Tensor& tensor, const int dim, const std::optional<uint32_t> cluster_axis) {
-    auto& ccl_resources = ttml::autograd::ctx().get_ccl_resources(cluster_axis);
-    auto& mesh_device = ttml::autograd::ctx().get_device();
-    uint32_t num_links = ttnn::operations::ccl::common::get_num_links(mesh_device, /* cluster_axis */ cluster_axis);
-
-    // Determine topology based on cluster axis configuration (Ring if torus, Linear otherwise)
-    auto topology = get_topology(cluster_axis);
+    auto [ccl_resources, num_links, topology] = get_axis_ccl(cluster_axis);
 
     // Note: Pass topology (not hardcoded Ring) - Ring only works with proper TORUS fabric config
     return ttnn::experimental::reduce_scatter_minimal_async(
