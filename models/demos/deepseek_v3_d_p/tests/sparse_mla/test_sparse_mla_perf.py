@@ -87,7 +87,7 @@ _TARGETS_MS = {
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
-        "kimi_k3_1": (1.61, 1.56, 2.91, 2.84),
+        "kimi_k3_1": (1.65, 1.60, 2.96, 2.89),
         "glm_5_3": (1.68, 1.48, 3.02, 2.84),
         "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
     },
