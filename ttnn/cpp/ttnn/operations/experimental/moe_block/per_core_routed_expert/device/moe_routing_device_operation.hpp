@@ -21,12 +21,21 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
 // (scores, biased scores) [H, T, E] fp32 TILE.
+// top_k > 0 (sigmoid scores only; router_topk_fused_supported): the top-k and the weights in the same program, the
+// scores never leave L1: (routing, an unused tile), the packed routing [H, T, 3 top_k] UINT16 TILE of moe_router_topk.
 struct MoeRouterScoresDeviceOperation {
     struct operation_attributes_t {
         bool apply_sigmoid = true;
+        uint32_t top_k = 0;
+        float route_scale = 1.0f;
+        // with top_k > 0: each pair's rank among the device's pairs of its expert (token order) in the routing's
+        // columns [3 top_k, 4 top_k) and the device's pairs per global expert in the second output (u32 words in
+        // 2 KB pages of a UINT16 TILE [1, 32, 32 * pages]): moe_routing_index_all_gather merges these
+        bool index_ranks = false;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
-        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid); }
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "index_ranks");
+        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -48,7 +57,14 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
     MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
-    CoreCoord grid_size);
+    CoreCoord grid_size,
+    const std::optional<Tensor>& pack_rest = std::nullopt,
+    uint32_t pack_rest_units = 0);
+
+// Whether the fused router (scores + top-k + weights in one program) runs this shape on grid_size's cores: sigmoid
+// scores, top_k <= 16, its CBs (the whole head's gate pieces resident) within L1.
+bool router_topk_fused_supported(
+    const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size);
 
 // (scores [H, T, E] fp32 TILE, selected / selected_values: ttnn.topk's ids / values of the biased scores
 // [H, T, top_k + 1] UINT32 / fp32 TILE (not stable: ties are resolved here), biased scores [H, T, E] fp32 TILE) ->
@@ -98,6 +114,9 @@ struct MoeRoutingIndexDeviceOperation {
     struct tensor_args_t {
         Tensor indices;
         Tensor global_expert_idx_table;
+        // the senders' pairs per expert (moe_router_packed_all_gather with index_ranks; the indices then carry each
+        // pair's rank): the outputs are merged from these instead of scanned (moe_routing_index_merge.cpp)
+        std::optional<Tensor> counts_all = std::nullopt;
     };
     using spec_return_value_t = std::
         tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
@@ -148,8 +167,10 @@ struct MoeRoutedCombineDeviceOperation {
 struct MoePackRowsDeviceOperation {
     struct operation_attributes_t {
         uint32_t split_heads = 0;
-        static constexpr auto attribute_names = std::forward_as_tuple("split_heads");
-        auto attribute_values() const { return std::forward_as_tuple(split_heads); }
+        bool first_only = false;  // with split_heads: only the first part (heads [0, split_heads))
+        bool noc_copy = false;    // the tile -> row reorder as 32-byte NoC writes within the core (MOE_PACK_NOC=1)
+        static constexpr auto attribute_names = std::forward_as_tuple("split_heads", "first_only", "noc_copy");
+        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only, noc_copy); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -195,7 +216,12 @@ tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
 namespace ttnn::prim {
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
-    const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid);
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    bool apply_sigmoid,
+    uint32_t top_k = 0,
+    float route_scale = 1.0f);
 
 std::vector<ttnn::Tensor> moe_router_topk(
     const ttnn::Tensor& scores,
@@ -222,6 +248,6 @@ ttnn::Tensor moe_routed_combine(
     tt::tt_metal::DataType output_dtype,
     const tt::tt_metal::MemoryConfig& output_memory_config);
 
-std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0);
+std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0, bool first_only = false);
 
 }  // namespace ttnn::prim

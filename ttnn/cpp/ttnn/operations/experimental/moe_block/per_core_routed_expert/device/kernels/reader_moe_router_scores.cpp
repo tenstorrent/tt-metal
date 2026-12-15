@@ -12,6 +12,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
+#include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "moe_router_split.hpp"
 
@@ -31,6 +32,10 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto gate_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto bias_args = TensorAccessorArgs<gate_args.next_compile_time_args_offset()>();
+    // the fused router (units = tile-rows): tile-rows >= pack_rest_units also packed into rest (moe_pack_rows'
+    // layout, from its page 0); 0: off (rest is then x, not written)
+    constexpr uint32_t pack_rest_units = get_named_compile_time_arg_val("pack_rest_units");
+    constexpr auto rest_args = TensorAccessorArgs<bias_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t NG = moe_router::kGatePieces;
     constexpr uint32_t GATE_TILES = NG * d_tiles * group_tiles;
@@ -44,6 +49,11 @@ void kernel_main() {
     const auto x_acc = TensorAccessor(x_args, get_common_arg_val<uint32_t>(0), x_page);
     const auto gate_acc = TensorAccessor(gate_args, get_common_arg_val<uint32_t>(1), gate_page);
     const auto bias_acc = TensorAccessor(bias_args, get_common_arg_val<uint32_t>(2), bias_page);
+    const auto rest_acc = TensorAccessor(rest_args, get_common_arg_val<uint32_t>(3), 2048);
+    uint32_t staging_l1 = 0;
+    if constexpr (pack_rest_units > 0) {
+        staging_l1 = CircularBuffer(get_named_compile_time_arg_val("cb_pack")).get_write_ptr();
+    }
 
     // the compute kernel's row-max reduce scaler: one bf16 tile of 1.0
     cbs.reserve_back(1);
@@ -100,6 +110,39 @@ void kernel_main() {
                 x_acc, cbx, x_page, {.page_id = (h * row_tiles + r) * d_tiles + c}, {.offset_bytes = c * x_page});
         }
         noc.async_read_barrier();
+        if constexpr (pack_rest_units > 0) {
+            // tile-row t = h * row_tiles + r: moe_pack_rows' pages (rows row-major, 1024 / d rows per 2 KB page)
+            const uint32_t t = h * row_tiles + r;
+            if (t >= pack_rest_units) {
+                noc.async_write_barrier();  // the previous tile-row's pages have left the staging
+                invalidate_l1_cache();      // Blackhole: drop cached lines of the slot the NoC just filled
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(cbx.get_write_ptr());
+                uint32_t* dst = reinterpret_cast<uint32_t*>(staging_l1);
+                constexpr uint32_t ROW_WORDS = d_tiles * 16;
+                for (uint32_t rr = 0; rr < 32; ++rr) {
+                    const uint32_t face_row = (rr >> 4) * 256 + (rr & 15) * 8;
+                    uint32_t* d = dst + rr * ROW_WORDS;
+                    for (uint32_t c = 0; c < d_tiles; ++c) {
+                        const uint32_t* s = src + c * 512 + face_row;
+#pragma GCC unroll 8
+                        for (uint32_t w = 0; w < 8; ++w) {
+                            d[c * 16 + w] = s[w];
+                            d[c * 16 + 8 + w] = s[128 + w];
+                        }
+                    }
+                }
+                asm volatile("fence" ::: "memory");  // the copies reach L1 before the NoC reads them
+                for (uint32_t p = 0; p < d_tiles; ++p) {
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(staging_l1 + p * 2048),
+                        rest_acc,
+                        2048,
+                        {},
+                        {.page_id = (t - pack_rest_units) * d_tiles + p});
+                }
+            }
+        }
         cbx.push_back(d_tiles);
     }
+    noc.async_write_barrier();
 }

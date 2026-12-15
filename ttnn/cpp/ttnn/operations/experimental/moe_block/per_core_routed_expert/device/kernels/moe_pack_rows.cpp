@@ -21,6 +21,7 @@ void kernel_main() {
     constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
     constexpr uint32_t risc = get_named_compile_time_arg_val("risc");
     constexpr uint32_t split_units = get_named_compile_time_arg_val("split_units");  // tile-rows of the first output
+    constexpr bool noc_copy = get_named_compile_time_arg_val("noc_copy") != 0;      // the reorder by NoC writes
     constexpr auto x_args = TensorAccessorArgs<0>();
     constexpr auto out_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto rest_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
@@ -62,22 +63,39 @@ void kernel_main() {
         if (k + 1 < count) {
             issue(t + 1, b ^ 1);
         }
-        const uint32_t* src = reinterpret_cast<const uint32_t*>(in_l1 + b * IN_BYTES);
-        uint32_t* dst = reinterpret_cast<uint32_t*>(rm_l1);
-        for (uint32_t r = 0; r < 32; ++r) {
-            // row r, columns 16 h ... 16 h + 15 of a tile: face (r / 16) * 2 + h, face row r % 16 (8 words)
-            const uint32_t face_row = (r >> 4) * 256 + (r & 15) * 8;
-            uint32_t* d = dst + r * ROW_WORDS;
-            for (uint32_t c = 0; c < DT; ++c) {
-                const uint32_t* s = src + c * 512 + face_row;
-#pragma GCC unroll 8
-                for (uint32_t w = 0; w < 8; ++w) {
-                    d[c * 16 + w] = s[w];
-                    d[c * 16 + 8 + w] = s[128 + w];
+        if constexpr (noc_copy) {
+            // the same moves as 32-byte NoC writes to this core's own L1 (a face row of 16 bf16 each): the NoC
+            // engine moves the bytes while this RISC only issues commands
+            const uint32_t src0 = in_l1 + b * IN_BYTES;
+            noc_async_write_one_packet_set_state(get_noc_addr(my_x[noc_index], my_y[noc_index], rm_l1), 32);
+            for (uint32_t r = 0; r < 32; ++r) {
+                const uint32_t face_row = (r >> 4) * 1024 + (r & 15) * 32;  // bytes
+                const uint32_t d = rm_l1 + r * ROW_WORDS * 4;
+                for (uint32_t c = 0; c < DT; ++c) {
+                    const uint32_t s = src0 + c * TB + face_row;
+                    noc_async_write_one_packet_with_state(s, d + c * 64);
+                    noc_async_write_one_packet_with_state(s + 512, d + c * 64 + 32);
                 }
             }
+            noc_async_write_barrier();  // the row-major pages are in place before they go out
+        } else {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(in_l1 + b * IN_BYTES);
+            uint32_t* dst = reinterpret_cast<uint32_t*>(rm_l1);
+            for (uint32_t r = 0; r < 32; ++r) {
+                // row r, columns 16 h ... 16 h + 15 of a tile: face (r / 16) * 2 + h, face row r % 16 (8 words)
+                const uint32_t face_row = (r >> 4) * 256 + (r & 15) * 8;
+                uint32_t* d = dst + r * ROW_WORDS;
+                for (uint32_t c = 0; c < DT; ++c) {
+                    const uint32_t* s = src + c * 512 + face_row;
+#pragma GCC unroll 8
+                    for (uint32_t w = 0; w < 8; ++w) {
+                        d[c * 16 + w] = s[w];
+                        d[c * 16 + 8 + w] = s[128 + w];
+                    }
+                }
+            }
+            asm volatile("fence" ::: "memory");  // the copies reach L1 before the NoC reads them
         }
-        asm volatile("fence" ::: "memory");  // the copies reach L1 before the NoC reads them
         if (split_units >= num_units || t < split_units) {
             for (uint32_t p = 0; p < DT; ++p) {
                 noc.async_write(CoreLocalMem<uint32_t>(rm_l1 + p * TB), out_acc, TB, {}, {.page_id = t * DT + p});
