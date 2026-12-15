@@ -206,7 +206,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 18
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -226,7 +226,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -311,7 +311,7 @@
   skus:
     wh_n150:
       timeout: 28
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -419,7 +419,7 @@
   skus:
     wh_n150:
       timeout: 22
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -433,7 +433,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 22
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -709,13 +709,13 @@
   skus:
     wh_n150:
       timeout: 5
-      tier: 2
+      tier: 3
     # wh_n300:
     #   timeout: 5
     #   tier: 2
     wh_llmbox_perf:
       timeout: 5
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -738,7 +738,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -1258,7 +1258,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 30
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: unit
@@ -2234,7 +2234,7 @@
   skus:
     wh_n150:
       timeout: 20
-      tier: 2
+      tier: 3
   owner_id: U082LLYBLSW # Gabriel Tobar (CODEOWNERS @gtobarTT)
   team: models
   budget_type: unit

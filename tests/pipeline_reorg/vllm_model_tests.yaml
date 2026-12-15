@@ -50,7 +50,7 @@
   skus:
     wh_llmbox:
       timeout: 65
-      tier: 2
+      tier: 3
   owner_id: U08E1JCDVNX # Pavle Petrovic
   co-owner-2-id: U08BH66EXAL # Radoica Draskic
   team: models
@@ -70,7 +70,7 @@
   skus:
     wh_galaxy_perf:
       timeout: 65
-      tier: 2
+      tier: 3
   owner_id: U08E1JCDVNX # Pavle Petrovic
   co-owner-2-id: U08BH66EXAL # Radoica Draskic
   team: models
@@ -688,7 +688,7 @@
   skus:
     wh_llmbox:
       timeout: 45
-      tier: 2
+      tier: 3
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
   budget_type: vllm

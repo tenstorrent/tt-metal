@@ -340,11 +340,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -360,7 +360,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 18
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -376,7 +376,7 @@
   skus:
     bh_quietbox_2:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -427,11 +427,11 @@
   skus:
     wh_llmbox_perf:
       timeout: 25
-      tier: 2
+      tier: 3
       release_ready: false
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -629,7 +629,7 @@
   skus:
     wh_n150:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -645,7 +645,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 15
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -854,7 +854,7 @@
   skus:
     wh_n150:
       timeout: 9
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -887,7 +887,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U03PUAKE719 # Miguel Tairum Cruz
   team: models
@@ -1078,7 +1078,7 @@
   skus:
     bh_p150:
       timeout: 5
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U088DBNUKGR # Evan Smal
   team: models
@@ -2082,7 +2082,7 @@
       # ISLs + a batch-25 sweep of 50 requests each). Model download + the first 5 cases already
       # take ~4 min on N150, so the job was wall-clock killed every day from 2026-09-01.
       timeout: 10
-      tier: 2
+      tier: 3
   owner_id: U082LLYBLSW # Gabriel Tobar (CODEOWNERS @gtobarTT)
   team: models
   budget_type: e2e

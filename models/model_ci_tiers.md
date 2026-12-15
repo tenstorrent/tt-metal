@@ -96,21 +96,12 @@ it is classified differently on different systems.
 | Llama3.3-70B | WH LLMBox, BH QuietBox 2 |
 | Llama3.2-90B-Vision | WH LLMBox |
 | Qwen3-32B | WH LLMBox, BH QuietBox 2 |
-| Qwen2.5-32B | WH LLMBox, BH QuietBox 2 |
-| Qwen2.5-Coder-32B | WH LLMBox, BH QuietBox 2 |
-| Qwen2.5-VL-72B | WH LLMBox, BH QuietBox 2 |
 | Qwen3-VL-32B | WH LLMBox |
-| Shallow-UNet | WH N150, WH LLMBox, BH P150 |
-| Mistral-7B | WH N150 |
-| Mixtral-8x7B | WH LLMBox |
-| Gemma-3-4B | WH N150, BH P150 |
-| Gemma-3-27B | WH LLMBox |
 | Gemma-4-26B-A4B | WH LLMBox |
 | Gemma-4-31B | WH LLMBox |
 | Stable Diffusion XL | WH N150, WH N300, BH P150 |
 | ViT | WH N150, WH N300 |
 | Motif-Image-6B | WH LLMBox |
-| BGE-M3 | WH N150 |
 | Qwen3-TTS-1.7B | WH N150, BH P150 |
 | Qwen3-TTS-0.6B | WH N150, BH P150 |
 | Stable Diffusion 3.5 Large | WH LLMBox |
@@ -133,6 +124,15 @@ it is classified differently on different systems.
 | VAD | WH N150 |
 | OpenPDN-MNIST | WH N150 |
 | YuNet | WH N150 |
+| Qwen2.5-32B | WH LLMBox, BH QuietBox 2 |
+| Qwen2.5-Coder-32B | WH LLMBox, BH QuietBox 2 |
+| Qwen2.5-VL-72B | WH LLMBox, BH QuietBox 2 |
+| Shallow-UNet | WH N150, WH LLMBox, BH P150 |
+| Mistral-7B | WH N150 |
+| Mixtral-8x7B | WH LLMBox |
+| Gemma-3-4B | WH N150, BH P150 |
+| Gemma-3-27B | WH LLMBox |
+| BGE-M3 | WH N150 |
 
 ## Deprecated Models
 These models do not run in CI. See [Deprecated](#deprecated--no-ci-coverage). Their last CI results are in [deprecated_models_last_ci_results.md](deprecated_models_last_ci_results.md).
@@ -246,11 +246,11 @@ Models covered (system · classification tier):
 | Llama3.3-70B | WH Galaxy | 1 |
 | Qwen3-32B | WH Galaxy | 1 |
 | Qwen3.6-27B | BH QuietBox 2 | 1 |
-| Qwen2.5-VL-72B | WH LLMBox | 2 |
+| Qwen2.5-VL-72B | WH LLMBox | 3 |
 | Qwen2.5-VL-7B | WH LLMBox | Deprecated |
 | Qwen3-VL-32B | WH LLMBox | 2 |
 | GPT-OSS 120B | WH Galaxy | 1 |
-| Gemma-3-27B | WH LLMBox, WH Galaxy | 2 |
+| Gemma-3-27B | WH LLMBox, WH Galaxy | 3 |
 | Gemma-4-12B | BH QuietBox 2 | 1 |
 | Gemma-4-26B-A4B | BH QuietBox 2 | 1 |
 | Gemma-4-31B | BH QuietBox 2 | 1 |

@@ -33,6 +33,15 @@ on:
           - "[tt-train] llama_8b_tp4_fsdp8"
           - "[tt-train] llama_8b_cp8_tp4"
           - xtts-v2
+          - gemma-3-4b
+          - gemma-3-27b
+          - qwen2.5-32b
+          - qwen2.5-coder-32b
+          - qwen2.5-vl-72b
+          - shallow-unet
+          - mistral-7b
+          - mixtral-8x7b
+          - bge_m3
       sku:
         description: "Select SKU to test (not all models are configured for all SKUs. If a combination is non-existent no test will be run)"
         required: false
