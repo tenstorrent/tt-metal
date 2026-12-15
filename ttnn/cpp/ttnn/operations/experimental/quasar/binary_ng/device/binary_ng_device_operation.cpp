@@ -626,16 +626,12 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         // divide are all SFPU (is_sfpu true, so b_dtype = fp32 = a) and route the ported fp32 SFPU tile
         // ops. An fp32 FPU-only op keeps b_dtype = bf16 != fp32 and is not supported.
         //
-        // int32 is intentionally NOT admitted: although its RHS format derives to int32 == a (int add/mul
-        // are is_sfpu, and add_int_sfpu / mul_int_sfpu are compiled into the SFPU scalar kernel), the int32
-        // SFPU tile ops do NOT produce correct results on the Quasar DFB compute path (empirically: scalar
-        // add/multiply return all-zero tiles, and int32 tensor-tensor returns garbage). That is a
-        // compute/sim-level gap, not a format issue, so every int32 op is refused (a clean error over
-        // silent-wrong) until the int32 DFB compute path is fixed.
+        // int32 is refused: the Metal 2.0 factory sets unpack-to-Dest only for Float32, so it unpacks Int32
+        // through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
         using DT = tt::tt_metal::DataType;
         const DT adt = tensor_args.input_tensor_a.dtype();
         if (adt != DT::BFLOAT16 && adt != DT::FLOAT32) {
-            return false;  // int32 (broken on the Quasar DFB compute) + block-float: not supported
+            return false;  // int32 (no SrcA unpack on Quasar) + block-float: not supported
         }
         const DT b_dtype = (attributes.is_sfpu && !is_block_float(adt)) ? adt : DT::BFLOAT16;
         if (b_dtype != adt) {
@@ -706,12 +702,8 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         return false;
     }
 
-    // int32 is silent-wrong on the Quasar DFB compute path: the int32 SFPU tile ops run but return garbage
-    // output (suspected: the factory's set_unpack_mode emits an SFPU unpack mode only for Float32, never
-    // Int32). Refuse int32 (a clean error) rather than admit it to the DFB and silently
-    // return wrong results -- mirrors the tensor-scalar is_scalar branch above, which
-    // already excludes int32. bf16/fp32 are unaffected. Remove once the int32 DFB-compute path is fixed
-    // (tracked in QUASAR_PARITY_GAPS.md §2).
+    // int32 is refused, as in the tensor-scalar branch: the Metal 2.0 factory sets unpack-to-Dest only for
+    // Float32, so it unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
     if (a.dtype() == tt::tt_metal::DataType::INT32) {
         return false;
     }

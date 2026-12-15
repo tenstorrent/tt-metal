@@ -135,11 +135,13 @@ Mirrored software limits (`tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataf
 `NUM_TXN_IDS = 4` per side, user txn ids `[0,7]`, DFB pool `[8,31]`, `MAX_TCS_PER_TXN = 18`
 (worst consumer case = 4 ALL DMs × 4 producer TCs).
 
-**Simulator ceiling below the platform's, and it fails silently:** craq-sim rejects any DFB needing more than
-**6** tile counters per RISC (`craq-sim/src/tile.cpp:938`, `QSR_DFB_MAX_TILE_COUNTERS 6`) — and the rejection
-happens inside a config-blob parser whose `false` means "not recognised as a DFB config", so the DFB is simply
-never configured rather than diagnosed. The platform permits up to 16 (4 `ALL` DM consumers × 4 producers).
-Phase 1 needs 4, so it is clear; this bites when widening the **consumer** side, i.e. the broadcast phases.
+**Tile-counter cap per RISC: a loud host check, not a simulator limit.** craq-sim (retired 2026-11-13) rejected a
+DFB that needed more than **6** tile counters per RISC, and it did so silently. ttsim (v1.18.0, the release that
+`tt_metal/ttsim-version` pins on 2026-12-15) has no such check: it does not parse DFB configs. It checks only the
+hardware counters: 32 per Neo, of which the DM side sees counters 0-15, and a remapper of 64 pairs, 16 of them
+one-to-many with 1, 2 or 4 consumers. The limit of 6 per RISC is now tt-metal's own. The host raises a `TT_FATAL`
+when the round-robin width of a DFB on one RISC is more than `MAX_NUM_TILE_COUNTERS_TO_RR = 6`
+(`dataflow_buffer.cpp`). On a STRIDED ring, the rule's settings (C = 4, R and W at most 4) give a width of at most 4.
 
 ### 1.5 IDMA: a fourth data mover nobody at the op layer uses
 
@@ -344,8 +346,11 @@ concurrency as ONE axis rather than three independent levers** — cheaper and f
   different core.
 - DFB entry-format metadata (`data_format`, `tile_format`, `unpack_face_geometry`) and
   `borrowed_from` (build the DFB on a tensor's resident L1) — `dataflow_buffer_spec.hpp`.
-- Cross-node DFB is **sketched but not implemented** (`CrossNodeDataflowBufferSpec`), so cross-cluster
-  broadcast still has to be NoC multicast or per-cluster reads.
+- A cross-node DFB (`CrossNodeDFB`, #52776) exists for WH/BH only. On Quasar its device API is compiled out
+  (`api/dataflow/cross_node_dfb.h`, `#ifndef ARCH_QUASAR`), and its test skips. Quasar has the experimental
+  `PrefetcherPipe`: a durable ring from one sender to a set of receivers, bound through `ProgramAdvancedOptions`.
+  The Quasar unified matmul uses it for B. Native binary_ng uses neither, so its cross-cluster broadcast is NoC
+  multicast or per-cluster reads.
 
 ### 2.5 Legality matrix, as executable documentation
 

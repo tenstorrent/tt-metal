@@ -21,8 +21,10 @@ The op has two factories, the Quasar-native factory and the Metal 2.0 (DFB) fact
 `select_program_factory` throws for an op outside both slices, on every arch. On Wormhole/Blackhole,
 `matches_metal_v2_slice` (the DFB/v2 gate in `binary_ng_device_operation.cpp`) **is** the op's capability boundary.
 On Quasar the native gate is: `matches_metal_v2_slice` admits nothing there unless `TTNN_QSR_NATIVE=0` (the
-reference arm). Anything that the boundary rejects has no working path. All Quasar DFB runs are
-also **slow-dispatch-only** (`tt_metal/impl/program/dispatch.cpp`).
+reference arm). Anything that the boundary rejects has no working path. Quasar DFB runs are not
+slow-dispatch-only: with a soc descriptor that lists the dispatch-engine cores (`quasar_32_arch.yaml`, its
+`dispatch:` list), binary_ng runs with fast dispatch (ttsim v1.18.0, 2026-12-15; ttsim models the dispatch engines
+since v1.17.0, #69484). With `quasar_32_arch_ttsim.yaml`, which has no such list, the runtime refuses fast dispatch.
 (Line-number citations were dropped on purpose — they rot on rebase; grep the symbol.)
 
 ## The Metal 2.0 factory on Quasar (fenced)
@@ -43,13 +45,12 @@ and their results are wrong:
   `sfpu_eps()` (2^-23) that is not one ULP of each value, so no element is right. In bf16 the step rounds away and
   the result is a; the census scored that within 1 ULP, which a nextafter always is, so it counted bf16 nextafter as
   passing on both factories.
-- floor_div with an fp32 operand: "floor_div: float32 is not supported on Quasar". Its results are wrong, and how many
-  depends on the kernels that ran before it: with the same operands and the same build, 13 to 3,206 of 4,096 elements
-  (ttsim v1.17.0). The census, which clears the program cache before each case, saw 9 to 17. Each step of the chain,
-  run on its own or in the same order by hand, is right: the divide, the floor, the compares with NaN and infinity,
-  logical_or and where. The cause is not isolated, so it can be in state that other op chains share. In one probe ttsim
-  rejected the fp32 where of three tensors (`UnsupportedFunctionality: sfpu_dest_mode`); in the chain it ran. No other
-  fp32 op chain was checked for this.
+- floor_div with an fp32 operand: "floor_div: float32 is not supported on Quasar". Its results are wrong, and many
+  wrong values are 0: with the refusal lifted, 2,900 of 4,096 elements are wrong (-3.7682 / 3.4683 gives 0, not -2).
+  The count is the same when floor_div runs alone and when it runs after multiply, divide, maximum and subtract
+  (ttsim v1.18.0, 2026-12-15). On ttsim v1.17.0 the count changed with the kernels that ran before it; v1.18.0 does
+  not show that. On v1.17.0 each step of the chain, run on its own, was right: the divide, the floor, the compares
+  with NaN and infinity, logical_or and where. The cause is not isolated.
 
 floor_div in bf16, and floor_div with a scalar b in fp32, run.
 
@@ -109,13 +110,13 @@ Quasar** column is the key per-request signal: *capable* = Quasar LLK could do i
 
 | Config | LLK on Quasar | Class |
 |---|---|---|
-| Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in isolation (int32 add/mul compile, matrix `✓`) but the DFB *compute* path returns wrong results for int32 — see §7 | **bug** — the `is_scalar` branch deliberately excludes every int32 op, not a plain LLK/gate gap |
+| Tensor-scalar, int32 (`add(t_int32, 5)`) | **capable** in the LLK (int32 add/mul compile, matrix `✓!`), but the Metal 2.0 factory would unpack Int32 through SrcA, which Quasar does not support — see §2 and §7 | **B** — op-side work: the factory needs unpack-to-Dest for `Int32`. Until then the `is_scalar` branch excludes every int32 op, and the native gate refuses int32 by dtype |
 | where with two tensors and one scalar (WHERE_TST, WHERE_TTS), outside its admitted slice | **capable** — `where` bridge is `✓` in the matrix | **B** — the native gate admits `ttnn.experimental.quasar.where(c, s, t)` and `where(c, t, s)` only for a bf16 condition, tensor value and output of one shape, each interleaved in L1 or DRAM, with no activation; it refuses fp32, block floats, mixed dtypes, broadcasts, shards and row-major. The forms of three tensors and of one tensor and two scalars run the mainline `ttnn.where` |
 | Row-major (non-TILE) in/out | capable — the front end tilizes | **runs through the front end**: a `ttnn.experimental.quasar` binary op tilizes each row-major operand (the Quasar `to_layout`), runs the TILE op, and untilizes the result when both operands are row-major (a scalar counts as row-major). That is 4 programs for tensor-tensor and 3 for tensor-scalar. A preallocated output beside row-major inputs stays refused, as in production. The device op takes TILE operands only; native row-major kernels are a follow-up |
 | Non-32×32 tile | — | not a gap: production `binary_ng` refuses it too |
 | ND-only shard (no 2D spec) | op work | op — the native gate refuses it. Every interleaved operand and every L1 or DRAM shard with a 2D spec runs native, in any mix of a, b and output |
 | Mixed lhs/rhs dtype (e.g. bf16 + fp32) | **capable** — the per-operand switch works (§4) | op, not arch — fp32 with bf16, either way round, runs native for add, subtract, multiply, divide, maximum and minimum on the SFPU kernel, where each operand takes the route its width allows (§4). A subtile broadcast (ROW, COL, SCALAR) of the bf16 operand, an activation, and an output other than fp32 or bf16 stay refused. Of the other mixes, only one bf16 and one MX operand runs native; it takes an activation since tt-metal#69692. The rest stay refused |
-| Quantization (quant/dequant/requant) | **unported** (matrix `kernel`) | A — gate rejects **and** LLK absent |
+| Quantization (quant/dequant/requant) | **capable** — the LLK is present (matrix static `✓`, 2026-12-15, compile pending) | **B** — the gate rejects it; quantization needs kernels of its own |
 | Zero-volume (degenerate) | — | moot; `skip_launch` no-ops volume==0 |
 
 ## 2. Admitted by the gate but hard-errors on Quasar  [ARCH] / [PORT]
@@ -129,16 +130,16 @@ Quasar"). Per-op LLK status is in the **matrix** (Table 1) — not re-listed her
 | Class of config | Failure on Quasar | Matrix cell |
 |---|---|---|
 | bf8_b / bf4_b (block-float), uint32 / uint16 | host format validator throws — not in Quasar's format set (MX/microscaling) | `format` |
-| Integer / float SFPU ops that are unported (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, isclose, quant) | JIT compile fails — LLK header `#ifndef ARCH_QUASAR` | `kernel` |
+| Integer / float SFPU ops outside the native slice (bitwise, shift, sub_int, int-div, remainder beside a tensor b, fmod, gcd/lcm, xlogy, isclose, quant) | xlogy: the JIT compile fails (the Quasar `calculate_sfpu_binary` has no XLOGY). fmod, isclose and remainder beside a tensor b: the kernel did not build on the Metal 2.0 factory (the census above); the cause is not found. The int32 ops and quant never reach the factory: the gate refuses int32 (below) and quantization | `kernel` (xlogy) · `broken?` (fmod, isclose, remainder) · static `✓` (the others) |
 
-int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). int32 add/mul are the
-dangerous ones: run on the DFB compute path they are **silent-wrong** (garbage / all-zero output; suspected
-locus: the factory's `set_unpack_mode`, which emits an SFPU unpack mode only for `Float32`, never `Int32` —
-a compute-path bug, not a gate gap; no no-bcast test exercised int32, so this shipped un-caught). **Both
-gate branches now exclude int32** — the tensor-tensor no-broadcast branch as well as the tensor-scalar
-`is_scalar` branch (§7) — so `int32 == int32` throws a clean "not supported" error instead of returning
-garbage. That is a GUARD, not a fix: the compute bug is unfixed and int32 stays
-off the DFB until `set_unpack_mode` handles `Int32`. **Gate hygiene is done:** on Quasar the native gate is the
+int32 add/mul, SFPU compare-to-zero, the float compares, atan2, and max/min **do** compile (matrix `✓!`/`✓`/`✓*`). int32 add/mul
+still cannot run: the factory's `set_unpack_mode` sets unpack-to-Dest only for `Float32`, so Int32 would unpack
+through SrcA, which Quasar does not support (32-bit data unpacks only to Dest or SrcS). With the int32 refusal
+lifted, ttsim v1.18.0 stops every int32 add and multiply, tensor and scalar, with `UnimplementedFunctionality:
+check_unpack_formats` (2026-12-15). **Both gate branches exclude int32** — the tensor-tensor no-broadcast branch
+and the tensor-scalar `is_scalar` branch (§7) — and the native gate refuses int32 by dtype, so `int32 == int32`
+raises a clean "not supported" error. int32 stays refused until the factory sets unpack-to-Dest for `Int32`.
+**Gate hygiene is done:** on Quasar the native gate is the
 boundary, so a refused op raises "not supported" before any build (PR #67698).
 
 ## 3. fp32 (Float32)
@@ -182,7 +183,8 @@ the no-broadcast path (`test_binary_ng_quasar_native.py`).
 The max/min pair is deliberately kept symmetric in the test table: they share one ckernel
 (`binary_max_min.h`), are both always-SFPU, and get identical gate treatment, so covering one and not the
 other would leave a gate-admitted op silently unvalidated. Still uncovered:
-- `add_int` / `mul_int` (int32) — blocked by the int32 DFB-compute bug, not by coverage (§2).
+- `add_int` / `mul_int` (int32) — blocked because the factory cannot unpack Int32 on Quasar (§2), not by
+  coverage.
 - `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
   gate-blocked → §1, class B.
 
@@ -195,6 +197,22 @@ an output outside the rule (a's format, bfloat16 from an MX input, or MX from a 
 
 **Config coverage** (within the validated slice): divide **+** activation · larger / nD interleaved shapes
 (group-2 / nD stride path). (Uneven height/block shards ARE covered by the resnet canary.)
+
+**Open issues: the native gate admits these, but the results are wrong** (ttsim v1.18.0, 2026-12-15):
+- **logaddexp and logaddexp2 overflow to +inf.** The Quasar copy of `OpConfig` builds log(exp(a) + exp(b)), with
+  exp2 and log2 for logaddexp2. Production runs a fused SFPU kernel, max(a, b) + log1p(exp(-|a - b|)). So native
+  returns +inf where exp overflows: an input above about 88.7, or 128 for logaddexp2. a = 100 in logaddexp and
+  a = 200 in logaddexp2 give +inf in all 1,024 elements, in bf16 and fp32. From the code, the chain also returns
+  -inf where both exps underflow (not run). Quasar has the fused kernel (`logaddexp.h`, `ckernel_sfpu_logaddexp.h`):
+  copy production's routing and admit bf16 SFPU logaddexp in the gate. The native op-chain test does not see the
+  overflow, because its operands are in [-2, 2]. Issue to be filed.
+- **An fp32 op with an erf, i1, digamma, elu, celu or selu activation gets bf16-level accuracy.** Production's
+  `add_activation_defines` adds `INP_FLOAT32` for an fp32 operand, and the Quasar copy does not. The Quasar
+  ckernels select the fp32 algorithm only under `INP_FLOAT32`, so native runs the bf16 algorithm on fp32 data. An
+  fp32 op with an ERF activation has a maximum error of 3.2e-3. Issue to be filed.
+- **HARDSWISH, LGAMMA and LOGSIGMOID as fused activations are dropped silently.** `get_op_init_and_func` returns
+  no tile call for them, because each has a kernel of its own, and the native gate does not filter activations by
+  type. So the output equals the result without the activation. LOGIT raises an error. Issue to be filed.
 
 ## 6. Subtile broadcast (`unary_bcast`) — validated on Quasar
 
@@ -296,24 +314,19 @@ tensor and a scalar never subtile-broadcasts (`SubtileBroadcastType::NONE` alway
   add/subtract/multiply/divide interleaved, fp32 all four ops interleaved, sharded LHS (add + multiply),
   LHS `relu` (add + multiply).
 - **Still deferred:**
-  - **int32 tensor-scalar** — although the gate's format-derivation rule would admit int32 (int add/mul
-    are SFPU, so the derived RHS format is int32 == `a`), the int32 SFPU tile ops do not produce correct
-    results on the Quasar DFB compute path (empirically: scalar add/multiply return all-zero output tiles).
-    The `is_scalar` branch explicitly excludes every int32 op regardless of which binary op, so it throws
-    a clean error instead of returning a silent-wrong result until the int32
-    DFB-compute path is fixed — see §2 for the matching tensor-tensor finding (int32 `add`/`mul` on the DFB
-    are silent-wrong, so the tensor-tensor no-broadcast branch now also excludes int32 → clean throw).
-  - **maximum / minimum tensor-scalar** — NOT a `matches_metal_v2_slice` gate rejection: their
-    `ttnn.experimental.quasar` scalar overloads (`binary_composite_op.cpp`) route through
-    `ttnn::operations::unary::detail::unary_impl` with `UnaryOpType::MAXIMUM`/`MINIMUM` and never call
-    `invoke_binary_ng`, so this factory is never consulted for them. The Quasar unary op has no DFB /
-    Metal-2.0 program factory of its own, so it falls through to the descriptor-style
-    `DataMovementKernel`/`ComputeKernel` construction, which hard-throws on Quasar ("... is not supported on
-    Quasar", `tt_metal/impl/kernels/kernel.hpp`). The fix is to reroute those two scalar overloads to
-    `invoke_binary_ng(BinaryOpType::MAXIMUM/MINIMUM)`, not to relax a gate — `is_binary_sfpu_op` already
-    returns true for `MAXIMUM`/`MINIMUM` regardless of dtype, so bf16/fp32 tensor-scalar `maximum`/`minimum`
-    would be admitted by the existing gate logic unchanged once rerouted; no new LLK work is implied. These
-    scalar overloads also ignore `dtype`, where production retypes the result after the compare; the
+  - **int32 tensor-scalar** — the gate's format-derivation rule would admit int32 (int add/mul are SFPU, so
+    the derived RHS format is int32 == `a`). But the factory sets unpack-to-Dest only for `Float32`, so Int32 would
+    unpack through SrcA, which Quasar does not support. With the refusal lifted, ttsim v1.18.0 stops scalar add and
+    multiply with `UnimplementedFunctionality: check_unpack_formats` (2026-12-15). So the `is_scalar` branch
+    excludes every int32 op, as the tensor-tensor no-broadcast branch does (§2), and the native gate refuses int32
+    by dtype.
+  - **maximum / minimum tensor-scalar** — not deferred: they run on Quasar. Their `ttnn.experimental.quasar`
+    scalar overloads (`binary_composite_op.cpp`) route through `ttnn::operations::unary::detail::unary_impl` with
+    `UnaryOpType::MAXIMUM`/`MINIMUM` and never call `invoke_binary_ng`, so this factory is never consulted for
+    them. The unary op now has a Metal 2.0 program factory that runs on Quasar: `maximum(t, 0.25)` and
+    `minimum(t, 0.25)` are exact in bf16 and fp32 (0 of 4,096 elements wrong each; ttsim v1.18.0, 2026-12-15).
+    No reroute is needed. These scalar overloads also ignore `dtype`, where production retypes the result after
+    the compare; the
     tensor-tensor `maximum` and `minimum` pass `dtype` to the op. So a tensor-tensor call with a `dtype` that the
     gate does not admit (for example `maximum(bf16, bf16, dtype=float32)`: MAXIMUM is not a widening op) is now
     refused, where the base dropped `dtype` and returned a's dtype.
@@ -346,15 +359,15 @@ define.
 
 ## Priorities
 
-1. **Fix the int32 DFB-compute bug** (§2, §7) — int32 `add`/`mul` are silent-wrong on the DFB compute path;
-   both gate branches now exclude int32 (→ clean throw) as a GUARD, but the compute bug is
-   unfixed — fixing it would re-enable int32 on the DFB. Suspected locus: the factory's `set_unpack_mode`
-   (`Float32`-only). Root-cause analysis captured in the int32-DFB issue draft.
-2. **Remaining class-(C) coverage** (§5) — int `add`/`mul`, once int32 is validated. No LLK work.
-3. **Reroute `maximum`/`minimum` tensor-scalar** (§7) — their `ttnn.experimental.quasar` overloads call the
-   unary clamp path (`UnaryOpType::MAXIMUM`/`MINIMUM`), not `invoke_binary_ng`, so they never reach this
-   factory and hard-throw on Quasar (`DataMovementKernel` not supported); reroute to
-   `invoke_binary_ng(BinaryOpType::MAXIMUM/MINIMUM)`.
+1. **Unpack Int32 to Dest** (§2, §7) — int32 needs unpack-to-Dest for `Int32` in the factory that runs it. The
+   Metal 2.0 factory's `set_unpack_mode` sets it only for `Float32`, so Int32 would unpack through SrcA, which
+   Quasar does not support; both of its gate branches exclude int32, and the native gate refuses int32 by dtype.
+   Then validate int32 add and multiply on ttsim and lift the refusal.
+2. **Remaining class-(C) coverage** (§5) — int `add`/`mul`, once int32 runs and is validated (Priority 1). No LLK
+   work.
+3. ~~**Reroute `maximum`/`minimum` tensor-scalar**~~ (§7) — obsolete. Their `ttnn.experimental.quasar`
+   overloads still call the unary op (`UnaryOpType::MAXIMUM`/`MINIMUM`), not `invoke_binary_ng`, but the unary op
+   now runs on Quasar, and both are exact in bf16 and fp32 (ttsim v1.18.0, 2026-12-15). Nothing to do.
 4. **Port `scalar_is_lhs`** (§8) — required before the scalar compute kernels are next synced from
    production, or a scalar-first call silently returns the operands the wrong way round. No LLK work.
 
@@ -362,7 +375,7 @@ define.
 
 Every Quasar "gap" audited this session was an **op/port/coverage matter**, not a sim/LLK/arch wall — the
 CB→DFB mirror assumed WH/BH had fully-ported Quasar primitives. On Quasar the descriptor path can't run,
-`*_with_dt` reconfig is a no-op, `pack_reconfig` is gasket-only, and some SFPU ops (int families) are
-unported — but many primitives the op never exercised (§5) already work. Treat "it's a
+`*_with_dt` reconfig is a no-op, `pack_reconfig` is gasket-only, and one SFPU op (xlogy) has no Quasar
+ckernel — but many primitives the op never exercised (§5) already work. Treat "it's a
 sim/LLK/arch gap" as a hypothesis to disprove with an instruction-level trace and a matrix lookup, not a
 conclusion.

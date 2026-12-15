@@ -2876,7 +2876,7 @@ columns stay. (`F#` in the review-findings doc is an unrelated namespace.)
 | 2.6 | F15 | **in-flight concurrency** (`implicit_sync`, ring depth, batching) | **batching PULLED FORWARD and measured on craq-sim: 1.81x at `1,1,1`, n=1 -> n=8** (research §5.0.8-§5.0.13) — the "no latency to hide" reasoning held for `implicit_sync` and ring depth, not for batching. **The two knobs ship together.** Dataflow batching works at every clean `(R,C,W)` with a counter-major walk (a batch from one counter strides by `num_tcs * num_threads`; 260 runs bit-exact). Compute batching is correct only at ring stride 1 until tt-metal#56194 lands. **The deliverable is `4,4,2` n=8: 26.56 cyc/tile measured vs n=1's 44.00 on the same basis — 1.66x — blocked only by #56194**, which therefore gates the op's largest available speedup. `2,2,2` n=8 (48.70 projected) is an engine-constrained option. **Above stride 1 compute batching is not "blocked" — it DATA-CORRUPTS, silently.** At `2,2,2` n=8 the dataflow half is bit-exact; the compute half writes 50% of each batch to the wrong L1 offset and returns wrong data with no error, hang or warning. Our factory `TT_FATAL`s so the corruption cannot escape, which is the only reason it looks like a refusal. ONE bug: the metal LLK pack path adds +1 entry per tile where the cursor converter divides by `stride_size_tiles`, so a batch of n at stride S covers only `ceil(n/S)` slots (**tt-metal#56194**, `hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`). `implicit_sync` and ring depth remain emulator-only, same campaign as F14. One axis, not three (`capacity >= 2n`). Writer batching is a known negative |
 | **3.0** | — | **milestone 3 — reached 2026-10-31** | broadcast-complete; the rest is the long tail |
 | 3.1 | F11 | row-major | 16-byte RM shard-width alignment |
-| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 blocked on the DFB-compute bug |
+| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 needs unpack-to-Dest for Int32 (it would unpack through SrcA, which Quasar does not support; ttsim v1.18.0, 2026-12-15) |
 | 3.3 | F6 | MX formats | **last**; cost is dominated by work outside this op |
 
 **The boundaries are where the op changes kind.** Milestone 1 is "the same op, wider" — more dtypes,
@@ -3133,7 +3133,7 @@ Milestone-0 or phase-1 work** — it is the first follow-on *after* the criterio
 | F9 | **Mixed broadcast** | Preserve the ROW-via-LLK / COL-via-reader-fill hybrid |
 | F10 | **Tensor-scalar** | Writer fills `in1` once; same fence dependency as F8 |
 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment |
-| F12 | **where / quantization / int32** | Furthest out; int32 blocked on a DFB-compute bug |
+| F12 | **where / quantization / int32** | Furthest out; int32 needs unpack-to-Dest for Int32 (SrcA cannot take it on Quasar) |
 
 **Cross-cutting, before any of this is production-ready:** validate **fast dispatch** for DFB-bearing specs,
 then the hardening pass — strict gate, CI wiring, env-var default flip, knobs into the program hash.

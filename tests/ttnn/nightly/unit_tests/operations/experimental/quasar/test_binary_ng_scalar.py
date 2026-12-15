@@ -74,12 +74,8 @@ def test_scalar_fp32_interleaved(device, op_name, scalar):
     # (non-commutative) guards an a/scalar operand swap; two scalars exercise the program-hash scalar fold.
     # Reuses _run_scalar (fp32 is exact enough for the file's _PCC[float32] = 0.9999).
     #
-    # int32 tensor-scalar is intentionally NOT covered here: although the gate's format invariant would
-    # admit int32 add/multiply (their RHS derives to int32 == a, and add_int_sfpu / mul_int_sfpu are in
-    # the SFPU scalar kernel), the int32 SFPU tile ops do NOT produce correct results on the Quasar DFB
-    # compute path (empirically: scalar add/mul return all-zero tiles, int32 tensor-tensor returns
-    # garbage) -- a compute/sim-level gap, not a format issue. The gate refuses every int32 op, so
-    # this stays out of the suite until the int32 DFB compute path is fixed.
+    # int32 tensor-scalar is not covered: the gate refuses every int32 op, because the Metal 2.0 factory
+    # unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
     _run_scalar(device, op_name, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32, [2, 1, 64, 128], scalar)
 
 
