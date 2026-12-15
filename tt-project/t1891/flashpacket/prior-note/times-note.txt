@@ -1,0 +1,1 @@
+note for sulphur filed in its inbox as 02dc4d687890a171; stored 830 characters, sha256 6ef325cf8d80; urgent: filed at once on its own allowance (13 of 60 an hour), apart from the normal limit; `ttp note --status 02dc4d687890a171` shows whether sulphur read it

@@ -1,0 +1,256 @@
+{
+ "fA": {
+  "job": 367,
+  "rc": "0 160",
+  "pipeline": [
+   {
+    "model": "flash",
+    "audio_t_shard": false,
+    "key": "0",
+    "mesh": [
+     4,
+     8
+    ],
+    "mesh_params": "line",
+    "payload_bytes": 4352,
+    "tree": "c1386094baad"
+   }
+  ],
+  "identity_tree": [
+   "c1386094baad14b1d04075ff3d4bfa0448e20296"
+  ],
+  "identity_tree_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad"
+  ],
+  "tree_loaded_py": [
+   108
+  ],
+  "build_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c"
+  ],
+  "build_loaded_py": [
+   72
+  ],
+  "pipeline_class": [
+   "MiniMaxH3FlashPipeline"
+  ],
+  "split_key": [
+   "0"
+  ],
+  "clips": 1,
+  "compare": [],
+  "kinds": [
+   "clip",
+   "clips_end",
+   "dump",
+   "identity",
+   "pipeline",
+   "stage"
+  ]
+ },
+ "fB": {
+  "job": 378,
+  "rc": "0 155",
+  "pipeline": [
+   {
+    "model": "flash",
+    "audio_t_shard": false,
+    "key": "0",
+    "mesh": [
+     4,
+     8
+    ],
+    "mesh_params": "line",
+    "payload_bytes": 4352,
+    "tree": "07f7fdc43340"
+   }
+  ],
+  "identity_tree": [
+   "07f7fdc43340"
+  ],
+  "identity_tree_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/t1891/tree-07f7fdc43340"
+  ],
+  "tree_loaded_py": [
+   108
+  ],
+  "build_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c"
+  ],
+  "build_loaded_py": [
+   72
+  ],
+  "pipeline_class": [
+   "MiniMaxH3FlashPipeline"
+  ],
+  "split_key": [
+   "0"
+  ],
+  "clips": 1,
+  "compare": [
+   {
+    "with_arm": "boff",
+    "with_commit": "c1386094baad14b1d04075ff3d4bfa0448e20296",
+    "arrays": 26,
+    "equal": 26,
+    "unequal": {},
+    "plain": 28,
+    "plain_unequal": []
+   }
+  ],
+  "kinds": [
+   "clip",
+   "clips_end",
+   "compare",
+   "dump",
+   "identity",
+   "pipeline",
+   "stage"
+  ]
+ },
+ "fC": {
+  "job": 380,
+  "rc": "0 156",
+  "pipeline": [
+   {
+    "model": "flash",
+    "audio_t_shard": true,
+    "key": "1",
+    "mesh": [
+     4,
+     8
+    ],
+    "mesh_params": "line",
+    "payload_bytes": 4352,
+    "tree": "07f7fdc43340"
+   }
+  ],
+  "identity_tree": [
+   "07f7fdc43340"
+  ],
+  "identity_tree_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/t1891/tree-07f7fdc43340"
+  ],
+  "tree_loaded_py": [
+   108
+  ],
+  "build_dir": [
+   "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c"
+  ],
+  "build_loaded_py": [
+   72
+  ],
+  "pipeline_class": [
+   "MiniMaxH3FlashPipeline"
+  ],
+  "split_key": [
+   "1"
+  ],
+  "clips": 1,
+  "compare": [
+   {
+    "with_arm": "boff",
+    "with_commit": "c1386094baad14b1d04075ff3d4bfa0448e20296",
+    "arrays": 26,
+    "equal": 26,
+    "unequal": {},
+    "plain": 28,
+    "plain_unequal": []
+   },
+   {
+    "with_arm": "off",
+    "with_commit": "07f7fdc43340",
+    "arrays": 26,
+    "equal": 26,
+    "unequal": {},
+    "plain": 28,
+    "plain_unequal": []
+   }
+  ],
+  "kinds": [
+   "clip",
+   "clips_end",
+   "compare",
+   "dump",
+   "identity",
+   "pipeline",
+   "stage"
+  ]
+ },
+ "p1r2": {
+  "job": 382,
+  "rc": "0 501",
+  "pipeline": [
+   {
+    "model": null,
+    "audio_t_shard": true,
+    "key": "1",
+    "mesh": [
+     4,
+     8
+    ],
+    "mesh_params": "line",
+    "payload_bytes": null,
+    "tree": null
+   }
+  ],
+  "identity_tree": [],
+  "identity_tree_dir": [],
+  "tree_loaded_py": [],
+  "build_dir": [],
+  "build_loaded_py": [],
+  "pipeline_class": [],
+  "split_key": [],
+  "clips": 18,
+  "compare": [],
+  "kinds": [
+   "clip",
+   "clips_end",
+   "end",
+   "keep",
+   "pipe",
+   "pipe_end",
+   "pipeline",
+   "stage",
+   "wave"
+  ]
+ },
+ "p1r3": {
+  "job": 391,
+  "rc": "0 422",
+  "pipeline": [
+   {
+    "model": null,
+    "audio_t_shard": true,
+    "key": "1",
+    "mesh": [
+     4,
+     8
+    ],
+    "mesh_params": "line",
+    "payload_bytes": null,
+    "tree": null
+   }
+  ],
+  "identity_tree": [],
+  "identity_tree_dir": [],
+  "tree_loaded_py": [],
+  "build_dir": [],
+  "build_loaded_py": [],
+  "pipeline_class": [],
+  "split_key": [],
+  "clips": 18,
+  "compare": [],
+  "kinds": [
+   "clip",
+   "clips_end",
+   "end",
+   "keep",
+   "pipe",
+   "pipe_end",
+   "pipeline",
+   "stage",
+   "wave"
+  ]
+ }
+}

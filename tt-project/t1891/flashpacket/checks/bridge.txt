@@ -1,0 +1,38 @@
+(a) git blob ids
+models/tt_dit/layers/audio_ops.py	07f7fdc43340	a66ab603e2817e1a229558aa244dae279bcc2e62
+models/tt_dit/layers/audio_ops.py	95f258fedcf1	a66ab603e2817e1a229558aa244dae279bcc2e62
+models/tt_dit/layers/audio_ops.py	5b8e5dee0004	a66ab603e2817e1a229558aa244dae279bcc2e62
+models/tt_dit/tests/unit/test_audio_halo_row_split.py	07f7fdc43340	23d89df09a3c287f82252e81c938b3d95aff7329
+models/tt_dit/tests/unit/test_audio_halo_row_split.py	95f258fedcf1	23d89df09a3c287f82252e81c938b3d95aff7329
+models/tt_dit/tests/unit/test_audio_halo_row_split.py	5b8e5dee0004	23d89df09a3c287f82252e81c938b3d95aff7329
+
+(b) in-tree loaded sources of fB/fC, 07f7fdc43340 against 5b8e5dee0004
+fB and fC in-tree path lists equal: yes
+paths: 108; identical blob: 103; differ: 5
+differ	models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py	6aea75d2b713998659dea539e9045aa2034e5d18	698280b78dae7d13908df11edd4998cf6a177e12
+differ	models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py	0fb2443eb29ead7e0fcadad1f696555e4d9ae0d6	24999a5b2ddfd31a6601aa9d06f8302e0637078a
+differ	models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py	27bea36f44a256a76b1dc0d87fcda38816081c32	5dba72e8d0c5ccf766c3047b38f7a04a27bcb934
+differ	models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py	495b1fb19911e29c57aaa3988b1b3241dcccbb94	b421fc94918f1c9d230d86bbe21f87a073dff656
+differ	models/tt_dit/pipelines/minimax_h3/references.py	116f7b8c1b9c7007a02c90c8af94baeec141a9b2	37142590107cd2e36cecac9f377a1776a196820e
+
+(c) The Flash arms (jobs 367, 378, 380) ran on c1386094baad and 07f7fdc43340 and were not rerun on 5b8e5dee0004. Job 391 ran the LightX2V line sequence on the exact landed head 5b8e5dee0004 with the split on by key; job 382 ran it on 95f258fedcf1. This packet shows one Flash case and qualifies no quality, speed or streaming claim.
+
+(d) notes from the checks
+fB: loaded models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad
+fB: loaded models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+fB: loaded models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+fB: loaded models/tt_dit/pipelines/minimax_h3/references.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+fC: loaded models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad
+fC: loaded models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+fC: loaded models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+fC: loaded models/tt_dit/pipelines/minimax_h3/references.py is not the 07f7fdc43340 file; it equals git show of: c1386094baad, 95f258fedcf1, 5b8e5dee0004
+p1r2 (job 382): rows.jsonl has no identity row and no tree field; tree dir named in the status receipt command line: 95f258fedcf1, c1386094baad
+p1r3 (job 391): rows.jsonl has no identity row and no tree field; tree dir named in the status receipt command line: 5b8e5dee0004, c1386094baad
+
+(e) the files fB/fC actually loaded (sha256 in source.txt, first 108 lines) against git content at 5b8e5dee0004
+fB: 108 paths; equal 106; differ 2
+fB differ	models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py
+fB differ	models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py
+fC: 108 paths; equal 106; differ 2
+fC differ	models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py
+fC differ	models/tt_dit/models/transformers/minimax_h3/transformer_block_minimax_h3.py

@@ -1,0 +1,242 @@
+[
+ {
+  "arm": "on",
+  "at": 140.2,
+  "kind": "identity",
+  "tree": {
+   "dir": "/mnt/raid/smarton/fasth3-d30u08/t1891/tree-07f7fdc43340",
+   "commit": "07f7fdc43340",
+   "loaded_py": 108,
+   "loaded_py_sha256": "d72d07318abd309847094922846efc903989c5d2c259370ebd92dae4d21d175a",
+   "key_files": {
+    "models/tt_dit/layers/audio_ops.py": "54d2c4f32f8286d217442fc19fcad44a5c508b371462a06fde2ffe149bf7b95b",
+    "models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py": "99d7c59685152adadac7c7a2b0171dafd744260db4ffe8c5cd721fdbce8d7af2",
+    "models/tt_dit/pipelines/minimax_h3/packing_ref2va.py": "8673b7b24cd3b8a217db4860bc2b31195668a0573c60455db9c60a560ca27d0f",
+    "models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py": "c698266160f9485d83fa052030a4b45072ed16f136f4b84c17f25fb58c895582",
+    "models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py": "872884ffe0d99badc373453a92e9d311a0726407dd617aceefbcc1b5fb6eddab",
+    "models/tt_dit/pipelines/minimax_h3/references.py": "49cbff7ba1d6c37f26ab81d0c92716d9849f3c75af4640fe0f78e2def9aae779"
+   }
+  },
+  "build": {
+   "dir": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c",
+   "loaded_py": 72,
+   "loaded_py_sha256": "01499260703a695d97fecbc0bfcfb7d20fd4d633b4d429edd22f7a4cbd306cf0",
+   "libs": {
+    "build_Release/lib/_ttnncpp.so": {
+     "sha256": "cfa142c53decac7a4f882d11f2732a820dc5c138129821dc40e386a097225b02",
+     "mib": 84.7
+    },
+    "build_Release/lib/libtracy.so.0.14.1": {
+     "sha256": "27c1942ab9054a991ec5fe3331c8fef419076582d7e72e5ee9f361a45cdc7edb",
+     "mib": 0.5
+    },
+    "build_Release/lib/libtt-umd.so.0.9.17": {
+     "sha256": "c1410b49a2ff414ed9a82beb563755473713a05ca86b9539c20b95d7d93fb49b",
+     "mib": 5.9
+    },
+    "build_Release/lib/libtt_metal.so": {
+     "sha256": "bbe81fce5634092873c549b519930e1548ba4cb57855dc24c1a1f349149e5067",
+     "mib": 32.4
+    },
+    "build_Release/lib/libtt_stl.so": {
+     "sha256": "0e814f95dff1b5c6f7a8b46fc099f31e9860bf14e9151d6b41b328a840168038",
+     "mib": 0.0
+    },
+    "ttnn/ttnn/_ttnn.so": {
+     "sha256": "89cf6c9936df549a06b32b6103e618ffb6e164afe3f762e0ceacda546c2528ae",
+     "mib": 23.5
+    }
+   },
+   "libs_other": {
+    "count": 380,
+    "names_sizes_mtimes_sha256": "d102e029d2004821d6aaecadc25de89f8854b254be793dfe414ed4ca6e510120"
+   }
+  },
+  "driver": {
+   "drive1891f.py": "0363ec65c2d7244151135785fc9c1657661ab725ab8b10e026da689016ef6724",
+   "job1891f.sh": "1b298fac1c6a7c7880b69317fc2a7cb4daf9b3dfcf8b4167da4b1a6dbf711ef7"
+  },
+  "kmd": "2.11.0",
+  "weights": {
+   "manifest": "weights1906.json",
+   "manifest_sha256": "69ee035b3f9511b0bfaa2203fa0eabaa4f69488b2a0d3081e5171baa4aeb1ba9",
+   "files": 53,
+   "gib": 98.0,
+   "hashed_at": "2026-12-14 16:51:54 +0000",
+   "changed_since": [],
+   "flash": {
+    "fl2va_bf16/config.json": "c2bf235def9d93533087ed8decebe6664bcb26fc98c5a944fd0e5338cb67f968",
+    "fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors": "2ecbdc09128a86d2764478e1aeea4551bb97b418370cfdc58fd61273d814ba9b",
+    "fl2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors": "5eab76f555488d4cd0a61f32a3bcfce34c7a777a739a641e97ca52e02f190350",
+    "fl2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors": "1f7e46fbefdd9fbc6fcbdb54f36c9776d4642220107ffb3c6e3cd387fb0e163e",
+    "fl2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors": "f3084fd43a292377243e0bf14e606af7ec243935083f98c7cfb8a46bdf3f8495",
+    "fl2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors": "e94b4b44531fff80440eb728dd5e800961cbea2a82d389b6dc688ac82261658c",
+    "fl2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors": "ead01b7b1c4785caa7cd1bd10d329afa8bab0c6ca0ee3dd8f55d47f7c6f5e7e8",
+    "fl2va_bf16/diffusion_pytorch_model.safetensors.index.json": "43e7e17c9c303087297b8bcaf027fa66ca86da94ec91c9ecaa038600a76d8ef4",
+    "fl2va_bf16/hyperflow_h3_flash_transformer.py": "e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8"
+   },
+   "sha256_of_sha256s": "73c3c98edecf076deb52665d708cb97bc36639326c73d458c46286f42fdd4b64"
+  },
+  "flash_dir": {
+   "dir": "/mnt/raid/smarton/fasth3-t1793/flash",
+   "files": 9,
+   "names_sizes_mtimes_sha256": "a9a8c2e93ddfd991815f48bc0babbcea80b8feba6ba1848437b709fecc3ef93a"
+  },
+  "caches": {
+   "minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3": [
+    536,
+    "1f9f518de5799e1d85c816343b4ebd2ceb3f572583332109a5bcf07f5a78f7c9"
+   ],
+   "minimax-h3/audio_encoder_split-weight_wp3": [
+    175,
+    "783a2cff8d37cd606e433792c320eacd1705658b9c2cbdd218aa147cf259fdcc"
+   ],
+   "minimax-h3/comfy_pruned_10Eros_Max_8stepTurbo_v1.0_ref2va_orthfix_40222934056_resident_adaln": [
+    531,
+    "78d01e06d464d8b107dea38506a508df437c9e3f3cc86cacfcaf9c2f98027522"
+   ],
+   "minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln": [
+    531,
+    "296cfd19037cd55ad5e94de707feff1173faf58b1dba0bf6094900b1df3f3683"
+   ],
+   "minimax-h3/comfy_pruned_v1tm025_40222982784_resident_adaln": [
+    531,
+    "9f0c063a968ea11813ce072f9f4c6703833864db90e90afd13064cd45a428f76"
+   ],
+   "minimax-h3/text_encoder": [
+    453,
+    "0edcc6e957bb703101483452fab5384187d50e3a9eca73c7302218d873192680"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_flash_ref2va_bf16_223c9f59da32": [
+    521,
+    "8fac4048728be7307d10bc17fc67e602a5deea14798fb9337723942038f75987"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_fsdp_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0": [
+    535,
+    "0fe5d788105014043fb9eea11514ea0d7580f8d34ea25843cdfa6df149678e42"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0": [
+    535,
+    "dcd4124b0fdf665bbd4056f4c61cf7a459c760b8503d312fe4f4ecc78c679224"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0": [
+    535,
+    "87fa6d6d32805256b64ec34773f9e551331a4b53da5bc9da8ff1aea28b344b90"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x0.7": [
+    535,
+    "cec06e638ac1467186fbfeb634c21d50bb1ba9f1849c9fae6ce40f7888cdf9c0"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0": [
+    535,
+    "6cdafc9e795de44c23d23be878fe260ebb8a90a3db87737dc4e233975f97df4d"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16_9bac880b1a5d_x0.7": [
+    535,
+    "0c0190f8725aa42c69dfd1b88176859e2426dbdac630830d046170a05ed16959"
+   ],
+   "minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16_9bac880b1a5d_x1.0": [
+    535,
+    "dd35f74e28945764a4810567d4a93f0b86c725d1b8ba18ef1e507ac63b4665aa"
+   ],
+   "minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9": [
+    501,
+    "31cb4ef13df7ac71199e30505ab329b76f9cb635225269386150532ef305b241"
+   ],
+   "minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0": [
+    535,
+    "30c8e8d6b5fc7a9de8ccb3079902c4948908a7c4d58fa4e02a4cb2696bfd259c"
+   ],
+   "minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0": [
+    535,
+    "54dd5f3e2a573928f7c839d96b5f33714e8ba6fa9ec490d876695a6936417cb1"
+   ],
+   "minimax-h3/vae_decoder_t7_h16_w16_pxdenorm": [
+    371,
+    "888d545630ead1bf4d0167820848bf23f3556c7587e9ffcf33c8d6214e9eee38"
+   ],
+   "minimax-h3/vae_encoder_t17_h256_w256_taps3_pxnorm_bfloat16_cin40278e44": [
+    167,
+    "b2d746a37a47556f27cbb5a4478bf4fee5949891eeb261532d963c1085f0dfab"
+   ],
+   "minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44": [
+    167,
+    "27071f30ee9122cb88248841a33062a8a551a3030ae16d92f6684865f3eb5f40"
+   ],
+   "minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc": [
+    168,
+    "3648c51e2c08d9f099b361e8c715bb7dffe1bd2a74c3e6827f97f25f7cc07c87"
+   ],
+   "minimax-h3/vision_tower": [
+    353,
+    "5af0f35f4a2a7fc3224b591dc40656b2ef3b2ea4110ad8d463ecba95a6dcf68d"
+   ]
+  },
+  "flash_sums": {
+   "file": "SHA256SUMS.ref2va_bf16",
+   "sha256": "df2aa8eee55038339d93c495aebacedc45ff52f44c94ea85f55db053262be972",
+   "checked_ok": [
+    8,
+    8
+   ]
+  },
+  "inputs": {
+   "first.png": "12f72f2657463a25a900cd55dc4194bb9ab6a07801cad703b2d08d07c6cec520",
+   "last.png": "7df3e3b195044b19151d871c4c97a07f4f670b8cc05faf123e70c2ec867f49ad",
+   "prompt.txt": "4644c0728519d50a9a2c90a4d674ffc1ccc63c2414eecf68cf16f69f08c8756b",
+   "voice.wav": "e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888"
+  },
+  "device": {
+   "payload_bytes": 4352,
+   "fabric": {
+    "get_fabric_config": "FabricConfig.FABRIC_1D",
+    "get_tt_fabric_max_payload_size_bytes": "4352",
+    "get_tt_fabric_packet_header_size_bytes": "48"
+   },
+   "mesh": [
+    4,
+    8
+   ],
+   "devices": 32,
+   "mesh_params": "line",
+   "params": {
+    "fabric_config": "FabricConfig.FABRIC_1D",
+    "trace_region_size": "671088640",
+    "l1_small_size": "32768"
+   }
+  },
+  "pipeline": {
+   "class": "MiniMaxH3FlashPipeline",
+   "task": "ref2va",
+   "audio_t_shard": true,
+   "trace_audio": true,
+   "trace_denoise": false,
+   "keep_audio_encoder": true,
+   "voice_pad_to_max": false,
+   "forwards": 6,
+   "audio_encoder_spec": "{'model_name': 'minimax-h3', 'subfolder': 'audio_encoder_split-weight_wp3', 'parallel_config': VAEParallelConfig(tensor_parallel=ParallelFactor(factor=1, mesh_axis=0)), 'mesh_shape': (4, 8), 'mesh_device': MeshDevice(4x8 grid, 32 devices), 'dtype': 'fp32', 'get_torch_state_dict': <function MiniMaxH3Pipeline._audio_encoder_spec.<locals>.read_state at 0x719991f7f2e0>}",
+   "order": "create, keep the voice encoder, transformer, audio decode warm, audio traces captured, clip"
+  },
+  "keys": {
+   "MINIMAX_H3_AUDIO_T_SHARD": "1",
+   "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+   "LTX_TRACED": "1",
+   "H3_SOL_ATTN": null,
+   "MINIMAX_H3_LOWRES_STEPS": null,
+   "MINIMAX_H3_VIDEO_SHIFT": null,
+   "MINIMAX_H3_AUDIO_SHIFT": null,
+   "MINIMAX_H3_FLASH_PATH": "/mnt/raid/smarton/fasth3-t1793/flash",
+   "MINIMAX_H3_MODEL_PATH": "/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3",
+   "TT_METAL_HOME": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c",
+   "TT_METAL_KERNEL_PATH": "/mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad",
+   "TT_METAL_CACHE": "/mnt/raid/smarton/fasth3-d30u08/cache/jit",
+   "TT_DIT_CACHE_DIR": "/mnt/raid/smarton/fasth3-d30u08/cache/dit",
+   "TT_DIT_HOST_WEIGHT_CACHE": "1",
+   "TT_DIT_WARM_BUILD_ONLY": "1",
+   "TT_METAL_KERNEL_PREWARM": "1",
+   "TT_DIT_CACHE_VERIFY": "1",
+   "TT_METAL_OPERATION_TIMEOUT_SECONDS": "60"
+  },
+  "hash_s": 0.35
+ }
+]

@@ -1,0 +1,7 @@
+Job:     391
+Owner:   smarton
+Status:  completed
+Command: bash /mnt/raid/smarton/fasth3-d30u08/t1891/job.sh run p1r3 570 /mnt/raid/smarton/fasth3-d30u08/t1891 -- bash /mnt/raid/smarton/fasth3-d30u08/t1891/quiet.sh job --dir /mnt/raid/smarton/fasth3-d30u08/quiet --tag t1891-p1r3 -- env T1891_LOAD=dit,traces T1891_TIMEOUT=60 T1891_SEEDS=41,42,42,42,43 T1891_VOICES=female6,male0,male0,female0,male1 T1891_UNTIMED=1 T1891_FIRST_CLIP_S=160 T1891_DL_SLACK=0 T1891_CLIPS=18 T1891_KEYS=TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,T1891_KEEP=1,T1891_NEWVOICE=1,T1891_TAIL=40,T1891_TAIL_WHOLE=0,TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=/mnt/raid/smarton/fasth3-d30u08/t1891/bin/triage1891.sh,TT_METAL_KERNEL_PATH=/mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad,T1891_MESH=line bash /mnt/raid/smarton/fasth3-d30u08/t1891/bin/job1891.sh /mnt/raid/smarton/fasth3-d30u08/t1891/tree-5b8e5dee0004 5b8e5dee0004 /mnt/raid/smarton/fasth3-d30u08/build-91b739f8f40b on1 0
+Exit:    0
+Runtime: 422.1s
+Log:     /var/log/tt-device-broker/2026-12-15_004009_391.log

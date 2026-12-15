@@ -1,0 +1,7 @@
+Job:     367
+Owner:   smarton
+Status:  completed
+Command: bash /mnt/raid/smarton/fasth3-d30u08/t1891/job.sh run fA 570 /mnt/raid/smarton/fasth3-d30u08/t1891 -- bash /mnt/raid/smarton/fasth3-d30u08/t1891/quiet.sh job --dir /mnt/raid/smarton/fasth3-d30u08/quiet --tag t1891-fA -- env T1891_KEYS=TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=/mnt/raid/smarton/fasth3-d30u08/t1891/bin/triage1891.sh,T1891_MESH=line bash /mnt/raid/smarton/fasth3-d30u08/t1891/bin/job1891f.sh /mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad c1386094baad /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c boff
+Exit:    0
+Runtime: 165.7s
+Log:     /var/log/tt-device-broker/2026-12-14_231411_367.log
