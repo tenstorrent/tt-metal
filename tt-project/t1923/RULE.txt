@@ -1,0 +1,38 @@
+Task 1923: reading rule. Written 17:12 PST 12-14, before any clip of mine was rendered or opened. Not rewritten later.
+
+Measures (rebuilt and checked on the owner's agent's clips, calib2_1923.py):
+  S  wall shimmer: mean |(hp[t-1] + hp[t+1]) / 2 - hp[t]|, hp = grey minus its 5x5 box blur, frames 215..242,
+     full-size grey, patch x,y,w,h = 1024,120,128,128 (lilac wall right of the small frame, up to the poster's left edge).
+     On the agent's clips: fast 0.142-0.159 (agent 0.145-0.158), 2+2 0.093-0.104 (0.093-0.103), 3+2 0.092-0.102
+     (0.092-0.103), card 0.072-0.086 (0.071-0.086), high 0.187 (0.186); 2+2 with unsharp 0.25: 0.133 at seed 42 (agent 0.130).
+  F  still-area flicker: mean |frame - previous| on the stillest quarter of 32x32 blocks, 672x384 grey, frames 24..end;
+     read on the export (crf 17) and on the crf 23 copy (F23).
+  Every clip is exported with one chain: serving's hqdn3d, then unsharp at the named factor (0, 0.10, 0.25), then
+  serving's x264 line at crf 17. Arms are compared on the same seed, same start noise, same export.
+  Calibration error is about 3 %; the spread between seeds inside one recipe is about +-6 %.
+
+'calmer': arm X is calmer than arm Y when, at the same sharpen factor, S of X is lower than S of Y by 10 % or more
+  on every seed rendered, and F of X is not higher than F of Y by more than 3 % on any seed. Under 10 % in S: no difference.
+  'much calmer' needs 25 % or more. With fewer than 3 seeds the row says how many.
+
+A part of the recipe 'makes still areas rough' when changing that part alone makes the arm calmer by this rule:
+  colour keep    a  against a0   (3+1 Euler, colour keep const against off)
+  refine sampler a0 against b    (3+1, Euler against LCM in every stage) and c against d (3+2)
+  second forward a0 against c    (Euler, 3+1 against 3+2) and b against d (LCM)
+  small forwards d  against e    (3+2 against 2+2)
+  export sharpen each arm at 0 against 0.25
+  The share of a part = its drop in S as a fraction of the gap between a at sharpen 0.25 and d at sharpen 0, mean of seeds.
+  If two readings of the same part disagree (one calmer, one not), the row says 'depends on the other part'.
+
+'the split's look': an arm, exported with the sharpen it is proposed with, has it when on every one of the 3 seeds
+  S   <= 1.10 x the higher of d and e (sharpen 0, as served) on that seed,
+  F   <= 1.10 x the higher of d and e on that seed, and
+  F23 <= 1.10 x the higher of d and e on that seed,
+  and the 3x crops of teeth and lips at the seed-42 low-motion frame show no ragged edge that d's crop does not show.
+  Numbers pass but crops do not (or the reverse): the verdict is 'not shown', and the arm is not proposed.
+
+'at the fast recipe's time': device seconds a steady clip (small pass + upscaler + full pass + decode) within 0.3 s
+  of arm a in the same job. Seconds rows count only from a job marked clean, else they are posted as not clean.
+
+Comparable to the agent's rows: my arm a at sharpen 0.25 and my arms d, e at sharpen 0 should read within 15 % of the
+  agent's S and F ranges. If not, conclusions are drawn only inside my own set and the row says so.

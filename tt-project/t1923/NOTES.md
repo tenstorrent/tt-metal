@@ -1,38 +1,41 @@
-# Task 1923 notes (ErosMax fast: rough still areas; a recipe with the split's look at fast's time)
+# Task 1923 notes (ErosMax fast: rough still areas; measure task, no_push)
 
-Run 7557, started about 16:45 PST 12-14. Measure task, nothing lands (no_push).
+State at 17:15 PST 12-14 (run 7557, after the 4th compaction). Obligation o944: `ttp obligation progress o944 "<evidence>"`
+at each commit, `ttp obligation receipt o944` once table + page exist and are checked.
 
 ## Done
-- Step 0 (records): serving recipes read from /home/smarton/sulphur/ltx-server/ltx_server/h3.py (read only):
-  fast = Euler, 3 small (2/3 size) + learned upscaler + 1 full refine, export unsharp 0.25 (luma 5x5) after
-  hqdn3d=0.0001:0.0001:6:4.5; fh2p2 / fh3p2 = LCM in every stage, 2 or 3 small + 2 refine, no unsharp;
-  card = LCM 8 small + 3 refine. x264: veryfast crf 17, bframes=0, mbtree=0, bt709 tags, tv range.
-- Tree keys at ltx-rt 03e000630779: one sampler for all stages (pipeline_minimax_h3.py:5171 reads
-  MINIMAX_H3_SAMPLER once); MINIMAX_H3_LOWRES_STEPS, MINIMAX_H3_REFINE_STEPS per request.
-  So arm (b) "3+1 with the split's refine sampler" can only run as LCM in both stages; Euler small +
-  LCM refine has no key (line 5171), no tree change made.
-- Step 1 flicker: measure1923.py flick() reproduces the agent's figures on its clips (exported / crf 23):
-  fast s43 0.0915/0.0393, s44 0.0829/0.0331; fh2p2 0.0645/0.0299, 0.0651/0.0325, 0.0642/0.0311;
-  fh3p2 0.0624/0.0293, 0.0656/0.0333, 0.0619/0.0313; card 0.0599/0.0287, 0.0579/0.0299, 0.0583/0.0283;
-  high s42 0.1194/0.0582. All inside the agent's ranges.
-- Step 1 shimmer, first pass (calib1923.py): d2 = a - 2b + c on full-size grey reads about twice the
-  agent's figures on the plain right wall (fast 0.26-0.36, fh2p2 0.17-0.25, card 0.10-0.20), ratio right.
-  Second pass running (calib2_1923.py, detached t1923-calib2): d2 = (a + c)/2 - b, full and half size,
-  fast seed 42 = /home/smarton/relayer-momo/momo_erosmax_fast_s42.mp4, and the unsharp check on fh2p2.
-- Point 3 code read done (facts in the run's summary; write as a ROWS note).
+- Step 0 records. Step 1 calibration: both measures reproduce the agent's figures on its clips (read only,
+  /home/smarton/relayer-momo/em, fast seed 42 = /home/smarton/relayer-momo/momo_erosmax_fast_s42.mp4).
+  - flicker (measure1923.flick): all recipes inside the agent's ranges, exported and crf 23.
+  - wall shimmer: form |(hp[t-1]+hp[t+1])/2 - hp[t]| (a - 2b + c reads twice as much), full-size grey,
+    patch x,y,w,h = 1024,120,128,128: fast 0.142-0.159, 2+2 0.093-0.104, 3+2 0.092-0.102, card 0.072-0.086, high 0.187;
+    2+2 + unsharp 0.25: 0.133 / 0.151 / 0.142 (agent 0.130). Maps: /home/smarton/fasth3/data/t1923/calib/.
+- RULE.txt written 17:12 PST before any clip of mine (never rewrite).
 
-## Device job design (not yet written or sent)
-- Box yyz2-d30u08 through its broker, kit tt-project/harness/templates/broker-box/, tree
-  /mnt/raid/smarton/fasth3-d30u08/t1916/tree-03e000630779, build build-91b739f8f40b, driver to adapt from
-  t1916/bin/drive1908.py and job1916.sh on the box (serving mesh: ring, l1_small 32768, 640 MiB).
-- Arms (env per request, all raw yuv420 frames): a euler LOWRES_STEPS=3 REFINE_STEPS=1 n=4; b lcm same;
-  c euler 3+2 n=4; d lcm 3+2 n=4 (fh3p2); e lcm LOWRES_STEPS=2 REFINE_STEPS=2 n=3 (fh2p2).
-  Common: LOWRES_SCALE=2/3, LOWRES_UPSCALE=learned. Check PROMPT_KEYFRAMES / REFINE_COLOR defaults
-  (policy file 262-304, 646-669) and set them the same for every arm.
-- Job 1 seed 42 (each arm: first clip untimed, second timed); job 2 seeds 43, 44. Encode on the box,
-  fetch mp4 with `ttp copy -- rsync` (route about 100-250 KiB/s).
+## Device job design (nothing written or sent yet at 17:15)
+Box yyz2-d30u08 via broker kit (templates/broker-box/send.sh, BROKER_BOX_QUIET=1, 570 s), tree t1916/tree-03e000630779,
+build-91b739f8f40b, serving mesh (ring, l1_small 32768, trace 640 MiB), ErosMax env of t1916/bin/job1916.sh.
+Local copies to adapt: /tmp/t1923-drive1908.py, /tmp/t1923-job1916.sh (from the box, t1916/bin).
+Momo inputs on the box: /mnt/raid/smarton/fasth3-d30u08/t1912/in/{prompt.txt,home.png} (first and last picture = home.png).
+All arms: MINIMAX_H3_PROMPT_KEYFRAMES=1 (serving sends 1 for a non-stream first+last ErosMax job), LOWRES_SCALE=2/3,
+LOWRES_UPSCALE=learned, raw yuv420 frames saved, sharpen applied after.
+  a   euler 3+1 n=4, REFINE_COLOR unset (tree table -> const)   fast as served
+  a0  euler 3+1 n=4, REFINE_COLOR=off                           isolates the colour keep
+  b   lcm   3+1 n=4, REFINE_COLOR=off   (one sampler for all stages: pipeline_minimax_h3.py:5171; no Euler-small + LCM-refine key)
+  c   euler 3+2 n=4, REFINE_COLOR=off
+  d   lcm   3+2 n=4 (fh3p2 as served)
+  e   lcm   2+2 n=3 (fh2p2 as served)
+Per arm a block: first clip untimed, next clips timed. Job 1: seeds 42, 43; job 2: seeds 44, 42 (sha check).
+Keys an arm leaves unset must be removed from os.environ between arms.
+Box has no ffmpeg; its PyAV (17.1.0) has unsharp + libx264 but no hqdn3d -> numpy hqdn3d (temporal only in effect),
+validate against ffmpeg on the project host, export on the box at nice 19, fetch mp4s with `ttp copy -- rsync`.
+Serving export: -vf hqdn3d=0.0001:0.0001:6:4.5[,unsharp=5:5:0.25:5:5:0], libx264 veryfast crf 17 yuv420p,
+x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframes=0:mbtree=0, 24 fps.
 
-## Next step
-1. Read $TTP_RUN_DIR/t1923-calib2.log, pick the wall patch, write RULE.txt (never rewrite it).
-2. Write drive1923.py + job1923.sh, stage under /mnt/raid/smarton/fasth3-d30u08/t1923 (ledger entry),
-   device-lint, send seed 42 detached with BROKER_BOX_QUIET=1.
+## Next
+1. box/drive1923.py, box/job1923.sh, box/export1923.py; stage to /mnt/raid/smarton/fasth3-d30u08/t1923 (+ ledger entry);
+   device-lint; send job 1 detached; hand off waiting on its rc.
+2. Export, fetch, measures (raw / 0.25 / 0.10), crf 23 copies, crops, difference videos, table, page
+   /home/smarton/fasth3/private/erosmax-fast-aliasing/index.html; FIRST: note; ROWS notes; reply 29b59f3e15810926.
+3. Point 3 ROWS note (voice in the small stage) from the code read (facts in the run's summary; lines of
+   pipeline_minimax_h3.py at 03e000630779: 3203-3208, 4746-4750, 1378, 5113, 438-440; packing_ref2va 192-207).

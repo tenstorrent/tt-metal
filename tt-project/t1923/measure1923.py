@@ -1,13 +1,15 @@
 # Task 1923: the two measures of the owner's agent's rows, rebuilt (no file of its folders is run).
 #  flick:   still-area flicker = mean |frame - previous| (grey levels) on the stillest quarter of 32x32
 #           blocks, frames 24..end, on a 672x384 grey copy (definition read from the agent's flick.py).
-#  shimmer: fine-detail shimmer in a patch = mean |second difference over time| of (picture minus its
-#           5x5 box blur), frames 215..242, full-size grey.
+#  shimmer: fine-detail shimmer in a patch = mean |(hp[t-1] + hp[t+1]) / 2 - hp[t]| with hp = picture minus its
+#           5x5 box blur, frames 215..242, full-size grey. This form and the wall patch PATCH give the agent's
+#           figures on its own clips within about 3 % (calib2_1923.py; a - 2b + c reads twice as much).
 import subprocess, sys, os, json
 import numpy as np
 from scipy.ndimage import uniform_filter
 
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+PATCH = (1024, 120, 128, 128)  # x, y, w, h: lilac wall right of the small frame, up to the poster's left edge
 
 
 def read_gray(path, size=None, first=0, last=None, raw=None):
@@ -46,21 +48,21 @@ def flick(path):
     return {"still_quarter": float(q.mean()), "median": float(np.median(v)), "all": float(v.mean()), "frames": int(f.shape[0])}
 
 
-def shimmer_map(path, first=215, last=242):
-    """Per-pixel mean |d2/dt2 (Y - box5(Y))| over the frames first..last. (H, W) float32."""
-    f = read_gray(path, first=first, last=last)
+def shimmer_map(path, first=215, last=242, raw=None):
+    """Per-pixel mean |(hp[t-1] + hp[t+1]) / 2 - hp[t]| over the frames first..last. (H, W) float32."""
+    f = read_gray(path, first=first, last=last, raw=raw)
     hp = f - uniform_filter(f, size=(1, 5, 5), mode="nearest")
-    d2 = hp[2:] - 2 * hp[1:-1] + hp[:-2]
+    d2 = (hp[2:] + hp[:-2]) / 2 - hp[1:-1]
     return np.abs(d2).mean(axis=0), np.sqrt((d2 ** 2).mean(axis=0)), f.shape[0]
 
 
-def patch_mean(m, patch):
+def patch_mean(m, patch=PATCH):
     x, y, w, h = patch
     return float(m[y:y + h, x:x + w].mean())
 
 
 if __name__ == "__main__":
-    patch = tuple(int(v) for v in sys.argv[1].split(","))
+    patch = PATCH if sys.argv[1] == "-" else tuple(int(v) for v in sys.argv[1].split(","))
     for p in sys.argv[2:]:
         a, r, n = shimmer_map(p)
         fl = flick(p)
