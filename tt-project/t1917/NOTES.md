@@ -417,3 +417,38 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   (`tt-project/state/runs/7531/t1917-r3row.log`), put both in ROWS.md, say which of the three readings they fit in a
   ROWS note and a reply to ltx-rt-mac (thread e507442db34a726d, under 900 characters: check `wc -c` first), o942
   progress by 19:20 PST.
+
+## 18:05 PST 12-14: run 7574 (updates qwait-1917-own and 7575.8)
+
+Done in this run:
+- Embeddings rows (`embrows1917.py`; file `/home/smarton/fasth3/private/t1917/j2/embeds-rows2.txt`): the CPU run has 5
+  huge-norm rows (0, 34, 58, 62, 64), the device 3 (0, 58, 64); rows 34 and 62 lack it on the device (norm 283 and 250,
+  row PCC 0.816 and 0.797); channel 731 holds 92.9 % of the CPU's energy. Sent: coordinator 17:51 PST, ltx-rt-mac
+  247fe938b0d92913.
+- yyz2-d26u08 read 17:50 PST: up 19 h 35 min, R4 fp32 alive. Quad's kill test may restart it until about 21:45 PST; after
+  a restart forwards 2 to 4 begin again THERE from `/home/smarton/fasth3/data/t1917/r4/forward00.pt` only after Quad's
+  free note (the coordinator passes it on).
+- Cores (18:00 PST; CPU n and n+32 are sibling threads on yyz2-c21u08 and yyz2-c31u02; weka holds 1, 2):
+  yyz2-c21u08: R3 on 40-63; task 1895 `ref-ex4-s45` on 8-31 (the SIBLINGS of R3's cores: never count as free) and
+  `ref-ex4-s46` on 0,3-7. yyz2-c31u02: the twin on 0,3,32,35; task 1895 `ref-ex5-s45` on 4-17 and `ref-ex5-s46` on
+  18-31 (forward 2 of 6 at 18:00 PST, about 7 h left). No whole free core on either box.
+- fl243 (plain first + last, 243 frames): fp32 forward 1 not started. Times note 17:55 PST named a wrong place; the
+  correction went 18:00 PST (`/home/smarton/fasth3/private/t1917/note-times-1803.txt`): start about 01:00 PST 12-15 on
+  yyz2-c31u02 (24 cores, about 2.5 h a forward) unless the coordinator orders a pause of R3 or of a task 1895 render.
+  Launch: `cpu1917.sh` with DTYPE=float32 REQ=fl FRAMES=243 SEED=42, TEXT_STATE = R4's `r4in/fl/text-state.pt`; then
+  one broker job on yyz2-d30u08 for the device's 243-frame clip.
+- New: `cmpfw1917.py` (one forward's rows: half and/or device free pass against fp32; on the box as `$Q/bin/`) and
+  `watchfw1917.sh <r3|r4|twin> <first forward>`: waits for forward0K.pt, pulls it to
+  `/home/smarton/fasth3/data/t1917/{r3,r4,r4h}`, copies it to yyz2-d30u08, compares, posts the row to the coordinator
+  and ltx-rt-mac, records o942 progress. Files `/home/smarton/fasth3/private/t1917/fw-<series>-forward<K>.txt` and
+  `note-fw-<series>-forward<K>.txt`.
+- Detached in `tt-project/state/runs/7574/`: `t1917-fw2-r3` (R3 forwards 2-4), `t1917-fw2-r4` (R4 fp32 forwards 2-4,
+  then `cmp-r4a.txt`), `t1917-fw2-twin` (the twin's forwards 1-4). The first three (`t1917-fw-*`, without `--step none`)
+  hung at the occupancy gate of the project host and were stopped; a watcher that touches no device is launched with
+  `ttp detach <name> --step none --idle-ok "waits on the CPU run" -- bash tt-project/t1917/watchfw1917.sh <series> <K>`.
+- R3 forward 1 is still posted by `t1917-r3row` (run 7531).
+
+Open (in order): R3 forward-1 row and the reading; the text-encoder rows of update 7575.8 (tokens at rows 0, 34, 58, 62,
+64 and the ten rows; the authors' encoder alone in bf16 against fp32 and the device; note `ROWS per-forward read, text
+encoder:` to the coordinator and ltx-rt-mac); the wake probe `wake1917b.sh`; R4 fed-in device job once fp32 forwards 1-4
+exist (about 23:20 PST); fl243; R5 sizing; R3 pixels; table and sheet; o942 receipt.
