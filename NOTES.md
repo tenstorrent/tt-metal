@@ -1560,3 +1560,8 @@ and 8 by default, `QUIET ... clean: yes` in pl, encode seconds off against on fr
 7583, `git fetch origin ltx-rt`, then `ttp push --detach` in `tmp/land` and the notes of the spec's step 4.
 If the chain stopped: its last lines in `proof.log` say why; a failed job: its last 20 log lines and first error line;
 after a hang send no second job.
+- 19:42 PST: `ttp checks --target origin/ltx-rt` passed on c17e9ede81bb (4 checks; the 4 added tests rerun 5 times
+  each; `state/runs/7583/checks.log`). Run it again only if the head changes.
+- 19:42 PST: broker job 450's log says it waited in the queue and has had no output since about 19:36 PST (its start);
+  the broker keeps it alive on storage IO. Expected end about 19:44 PST.
+- result.json of run 7583 written: `waiting` on `ttp detach --check .../runs/7583/t1926-chain3.rc`.
