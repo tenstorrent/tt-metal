@@ -724,6 +724,11 @@ the saved forwards in `.../full`.
   nothing: it reads the job's pid file at each look.
 - The decode on yyz2-d30u08 without the cpu lock (point 3 of the update): done before the update came (the section
   above), said in the times note of 22:39 PST.
-- Forward 6: 4 blocks in 992 s (248 s a block, load 36-44 on the box); at that pace it is saved about 01:47 PST
-  12-15. The block pace of forward 6 goes in the next times note (sent in this run).
+- Forward 6's block pace (read 22:52 PST): 8 of 50 blocks in 1,861 s, blocks 1-4 at 248 s a block, blocks 5-8 at
+  217 s (host load 40-44). At 217-248 s a block forward 6 is saved 01:25-01:45 PST 12-15, its row about 10 minutes
+  after; after a cut by Quad past 23:45 PST it would restart from forward 5 (3.0-3.5 h from the restart, row about
+  03:30-04:15 PST; o900 is due 05:00 PST). Sent in the times note of 22:53 PST.
+- The wait is unchanged: `beat1841.sh next due 1797334200` with pass1841.sh, five times. At the forward-6 wake:
+  the steps of the section above, then look at `state/runs/7614/free1841.log` and the two markers before the
+  hand-off (the free note is this task's until one of them exists).
 
