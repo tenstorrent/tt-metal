@@ -940,6 +940,13 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             return SpecReject(
                 reason=f"gpt-oss DFlash drafts {KQ} tokens per round (num_speculative_tokens {KQ})", supported_k=(KQ,)
             )
+        extra = {}
+        # A round queued on device before the host collects the current one (LANE_EARLY / EARLY / EARLY_B2)
+        # writes one more anchor plus KQ drafts past the KQ + 1 the plugin reserves by default.
+        if (LANE_EARLY or EARLY or EARLY_B2) and "drafter_write_extent_tokens" in getattr(
+            SpecPlan, "__dataclass_fields__", {}
+        ):
+            extra["drafter_write_extent_tokens"] = 2 * (KQ + 1)
         return SpecPlan(
             effective_k=KQ,
             lanes_per_request=1,
@@ -948,6 +955,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
             accept_modes=("argmax_ids",),
             drafter_state="internal",
             supports_narrow_decode=True,
+            **extra,
         )
 
     def __init__(self, *args, **kwargs):
