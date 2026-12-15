@@ -20,6 +20,13 @@ stick, or of a stick's own channels (TAPS), while K spans several entries or tap
 places A in a larger buffer: rows wider than K with every tile starting mid-row, and a pitch of one face row (half a tile
 row, so a tile's rows overlap, as in a 16-channel TAPS window) with K tiles that start at no tile boundary.
 
+test_matmul_tilize_in0_quasar_bcast_row starts every Dest section from a broadcast row, as the conv2d kernels start
+their accumulators from the bias: the first row of a tile of a third buffer C, copied down every row of the section's
+tiles of one output column by the row broadcast that runs under the matmul's set-up (one load of the tile for all of
+them, the products following with no init). The output is the matmul plus C's rows. C's rows are well over the
+products' sums and its other rows hold other values, so a broadcast that did not run, read another row or missed a
+Dest tile fails the comparison.
+
 Functional only: the walk is the building block of the Quasar conv2d codegen kernels, whose performance is measured at
 the op level.
 """
@@ -59,6 +66,7 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     TILE_COUNT,
     RuntimeParameter,
+    TemplateParameter,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
@@ -127,6 +135,14 @@ class IN0_LAYOUT(RuntimeParameter):
             "std::uint32_t IN0_COL0;",
             "IIII",
         )
+
+
+@dataclass
+class BCAST_ROW(TemplateParameter):
+    """Builds the test with the row broadcast: every Dest section starts from buffer C's rows."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_TILIZE_IN0_BCAST_ROW"
 
 
 def _grid_dimensions(rt, ct, kt):
@@ -221,8 +237,10 @@ def _run_matmul_tilize_in0(
     boot_mode,
     in0_layout=None,
     stimuli=None,
+    bcast_row=False,
 ):
-    """`stimuli`: row-major (A, B) for a dense A in place of the uniform ones."""
+    """`stimuli`: row-major (A, B) for a dense A in place of the uniform ones. `bcast_row`: every Dest section starts
+    from the first rows of C's tiles (see the module docstring)."""
     rt = input_A_dimensions[0] // TILE_DIM
     kt = input_A_dimensions[1] // TILE_DIM
     if in0_layout is None:
@@ -282,13 +300,43 @@ def _run_matmul_tilize_in0(
         dest_acc=dest_acc,
     )
 
+    stimuli_C = {}
+    if bcast_row:
+        # C, row-major [32, ct * 32]: its first row is the one broadcast, 4 to 8 times the largest sum of products
+        # (kt * 32 terms under 1); the other rows hold values of the other sign.
+        ct = input_B_dimensions[1] // TILE_DIM
+        generator = torch.Generator().manual_seed(1)
+        scale = 4.0 * kt * TILE_DIM
+        src_C = -scale * (1 + torch.rand(TILE_DIM, ct * TILE_DIM, generator=generator))
+        src_C[0] = -src_C[0]
+        src_C = src_C.to(format_dict[formats.input_format])
+        tilized_C = tilize_block(
+            src_C,
+            dimensions=[TILE_DIM, ct * TILE_DIM],
+            stimuli_format=formats.input_format,
+        )
+        stimuli_C = dict(
+            buffer_C=tilized_C.flatten(),
+            stimuli_C_format=formats.input_format,
+            tile_count_C=ct,
+        )
+        rows = tilize_block(
+            src_C[0].repeat(rt * TILE_DIM, 1),
+            dimensions=[rt * TILE_DIM, ct * TILE_DIM],
+            stimuli_format=formats.output_format,
+        )
+        golden_tensor = (
+            golden_tensor.to(torch.float64) + rows.flatten().to(torch.float64)
+        ).to(golden_tensor.dtype)
+
     configuration = TestConfig(
         test_name="sources/quasar/matmul_tilize_in0_quasar_test.cpp",
         formats=formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(DEST_SYNC_MODE),
-        ],
+        ]
+        + ([BCAST_ROW()] if bcast_row else []),
         runtimes=[
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             TILE_COUNT(matmul_dims.output_tile_cnt),
@@ -305,6 +353,7 @@ def _run_matmul_tilize_in0(
             tile_count_B=tile_cnt_B,
             tile_count_res=matmul_dims.output_tile_cnt,
             num_faces=NUM_FACES_PER_TILE,
+            **stimuli_C,
         ),
         unpack_to_dest=False,
         dest_acc=dest_acc,
@@ -412,4 +461,47 @@ def test_matmul_tilize_in0_quasar_row_pitch(
         input_B_dimensions,
         boot_mode,
         in0_layout=in0_layout,
+    )
+
+
+def _bcast_row_grids(dest_acc, formats):
+    """(rt, ct, kt) output grids: a section of two rows by three columns (three loads, two Dest tiles each), a full
+    section of one column (one load for all its tiles), one of one row (a load a tile), and three sections of two
+    columns (the Dest banks in turn)."""
+    capacity = max_dest_tiles(
+        is_dest_acc_needed(formats) or dest_acc == DestAccumulation.Yes,
+        DEST_SYNC_MODE,
+    )
+    grids = [
+        (2, 3, 2) if capacity >= 6 else (2, 2, 2),
+        (capacity, 1, 2),
+        (1, capacity, 1),
+        (3 * capacity // 2, 2, 2),
+    ]
+    return [_grid_dimensions(*grid) for grid in grids]
+
+
+@pytest.mark.quasar
+@parametrize(
+    math_fidelity=[MathFidelity.LoFi],
+    formats=input_output_formats([DataFormat.Float16_b]),
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    dimensions=runtime(lambda formats, dest_acc: _bcast_row_grids(dest_acc, formats)),
+)
+def test_matmul_tilize_in0_quasar_bcast_row(
+    math_fidelity,
+    formats,
+    dest_acc,
+    dimensions,
+    boot_mode=BootMode.DEFAULT,
+):
+    input_A_dimensions, input_B_dimensions = dimensions
+    _run_matmul_tilize_in0(
+        math_fidelity,
+        formats,
+        dest_acc,
+        input_A_dimensions,
+        input_B_dimensions,
+        boot_mode,
+        bcast_row=True,
     )

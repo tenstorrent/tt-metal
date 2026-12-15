@@ -61,3 +61,47 @@ inline void llk_math_matmul_reuse_tile(const std::uint32_t dst_index, const std:
         "llk_math_matmul_reuse_tile: dst_index exceeds dest capacity");
     _llk_math_matmul_reuse_tile_(dst_index, clear_src);
 }
+
+/**
+ * @brief Initializes the row broadcast into DEST that runs beside the matmul of @ref llk_math_matmul_reuse_init.
+ *
+ * The broadcast copies the first row of a tile of a third buffer down every row of DEST tiles
+ * (@ref llk_math_matmul_reuse_bcast_row), with the ALU formats of the matmul: the three operands must unpack to one
+ * register format.
+ *
+ * @param operandA: Logical dataflow buffer identifier for input 0 (-> SrcB)
+ * @param operandB: Logical dataflow buffer identifier for input 1 (-> SrcA)
+ * @param operand: Logical dataflow buffer identifier of the rows (tiles, -> SrcB)
+ * @note Call it once, with @ref llk_math_matmul_reuse_init in either order. 32x32 tiles only.
+ */
+inline void llk_math_matmul_reuse_bcast_row_init(
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t operand) {
+    const std::uint32_t operand_id = get_operand_id(operand);
+    LLK_ASSERT(
+        get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandA)) &&
+            get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandB)),
+        "llk_math_matmul_reuse_bcast_row_init: the rows must unpack to the register format of both matmul inputs");
+    LLK_ASSERT(
+        get_operand_tensor_shape(operand_id) == ckernel::DEFAULT_TENSOR_SHAPE,
+        "llk_math_matmul_reuse_bcast_row_init: supports only 32x32 tiles");
+    _llk_math_matmul_reuse_bcast_row_init_<DST_ACCUM_MODE>();
+}
+
+/**
+ * @brief Copies the first row of the tile in SrcB down every row of num_tiles DEST tiles, dst_step apart from
+ * dst_index on, then releases SrcB (and, with a 32-bit DEST, the zeroed SrcA).
+ *
+ * @param dst_index: Index of the first tile in the destination register
+ * @param dst_step: Distance between consecutive tiles in the destination register
+ * @param num_tiles: Number of DEST tiles the row is copied into, at least 1
+ * @note Call @ref llk_math_matmul_reuse_init and @ref llk_math_matmul_reuse_bcast_row_init first. The products of
+ *       @ref llk_math_matmul_reuse_tile follow with no init.
+ */
+inline void llk_math_matmul_reuse_bcast_row(
+    const std::uint32_t dst_index, const std::uint32_t dst_step, const std::uint32_t num_tiles) {
+    LLK_ASSERT(
+        (num_tiles >= 1 &&
+         dst_index + (num_tiles - 1) * dst_step < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
+        "llk_math_matmul_reuse_bcast_row: the tiles exceed dest capacity");
+    _llk_math_matmul_reuse_bcast_row_<DST_ACCUM_MODE>(dst_index, dst_step, num_tiles);
+}

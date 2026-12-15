@@ -43,6 +43,13 @@ namespace ckernel {
  * Only 32x32 tiles. The unpacker data formats are not changed: configure them for in0 and in1 (e.g.
  * reconfig_data_format<SrcOrder::Reverse>(in0_cb, in1_cb)) before the init.
  *
+ * A block of accumulators can start from a broadcast row instead of zero, e.g. a bias: mm_tilize_in0_bcast_row copies
+ * the first row of a tile of a third, tiled buffer down every row of DST tiles, exactly, before the products that add
+ * onto them. It runs under the matmul's set-up: after mm_tilize_in0_bcast_row_init, once, a kernel brackets the
+ * broadcasts of a block with mm_tilize_in0_bcast_row_begin and mm_tilize_in0_bcast_row_end and goes on with the
+ * block's loads and products, with no init in between. unary_bcast<BroadcastType::ROW> gives the same DST tiles, one
+ * load and one init of its own for every tile, and the matmul's init again after it.
+ *
  * This API is experimental and subject to change.
  */
 
@@ -193,6 +200,78 @@ ALWI void mm_tilize_in0_unpack_in1(uint32_t in1_cb, uint32_t in1_tile) {
 ALWI void mm_tilize_in0_math(uint32_t idst, MatmulRelease release) {
     MATH((llk_math_matmul_reuse_tile(idst, static_cast<std::uint32_t>(release))));
 }
+
+// clang-format off
+/**
+ * Initializes the row broadcast into DST that runs under the matmul's set-up (mm_tilize_in0_bcast_row). Call it once,
+ * beside mm_tilize_in0_init; a later mm_tilize_in0_init leaves it as it is. It programs two address modifiers the
+ * matmul does not use and leaves them so: another operation set up on the math thread afterwards must not rely on
+ * their reset values.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                              | Type     | Valid Range | Required |
+ * |----------|--------------------------------------------------------------------------|----------|-------------|----------|
+ * | in0_cb   | The identifier of the row-major in0 buffer                               | uint32_t | 0 to 31     | True     |
+ * | in1_cb   | The identifier of the tiled in1 buffer                                   | uint32_t | 0 to 31     | True     |
+ * | row_cb   | The identifier of the tiled buffer of the rows, in the data format of in0 and in1 | uint32_t | 0 to 31 | True |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row_init(uint32_t in0_cb, uint32_t in1_cb, uint32_t row_cb) {
+    MATH((llk_math_matmul_reuse_bcast_row_init(in0_cb, in1_cb, row_cb)));
+}
+
+// clang-format off
+/**
+ * Aims in0's unpacker at the buffer of the rows, for the mm_tilize_in0_bcast_row calls up to
+ * mm_tilize_in0_bcast_row_end. No in0 load in between. Unpack thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                    | Type     | Valid Range | Required |
+ * |----------|------------------------------------------------|----------|-------------|----------|
+ * | row_cb   | The identifier of the tiled buffer of the rows | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row_begin(uint32_t row_cb) {
+    UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_begin(row_cb)));
+}
+
+// clang-format off
+/**
+ * Copies the first row of tile row_tile of row_cb down the 32 rows of num_dst DST tiles: idst, idst + idst_step, ...
+ * The tile is loaded once for all of them. DST must be acquired, and the product before must have released both
+ * source registers (MatmulRelease::Both), as the last product of a block does.
+ *
+ * Return value: None
+ *
+ * | Argument  | Description                                                    | Type     | Valid Range                                    | Required |
+ * |-----------|----------------------------------------------------------------|----------|------------------------------------------------|----------|
+ * | row_cb    | The identifier of the tiled buffer of the rows                 | uint32_t | 0 to 31                                        | True     |
+ * | row_tile  | The index of the tile in row_cb, as unary_bcast takes it       | uint32_t | Within the waited tiles                        | True     |
+ * | idst      | The index of the first tile in DST REG the row is copied into  | uint32_t | Must be less than the acquired size of DST REG | True     |
+ * | idst_step | The distance between consecutive tiles in DST REG              | uint32_t | Every tile within the acquired size of DST REG | True     |
+ * | num_dst   | The number of tiles in DST REG the row is copied into          | uint32_t | 1 to the acquired size of DST REG              | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row(
+    uint32_t row_cb, uint32_t row_tile, uint32_t idst, uint32_t idst_step, uint32_t num_dst) {
+    UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_row(row_cb, row_tile)));
+    MATH((llk_math_matmul_reuse_bcast_row(idst, idst_step, num_dst)));
+}
+
+// clang-format off
+/**
+ * Aims in0's unpacker back at in0 after the mm_tilize_in0_bcast_row calls of a block. Unpack thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                | Type     | Valid Range | Required |
+ * |----------|--------------------------------------------|----------|-------------|----------|
+ * | in0_cb   | The identifier of the row-major in0 buffer | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row_end(uint32_t in0_cb) { UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_end(in0_cb))); }
 
 }  // namespace ckernel
 #endif  // ARCH_QUASAR
