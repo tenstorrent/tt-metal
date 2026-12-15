@@ -19,8 +19,26 @@ checkpoint in $HY4_HF_MODEL:
                              for a model with shared_layers and draft_steps, and a checkpoint with an MTP layer
                              (checkpoint.CheckpointInfo.mtp_layers; a checkpoint without one, tencent/Hy4, has no
                              such files: the variable is not looked at, and the model's build refuses draft_steps)
-The model's arguments (layers, shared_layers, draft_steps) are the launch's: $HY4_VLLM_MODEL_ARGS, or BoardEngine.open's.
-An item whose variable is not set is not looked at (the reader's default applies, as before).
+    HY4_DFLY2_WEIGHTS        the DFly2 drafter's conversion (fused/dfly2/weights.py convert: dense, halves, tables and
+                             stamp.json; 6.5 GB, about 2 minutes), only for a launch in the DFly2 form (the model's
+                             argument ``dfly2``) and a checkpoint with a drafter (shard 245: $HY4_DFLY_SHARD, else
+                             the one $HY4_HF_MODEL's index names). The preview without HY4_DFLY_SHARD and the plain
+                             form have none: the variable is not looked at.
+The model's arguments (layers, shared_layers, draft_steps, dfly2) are the launch's: $HY4_VLLM_MODEL_ARGS, or
+BoardEngine.open's. An item whose variable is not set is not looked at (the reader's default applies, as before).
+
+The drafter (``drafter_state``). Complete: stamp.json there and complete, its stamp the one this run reads
+(weights.run_stamp of the shard, the drafter's and the backbone's config.json, the revisions, this tree's layout), all
+three parts in its record, the tables made of this backbone's embedding (its sampled stamp), every file of the parts
+there (the five dense layers complete as fused/moe's containers, the 4 x 32 halves of one size, the three tables).
+weights.convert writes stamp.json LAST, so a conversion that stopped has none: "incomplete", converted again in place
+(under the root's lock, as the experts). A stamp that names another drafter, backbone, revision, shard or
+configuration (or tables of another embedding) is "foreign": never converted over, as the experts' files of another
+checkpoint. A stamp that differs only in this tree's format, layout or RoPE pairing is "stale": converted again only
+with HY4_PREPARE_EXPERTS=rebuild. A drafter converted at the start is verified at once by its builder (weights.check
+of every part, then weights.verify: the full sha256 of shard 245 and of the embedding, what ``weights.py --verify``
+does); a complete one is only checked (about a second: the shard's sampled stamp, the embedding's sampled rows, a stat
+of every file).
 
 The checkpoint. $HY4_HF_MODEL of the launch, read through checkpoint.py (CheckpointInfo) when its directory has a
 config.json: its MTP layer count (above) and its identity, which the files' model record must name (``state``). A
@@ -112,21 +130,34 @@ MTP_LAYER = 78  # fused/mtp/weights.py MTP_LAYER (the draft layer's slot; the te
 KINDS = ("gate_up", "down")
 CHIPS = 32
 # bytes of a layer's tensors (what the runs of record loaded), for the free-space check
-BYTES = {"dense": 382_230_528, "moe": 5_605_711_872, "shared": 5_605_711_872, "mtp": 5_605_711_872}
+BYTES = {
+    "dense": 382_230_528,
+    "moe": 5_605_711_872,
+    "shared": 5_605_711_872,
+    "mtp": 5_605_711_872,
+    "dfly2": 6_525_997_347,  # (tencent/Hy4's drafter conversion: dense, halves, tables)
+}
 COMMANDS = {
     "dense": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers 0 --split tp32 --out {root}",
     "moe": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers {layers} --split {split} --out {root}",
     "shared": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers {layers} --split tp8g4 "
     "--order shared --kinds gate_up down --out {root}",
     "mtp": "python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py {root}",
+    "dfly2": "python -m models.experimental.hy4_preview.fused.dfly2.weights --out {root} (then the same with --verify)",
 }
 ENVS = {
     "dense": "HY4_MOE_STREAMS",
     "moe": "HY4_MOE_STREAMS",
     "shared": "HY4_SHARED_STREAMS",
     "mtp": "HY4_MTP_SHARED_STREAMS",
+    "dfly2": "HY4_DFLY2_WEIGHTS",
 }
-KIND_ORDER = ("dense", "moe", "shared", "mtp")
+KIND_ORDER = ("dense", "moe", "shared", "mtp", "dfly2")
+# what the drafter's stamp is made of (weights.run_stamp reads these from the process's environment)
+DRAFTER_ENVS = ("HY4_HF_MODEL", "HY4_HF_REVISION", "HY4_DFLY_REVISION", "HY4_DFLY_SHARD", "HY4_ROPE_PAIRING")
+# the fields of the drafter's stamp that name checkpoints (another value: "foreign", never converted over); the
+# others (format, kind, rope_pairing, layout: this tree's) make it "stale"
+DRAFTER_IDENTITY = ("drafter", "backbone", "configuration", "drafter_config")
 
 
 class PrepareError(RuntimeError):
@@ -136,12 +167,19 @@ class PrepareError(RuntimeError):
 @dataclass(frozen=True)
 class Item:
     """One layer's directory of one container: kind "dense" (layer 0, tp32, format 1), "moe" (a MoE layer in the
-    paired order, ``mlp_split``, format 1), "shared" or "mtp" (tp8g4, format 2)."""
+    paired order, ``mlp_split``, format 1), "shared" or "mtp" (tp8g4, format 2); or kind "dfly2": the drafter's
+    conversion, the whole of ``root`` (layer 0; ``drafter_state``, ``build_drafter``)."""
 
     kind: str
     root: str
     layer: int
     mlp_split: str = "tp8g4"  # (kind "moe" only: the model's mlp_split)
+    mechanical: bool = False  # (kind "dfly2" only: the model's dfly2_mechanical, weights.run_stamp(mechanical=))
+
+    @property
+    def what(self) -> str:
+        """The item in a message."""
+        return "the drafter's conversion" if self.kind == "dfly2" else f"layer {self.layer}"
 
     @property
     def split(self) -> str:
@@ -163,6 +201,8 @@ class Item:
         return [f"chip{chip:02d}.{kind}.{suffix}" for chip in range(CHIPS) for kind in KINDS]
 
     def directory(self, root=None) -> Path:
+        if self.kind == "dfly2":
+            return Path(root or self.root)
         return Path(root or self.root) / f"layer{self.layer}" / self.split
 
     def sidecar(self, name: str) -> bool:
@@ -226,7 +266,136 @@ def plan(args: dict, env=os.environ) -> list:
             log(f"{ENVS['mtp']} not looked at: {ck.name} has no MTP layer")
     if shared and env.get(ENVS["shared"]):
         items += [Item("shared", env[ENVS["shared"]], n) for n in moe_layers]
+    if args.get("dfly2") and env.get(ENVS["dfly2"]):  # (the DFly2 form: BoardEngine._built's dfly2="bf16" | "bfp8")
+        if drafter_shard(env) is not None:
+            items.append(Item("dfly2", env[ENVS["dfly2"]], 0, mechanical=bool(args.get("dfly2_mechanical"))))
+        else:  # (the model's build refuses dfly2 without shard 245 with its own message)
+            log(
+                f"{ENVS['dfly2']} not looked at: no drafter (HY4_DFLY_SHARD unset, {env.get('HY4_HF_MODEL')}'s index "
+                "names no shard 245)"
+            )
     return items
+
+
+def drafter_shard(env=os.environ):
+    """Shard 245 of the launch (weights.find_shard of ``env``): $HY4_DFLY_SHARD, else the file $HY4_HF_MODEL's index
+    names for the drafter; None when neither names one (the preview, a stand-in directory)."""
+    from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+
+    if env.get(WT.SHARD_ENV):
+        return Path(env[WT.SHARD_ENV])
+    index = Path(env.get("HY4_HF_MODEL") or "/nonexistent") / "model.safetensors.index.json"
+    try:
+        name = json.loads(index.read_text()).get("weight_map", {}).get(WT.PREFIX + "0.input_layernorm.weight")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return index.parent / name if name else None
+
+
+@contextlib.contextmanager
+def _environ(env):
+    """os.environ holds ``env``'s DRAFTER_ENVS (set or unset) inside: weights.run_stamp, hub_revision and
+    rope_pairing read the process's environment; ``ensure`` checks the one it is handed."""
+    if env is os.environ:
+        yield
+        return
+    before = {k: os.environ.get(k) for k in DRAFTER_ENVS}
+    try:
+        for k in DRAFTER_ENVS:
+            if env.get(k) is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = env[k]
+        yield
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def drafter_want(env=os.environ, mechanical=False):
+    """(the drafter's stamp this run reads, the backbone's embedding stamp): weights.run_stamp of shard 245, its
+    config.json and the backbone $HY4_HF_MODEL, as the Drafter of the model's build makes it; and
+    weights.embedding_stamp of the backbone (sampled rows, read by slice). A drafter the stamp refuses (the preview's
+    backbone without ``mechanical``, no revision, a shard of other tensors) is a PrepareError."""
+    from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+    from models.experimental.hy4_preview.reference import dfly2 as D
+
+    shard = drafter_shard(env)
+    try:
+        with _environ(env):
+            config = WT.read_config(shard.parent)
+            source = WT.Source.from_shard(shard, D.Dfly2Config.from_hf(config))
+            want = WT.run_stamp(source, config, mechanical=mechanical)
+            return want, WT.embedding_stamp()
+    except (AssertionError, OSError, ValueError, KeyError) as error:
+        raise PrepareError(
+            f"the drafter's stamp of shard 245 {shard} with HY4_HF_MODEL={env.get('HY4_HF_MODEL')}: "
+            f"{type(error).__name__}: {error}"
+        ) from error
+
+
+def _brief(diff: dict) -> dict:
+    """A stamp difference with nested records narrowed to the fields that differ."""
+    out = {}
+    for k, (a, b) in diff.items():
+        if isinstance(a, dict) and isinstance(b, dict):
+            out[k] = _brief({j: (a.get(j), b.get(j)) for j in sorted(set(a) | set(b)) if a.get(j) != b.get(j)})
+        else:
+            out[k] = (a, b)
+    return out
+
+
+def drafter_state(item: Item, drafter=None) -> str:
+    """The drafter's conversion under ``item.root``: "complete", "missing", "incomplete: <why>", "stale: <stamp
+    difference in this tree's fields>" or "foreign: <difference in the checkpoints'>" (the module docstring).
+    ``drafter``: a function that returns ``drafter_want``'s pair, called only when a complete record is there; None:
+    the stamp is not compared (the builder's staged check)."""
+    from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+
+    out = Path(item.root)
+    path = out / WT.STAMP_FILE
+    if not path.is_file():
+        present = out.is_dir() and any((out / p).exists() for p in WT.PARTS)
+        return f"incomplete: no {WT.STAMP_FILE} (a conversion that did not finish)" if present else "missing"
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        return f"incomplete: {WT.STAMP_FILE} unreadable ({type(error).__name__})"
+    if record.get("complete") is not True:
+        return "incomplete: the conversion did not finish"
+    if drafter is not None:
+        want, embedding = drafter()
+        diff = WT.difference(record.get("stamp"), want)
+        if diff:
+            ours = {k: v for k, v in diff.items() if k in DRAFTER_IDENTITY or not isinstance(record.get("stamp"), dict)}
+            return f"{'foreign' if ours else 'stale'}: {_brief(diff)}"
+        have = WT._sampled(record.get("embedding"))
+        if "tables" in record.get("parts", ()) and have != WT._sampled(embedding):
+            return f"foreign: tables of another embedding: {(have, WT._sampled(embedding))}"
+    missing = sorted(set(WT.PARTS) - set(record.get("parts", ())))
+    if missing:
+        return f"incomplete: no {', '.join(missing)} in the record (it holds {record.get('parts')})"
+    for slot in WT.DRAFT_SLOTS:
+        s = state(Item("dense", str(WT.dense_root(out)), slot))
+        if s != "complete":
+            return f"incomplete: dense layer {slot}: {s}"
+    sizes = set()
+    for name in WT.HALVES:
+        for chip in range(WT.CHIPS):
+            try:
+                sizes.add(WT.half_path(out, name, chip).stat().st_size)
+            except OSError:
+                return f"incomplete: no halves/{name}/chip{chip:02d}"
+    if len(sizes) != 1:
+        return f"incomplete: the halves' files differ in size ({sorted(sizes)})"
+    for name in WT.TABLES:
+        p = WT.table_path(out, name)
+        if not p.is_file() or p.stat().st_size == 0:
+            return f"incomplete: no tables/{p.name}"
+    return "complete"
 
 
 def identity(env=os.environ):
@@ -235,13 +404,15 @@ def identity(env=os.environ):
     return None if ck is None else ck.stamp()
 
 
-def state(item: Item, want=None) -> str:
+def state(item: Item, want=None, drafter=None) -> str:
     """A layer on disk: "complete", "missing", "incomplete: <why>", "stale: <stamp difference>" or "foreign: <model
     record difference>" ("foreign: another revision: ..." when only the revision differs). ``want``: the identity the
     model record must name (``identity``), or a function that returns it (called only when a manifest is there to
     compare with); None, or a function that returns None: not compared. The record is compared before the stamp and
     the layer number: another checkpoint's layer is "foreign" whatever else differs, never "stale" (which
-    HY4_PREPARE_EXPERTS=rebuild would build over)."""
+    HY4_PREPARE_EXPERTS=rebuild would build over). Kind "dfly2": ``drafter_state(item, drafter)``."""
+    if item.kind == "dfly2":
+        return drafter_state(item, drafter)
     d = item.directory()
     marker = d / item.marker
     if not marker.is_file():
@@ -280,8 +451,8 @@ def state(item: Item, want=None) -> str:
     return "complete"
 
 
-def not_complete(items, want=None) -> list:
-    return [(item, s) for item in items for s in [state(item, want)] if s != "complete"]
+def not_complete(items, want=None, drafter=None) -> list:
+    return [(item, s) for item in items for s in [state(item, want, drafter)] if s != "complete"]
 
 
 def describe(found) -> str:
@@ -294,6 +465,11 @@ def describe(found) -> str:
         root, split = mine[0][0].root, mine[0][0].split
         layers = [item.layer for item, _ in mine]
         states = sorted({s.split(":")[0] for _, s in mine})
+        if kind == "dfly2":
+            lines.append(
+                f"{ENVS[kind]}={root}: the drafter's conversion ({mine[0][1]}); made by: {COMMANDS[kind].format(root=root)}"
+            )
+            continue
         lines.append(
             f"{ENVS[kind]}={root}: layer{'s' if len(layers) > 1 else ''} {_ranges(layers)} ({', '.join(states)}); "
             f"made by: {COMMANDS[kind].format(root=root, layers=' '.join(map(str, layers)), split=split)}"
@@ -361,9 +537,17 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
     # (the checkpoint is read when the first manifest is compared, a root with nothing in it needs none; plan() reads
     # it already for a model with draft_steps and HY4_MTP_SHARED_STREAMS set: whether the checkpoint has an MTP layer)
     want = functools.lru_cache(maxsize=None)(lambda: identity(env))
-    found = not_complete(items, want)
+    # (the drafter's stamp: shard 245's sampled stamp, its config.json, the backbone's; read when a record is there)
+    mechanical = any(item.mechanical for item in items if item.kind == "dfly2")
+    drafter = functools.lru_cache(maxsize=None)(lambda: drafter_want(env, mechanical))
+    found = not_complete(items, want, drafter)
     if not found:
-        log(f"expert files complete: {len(items)} layer directories checked in {time.time() - t0:.1f} s")
+        layers = sum(item.kind != "dfly2" for item in items)
+        log(
+            f"expert files complete: {layers} layer directories"
+            + (" and the drafter's conversion" if layers < len(items) else "")
+            + f" checked in {time.time() - t0:.1f} s"
+        )
         return []
     _refuse(found, args, env, check_only)
     roots = sorted({item.root for item, _ in found})
@@ -372,7 +556,7 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
         try:
             for root in roots:
                 locks.append(_lock(root, env))
-            found = not_complete(items, want)  # (another start may have built them while this one waited)
+            found = not_complete(items, want, drafter)  # (another start may have built them while this one waited)
             if found:
                 _refuse(found, args, env, check_only)
                 for root in roots:
@@ -380,7 +564,7 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
                 _check_space(found)
                 _check_checkpoint(env)
                 _build_all(found, env, build or functools.partial(_spawn, locks=tuple(locks)))
-            bad = not_complete(items, want)
+            bad = not_complete(items, want, drafter)
             if bad:
                 raise PrepareError("expert files still not complete after the build:\n  " + describe(bad))
         finally:
@@ -389,7 +573,11 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
                 shutil.rmtree(Path(root) / TMP, ignore_errors=True)
             for fd in locks:
                 os.close(fd)
-    built = f"{len(found)} layer directories built" if found else "built by another start while this one waited"
+    layers = sum(item.kind != "dfly2" for item, _ in found)
+    what = " and ".join(
+        [f"{layers} layer directories"] * bool(layers) + ["the drafter's conversion"] * (layers < len(found))
+    )
+    built = f"{what} built" if found else "built by another start while this one waited"
     log(f"expert files complete: {built}, {time.time() - t0:.0f} s")
     return [item for item, _ in found]
 
@@ -402,12 +590,21 @@ def _refuse(found, args, env, check_only) -> None:
     foreign = [(item, s) for item, s in found if s.startswith("foreign")]
     other = [(item, s) for item, s in foreign if not s.startswith("foreign: another revision")]
     revision = [(item, s) for item, s in foreign if s.startswith("foreign: another revision")]
+    drafter = [(item, s) for item, s in other if item.kind == "dfly2"]
+    if drafter:  # (another drafter's, backbone's, revision's or configuration's conversion: never converted over)
+        raise PrepareError(
+            f"{ENVS['dfly2']} holds a drafter conversion of another checkpoint, revision or configuration than this "
+            f"launch reads (shard 245 {drafter_shard(env)}, HY4_HF_MODEL={env.get('HY4_HF_MODEL')}; (on disk, this "
+            f"launch)); it is never converted over, not even with {SWITCH}=rebuild: point {ENVS['dfly2']} at another "
+            f"directory (an empty or new one is converted at the start), or move these files away:\n  "
+            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: {s}" for item, s in drafter)
+        )
     if other:  # (another checkpoint's files: never built over, whatever the switch says)
         raise PrepareError(
             f"expert files of another checkpoint than {env.get('HY4_HF_MODEL')} (their model record; the container "
             f"stamps of the two checkpoints' files are equal) are never built over, not even with {SWITCH}=rebuild: "
             f"point the variable at the root of this checkpoint's files:\n  "
-            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in other)
+            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: {item.what}: {s}" for item, s in other)
         )
     if revision:  # (the same checkpoint by name and fingerprint; the recorded Hub revision differs)
         raise PrepareError(
@@ -416,10 +613,10 @@ def _refuse(found, args, env, check_only) -> None:
             f"checkpoint's directory records) are not built over, not even with {SWITCH}=rebuild: if the files are of "
             f"the checkpoint on disk, set HY4_HF_REVISION to their revision; else point the variable at this "
             f"revision's files:\n  "
-            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in revision)
+            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: {item.what}: {s}" for item, s in revision)
         )
     stale = [(item, s) for item, s in found if s.startswith("stale")]
-    stale_lines = "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in stale)
+    stale_lines = "\n  ".join(f"{ENVS[item.kind]}={item.root}: {item.what}: {s}" for item, s in stale)
     stale_lines += _adoptions(stale)
     if check_only or switch == "0":
         why = f"{SWITCH}=0" if switch == "0" else "this call only checks (BoardEngine.open never builds)"
@@ -579,7 +776,7 @@ def _spawn(item: Item, env: dict, locks=()) -> subprocess.Popen:
     """A builder in a session of its own (its process group is what _end stops); it inherits the roots' lock
     descriptors, so a root stays locked until the builder is gone even if this process is killed."""
     cmd = [sys.executable, "-m", MODULE, "--build", item.kind, "--root", item.root, "--layer", str(item.layer)]
-    cmd += ["--split", item.mlp_split]
+    cmd += ["--split", item.mlp_split] + (["--mechanical"] if item.mechanical else [])
     return subprocess.Popen(cmd, env=env, cwd=str(TREE), start_new_session=True, pass_fds=tuple(locks))
 
 
@@ -636,10 +833,10 @@ def _build_all(found, env, build) -> None:
                 if rc != 0:
                     why = rc if isinstance(rc, str) else f"status {rc}"
                     failed.append((item, why))
-                    log(f"layer {item.layer} ({ENVS[item.kind]}) FAILED: {why}")
+                    log(f"{item.what} ({ENVS[item.kind]}) FAILED: {why}")
                 else:
                     log(
-                        f"{done} of {done + len(todo) + len(running)}: layer {item.layer} ({ENVS[item.kind]}) in "
+                        f"{done} of {done + len(todo) + len(running)}: {item.what} ({ENVS[item.kind]}) in "
                         f"{time.time() - start:.0f} s; {time.time() - t0:.0f} s since the build began"
                     )
             if failed and not running:
@@ -649,7 +846,7 @@ def _build_all(found, env, build) -> None:
     if failed:
         raise PrepareError(
             "building the expert files failed: "
-            + ", ".join(f"layer {item.layer} ({ENVS[item.kind]}, {why})" for item, why in failed)
+            + ", ".join(f"{item.what} ({ENVS[item.kind]}, {why})" for item, why in failed)
             + " (the layers that finished are kept; the next start builds the rest)"
         )
 
@@ -702,9 +899,49 @@ def _record(marker: Path):
         return None
 
 
+def build_drafter(item: Item, embedding=None, source=None) -> dict:
+    """The drafter's conversion, in this process (on the simulated mesh): what ``weights.py --out <root>`` and then
+    ``--verify`` do, from this process's environment (shard 245: drafter_shard; the backbone $HY4_HF_MODEL).
+    weights.convert writes in place and stamp.json last (a conversion that stops leaves none: not complete); then
+    every part is checked against the stamp (the tables against the embedding's), the full sha256 of the shard and of
+    the embedding recomputed against the record (weights.verify), and the files checked as the start checks them.
+    embedding / source: the backbone's embed_tokens and the drafter's tensors (tests; default: read from the files)."""
+    from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+
+    t0 = time.time()
+    shard = drafter_shard()
+    assert shard is not None, "no shard 245: HY4_DFLY_SHARD, or HY4_HF_MODEL with a drafter"
+    want, _ = drafter_want(os.environ, item.mechanical)
+    if source is None:
+        from models.experimental.hy4_preview.reference import dfly2 as D
+
+        source = WT.Source.from_shard(shard, D.Dfly2Config.from_hf(WT.read_config(shard.parent)))
+    if embedding is None:
+        embedding = WT.read_embedding()
+    record = WT.convert(item.root, source, want, embedding, WT.PARTS)
+    t1 = time.time()
+    emb = WT.embedding_stamp(embedding)
+    for part in WT.PARTS:
+        WT.check(item.root, want, part, embedding=emb)
+    got = WT.verify(item.root, shard, embedding)
+    s = drafter_state(item, lambda: (want, emb))
+    assert s == "complete", (item, s)
+    log(
+        f"the drafter -> {item.root}: {sum(record['bytes_written'].values())} B converted in {t1 - t0:.0f} s, "
+        f"verified in {time.time() - t1:.0f} s ({', '.join(sorted(got))} equal)"
+    )
+    return record
+
+
 def build_one(item: Item) -> dict:
-    """One layer, in this process (on the simulated mesh), staged under <root>/.hy4-prepare/ and installed."""
+    """One layer, in this process (on the simulated mesh), staged under <root>/.hy4-prepare/ and installed; kind
+    "dfly2": ``build_drafter``."""
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
+    if item.kind == "dfly2":
+        import torch
+
+        torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "16")))
+        return build_drafter(item)
     import torch
 
     from models.experimental.hy4_preview.fused.moe import prepare
@@ -773,9 +1010,10 @@ def main(argv=None) -> int:
     ap.add_argument("--root", help=argparse.SUPPRESS)
     ap.add_argument("--layer", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--split", default="tp8g4", help=argparse.SUPPRESS)  # (kind "moe": the model's mlp_split)
+    ap.add_argument("--mechanical", action="store_true", help=argparse.SUPPRESS)  # (kind "dfly2": dfly2_mechanical)
     a = ap.parse_args(argv)
     if a.build:
-        build_one(Item(a.build, a.root, a.layer, a.split))
+        build_one(Item(a.build, a.root, a.layer, a.split, mechanical=a.mechanical))
         return 0
     env = dict(os.environ, **({SWITCH: "0"} if a.check else {}))
     if skipped(env):
