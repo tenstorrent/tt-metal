@@ -214,3 +214,23 @@ f302 route (design; files to write in tt-project/t1936/):
   job so no arm runs twice; ledger entry for om-f3-gbh02 with an end date.
 Next step: write those files, test post1936.py locally, stage, ledger, start the chain detached, ROWS note, hand off
 `waiting` by 13:50 PST.
+
+## Run 7688, state at 12:46 PST (after compaction 4)
+
+Done since 12:40 PST:
+- `box/post1936.py` written and tested on a synthetic 12-frame clip (stage copy in `/home/smarton/fasth3/data/t1936/stage/in/t1936/`,
+  test `/home/smarton/fasth3/data/t1936/stage/test/check_post.py`): box-side export of one clip: `<name>-u00.mp4`, `<name>-k25.mp4`
+  (export1936.export) and `<name>-rawwin.mp4` (lossless qp 0, everything outside the shim.py windows and my windows + 8 px set to 128;
+  about 11% of the frame kept). Decoded as yuv420p it is bit-exact inside the windows. OPEN: decoded as regflick.py does
+  (`-vf crop=w:h:x:y,format=gray`) the crop is not equal to the raw luma (most likely ffmpeg's tv to full range step, the same for
+  every clip with the same tags). Check before use: gray crop of rawwin against gray crop of a full-frame lossless encode of the
+  same frames; equal = shim.py on rawwin reads what it reads on the whole raw clip.
+- `box/drive_flash1936.py.new`: first half assembled (head, arms of drive1936.py 46-81, stop path / leaf writer / load guard of
+  t1598/drive_flash1598.py 131-192, 226-227, 230-320, `_sha`, `_host`). Still to add: `_clip`, `_wrap` (drive1936.py 114-201, no
+  `_quiet`), `_row`, `_run` (plan tokens build / warm / arms, posts as nice-19 subprocesses), `_MESHES`, fixture + test of
+  drive_flash1598.py 617-653 with `_MESHES`.
+
+Exact next step: finish the driver (ast check), write `tasks` files `t1936.env`, `t1936b.env` (+ `T1588_BUILD=1`), `t1936so.env`,
+`stage302.sh` (pattern t1713/stage1713d.sh, under `ttp lock om-f3-gbh02 --`), `chain302.sh` (pattern t1713/chain1713e.sh, killscan),
+ledger entry (`ttp machines change add om-f3-gbh02 ... --expires`), start `ttp detach t1936-f302 --idle-ok "waits on the om-f3-gbh02
+broker" --step none -- bash tt-project/t1936/chain302.sh`, ROWS note, `ttp obligation progress o948`, hand off `waiting` by 13:50 PST.
