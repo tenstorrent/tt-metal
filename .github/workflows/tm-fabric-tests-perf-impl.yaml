@@ -160,7 +160,7 @@ jobs:
           prefix: "test_reports_"
       # Summary CSVs on every ref, for regenerating goldens.
       - name: Upload fabric perf summary csvs
-        uses: tenstorrent/tt-metal/.github/actions/upload-artifact-with-job-uuid@main
+        uses: ./docker-job/.github/actions/upload-artifact-with-job-uuid
         timeout-minutes: 10
         if: ${{ !cancelled() && matrix.test-group.upload_benchmarks == true }}
         with:
