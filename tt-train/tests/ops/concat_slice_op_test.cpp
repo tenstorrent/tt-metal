@@ -95,12 +95,12 @@ xt::xarray<float> slice_ref(const xt::xarray<float>& x, std::size_t dim, std::si
     return xt::strided_view(x, sv);
 }
 
-std::size_t count_nonzero(const xt::xarray<float>& x) {
+std::size_t count_nonzero_values(const xt::xarray<float>& x) {
     return static_cast<std::size_t>(std::count_if(x.begin(), x.end(), [](float v) { return v != 0.0F; }));
 }
 
 // Nonzero elements of a BF16 device tensor's whole buffer, tile padding included (`to_xtensor` drops the padding), so
-// comparing it with `count_nonzero` of the logical values shows whether the padding is zero.
+// comparing it with `count_nonzero_values` of the logical values shows whether the padding is zero.
 std::size_t count_nonzero_with_padding(const ttnn::Tensor& t) {
     const auto host = t.cpu(/*blocking=*/true);
     const auto values = tt::tt_metal::host_buffer::get_as<const bfloat16>(host);
@@ -452,7 +452,7 @@ TEST_P(SplitAutogradTest, ForwardAndBackwardMatchReference) {
     EXPECT_EQ(x->get_grad().memory_config(), outs.front()->get_grad().memory_config());
     expect_equal(core::to_xtensor(x->get_grad()), want_grad, "grad");
     if (p.layout == ttnn::Layout::TILE) {
-        EXPECT_EQ(count_nonzero_with_padding(x->get_grad()), count_nonzero(want_grad)) << "nonzero tile padding";
+        EXPECT_EQ(count_nonzero_with_padding(x->get_grad()), count_nonzero_values(want_grad)) << "nonzero tile padding";
     }
 }
 
