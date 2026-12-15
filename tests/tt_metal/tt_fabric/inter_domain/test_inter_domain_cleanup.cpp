@@ -39,6 +39,8 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tests/tt_metal/tt_fabric/common/fabric_command_interface.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
+#include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 
 // Each process owns one domain. The hosts coordinate through TT_INTER_DOMAIN_DIR so the test can pause
 // fabric traffic independently of peer coordination.
@@ -57,6 +59,9 @@ constexpr uint32_t kPacketsPerSender = 64;
 constexpr uint32_t kSenderBytes = kPacketsPerSender * kPacketSize;
 constexpr uint32_t kHeaderOffset = 0;
 constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable, past its packet header
+// The sender's test hooks (Requests::progress, Requests::hold), past its exit table
+constexpr uint32_t kProgressOffset = kTableOffset + sizeof(InterDomainExitTable);
+constexpr uint32_t kHoldOffset = kProgressOffset + 16;
 constexpr uint32_t kSrcOffset = 4096;
 constexpr uint32_t kDstOffset = 4096;
 const CoreCoord kRxCore{0, 0};
@@ -73,6 +78,14 @@ std::optional<uint32_t> env_u32(const char* name) {
 uint32_t pattern(uint32_t domain, uint64_t from, uint32_t batch, uint32_t word) {
     return (domain << 24) ^ (batch << 20) ^ static_cast<uint32_t>(from * 2654435761u) ^ (word * 0x9E3779B9u);
 }
+
+// A worker channel's words on its router (Domain::worker_channel).
+struct WorkerChannelWords {
+    uint32_t read_counter = 0;   // slots credited to its workers so far
+    uint32_t write_counter = 0;  // the producer cursor's packet count, as the last worker to close left it
+    uint32_t semaphore = 0;      // the connection semaphore
+    uint32_t slots = 0;
+};
 
 struct PortRecord {
     uint64_t asic = 0, peer_asic = 0;
@@ -91,6 +104,9 @@ struct Requests {
     uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
     bool open_exit = true;      // open the cable's exit (Domain::open_exit) before the run
     bool marker = false;        // after its requests, each sender posts the cable's drain marker
+    bool every_chip = false;    // every chip sends, the exit chip on the worker channel, in one workload
+    bool progress = false;      // each sender counts the packets it published (Domain::published_when_still)
+    bool hold = false;          // each sender holds between requests and before its close (Domain::held, release)
 };
 
 class Domain {
@@ -428,6 +444,7 @@ public:
     }
 
     // The exit chip uses the worker channel. Other chips exercise the forwarding channels. The cleanup drains both.
+    // Returns the packets the run's requests hold, rejected ones included.
     uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false, Requests requests = {}) {
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
@@ -439,11 +456,16 @@ public:
         uint32_t started = 0;
         uint32_t slot = 0;
         for (const auto& [asic, dev] : device_of) {
-            if ((asic == exit_asic) != from_exit_chip) {
+            const bool on_exit_chip = asic == exit_asic;
+            if (!requests.every_chip && on_exit_chip != from_exit_chip) {
                 ++slot;
                 continue;
             }
             const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
+            if (requests.progress || requests.hold) {
+                std::vector<uint32_t> zeros((kHoldOffset + 8 - kProgressOffset) / 4, 0);
+                tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kProgressOffset, zeros);
+            }
             if (requests.count != 0) {
                 std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
                 for (uint32_t w = 0; w < data.size(); ++w) {
@@ -465,10 +487,10 @@ public:
                 base + kHeaderOffset,
                 kPacketsPerSender,
                 kPacketSize,
-                from_exit_chip ? 0u : 1u,
+                on_exit_chip ? 0u : 1u,
                 static_cast<uint32_t>(handler_of.at(asic).table_addr),
                 peer};
-            if (requests.marker) {
+            if (requests.marker && !on_exit_chip) {
                 const auto m = get_inter_domain_drain_marker(port);
                 args.insert(
                     args.end(),
@@ -481,6 +503,8 @@ public:
             } else {
                 args.insert(args.end(), {0, 0, 0, 0, 0, 0});
             }
+            args.insert(
+                args.end(), {requests.progress ? base + kProgressOffset : 0u, requests.hold ? base + kHoldOffset : 0u});
             args.push_back(requests.count);
             for (uint32_t r = 0; r < requests.count; ++r) {
                 const uint32_t region = requests.first_region + r;
@@ -492,7 +516,7 @@ public:
                      requests.to_mesh.value_or(to.mesh),
                      to.chip});
             }
-            if (from_exit_chip) {
+            if (on_exit_chip) {
                 append_inter_domain_connection_rt_args(port, program, kTxCore, args);
             } else {
                 append_fabric_connection_rt_args(
@@ -515,6 +539,83 @@ public:
 
     bool finished_within(std::chrono::seconds within) const {
         return finish.wait_for(within) == std::future_status::ready;
+    }
+
+    // `words` 32-bit words at `offset` past the L1 base of the sender core on `cable`'s exit chip.
+    std::vector<uint32_t> exit_chip_sender_words(size_t cable, uint32_t offset, uint32_t words) const {
+        IDevice* dev = device_of.at(mine[cable].asic);
+        std::vector<uint32_t> got;
+        tt::tt_metal::detail::ReadFromDeviceL1(
+            dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + offset, words * 4, got);
+        return got;
+    }
+
+    // Requests::progress: the data packets the run on `cable`'s exit chip has published, once the count has not
+    // changed for 250 ms.
+    uint32_t published_when_still(size_t cable) const {
+        uint32_t n = exit_chip_sender_words(cable, kProgressOffset, 1)[0];
+        for (int still = 0; still < 5;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const uint32_t m = exit_chip_sender_words(cable, kProgressOffset, 1)[0];
+            still = m == n ? still + 1 : 0;
+            n = m;
+        }
+        return n;
+    }
+
+    // Requests::hold: whether the run on `cable`'s exit chip reached its hold `n` (from 1) within kFinishDeadline.
+    bool held(size_t cable, uint32_t n) const {
+        const auto deadline = Clock::now() + kFinishDeadline;
+        while (exit_chip_sender_words(cable, kHoldOffset, 1)[0] < n) {
+            if (Clock::now() > deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return true;
+    }
+
+    // Requests::hold: lets the run on `cable`'s exit chip go on past its holds up to `n`.
+    void release(size_t cable, uint32_t n) const {
+        IDevice* dev = device_of.at(mine[cable].asic);
+        std::vector<uint32_t> word{n};
+        tt::tt_metal::detail::WriteToDeviceL1(
+            dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kHoldOffset + 4, word);
+    }
+
+    // `cable`'s worker channel (sender channel 0) on its router, read word by word while the router runs.
+    WorkerChannelWords worker_channel(size_t cable) const {
+        const auto& port = ports[cable];
+        const auto info =
+            MetalContext::instance().get_control_plane().get_router_connection_info(port.node, port.eth_chan, 0);
+        const auto core = router_core(port);
+        const auto& cluster = MetalContext::instance().get_cluster();
+        const auto word = [&](uint64_t addr) {
+            uint32_t value = 0;
+            cluster.read_core(&value, sizeof(value), core, addr);
+            return value;
+        };
+        return WorkerChannelWords{
+            word(info.edm_worker_location_info_addr + offsetof(EDMChannelWorkerLocationInfo, edm_read_counter)),
+            word(info.buffer_index_semaphore_id + offsetof(SenderChannelProducerCursor, write_counter)),
+            word(info.edm_connection_handshake_addr),
+            info.num_buffers_per_channel};
+    }
+
+    // `cable`'s worker channel once no worker holds it open and every slot its workers published is credited back
+    // (write_counter == read_counter); nullopt if that does not happen within kFinishDeadline.
+    std::optional<WorkerChannelWords> settled_worker_channel(size_t cable) const {
+        const auto deadline = Clock::now() + kFinishDeadline;
+        while (true) {
+            const auto w = worker_channel(cable);
+            if (w.semaphore == connection_interface::unused_connection_value && w.write_counter == w.read_counter) {
+                return w;
+            }
+            if (Clock::now() > deadline) {
+                return std::nullopt;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
     // Whole packets of `batch` from each of `from` in its slot of `region` (Requests).

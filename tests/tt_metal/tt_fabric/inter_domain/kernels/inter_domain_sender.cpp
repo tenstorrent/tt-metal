@@ -24,6 +24,18 @@ uint32_t request_exit(volatile tt_l1_ptr tt::tt_fabric::InterDomainExitTable* ta
     return 0;
 }
 
+// Hold number `n` (from 1), where `hold` is not null: `n` stored in hold[0], then a wait until the host stores `n` or
+// more in hold[1].
+void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
+    if (hold == nullptr) {
+        return;
+    }
+    hold[0] = n;
+    do {
+        invalidate_l1_cache();
+    } while (hold[1] < n);
+}
+
 // To each destination in turn over one connection, its own data, by the route to the exit its exit table holds for
 // `dst_domain`; at the first destination the table rejects, it sends nothing more. The route by mode:
 //   0: the cable's own connection, on the exit chip
@@ -32,6 +44,8 @@ uint32_t request_exit(volatile tt_l1_ptr tt::tt_fabric::InterDomainExitTable* ta
 // Then, where the marker group's count address is nonzero, one drain marker (get_inter_domain_drain_marker) on the
 // same connection: 16 bytes into the inter-domain router's marker payload and +1 on its marker count, delivered on
 // the marker's chip. Not in mode 0: there the connection is the cable's own and the marker would leave by it.
+// Test hooks, each off at address 0: after each data packet it publishes, the run's count of them into `progress`;
+// a hold (wait_for_release) before each request but the first and before the close.
 void kernel_main() {
     size_t i = 0;
     const uint32_t src_addr = get_arg_val<uint32_t>(i++);
@@ -47,6 +61,8 @@ void kernel_main() {
     const uint32_t marker_y = get_arg_val<uint32_t>(i++);
     const uint32_t marker_payload_addr = get_arg_val<uint32_t>(i++);
     const uint32_t marker_count_addr = get_arg_val<uint32_t>(i++);
+    auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
+    auto* hold = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(i++));
     auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header_addr);
     for (uint32_t w = 0; w < sizeof(PACKET_HEADER_TYPE) / sizeof(uint32_t); w++) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(header_addr)[w] = 0;
@@ -57,7 +73,12 @@ void kernel_main() {
     auto sender = tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(i);
 
     sender.open();
+    uint32_t holds = 0;
+    uint32_t published = 0;
     for (uint32_t d = 0; d < num_dsts; d++) {
+        if (d != 0) {
+            wait_for_release(hold, ++holds);
+        }
         const uint32_t exit = request_exit(table, dst_domain);
         if (exit == 0) {
             break;
@@ -91,6 +112,9 @@ void kernel_main() {
             sender.wait_for_empty_write_slot();
             sender.send_payload_without_header_non_blocking_from_address(src + offset, packet_size);
             sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
+            if (progress != nullptr) {
+                *progress = ++published;
+            }
         }
     }
     if (marker_count_addr != 0) {
@@ -108,5 +132,6 @@ void kernel_main() {
         sender.send_payload_without_header_non_blocking_from_address(src_addr, kMarkerBytes);
         sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
     }
+    wait_for_release(hold, ++holds);
     sender.close();
 }

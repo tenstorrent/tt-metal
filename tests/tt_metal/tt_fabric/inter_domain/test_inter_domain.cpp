@@ -62,7 +62,7 @@ constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable
 
 // A sender core's exit table, with the one exit `exit` toward `domain`, stored directly: these senders leave by ports
 // set_inter_domain_exit refuses (a relaying router, or a port another process holds). Appends the sender's arguments
-// that follow its route: the table's address, `domain`, and an empty drain marker group.
+// that follow its route: the table's address, `domain`, an empty drain marker group and the test hooks off.
 void append_exit_args(
     std::vector<uint32_t>& args, IDevice* dev, const CoreCoord& core, uint32_t domain, uint32_t exit) {
     const uint32_t addr = dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kTableOffset;
@@ -70,7 +70,7 @@ void append_exit_args(
     table[0] = domain;
     table[1] = exit;
     tt::tt_metal::detail::WriteToDeviceL1(dev, core, addr, table);
-    args.insert(args.end(), {addr, domain, 0, 0, 0, 0, 0, 0});
+    args.insert(args.end(), {addr, domain, 0, 0, 0, 0, 0, 0, 0, 0});
 }
 
 std::optional<uint32_t> env_u32(const char* name) {
