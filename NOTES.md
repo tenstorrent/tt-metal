@@ -1141,3 +1141,20 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
 - Hand-off of run 7552: `waiting`, NO on_pass_cmd, wake_tier standard, retry_when = probe in `tmp/probe2.txt` (exit 0 once `runs/7552/t1891-postwait.rc` exists or epoch 1797300600 = 18:10 PST passed).
 - 16:26 PST: job 382 (p1r2) runs on yyz2-d30u08 since 16:23 PST (3m20s of at most 10 min); the land driver log is still empty.
 - The wake reads: `runs/7542/t1891-land3.{log,rc}` (0 landed, 3 a gate failed, 5 push, 6 a wait ran out), `runs/7552/t1891-postwait.{log,rc}` (0 told, 3 not landed, 5 a note not sent, 6 no end), `tmp/land1891/` (landed marker, sent.* markers). Then: serve file line 1 by rename, `ttp obligation receipt o932`, the second commit `tmp/land2` (7a44eab446a7) with its tell-first note, as listed above. If p1r2 hung: stop, send nothing, write what the broker shows, never reset the box.
+
+## Run 7555 (16:45 PST 12-14): ltx-rt moved, the rebased head — READ THIS ONE FIRST
+- p1r2 (job 382) on 95f258fedcf1: rc 0, 501 s, 18 of 18 clips, sum1891.py SAME (18 places, 95 clips, 0 frames or
+  sound unequal). The land driver t1891-land3 stopped rc 3 at 16:32 PST: origin/ltx-rt had moved to 03e000630779
+  (task 1916). Nothing was pushed; postwait ended rc 3 (no notes sent).
+- `tmp/land` rebased: head **5b8e5dee0004c7c90f9bd250b177716c92866490** on 03e000630779 (150 added lines, build key
+  91b739f8f40b unchanged).
+- One device job on the rebased head, as the 16:25 PST update orders: the chain chainpost.sh with
+  CHAINPOST_SKIP="p1 p1r2" sends it as **p1r3** (split on by its key, the 18-clip sequence, serving's line fabric set).
+- Pass rule for p1r3, written before the job: rc 0 for the broker, the test passed, no device timeout; at least 10
+  whole clips, among them at least 3 voice encodes of a new voice after a whole clip; the voice rows of every voice
+  equal to the hashes on record (female0 231f7907efbd, female6 5e96ecb1b920, male0 378f240390b4, male1 80983bc7c7f8:
+  the split-off and split-on arms of 95f258fedcf1 gave these). Clip bytes are NOT compared with hashes from before
+  the rebase (task 1916's fix changes capture-first clips).
+- Then: an update on the tell-first thread to ltx-rt-mac (`--reply e507442db34a726d`), `ttp push --detach --land` from
+  tmp/land, the landed note, the serving project (`--reply 7879e336769ab439`), ltx-rt-mac (`--reply aeee52ee9f426306`),
+  serve file line 1, box hours (p1r2 501 s, p1r3), `ttp obligation receipt o932`.
