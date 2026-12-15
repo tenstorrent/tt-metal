@@ -1,20 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """K-D (D-713): W query rows per user in the QSA chain, host side (no device): the 4-slot ring hazard of the per-row index programs and the K2 (position-keyed snapshot) fix against the
-W-sequential-single-row oracle, the numeric twin of the index pass (K1 vs K2, -0 / NaN), flag / cap geometry, the rpu 8 lane tables (causal visibility, positions, KV rows), pages
+W-sequential-single-row oracle, the K2 kernel memory model (16 ring groups, parallel lanes in random order, prefill seeding of group (n - 1) & 15) against an independent sequential reference over >= 64 accept / reject rounds, flag / cap geometry, the rpu 8 lane tables (causal visibility, positions, KV rows), pages
 (straddle, strict unmapped page, ``extra_rows``), the one-upload lane-vector packing and the cost / depth model anchors.  Run: ``--noconftest``, TT_VISIBLE_DEVICES unset."""
+
+from pathlib import Path
+from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 import torch
 
+from models.demos.blackhole.qwen4_35b_a3b.tests.test_wp0b_handoff_no_device import fake_v2_model
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_kv, qsa_flag
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_wide as qw
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.layer import QsaShard
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import contract as ct
 
 SENT, CTX = qs.SENT, 8320
+TTNN = Path(__file__).resolve().parents[1] / "ttnn"
 ENVS = (qw.ENV_ROWS8, qw.ENV_K2, qsa_flag.ENV_ROWS34, "QWEN4_WIDE")
 
 
@@ -67,32 +73,162 @@ def test_k2_writes_the_compressed_row_only_on_block_completion():
         assert qw.cache_write_lanes([p + j for j in range(8)]) == [j for j in range(8) if (p + j) % 4 == 3]
 
 
-# ------------------------------------------------------------------------------------------------------------------------ numeric twin
-def _raw(rng, W, specials):
-    raw = rng.standard_normal((W, 128)).astype(np.float32)
-    if specials:
-        raw[0, :4] = -0.0
-        raw[-1, 4:8] = -0.0
-        raw[min(1, W - 1), 8:12] = np.nan
-        raw[W // 2, 12:16] = np.inf
-    return raw
+# ------------------------------------------------------------------------------------------------------------------------ K2 memory model vs an independent sequential reference
+D = 8  # columns of a raw key (the real one is 128; the arithmetic is columnwise)
 
 
-@pytest.mark.parametrize("W", [2, 3, 5, 8])
-@pytest.mark.parametrize("p", [0, 1, 2, 3, 13, 14, 15, 16, 4095])
-@pytest.mark.parametrize("specials", [False, True])
-def test_k2_index_pass_bit_equals_k1(W, p, specials):
-    """The K2 lane (read group (p - 1) & 15, patch lanes 0..j, write group (p + j) & 15) = the K1 lane j (in-place ring after lanes 0..j - 1, then its own key), bit for bit (-0 -> +0, NaN / inf propagate)."""
-    rng = np.random.default_rng(p * 8 + W)
-    ring0 = _raw(rng, 4, specials)
-    groups = np.zeros((16, 4, 128), np.float32)
-    groups[(p - 1) % 16] = ring0
-    raw, P = _raw(rng, W, specials), [p + j for j in range(W)]
-    pool1, after = qw.index_pass_legacy(ring0, raw, P)
-    pool2, snaps, gid = qw.index_pass_k2(groups, p, raw, P)
-    assert np.array_equal(pool1.view(np.uint32), pool2.view(np.uint32))
-    assert np.array_equal(after.view(np.uint32), snaps.view(np.uint32))
-    assert gid.tolist() == [(p + j) % 16 for j in range(W)] and len(set(gid.tolist() + [(p - 1) % 16])) == W + 1
+def canon(x):
+    """The ring patch (``copy_tile_row(..., true)``) writes -0.0 as +0.0 (the SFPU one-hot select)."""
+    return np.where(x == 0, np.float32(0.0), x).astype(np.float32)
+
+
+def key(rng, special=True):
+    k = rng.standard_normal(D).astype(np.float32)
+    if special and rng.random() < 0.15:
+        k[rng.integers(0, D)] = -0.0
+    if special and rng.random() < 0.03:
+        k[rng.integers(0, D)] = np.inf
+    return k
+
+
+class SeqRef:
+    """The shipped single-row program, one position at a time (what W sequential single-row calls do): the user's ONE 4-slot ring patched in place, the compressed row of block b pooled from the ring
+    after its last position.  Independent of every K2 name (no groups, no snapshot, no qsa_wide helper)."""
+
+    def __init__(self):
+        self.ring = np.zeros((4, D), np.float32)
+        self.rows = {}  # block -> pooled row (complete blocks only: a partial row is never visible)
+        self.ring_after = {}  # position -> ring state after it
+
+    def step(self, p, k):
+        self.ring[p % 4] = canon(k)
+        self.ring_after[p] = self.ring.copy()
+        if p % 4 == 3:
+            self.rows[p // 4] = np.float32(0.25) * self.ring.sum(axis=0, dtype=np.float32)
+
+
+class K2Mem:
+    """What the K2 kernels read and write: the ring tensor [users * 16, 4, D] (group g of user u at ``QsaChipStock.ring_index`` = g * users + u) and the compressed cache [users, rows, D].
+    ``program`` executes the lanes in an ARBITRARY order (they run in parallel on separate cores): reader = committed group (P[user_first] - 1) & 15 + the earlier lanes' raw keys in lane order + its
+    own; writer = group P & 15, and the compressed row only when P & 3 == 3."""
+
+    def __init__(self, users, rows, rng):
+        self.users = users
+        self.chain = NS(ring_pos=True, s=NS(users=users))
+        self.ring = rng.standard_normal((users * 16, 4, D)).astype(np.float32)  # garbage: only the committed group may ever be read
+        self.cache = rng.standard_normal((users, rows, D)).astype(np.float32)
+
+    def idx(self, user, pos):
+        return qs.QsaChipStock.ring_index(self.chain, user, pos)
+
+    def program(self, firsts, P, raw, order):
+        """``firsts`` = first lane of each user, P[user] = [W] positions, raw[user] = [W, D]; ``order`` = a permutation of (user, lane)."""
+        for u, j in order:
+            Pu = P[u]
+            snap = self.ring[self.idx(u, Pu[0] - 1)].copy()
+            for e in range(j + 1):
+                snap[Pu[e] % 4] = canon(raw[u][e])
+            self.ring[self.idx(u, Pu[j])] = snap
+            if Pu[j] % 4 == 3:
+                self.cache[u, Pu[j] // 4] = np.float32(0.25) * snap.sum(axis=0, dtype=np.float32)
+
+
+def seed_like_prefill(mem, u, ref, n, rng, chunk_max=40):
+    """Prefill of ``n`` tokens in chunks: each chunk reads the ring after position p0 - 1 (group ``ring_index(p0 - 1)``), patches its last <= 4 tokens and writes the ring after p0 + t - 1 (group
+    ``ring_index(p0 + t - 1)``): only the LAST group (n - 1) & 15 is seeded for decode (qsa_prefill ring_of_user / update_rows), plus the compressed rows of the n // 4 complete blocks."""
+    keys = [key(rng) for _ in range(n)]
+    for q, k in enumerate(keys):
+        ref.step(q, k)
+    p0 = 0
+    while p0 < n:
+        t = min(int(rng.integers(1, chunk_max)), n - p0)
+        ring = mem.ring[mem.idx(u, p0 - 1)].copy() if p0 else np.zeros((4, D), np.float32)
+        for q in range(max(p0, p0 + t - 4), p0 + t):
+            ring[q % 4] = canon(keys[q])
+        mem.ring[mem.idx(u, p0 + t - 1)] = ring
+        p0 += t
+    for b in range(n // 4):
+        mem.cache[u, b] = ref.rows[b]
+    return keys
+
+
+def bits(x):
+    return np.ascontiguousarray(x, np.float32).view(np.uint32)
+
+
+def run_rounds(W, rounds, seed, users=2, seed_groups="last", n_lo=3, n_hi=700):
+    """Random accept / reject rounds (adv 1 .. W per user, rejected rows carry WRONG keys) of the K2 memory model against the sequential reference; returns a list of violations."""
+    rng = np.random.default_rng(seed)
+    mem = K2Mem(users, (n_hi + rounds * W) // 4 + 8, rng)
+    refs, n = [SeqRef() for _ in range(users)], [int(rng.integers(n_lo, n_hi)) for _ in range(users)]
+    bad = []
+    for u in range(users):
+        seed_like_prefill(mem, u, refs[u], n[u], rng)
+        if seed_groups == "wrong":  # the group before the last one: the decode reads (P - 1) & 15 = the last group, so this must be seen
+            mem.ring[mem.idx(u, n[u] - 1)] = rng.standard_normal((4, D)).astype(np.float32)
+    for r in range(rounds):
+        P = [[n[u] + j for j in range(W)] for u in range(users)]  # the decode anchor is EXACTLY n
+        adv = [1 if rng.random() < 0.35 else int(rng.integers(1, W + 1)) for _ in range(users)]
+        true = [[key(rng) for _ in range(W)] for _ in range(users)]
+        raw = [[true[u][j] if j < adv[u] else key(rng) for j in range(W)] for u in range(users)]
+        order = [(u, j) for u in range(users) for j in range(W)]
+        rng.shuffle(order)
+        mem.program([0] * users, P, raw, order)
+        for u in range(users):
+            for j in range(adv[u]):
+                refs[u].step(P[u][j], true[u][j])
+            for j in range(adv[u]):  # every accepted lane sees the complete blocks of ITS position: rows [0, (P + 1) // 4)
+                for b in range((P[u][j] + 1) // 4):
+                    if not np.array_equal(bits(mem.cache[u, b]), bits(refs[u].rows[b])):
+                        bad.append((r, u, j, f"compressed row {b} differs"))
+            last = P[u][adv[u] - 1]  # the committed ring the NEXT round reads
+            if not np.array_equal(bits(mem.ring[mem.idx(u, last)]), bits(refs[u].ring_after[last])):
+                bad.append((r, u, adv[u] - 1, "committed ring group differs"))
+            n[u] += adv[u]
+    return bad
+
+
+@pytest.mark.parametrize("W", [2, 3, 4, 5, 8])
+@pytest.mark.parametrize("seed", range(4))
+def test_k2_memory_model_equals_the_sequential_reference_over_rounds(W, seed):
+    """>= 64 accept / reject rounds, two users with different advances, lanes executed in a random order, only group (n - 1) & 15 seeded the way prefill does: every accepted lane's visible compressed
+    rows and every committed ring group equal W sequential single-row calls, bit for bit (-0 canonicalized, inf propagated)."""
+    assert run_rounds(W, 64, seed) == []
+
+
+def test_the_round_check_has_teeth():
+    """Seeding the wrong group, or running the legacy shared ring (qsa_wide.round_legacy: rejected rows patch the one ring), is caught by the same kind of comparison."""
+    assert any(run_rounds(8, 64, s, seed_groups="wrong") for s in range(3))
+    assert any(qw.hazard_cases(W, "legacy", rounds=64, seeds=3) for W in (3, 5, 8))
+
+
+def test_ring_index_is_the_group_major_layout():
+    chain = NS(ring_pos=True, s=NS(users=4))
+    assert [qs.QsaChipStock.ring_index(chain, u, p) for u, p in ((0, 0), (3, 0), (1, 15), (2, 16), (2, 37), (0, -1))] == [0, 3, 61, 2, 5 * 4 + 2, 15 * 4]
+    assert qs.QsaChipStock.ring_index(NS(ring_pos=False, s=NS(users=4)), 3, 77) == 3  # off: the user's one ring
+
+
+def test_qsa_prefill_reads_and_writes_the_ring_through_ring_index():
+    """The prefill closure (needs a device to run) keys the chunk's ring read by the position before the chunk and the write by its last position (pinned text of ``QsaPrefill``)."""
+    src = (TTNN / "qsa_prefill.py").read_text()
+    assert "(0, ring_index(p0 - 1), 0, 0)" in src and "ring_index(p0 + t - 1) * TILE" in src
+    assert "int(chain.ring.shape[1]) * TILE" in src  # the flat view spans every snapshot group
+
+
+@pytest.mark.parametrize("n", [1, 3, 4, 5, 16, 17, 4097])
+def test_contract_snapshot_hands_off_the_group_after_position_n_minus_1(n):
+    """``contract.snapshot`` on a K2 chain ([1, 16 groups x pool users, 32, .]) returns the ring AFTER position n - 1 of the lane's slot: the group (n - 1) & 15, not the first / user-major slice."""
+    model, per_dev, h, pool = fake_v2_model()
+    model.layers[1].mix.chain.ring_pos = True
+    for d in range(4):
+        g = torch.arange(16, dtype=torch.float32).reshape(16, 1, 1, 1) * 100 + torch.arange(pool, dtype=torch.float32).reshape(1, pool, 1, 1) + 10 * d
+        per_dev[d]["qring"] = g.expand(16, pool, 32, 3).reshape(1, 16 * pool, 32, 3).contiguous()
+    read = lambda t, d: per_dev[d][t]  # noqa: E731
+    for lane, pair in ((1, 0), (5, 1)):
+        s = ct.snapshot(model, lane, n, read, devices=4, qusers=h, p3=True, v2=True, pool_users=pool)
+        for d in range(4):
+            if d // 2 == pair:
+                assert torch.all(s[f"qsa_index_ring[3]@{d}"] == ((n - 1) % 16) * 100 + lane % h + 10 * d), (n, lane, d)
 
 
 # ------------------------------------------------------------------------------------------------------------------------ flags / caps
@@ -105,9 +241,14 @@ def test_flag_off_is_unchanged():
         assert msg.startswith(f"rows_per_user 1|2 with at most 32 lanes, got {rpu} x 2"), msg
 
 
-def test_rows34_cap_is_unchanged(monkeypatch):
+def test_rows34_cap_is_4_and_needs_k2(monkeypatch):
+    """ROWS34 alone no longer runs rpu 3 / 4 on the shared 4-slot ring (the next block-completion row is corrupted after a rejection): it refuses at build until K2 is set."""
     monkeypatch.setenv(qsa_flag.ENV_ROWS34, "1")
     assert qsa_flag.max_rows_per_user() == 4 and not qsa_flag.index_k2_on()
+    qsa_flag.check_rows_per_user(2, 4, 32)
+    for rpu in (3, 4):
+        refused(lambda: qsa_flag.check_rows_per_user(rpu, 2, 32), "needs the K2 index program")
+    monkeypatch.setenv(qsa_flag.ENV_K2, "1")
     qsa_flag.check_rows_per_user(4, 4, 32)
     refused(lambda: qsa_flag.check_rows_per_user(5, 2, 32))
 
@@ -127,19 +268,34 @@ def test_rows8_cap_and_k2_requirement(wide):
         refused(lambda: qw.check_rows(rpu, users))
 
 
-def test_rpu_over_4_needs_k2(monkeypatch):
+def test_rpu_over_2_needs_k2(monkeypatch):
     monkeypatch.setenv(qw.ENV_ROWS8, "1")
-    monkeypatch.setenv(qw.ENV_K2, "0")
+    monkeypatch.setenv(qw.ENV_K2, "0")  # an explicit 0 wins over the ROWS8 implication
     assert qsa_flag.max_rows_per_user() == 8 and not qsa_flag.index_k2_on()
-    qsa_flag.check_rows_per_user(4, 4, 32)
-    refused(lambda: qsa_flag.check_rows_per_user(5, 3, 32), "needs the K2 index program")
-    refused(lambda: qw.check_rows(8, 2), "needs the K2 index program")
-    assert qw.ring_pos_required(5) and not qw.ring_pos_required(4)
+    qsa_flag.check_rows_per_user(2, 8, 32)
+    for rpu in (3, 4, 5, 8):
+        refused(lambda: qsa_flag.check_rows_per_user(rpu, 2, 32), "needs the K2 index program")
+        refused(lambda: qw.check_rows(rpu, 2), "needs the K2 index program")
+    assert qw.ring_pos_required(3) and not qw.ring_pos_required(2)
 
 
-def test_wide_env_implies_rows8(monkeypatch):
-    monkeypatch.setenv("QWEN4_WIDE", "8")
-    assert qw.rows_cap() == 8 and qw.k2_on() is False  # the width flag lifts the cap; K2 itself is ROWS8 / explicit
+def test_chain_refuses_a_shared_ring_at_rpu_3_or_more(monkeypatch):
+    """A chain built with the flag on but WITHOUT ring_pos (explicit kwarg) must not run the shared 4-slot ring at rpu >= 3; without the fused index tail it is refused as before."""
+    monkeypatch.setenv(qw.ENV_ROWS8, "1")
+    s = qs.QsaShape(2048, 8, 1, 256, 64, 4, 128, 4, 2048, 2, CTX, 2112)
+    refused(lambda: qs.QsaChipStock(None, None, s, 0, rows_per_user=4, fused=True, idx_tail=True), "runs the K2 index program only")
+    refused(lambda: qs.QsaChipStock(None, None, s, 0, rows_per_user=4, fused=False, idx_tail=False), "needs the fused chain")
+
+
+def test_wide_env_implies_rows8_and_k2(monkeypatch):
+    for w in ("4", "8"):
+        monkeypatch.setenv("QWEN4_WIDE", w)
+        assert qw.rows_cap() == 8 and qw.k2_on() and qsa_flag.index_k2_on() and qsa_flag.chain_options()["ring_pos"] is True
+        for rpu in (3, 4, 8):
+            qsa_flag.check_rows_per_user(rpu, 2 if rpu == 8 else 4, 32)
+    monkeypatch.setenv(qw.ENV_K2, "0")  # explicit 0 wins: rpu >= 3 then refuses
+    assert not qw.k2_on()
+    refused(lambda: qsa_flag.check_rows_per_user(4, 4, 32), "needs the K2 index program")
 
 
 # ------------------------------------------------------------------------------------------------------------------------ rpu 8 lane tables
@@ -331,3 +487,11 @@ def test_gd1_readout_grades_pass_iterate_stop():
     assert g.verdict({"k2_r8": 300.0})["c"] == "MISSING" and g.verdict(dict(cells, k0_r2=base + 13.2))[
         "k2_saving_us"
     ] == pytest.approx(13.2)
+
+
+def test_paged_kv_extra_covers_a_wide_round():
+    """``paged_kv.from_options`` keeps ``wide_extra(mtp_k)`` rows past a request's last token: EXTRA (2) at k = 1, 1 + k beyond (a W = k + 1 round writes up to position n + W - 2)."""
+    assert [paged_kv.wide_extra(k) for k in (1, 2, 3, 7)] == [2, 3, 4, 8]
+    assert all(paged_kv.wide_extra(k) >= 1 + k for k in range(1, 8))
+    kv = paged_kv.PagedKV(4, 4, 8 * paged_kv.PAGE, extra=paged_kv.wide_extra(7))
+    assert kv.extra == 8 and paged_kv.PagedKV(4, 4, 8 * paged_kv.PAGE).extra == paged_kv.EXTRA

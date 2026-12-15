@@ -37,7 +37,7 @@ MAX_W = I.MAX_W  # 8
 LANES_PER_PAIR = I.LANES_PER_PAIR  # 16
 TILE = 32
 
-ENV_ROWS8 = "QWEN4_QSA_ROWS8"  # default OFF: rows_per_user up to 8 (needs the K2 index program for rpu > 4, see ``ring_pos_required``)
+ENV_ROWS8 = "QWEN4_QSA_ROWS8"  # default OFF: rows_per_user up to 8 (implies the K2 index program, which rpu > 2 requires: ``ring_pos_required``)
 ENV_K2 = "QWEN4_QSA_INDEX_K2"  # default OFF: the lane-parallel position-keyed index program (RING_POS)
 
 
@@ -53,17 +53,22 @@ def rows_cap(env=None) -> int:
 
 
 def k2_on(env=None) -> bool:
+    """``QWEN4_QSA_INDEX_K2``: explicit 1 / 0 wins; unset = on when ``QWEN4_QSA_ROWS8=1`` or ``QWEN4_WIDE`` is set (the wide round), else off.  ``QWEN4_QSA_ROWS34`` alone does NOT imply it:
+    rpu 3 / 4 then fails at build (``ring_pos_required``)."""
     e = os.environ if env is None else env
-    return e.get(ENV_K2, "0") == "1" or (e.get(ENV_ROWS8, "0") == "1" and e.get(ENV_K2) != "0")
+    if e.get(ENV_K2) in ("0", "1"):
+        return e[ENV_K2] == "1"
+    return e.get(ENV_ROWS8, "0") == "1" or I.wide_from_env(e) is not None
 
 
 def ring_pos_required(rpu: int) -> bool:
-    """rpu >= 5 can never run on the 4-slot ring (a round's rows alias their own block's slots even before any rejection): K2 is mandatory there."""
-    return rpu > RING_SLOTS
+    """rpu >= 3 cannot run on the shared 4-slot ring (``hazard_cases``: a rejected row overwrites a true key of the open block and the next block completion pools it; rpu >= 5 even aliases inside one
+    round): K2 is mandatory from rpu 3 (only the 2 rows of today's MTP k = 1 round are safe)."""
+    return rpu > 2
 
 
 def check_rows(rpu: int, users_per_pair: int, cap: int | None = None, k2: bool | None = None) -> None:
-    """``qsa_flag.check_rows_per_user`` for the wide cap: rpu in 1..cap, lanes of a pair <= 16, rpu > 4 only with K2."""
+    """``qsa_flag.check_rows_per_user`` for the wide cap: rpu in 1..cap, lanes of a pair <= 16, rpu > 2 only with K2."""
     cap = rows_cap() if cap is None else cap
     k2 = k2_on() if k2 is None else k2
     if rpu not in range(1, cap + 1) or users_per_pair * rpu > LANES_PER_PAIR:
@@ -71,7 +76,9 @@ def check_rows(rpu: int, users_per_pair: int, cap: int | None = None, k2: bool |
             f"rows_per_user 1..{cap} with at most {LANES_PER_PAIR} lanes per pair, got {rpu} x {users_per_pair}"
         )
     if ring_pos_required(rpu) and not k2:
-        raise ValueError(f"rows_per_user {rpu} > {RING_SLOTS} needs the K2 index program ({ENV_K2}=1)")
+        raise ValueError(
+            f"rows_per_user {rpu} > 2 needs the K2 index program ({ENV_K2}=1): the shared 4-slot index ring corrupts the next block-completion row after a rejection"
+        )
 
 
 def lanes_of_user(cfg: I.Cfg, pair: int, i: int) -> list[int]:
@@ -187,38 +194,6 @@ def hazard_cases(W: int, mode: str = "legacy", rounds: int = 40, seeds: int = 40
     for s in range(seeds):
         out += [(s,) + b for b in run_trace(mode, W, rounds, seed=s)]
     return out
-
-
-# ---------------------------------------------------------------------------------------------------------------------------- numeric twin of the index pass (the sim / chip rung's expected values)
-def _canon(row: np.ndarray) -> np.ndarray:
-    return np.where(row == 0, np.float32(0.0), row)  # -0.0 -> +0.0 (the SFPU one-hot select rule of the ring patch)
-
-
-def index_pass_legacy(ring0: np.ndarray, raw: np.ndarray, P) -> tuple:
-    """K1 numeric reference: ring0 [4, D] f32 (the committed ring), raw [W, D] (the lanes' raw keys, lane order), P [W] positions.  Returns (pooled [W, D] = 0.25 * column sum of the ring after
-    lane j's patch, ring_after [W, 4, D])."""
-    ring = ring0.astype(np.float32).copy()
-    pooled, after = [], []
-    for j in range(len(P)):
-        ring[int(P[j]) % RING_SLOTS] = _canon(raw[j].astype(np.float32))
-        pooled.append(np.float32(0.25) * ring.sum(axis=0, dtype=np.float32))
-        after.append(ring.copy())
-    return np.stack(pooled), np.stack(after)
-
-
-def index_pass_k2(groups: np.ndarray, user_first_pos: int, raw: np.ndarray, P) -> tuple:
-    """K2 numeric reference (what each lane core computes on its own): ``groups`` [16, 4, D] f32 (the user's snapshot groups), read group (P_first - 1) & 15, patch lanes 0..j in order, snapshot
-    written to group P_j & 15.  Returns (pooled [W, D], snapshots [W, 4, D], written group ids [W]); bit-equal to ``index_pass_legacy`` by construction (same patch order).
-    """
-    base = groups[(user_first_pos - 1) % RING_GROUPS].astype(np.float32)
-    pooled, snaps = [], []
-    for j in range(len(P)):
-        s = base.copy()
-        for i in range(j + 1):
-            s[int(P[i]) % RING_SLOTS] = _canon(raw[i].astype(np.float32))
-        pooled.append(np.float32(0.25) * s.sum(axis=0, dtype=np.float32))
-        snaps.append(s)
-    return np.stack(pooled), np.stack(snaps), np.array([int(q) % RING_GROUPS for q in P])
 
 
 def cache_write_lanes(P) -> list:

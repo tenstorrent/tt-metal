@@ -19,6 +19,7 @@ SENT, CTX = qs.SENT, 8320
 @pytest.fixture
 def on(monkeypatch):
     monkeypatch.setenv(qsa_flag.ENV_ROWS34, "1")
+    monkeypatch.setenv(qsa_flag.ENV_K2, "1")  # rpu 3 / 4 refuses at build without the K2 index program (K-D F1)
 
 
 def _inputs(users, live, rpu, row0=0):

@@ -29,7 +29,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import ksplit as ksp
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_layout, kv_pool
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import kv_quant_ref as kq
-from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx, qsa_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx, qsa_flag, qsa_wide
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_stock import (  # dm = main's decode_matmul.py loaded in place
     DTYPES,
     dm,
@@ -585,6 +585,10 @@ class QsaChipStock:
         self.ring_pos = bool(ring_pos) and fused and idx_tail and rows_per_user > 1
         if self.ring_pos:
             self.one_index = False
+        if rows_per_user > 2 and not self.ring_pos:  # (the flag check passed, but K2 needs the fused chain with the index tail: never fall back to the shared 4-slot ring at rpu >= 3)
+            raise ValueError(
+                f"rows_per_user {rows_per_user} > 2 runs the K2 index program only: it needs ring_pos=True with fused=True and idx_tail=True (got ring_pos={ring_pos}, fused={fused}, idx_tail={idx_tail})"
+            )
         self.index_programs = 0  # index_tail4 launches issued by the chain (tests / harness read it)
         # F-QSA (a) K-split (default OFF, QWEN4_QSA_KSPLIT=1): every lane = k virtual query tokens on 1/k of its selection (ksplit.py); the pool row is 544 wide
         # [V | ones | K], the sparse query [1, 32, lanes * k, 544], sparse_sdpa runs with the sink and v_dim 288, post_attention merges. k = 1 (e.g. 16 users
@@ -767,7 +771,7 @@ class QsaChipStock:
             self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
             self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
         self.ring = ttnn.from_torch(
-            torch.zeros(1, s.users * (qsa_q4.RING_GROUPS if self.ring_pos else 1), TILE, s.idx_dim).bfloat16(),
+            torch.zeros(1, s.users * (qsa_wide.RING_GROUPS if self.ring_pos else 1), TILE, s.idx_dim).bfloat16(),
             **tile_bf,
         )  # ring_pos: group g of user u = index g * users + u (group 0 = the legacy layout)
         self.staging = ttnn.from_torch(
@@ -820,7 +824,7 @@ class QsaChipStock:
     # ------------------------------------------------------------------ host <-> device
     def ring_index(self, user: int, pos: int) -> int:
         """Index along dim 1 of ``ring`` of the ring tile set of ``user`` AFTER position ``pos`` (K2 ``ring_pos``: snapshot group ``pos & 15``, index group * users + user; otherwise the user's one ring)."""
-        return (int(pos) & (qsa_q4.RING_GROUPS - 1)) * self.s.users + int(user) if self.ring_pos else int(user)
+        return (int(pos) & (qsa_wide.RING_GROUPS - 1)) * self.s.users + int(user) if self.ring_pos else int(user)
 
     def set_inputs(self, host: dict):
         for name, (t, dt, lay) in self.ksplit_host(host).items():
