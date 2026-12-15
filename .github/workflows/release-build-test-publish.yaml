@@ -179,6 +179,23 @@ jobs:
       sp-config: sc4
       release-ready-only: true
 
+  # CPU-only SC16 fabric tests marked release_ready in
+  # tests/pipeline_reorg/fabric_cpu_only_unit_tests.yaml. Runs against mock SC16
+  # cluster descriptors, so no SC16 hardware is needed.
+  fabric-cpu-sc16-tests:
+    needs: [build-artifact]
+    if: ${{ inputs.tag-version != '' && inputs.platform == inputs.main-platform }}
+    permissions:
+      contents: read
+      packages: read
+    secrets: inherit
+    uses: ./.github/workflows/fabric-cpu-only-tests-impl.yaml
+    with:
+      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
+      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      release-ready-only: true
+
   # Run-level aggregate of per-job AI summaries from release-demo-tests-impl.
   # expected-jobs is the union of single-host and exabox multihost legs so a
   # missing ai_job_summary artifact is reconciled as INFRA_FAILURE.

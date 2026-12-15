@@ -22,11 +22,16 @@ on:
       wheel-artifact-name:
         required: true
         type: string
+      release-ready-only:
+        required: false
+        type: boolean
+        default: false
+        description: "Run only tests marked release_ready"
 jobs:
   load-test-matrix:
     runs-on: ubuntu-slim
     outputs:
-      matrix: ${{ steps.build-matrix.outputs.matrix }}
+      matrix: ${{ steps.filter-matrix.outputs.matrix }}
     env:
       TESTS_YAML_PATH: ${{ inputs.tests-yaml-path }}
     steps:
@@ -62,6 +67,19 @@ jobs:
           enabled-skus: "${{ inputs.runs-on-sku }}"
           sku-config: ./.github/sku_config.yaml
           event: ${{ github.event_name }}
+
+      - name: Filter tests by release_ready
+        id: filter-matrix
+        env:
+          MATRIX: ${{ steps.build-matrix.outputs.matrix }}
+          RELEASE_READY_ONLY: ${{ inputs.release-ready-only }}
+        run: |
+          if [ "$RELEASE_READY_ONLY" = "true" ]; then
+            MATRIX=$(echo "$MATRIX" | jq -c '[.[] | select(.release_ready == true)]')
+          fi
+          echo "matrix<<EOF" >> $GITHUB_OUTPUT
+          echo "$MATRIX" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
 
   fabric-cpu-unit-tests:
     needs: load-test-matrix

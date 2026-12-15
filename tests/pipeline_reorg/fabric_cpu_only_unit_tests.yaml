@@ -149,6 +149,7 @@
     cpu_medium:
       timeout: 5
   team: scaleout
+  release_ready: true
   budget_type: unit
   arch: wormhole_b0
   owner_id: U08RRAU5E15 # Ridvan Song
