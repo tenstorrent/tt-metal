@@ -200,6 +200,16 @@ class LockstepDrafter(Drafter):
         self.dlen[u] = p0 + n_real
 
     # -------------------------------------------------------------------------------------------------------------------------------- round
+    def _block(self, taps):
+        """The device part of a round after ``stage_round``: the D5 append of the taps rows (none when ``taps`` is None) and the block of every rank in lockstep -> HID [1, 1, 32, hidden]. Nothing here reads the host or
+        allocates a persistent object: a traced subclass captures exactly this (the selector merge that follows reads the host).
+        """
+        if taps is not None:
+            cat = cat_taps(taps, self.cfg)
+            for r in self.ranks:
+                r.append(cat, None)
+        return run_lockstep(self.ranks, None, None)
+
     def step(self, taps, rnd: RoundIn, k: int) -> DraftOutput:
         B, cfg = self.B, self.cfg
         if k not in iface.K_SET:
@@ -222,11 +232,7 @@ class LockstepDrafter(Drafter):
         ids[:, 0] = torch.as_tensor(x)
         for r in self.ranks:
             r.stage_round(T, ids.reshape(-1))
-        if taps is not None:
-            cat = cat_taps(taps, cfg)
-            for r in self.ranks:
-                r.append(cat, None)
-        hid = run_lockstep(self.ranks, None, None)
+        hid = self._block(taps)
         words = selector_lockstep(self.ranks, hid, x, k, read=False)
         self.last_hid = hid  # the block's hidden [1, 1, 32, hidden] (tests / the G-E1 style PCC checks read it)
         self.dlen += adv
