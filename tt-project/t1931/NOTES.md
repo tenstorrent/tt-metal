@@ -20,8 +20,9 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
 - Second encode in one job: kept rows `_reference_rows` are keyed by (pad flag, sha256 of the windowed waveform), not
   by the split: the same voice at the same window in one pipeline is not encoded again; another window is a new encode
   on the same encoder. An encoder built for the other split is evicted and rebuilt (`_prepare_audio_encoder`), CCL
-  buffers stay. Keep policy differs with the split on (kept encoder not loaded while denoise traces are active:
-  traces released first).
+  buffers stay. Keep policy: the same with split off and on on one galaxy (line 2512 differs only in a distributed
+  environment); a kept encoder that is not loaded while denoise traces are active releases the traces first, with
+  either split.
 - By design: no difference between off and on at any window. Proof in the tree before this task: only
   `test_audio_encode_as_the_pipeline_builds_it` (torch.equal at the full 604-hop random waveform) and task 1926's one
   10 s clip. Not tested before: content shorter than 604 hops, repeated encodes, shorter after longer, a rebuild.
@@ -41,16 +42,35 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
 - Kernel root build-a29b7b89691c (4th argument), host libraries build-91b739f8f40b, tree t1925/tree-c43101b15110.
 - Codes: 0 all builds done, 7 stopped on time (send again with the same tag; done builds are skipped), 6 failed.
 
+## Result of job 485 (broker job 485, yyz2-d30u08, tag parity; 00:24:57 to 00:26:24 PST; RC 0, 87 s)
+
+- Rows: `rows-parity.jsonl` (146 rows); table: `python3 tt-project/t1931/table1931.py tt-project/t1931/rows-parity.jsonl`.
+- split off against on: 38 of 38 equal, max abs 0.0, same hashes. Windows 1.9, 2.125, 3.29 (105333 samples, not a
+  whole hop), 3.8, 5.125, 6.625, 10.125 (control, male0, hash a7830e316d80304b) and 15.1 s.
+- repeated encode (same voice twice and a third time, a shorter window after a longer one, both splits): 18 of 18 equal.
+- encoder built again after the other split: 10 of 10 equal.
+- pad to a whole hop against pad to 604 hops (not a split comparison; the pipeline always pads to 604): 0 of 14 equal,
+  only the last 11-12 kept rows differ (max abs 1.56-2.55), the same numbers with off and on.
+- times: encode median 0.692 s off, 0.133 s on; build 9.3-10.5 s; first encode 1.57 s off, 2.49 s on; 0 kernels
+  compiled (1021/1021 hits); queue 249.8 s behind the broker's health gate; host load 32.0 at start, 42.2 at end.
+
+## Open: the serving project's 2+2 difference (not the encoder's maths)
+
+- Candidate, from reading (unproven): with the split on `_t_neighbor_pad` (layers/audio_ops.py) exchanges halos through
+  `CCLManager.get_np_ping_pong_buffer` (parallel/manager.py): buffers per shape, allocated on first use and zero-filled
+  once ("neighbor_pad relies on zeroed boundary-pad regions, so this buffer must be zero-initialized."). With the split
+  off it uses fresh `ttnn.zeros` + concat. If those buffers are allocated after a denoise trace was captured, a later
+  trace replay may overwrite them, and the next encode (2+2: a second window after a denoise) reads garbage in the
+  boundary pad. One-pass clips encode once, so they stay equal. The encoder-only job has no traces and cannot show it.
+- Second job (poison, encoder only): in an on build, after normal encodes, fill every ("np", ...) buffer of the audio CCL
+  manager with a non-zero value, encode again, compare with the rows before and with off. Different rows = the buffers'
+  boundary pad is not rewritten per call = the fault is possible; equal rows clear the halo buffers.
+
 ## State
 
-- 00:21 PST: broker job 485 on yyz2-d30u08 (tag parity, budget 570) sent with `ttp detach t1931-parity` (log and rc in
-  run folder 7622; check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7622/t1931-parity.rc`).
-  Queued behind the broker's health gate (Quad's job 484 yielded 00:21).
-- Read: `ssh yyz2-d30u08 cat /mnt/raid/smarton/fasth3-d30u08/t1931/out/parity/rows.jsonl > <local>` then
-  `python3 tt-project/t1931/table1931.py <local>`; job log `out/parity/job.log`.
-- Code 7 (stopped on time): send the same command again with the same tag (done builds are skipped).
-- Then: notes `ROWS voice split parity: ...` and `ROWS voice split parity, times: ...`, the reply
-  `ttp note --reply e16d18e49f772bd9`, result.json (cells control-10s, short-windows, uneven-length, repeated-encode,
-  answer-sent; `message` = the chat answer; no_push).
-- /dev/shm temp files of the read: deleted 00:22 PST.
+- 00:27 PST: job 485 read, rows and broker state committed (57069037a147).
+- Next: notes `ROWS voice split parity: ...` and `ROWS voice split parity, times: ...`; the poison job if time allows
+  (tag poison, same send.sh path); the reply `ttp note --reply e16d18e49f772bd9`; result.json (cells control-10s,
+  short-windows, uneven-length, repeated-encode, answer-sent; `message` = the chat answer; no_push).
+- /dev/shm temp files of the read (.t1931-pipe.py, .t1931-aops.py, .t1931-mgr.py): delete before the hand-off.
 - Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).
