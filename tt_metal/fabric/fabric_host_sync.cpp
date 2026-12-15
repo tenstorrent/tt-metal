@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <span>
 #include <string>
@@ -62,7 +63,11 @@ void cancel_best_effort(const RequestPtr& req) noexcept {
     }
     try {
         req->cancel();
-    } catch (...) {}
+    } catch (const std::exception& e) {
+        log_warning(tt::LogFabric, "Fabric host sync: failed to cancel pending MPI request: {}", e.what());
+    } catch (...) {
+        log_warning(tt::LogFabric, "Fabric host sync: failed to cancel pending MPI request (unknown exception)");
+    }
 }
 
 // Cancels any still-active requests on scope exit. Declare after the buffers those requests reference

@@ -235,10 +235,10 @@ TEST(FabricHostSyncTest, RootRankStuck) {
     };
 
     world->barrier();
-    // Only run the test for non-root ranks, and expect that the root rank timed out waiting for all peers.
+    // Only run the test for non-root ranks and expect non-root ranks to time out waiting for the root rank.
     if (rank != 0) {
         const auto result = run_expecting_throw(*comm, "root-stuck", kConfig);
-        ASSERT_TRUE(result.threw) << "rank " << rank << " should have timed out";
+        EXPECT_TRUE(result.threw) << "rank " << rank << " should have timed out";
         EXPECT_GE(result.elapsed.count(), kConfig.hard_timeout.count()) << "rank " << rank << " threw before hard_timeout";
         EXPECT_NE(result.message.find("root-stuck"), std::string::npos) << result.message;
         EXPECT_NE(result.message.find("rank 0"), std::string::npos) << result.message;
