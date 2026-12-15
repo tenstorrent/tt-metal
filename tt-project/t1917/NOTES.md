@@ -611,7 +611,7 @@ Exact next steps (next wake, by `bash tt-project/t1917/wake1917b.sh <cap>`):
 3. When R3 has four forwards: the final latent three ways. Then ROWS.md + the side-by-side sheet under /home/smarton/fasth3/private/t1917/,
    `ttp obligation receipt o942`, hand off done. Budget left for the task at 20:00 PST: about $34.
 
-## 20:15 PST 12-14: run 7581 hand-off (read this first; it follows the 20:00 PST section)
+## 20:02 PST 12-14: run 7581 hand-off (read this first; it follows the 20:00 PST section)
 
 Three detached jobs post rows by themselves; the task wakes only on an error or for the table.
 - `t1917-r4b` (run 7581, `sendr4b.sh`): waits for watcher r4 (`runs/7574/t1917-fw2-r4.rc` = 0, about 23:46 PST), links
