@@ -15,6 +15,7 @@
 #include <nanobind/stl/variant.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/eltwise/unary/unary_composite.hpp"
 #include "ttnn/types.hpp"
@@ -860,12 +861,28 @@ void bind_tanh_like(nb::module_& mod) {
             nb::arg("sub_core_grids") = nb::none()});
 }
 
+// Warn Python callers, then call the deprecated C++ ttnn::sigmoid_accurate until its removal.
+Tensor sigmoid_accurate_with_deprecation_warning(
+    const Tensor& input,
+    bool fast_and_approximate_mode,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    ttnn::warn_deprecated(
+        "ttnn.sigmoid_accurate",
+        "ttnn.sigmoid (with mode=ttnn.SigmoidMode.AccurateWithFastExp for fast_and_approximate_mode=True)");
+    return ttnn::sigmoid_accurate(
+        input, fast_and_approximate_mode, memory_config, optional_output_tensor, sub_core_grids);
+}
+
 void bind_sigmoid_accurate(nb::module_& mod) {
     auto doc = fmt::format(
         R"doc(
-        Deprecated in favor of ttnn.sigmoid.
-
         Applies {0} to :attr:`input_tensor` element-wise.
+
+        .. deprecated:: 0.84
+           Use ``ttnn.sigmoid`` instead. Callers that passed ``fast_and_approximate_mode=True``
+           use ``ttnn.sigmoid`` with ``mode=ttnn.SigmoidMode.AccurateWithFastExp``.
 
         .. math::
             \mathrm{{output\_tensor}}_i = \verb|{0}|(\mathrm{{input\_tensor}}_i)
@@ -899,7 +916,7 @@ void bind_sigmoid_accurate(nb::module_& mod) {
     ttnn::bind_function<"sigmoid_accurate">(
         mod,
         doc.c_str(),
-        &ttnn::sigmoid_accurate,
+        &sigmoid_accurate_with_deprecation_warning,
         nb::arg("input_tensor"),
         nb::arg("fast_and_approximate_mode") = false,
         nb::kw_only(),
@@ -923,7 +940,7 @@ void bind_gelu(nb::module_& mod) {
             variant (ttnn.GeluVariant, optional): Select GELU implementation. Defaults to `GeluVariant.Accurate`.
                 - `Accurate`: piecewise CDF (BF16) or FP32 erf — matches torch.nn.functional.gelu (exact).
                 - `FastLut`: 6-segment piecewise-linear LUT — fastest, ~1% absolute error.
-                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))) in FP32 — matches torch.nn.functional.gelu(approximate="tanh").
+                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), as torch.nn.functional.gelu(approximate="tanh"); FP32 on Wormhole and with FP32 DEST accumulation, a fitted BF16 kernel (below 1 BF16 ULP, except 0 at inputs at or below -10.0625 and results within 2^-12 above the smallest normal) on Blackhole with BF16 DEST, so Wormhole and Blackhole give different bits there.
             fast_and_approximate_mode (bool, optional): Legacy alias. `True` maps to `variant=FastLut`, `False` to `variant=Accurate`. Defaults to `False`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
@@ -956,7 +973,11 @@ void bind_gelu(nb::module_& mod) {
             .value(
                 "Tanh",
                 GeluVariant::TANH,
-                "FP32 Hendrycks tanh approximation. Matches torch.nn.functional.gelu(approximate=\"tanh\").");
+                "Hendrycks tanh approximation, as torch.nn.functional.gelu(approximate=\"tanh\"). FP32 on Wormhole and "
+                "with FP32 DEST accumulation; a fitted BF16 kernel (below 1 BF16 ULP, except 0 at inputs at or below "
+                "-10.0625 "
+                "and results within 2^-12 above the smallest normal) on Blackhole with BF16 DEST, so "
+                "the two boards give different bits there.");
 
     ttnn::bind_function<"gelu">(
         mod,
@@ -1012,7 +1033,10 @@ void bind_geglu(nb::module_& mod) {
                 - `FastLut`: 6-segment piecewise-linear lookup table. Fastest and least accurate; over the
                   normal BF16 range the absolute error reaches 0.024 near zero, and every input at or below
                   -3 returns exactly 0.
-                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))) evaluated in FP32.
+                - `Tanh`: 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))), evaluated in FP32 on Wormhole and with FP32
+                  DEST accumulation. On Blackhole with BF16 DEST a fitted BF16 kernel computes it, below 1 BF16 ULP
+                  of the exact value except 0 at inputs at or below -10.0625 and results within 2^-12 above the
+                  smallest normal, so Wormhole and Blackhole give different bits there.
 
         Returns:
             ttnn.Tensor: the output tensor.
@@ -1551,13 +1575,13 @@ void py_module(nb::module_& mod) {
         &ttnn::gez,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ >= 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"gtz">(
         mod,
         &ttnn::gtz,
         R"doc(\mathrm{{output\_tensor}}_i= (\mathrm{{input\_tensor_i\ > 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"i0">(
         mod,
         &ttnn::i0,
@@ -1606,7 +1630,7 @@ void py_module(nb::module_& mod) {
         &ttnn::lez,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ <= 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"logical_not">(
         mod,
         &ttnn::logical_not,
@@ -1618,7 +1642,7 @@ void py_module(nb::module_& mod) {
         &ttnn::ltz,
         R"doc(\mathrm{{output\_tensor}}_i = (\mathrm{{input\_tensor_i\ < 0}}))doc",
         "",
-        R"doc(BFLOAT16, BFLOAT8_B, INT32)doc");
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT32)doc");
     bind_unary_operation_subcoregrids<"neg">(
         mod,
         &ttnn::neg,
@@ -1974,9 +1998,9 @@ void py_module(nb::module_& mod) {
         R"doc(BFLOAT16, BFLOAT8_B, FLOAT32, INT32, UINT16 (range: 0 - 65535), UINT32 (range: 0 - 4294967295))doc");
     bind_unary_composite_2param<"normalize_global", &ttnn::normalize_global>(
         mod,
-        R"doc(Performs normalize_global function on :attr:`input_tensor`.)doc",
+        R"doc(Normalizes :attr:`input_tensor` over all of its elements as :math:`(x - \mu) / \sigma`, where :math:`\mu` and :math:`\sigma` are the mean and the population standard deviation over N, C, H and W. Both divide by the logical element count, so tile padding is not counted. The input must be rank 4; the output has the input's shape and dtype, in TILE layout.)doc",
         "",
-        R"doc(BFLOAT16, FLOAT32)doc",
+        R"doc(BFLOAT16, BFLOAT8_B, FLOAT32)doc",
         R"doc(ROW_MAJOR, TILE)doc");
 
     bind_unary_clip(mod);
@@ -2149,7 +2173,7 @@ void py_module(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
+            dtype (ttnn.DataType): output data type. Must have the same bit size as input dtype. Supported pairs: UINT16 <-> BFLOAT16 (both 16 bits), UINT32 <-> FLOAT32 (both 32 bits), INT32 <-> FLOAT32 (both 32 bits), UINT32 <-> INT32 (both 32 bits).
 
         Keyword args:
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.

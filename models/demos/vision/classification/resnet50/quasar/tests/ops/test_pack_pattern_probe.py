@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import ttnn
+from models.common.utility_functions import is_quasar
 
 # (in_h, in_w, C, kernel, stride, padding, id)
 CONFIGS = [
@@ -39,6 +40,7 @@ CONFIGS = [
 # validate_buffer_desc rejects (z=4 requires y_dim=16). Not resnet-used; xfail until the LLK adds tiny-tile
 # (z=1) SrcA support for the reduce-col strided tilize (strict=False so a later XPASS is visible).
 _QSR_2X2_XFAIL = pytest.mark.xfail(
+    condition=is_quasar(),
     reason="face_r_dim=4/num_faces=4 (2x2 window) unsupported on Quasar; awaiting LLK tiny-tile reduce support",
     strict=False,
 )

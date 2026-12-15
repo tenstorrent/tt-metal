@@ -13,20 +13,14 @@
 
 #include "ccl_host_datastructures.hpp"
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/math.hpp>
-#include "tt-metalium/hal.hpp"
+#include <tt-metalium/utils/math.hpp>
+#include "tt-metalium/discovery/hal.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/distributed/types.hpp"
 
 namespace ttnn::ccl {
-
-bool is_fabric_2d() {
-    const auto fabric_config = tt::tt_fabric::GetFabricConfig();
-
-    return fabric_config == tt::tt_fabric::FabricConfig::FABRIC_2D;
-}
 
 std::optional<ttnn::DeviceComputeKernelConfig> resolve_fp32_acc_compute_kernel_config(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config, tt::tt_metal::DataType input_dtype) {
@@ -201,7 +195,9 @@ bool is_axis_wrap_wired(const tt::tt_metal::distributed::MeshDevice& mesh_device
 }
 
 tt::tt_fabric::Topology get_axis_topology(
-    const Tensor& tensor, tt::tt_fabric::FabricConfig fabric_config, uint32_t axis) {
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricConfig fabric_config,
+    uint32_t axis) {
     // Whether the fabric wraps this axis into a ring/torus.
     const bool fabric_is_2d = ::tt::tt_fabric::is_2d_fabric_config(fabric_config);
     bool axis_can_wrap;
@@ -219,8 +215,13 @@ tt::tt_fabric::Topology get_axis_topology(
 
     // The torus flags name a fabric axis. A view axis can be a permutation of it, so the flag alone
     // says nothing about this axis: only a wired closing link makes it a ring.
-    const bool axis_is_ring = axis_can_wrap && is_axis_wrap_wired(*tensor.device(), axis);
+    const bool axis_is_ring = axis_can_wrap && is_axis_wrap_wired(mesh_device, axis);
     return axis_is_ring ? tt::tt_fabric::Topology::Ring : tt::tt_fabric::Topology::Linear;
+}
+
+tt::tt_fabric::Topology get_axis_topology(
+    const Tensor& tensor, tt::tt_fabric::FabricConfig fabric_config, uint32_t axis) {
+    return get_axis_topology(*tensor.device(), fabric_config, axis);
 }
 
 tt::tt_fabric::Topology get_usable_topology(
@@ -529,14 +530,14 @@ ccl::EriscDatamoverBuilder create_erisc_datamover_builder(
     ccl::EriscDataMoverBufferSharingMode buffer_sharing_mode,
     ccl::EriscDataMoverTerminationMode termination_mode) {
     ccl::EriscDatamoverConfig config;
-    TT_ASSERT(num_channels > 0);
+    TT_FATAL(num_channels > 0, "num_channels should be positive but is zero");
     std::vector<uint32_t> edm_sem_addresses(num_channels, 0);
     std::vector<uint32_t> edm_buffer_addresses(num_channels, 0);
 
     uint32_t edm_sem_addr = config.get_semaphores_base_address(num_channels);
     uint32_t edm_buffer_addr = config.get_buffers_base_address(num_channels);
-    TT_ASSERT(edm_sem_addr > 0);
-    TT_ASSERT(edm_buffer_addr > 0);
+    TT_FATAL(edm_sem_addr > 0, "edm_sem_addr should be positive but is zero");
+    TT_FATAL(edm_buffer_addr > 0, "edm_buffer_addr should be positive but is zero");
     const uint32_t channel_buffer_size = config.compute_buffer_size(num_channels, num_buffers_per_channel, page_size);
     for (std::size_t c = 0; c < num_channels; ++c) {
         edm_sem_addresses.at(c) = edm_sem_addr;
@@ -573,13 +574,13 @@ RingReduceScatterBaseTensorSlicer<DERIVED_SLICER_T>::RingReduceScatterBaseTensor
     uint32_t max_slice_size_in_bytes,
     uint32_t half_cb_n_pages) :
     LegacyCclTensorSlicer() {
-    TT_ASSERT(max_slice_size_in_bytes > 0);
+    TT_FATAL(max_slice_size_in_bytes > 0, "max_slice_size_in_bytes should be positive but is zero");
     TT_ASSERT(input_tensor.padded_shape().rank() == 4);
     this->row_major = input_tensor.layout() == Layout::ROW_MAJOR;
     this->slice_dim_is_width = input_tensor.padded_shape().rank() - 1 == slice_dim;
     this->is_sharded = input_tensor.is_sharded();
 
-    this->input_page_size = input_tensor.buffer()->page_size();
+    this->input_page_size = input_tensor.mesh_buffer().page_size();
     log_trace(tt::LogOp, "input_page_size={}", input_page_size);
     if (row_major) {
         this->num_cols = input_tensor.padded_shape()[-1];
@@ -599,7 +600,11 @@ RingReduceScatterBaseTensorSlicer<DERIVED_SLICER_T>::RingReduceScatterBaseTensor
              i++) {
             num_tiles_y *= input_tensor.padded_shape()[i];
         }
-        TT_ASSERT(num_tiles_x >= ring_size);
+        TT_FATAL(
+            num_tiles_x >= ring_size,
+            "num_tiles_x ({}) should be at least as large as ring_size ({}) but isn't",
+            num_tiles_x,
+            ring_size);
         this->tensor_slice_shape.x = slice_dim == 3 ? (num_tiles_x / ring_size) : num_tiles_x;
         this->tensor_slice_shape.y = slice_dim != 3 ? num_tiles_y / ring_size : num_tiles_y;
     }
@@ -696,7 +701,11 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::compute_worker_slice_offs
     for (const tt_xy_pair& worker_slice_shape : worker_slice_shapes) {
         worker_slice_offsets.emplace_back(offset_x, offset_y);
 
-        TT_ASSERT(offset_y < tensor_slice_shape.y);
+        TT_FATAL(
+            (worker_slice_shape.x == 0 && worker_slice_shape.y == 0) || offset_y < tensor_slice_shape.y,
+            "offset_y ({}) should be less than tensor_slice_shape.y ({}) but isn't",
+            offset_y,
+            tensor_slice_shape.y);
         offset_x += worker_slice_shape.x;
         if (offset_x < tensor_slice_shape.x) {
             first_in_row = false;
@@ -779,8 +788,18 @@ RingReduceScatterBaseTensorSlicer<DERIVED_SLICER_T>::create_worker_slice_shapes_
 
     TT_ASSERT(num_elems_accounted_for == tensor_slice_shape_in_elems.x * tensor_slice_shape_in_elems.y);
     for (auto& worker_slice_shape : worker_slice_shapes) {
-        TT_ASSERT(max_slice_size_in_elements >= worker_slice_shape.x * worker_slice_shape.y);
-        TT_ASSERT(worker_slice_shape.x * worker_slice_shape.y > 0);
+        TT_FATAL(
+            max_slice_size_in_elements >= worker_slice_shape.x * worker_slice_shape.y,
+            "worker slice {}x{} ({} elements) should be at most max_slice_size_in_elements ({}) but isn't",
+            worker_slice_shape.x,
+            worker_slice_shape.y,
+            worker_slice_shape.x * worker_slice_shape.y,
+            max_slice_size_in_elements);
+        TT_FATAL(
+            worker_slice_shape.x * worker_slice_shape.y > 0,
+            "worker slice {}x{} should contain elements but is empty",
+            worker_slice_shape.x,
+            worker_slice_shape.y);
     }
     return worker_slice_shapes;
 }
@@ -792,7 +811,7 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
     uint32_t max_slice_size_in_pages,
     uint32_t half_cb_n_pages) {
     log_trace(tt::LogOp, "\tmax_slice_size_in_pages={}", max_slice_size_in_pages);
-    TT_ASSERT(max_slice_size_in_pages > 0);
+    TT_FATAL(max_slice_size_in_pages > 0, "max_slice_size_in_pages should be positive but is zero");
     std::vector<tt_xy_pair> worker_slice_shapes;
     worker_slice_shapes.reserve(num_workers);
     const uint32_t total_num_tiles = tensor_slice_shape_in_tiles.x * tensor_slice_shape_in_tiles.y;
@@ -813,7 +832,7 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
     std::size_t max_slice_size_in_tiles = max_slice_size_in_pages;
     // Add padding for filler pages
 
-    TT_ASSERT(max_slice_size_in_tiles > 0);
+    TT_FATAL(max_slice_size_in_tiles > 0, "max_slice_size_in_tiles should be positive but is zero");
 
     uint32_t num_tiles_accounted_for = 0;  // for validation
     if (tensor_slice_shape_in_tiles.y >= num_workers) {
@@ -862,8 +881,15 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
         const uint32_t max_workers_row_max_cols_per_worker = max_workers_row_max_col_worker_count != 0
                                                                  ? max_workers_row_min_cols_per_worker + 1
                                                                  : max_workers_row_min_cols_per_worker;
-        TT_ASSERT(max_workers_row_min_cols_per_worker > 0);
-        TT_ASSERT(max_workers_row_max_cols_per_worker >= max_workers_row_min_cols_per_worker);
+        TT_FATAL(
+            max_workers_row_min_cols_per_worker > 0,
+            "max_workers_row_min_cols_per_worker should be positive but is zero");
+        TT_FATAL(
+            max_workers_row_max_cols_per_worker >= max_workers_row_min_cols_per_worker,
+            "max_workers_row_max_cols_per_worker ({}) should be at least max_workers_row_min_cols_per_worker ({}) but "
+            "isn't",
+            max_workers_row_max_cols_per_worker,
+            max_workers_row_min_cols_per_worker);
         for (uint32_t w_r = 0; w_r < num_rows_with_max_workers; w_r++) {
             for (uint32_t w_c = 0; w_c < max_workers_row_max_cols_per_worker; w_c++) {
                 worker_slice_shapes.emplace_back(max_workers_row_max_cols_per_worker, 1);
@@ -875,7 +901,7 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
             }
         }
 
-        TT_ASSERT(min_num_workers_per_row > 0);
+        TT_FATAL(min_num_workers_per_row > 0, "min_num_workers_per_row should be positive but is zero");
         const uint32_t min_workers_row_min_cols_per_worker = tensor_slice_shape_in_tiles.x / min_num_workers_per_row;
         const uint32_t min_workers_row_max_col_worker_count = tensor_slice_shape_in_tiles.x % min_num_workers_per_row;
         const uint32_t min_workers_row_max_cols_per_worker = min_workers_row_max_col_worker_count != 0
@@ -973,7 +999,11 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
             largest_worker_slice_shape.x = 1;
             largest_worker_slice_shape.y = 1;
         }
-        TT_ASSERT(largest_worker_slice_shape.x * largest_worker_slice_shape.y > 0);
+        TT_FATAL(
+            largest_worker_slice_shape.x * largest_worker_slice_shape.y > 0,
+            "largest worker slice {}x{} should contain elements but is empty",
+            largest_worker_slice_shape.x,
+            largest_worker_slice_shape.y);
         for (auto& worker_slice_shape : worker_slice_shapes) {
             worker_slice_shape = largest_worker_slice_shape;
         }
@@ -985,7 +1015,13 @@ std::vector<tt_xy_pair> RingReduceScatterTensorSlicer::create_worker_slice_shape
         worker_slice_shapes.begin(),
         worker_slice_shapes.end(),
         [max_slice_size_in_pages](const tt_xy_pair& worker_slice_shape) {
-            TT_ASSERT(worker_slice_shape.x * worker_slice_shape.y <= max_slice_size_in_pages);
+            TT_FATAL(
+                worker_slice_shape.x * worker_slice_shape.y <= max_slice_size_in_pages,
+                "worker slice {}x{} ({} pages) should be at most max_slice_size_in_pages ({}) but isn't",
+                worker_slice_shape.x,
+                worker_slice_shape.y,
+                worker_slice_shape.x * worker_slice_shape.y,
+                max_slice_size_in_pages);
         });
     return worker_slice_shapes;
 }
@@ -997,7 +1033,7 @@ std::vector<tt_xy_pair> RingReduceScatterWrappedTensorSlicer::create_worker_slic
     uint32_t max_slice_size_in_pages,
     uint32_t /*half_cb_n_pages*/) {
     log_trace(tt::LogOp, "\tmax_slice_size_in_pages={}", max_slice_size_in_pages);
-    TT_ASSERT(max_slice_size_in_pages > 0);
+    TT_FATAL(max_slice_size_in_pages > 0, "max_slice_size_in_pages should be positive but is zero");
     std::vector<tt_xy_pair> worker_slice_shapes;
     worker_slice_shapes.reserve(num_workers);
     const uint32_t total_num_tiles = tensor_slice_shape_in_tiles.x * tensor_slice_shape_in_tiles.y;
@@ -1108,11 +1144,11 @@ std::vector<TensorSlice> generate_slice_sequence_on_dim(
         } else {
             tensor_slice_offset_adjusted.x = slice_size_on_dim * i;
         }
-        TT_ASSERT(tensor_shape.x > 0, "Invalid tensor shape. x = 0 but it must be > 0");
-        TT_ASSERT(tensor_shape.y > 0, "Invalid tensor shape. y = 0 but it must be > 0");
-        TT_ASSERT(slice_shape.x > 0, "Invalid tensor slice shape. x = 0 but it must be > 0");
-        TT_ASSERT(slice_shape.y > 0, "Invalid tensor slice shape. x = 0 but it must be > 0");
-        TT_ASSERT(
+        TT_FATAL(tensor_shape.x > 0, "Invalid tensor shape. x = 0 but it must be > 0");
+        TT_FATAL(tensor_shape.y > 0, "Invalid tensor shape. y = 0 but it must be > 0");
+        TT_FATAL(slice_shape.x > 0, "Invalid tensor slice shape. x = 0 but it must be > 0");
+        TT_FATAL(slice_shape.y > 0, "Invalid tensor slice shape. y = 0 but it must be > 0");
+        TT_FATAL(
             tensor_slice_offset_adjusted.x < tensor_shape.x,
             "Invalid tensor slice offset. x = {} but it must be < tensor shape x={}. slice_offset: (y={},x={}), "
             "tensor_shape: (y={},x={}). slice_size_on_dim: {}, i: {}",
@@ -1124,7 +1160,7 @@ std::vector<TensorSlice> generate_slice_sequence_on_dim(
             tensor_shape.x,
             slice_size_on_dim,
             i);
-        TT_ASSERT(
+        TT_FATAL(
             tensor_slice_offset_adjusted.y < tensor_shape.y,
             "Invalid tensor slice offset. y = {} but it must be < tensor shape y={}. slice_offset: (y={},x={}), "
             "tensor_shape: (y={},x={}). slice_size_on_dim: {}, i: {}",
@@ -1136,8 +1172,8 @@ std::vector<TensorSlice> generate_slice_sequence_on_dim(
             tensor_shape.x,
             slice_size_on_dim,
             i);
-        TT_ASSERT(worker_slice_shape.x > 0, "Invalid worker slice shape. x = 0 but it must be > 0");
-        TT_ASSERT(worker_slice_shape.y > 0, "Invalid worker slice shape. y = 0 but it must be > 0");
+        TT_FATAL(worker_slice_shape.x > 0, "Invalid worker slice shape. x = 0 but it must be > 0");
+        TT_FATAL(worker_slice_shape.y > 0, "Invalid worker slice shape. y = 0 but it must be > 0");
 
         const auto& tensor_slice = TensorSlice(
             tensor_shape,
@@ -1229,7 +1265,7 @@ std::tuple<std::array<uint32_t, 2>, std::array<uint32_t, 2>> get_forward_backwar
     std::array<uint32_t, 2> forward_args = {};
     std::array<uint32_t, 2> backward_args = {};
 
-    auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
     if (tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
         validate_fabric_2d_dynamic_config();
         if (forward_device_coord) {
@@ -1289,7 +1325,7 @@ std::tuple<std::array<uint32_t, 6>, std::array<uint32_t, 6>> get_forward_backwar
     std::array<uint32_t, 6> backward_args = {};
     // Used for experimentation for optimal perf
     // May be uplifted to an op parameter if needed
-    auto fabric_config = tt::tt_fabric::GetFabricConfig();
+    auto fabric_config = tt::tt_fabric::GetFabricConfig(*mesh_device);
 
     if (tt::tt_fabric::is_2d_fabric_config(fabric_config)) {
         validate_fabric_2d_dynamic_config();
@@ -1302,8 +1338,8 @@ std::tuple<std::array<uint32_t, 6>, std::array<uint32_t, 6>> get_forward_backwar
             if (coord) {
                 const auto& dev_coord = *coord;
                 auto device_fabric_node_id = mesh_device->get_fabric_node_id(dev_coord);
-                auto eth_chan_dir =
-                    tt::tt_fabric::get_eth_forwarding_direction(src_fabric_node_id, device_fabric_node_id);
+                auto eth_chan_dir = tt::tt_fabric::get_eth_forwarding_direction(
+                    *mesh_device, src_fabric_node_id, device_fabric_node_id);
                 args[0] = *device_fabric_node_id.mesh_id;
                 args[1] = device_fabric_node_id.chip_id;
                 args[2 + static_cast<std::uint8_t>(eth_chan_dir.value())] = num_targets;
@@ -1450,7 +1486,7 @@ void fabric_mux_connection_rt_args(
     worker_rt_args.push_back(
         mux_kernel_config.get_buffer_index_address(channel_type, worker_id));  // fabric_mux_buffer_index_address 8
     worker_rt_args.push_back(
-        mux_kernel_config.get_channel_credits_stream_id(channel_type, worker_id));    // fabric_mux_channel_id 9
+        mux_kernel_config.get_channel_credits_stream_id(channel_type, worker_id));  // fabric_mux_channel_id 9
     const uint32_t termination_sync_semaphore_id =
         termination_master_semaphore_id.has_value() ? *termination_master_semaphore_id : alloc_sem();
     worker_rt_args.push_back(termination_sync_semaphore_id);      // termination_sync_address 10

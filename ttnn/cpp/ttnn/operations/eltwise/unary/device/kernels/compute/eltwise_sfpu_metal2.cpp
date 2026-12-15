@@ -9,7 +9,8 @@
 // The binding names below (dfb::in, dfb::out) and the named argument set (num_tiles) are this fork's
 // interface: every later consumer inherits them, so they are taken from the kernel's own vocabulary
 // rather than any one op's locals, and are not renamed once a consumer exists. SFPU_OP_CHAIN_0, when
-// defined, is expanded once per tile between the copy into Dest and the pack.
+// defined, is expanded once per tile between the copy into Dest and the pack. num_tiles is the core's tile count at
+// any thread count: with C compute threads, thread c takes tiles c, c + C, ..., the share a STRIDED binding gives it.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -22,17 +23,23 @@
 #include "api/compute/eltwise_unary/rdiv.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
 #include "dram_read.hpp"
 
 void kernel_main() {
-    uint32_t num_tiles = get_arg(args::num_tiles);
+    const uint32_t num_threads = get_num_threads();
+    const uint32_t total_tiles = get_arg(args::num_tiles);
+    const uint32_t num_tiles = total_tiles / num_threads + (get_my_thread_id() < total_tiles % num_threads ? 1u : 0u);
 
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);
 
     compute_kernel_hw_startup(dfb::in, dfb::out);
     copy_init(dfb::in);
+#ifdef PACK_RELU_CONFIG
+    pack_relu_config(PACK_RELU_CONFIG);
+#endif
     dram_read::for_each_chunk(num_tiles, [&](uint32_t count) {
         for (uint32_t i = 0; i < count; ++i) {
             tile_regs_acquire();
@@ -40,7 +47,9 @@ void kernel_main() {
             dfb_in.wait_front(1);
             dfb_out.reserve_back(1);
 
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(dfb::in, 0, 0);
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 
 #ifdef SFPU_OP_CHAIN_0
             SFPU_OP_CHAIN_0

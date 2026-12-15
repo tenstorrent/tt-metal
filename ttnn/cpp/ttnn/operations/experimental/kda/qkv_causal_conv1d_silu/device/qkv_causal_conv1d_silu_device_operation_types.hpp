@@ -7,7 +7,7 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
@@ -27,8 +27,11 @@ struct QkvCausalConv1dSiluParams {
     std::optional<uint32_t> page_channels;
     // If > 0, every segment_length tokens (t % segment_length == 0, t > 0) restart the causal history with zeros.
     uint32_t segment_length = 0;
-    // Fabric history exchange only: L1 addresses of its global semaphores, entry, predecessor arrival, carry arrival.
-    std::array<uint32_t, 3> exchange_semaphore_addresses{};
+    // Fabric history exchange only: L1 addresses of its global semaphores, entry, predecessor arrival, carry arrival
+    // and (history slab) old-tail arrival.
+    std::array<uint32_t, 4> exchange_semaphore_addresses{};
+    uint32_t slab_index_scale = 1;
+    uint32_t slab_index_offset = 0;
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
 };
@@ -48,6 +51,10 @@ struct QkvCausalConv1dSiluInputs {
     std::optional<Tensor> predecessor_carry;
     std::optional<Tensor> exchange_buffer;
     std::optional<Tensor> actual_end;
+    // Exchange only: history is an SP-sharded slab whose entry is read (zeros at actual_start == 0) and replaced in
+    // place: per Q/K/V branch, SP rank r holds the branch's channel slice [r * W_b / SP, (r + 1) * W_b / SP), branches
+    // in order (channel-paged only).
+    std::optional<Tensor> slab_index;
 };
 
 }  // namespace ttnn::experimental::prim

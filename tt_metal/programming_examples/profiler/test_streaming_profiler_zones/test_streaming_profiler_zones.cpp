@@ -24,13 +24,13 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/experimental/streaming_profiler.hpp>
 #include <internal/mesh_device.hpp>
 
@@ -105,7 +105,7 @@ int main(int argc, char** argv) {
         mesh_device = distributed::MeshDevice::create_unit_mesh(
             device_id, DEFAULT_L1_SMALL_SIZE, DEFAULT_TRACE_REGION_SIZE, /*num_command_queues=*/1);
     }
-    Program program = CreateProgram();
+    Program program = CreateProgram(*mesh_device);
 
     // --gx 0 / --gy 0, or an over-large value, means the full grid; a CoreRange past the grid would throw.
     CoreCoord grid = mesh_device->compute_with_storage_grid_size();
@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
     // Producer-side wall clock, independent of the receiver's decoded-marker zone window.
     const auto t_launch = std::chrono::steady_clock::now();
     {
-        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
         distributed::MeshCoordinateRange device_range(mesh_device->shape());
         workload.add_program(device_range, std::move(program));

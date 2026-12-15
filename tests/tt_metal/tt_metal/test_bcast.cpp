@@ -2,22 +2,25 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <tt_stl/reflection.hpp>
 #include "common/device_fixture.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tilize_utils.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "impl/program/program_impl.hpp"
@@ -29,34 +32,58 @@ using namespace tt;
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
-namespace {
+// Named (not anonymous) so helper names cannot collide with other tests in the unity build.
+namespace test_bcast_ns {
 
 const char* get_reader_name(bool multibank, BcastDim::Enum bcast_dim) {
     TT_FATAL(multibank && "Only multibank is supported correctly.", "Error");
-    if (bcast_dim == BcastDim::H) {
-        return multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_h_8bank.cpp"
-                         : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_h.cpp";
+    switch (bcast_dim) {
+        case BcastDim::H: return "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_h_8bank_2_0.cpp";
+        case BcastDim::W: return "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_w_8bank_2_0.cpp";
+        case BcastDim::HW: return "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_hw_8bank_2_0.cpp";
+        default: TT_THROW("Unexpected bcast_dim!");
     }
-    if (bcast_dim == BcastDim::W) {
-        return multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_w_8bank.cpp"
-                         : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_w.cpp";
-    }
-    if (bcast_dim == BcastDim::HW) {
-        return multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_bcast_hw_8bank.cpp"
-                         : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_diff_lengths.cpp";
-    }
-    TT_THROW("Unexpected bcast_dim!");
     return "";
 }
 
 const char* get_compute_name(BcastDim::Enum bcast_dim) {
     switch (bcast_dim) {
-        case BcastDim::H: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_h.cpp";
-        case BcastDim::W: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_w.cpp";
-        case BcastDim::HW: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_hw.cpp";
+        case BcastDim::H: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_h_2_0.cpp";
+        case BcastDim::W: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_w_2_0.cpp";
+        case BcastDim::HW: return "tests/tt_metal/tt_metal/test_kernels/compute/bcast_hw_2_0.cpp";
         default: TT_THROW("Unexpected bcast_dim!");
     }
     return "";
+}
+
+// Flat 2D UINT32 page layout: one DRAM page per tile (the multibank layout of the test). The element type is UINT32
+// only so DRAM exposes raw tile-paged storage; the kernels still operate on bfloat16 tiles.
+TensorSpec make_flat_dram_tensor_spec(uint32_t entry_size, uint32_t total_entries) {
+    const uint32_t entry_size_words = entry_size / sizeof(uint32_t);
+    auto page_config = PageConfig(Layout::ROW_MAJOR);
+    auto memory_config = MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    auto tensor_layout = TensorLayout(DataType::UINT32, page_config, memory_config);
+    return TensorSpec(Shape{total_entries, entry_size_words}, tensor_layout);
+}
+
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and runs the DFBs with explicit
+// sync (the kernels do their own reserve/push/wait/pop).
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
 }
 
 const char* bdim_to_log_string[] = {"", "BCAST_H", "BCAST_W", "", "BCAST_HW"};
@@ -76,9 +103,9 @@ void run_bcast_test(distributed::MeshDevice& mesh_device, BcastDim::Enum bcast_d
         bdim_to_log_string[bcast_dim],
         op_id_to_op_name[bcast_op]);
 
-    Program program = CreateProgram(mesh_device);
+    TT_FATAL(multibank, "Only the multibank (one DRAM page per tile) layout is supported.");
 
-    CoreCoord core = {0, 0};
+    const NodeCoord node{0, 0};
 
     vector<uint32_t> shape = {2, 4, 2 * TILE_HEIGHT, 3 * TILE_WIDTH};
     uint32_t W = shape[3], H = shape[2], NC = shape[1] * shape[0], N = shape[0], C = shape[1];
@@ -91,38 +118,42 @@ void run_bcast_test(distributed::MeshDevice& mesh_device, BcastDim::Enum bcast_d
     uint32_t single_tile_bytes = 2 * 1024;
     uint32_t dram_buffer_bytes = single_tile_bytes * num_tensor_tiles;
 
-    uint32_t page_size = single_tile_bytes;
-    if (!multibank) {
-        page_size = dram_buffer_bytes;
-    }
+    // One DRAM page per tile.
+    auto src0_tensor =
+        MeshTensor::allocate_on_device(mesh_device, make_flat_dram_tensor_spec(single_tile_bytes, num_tensor_tiles));
+    auto dst_tensor =
+        MeshTensor::allocate_on_device(mesh_device, make_flat_dram_tensor_spec(single_tile_bytes, num_tensor_tiles));
 
-    distributed::DeviceLocalBufferConfig dram_config{.page_size = page_size, .buffer_type = BufferType::DRAM};
-    distributed::ReplicatedBufferConfig buffer_config{.size = dram_buffer_bytes};
+    const DFBSpecName SRC0_DFB{"src0_dfb"};
+    const DFBSpecName SRC1_DFB{"src1_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const TensorParamName SRC0_TENSOR{"src0_tensor"};
+    const TensorParamName SRC1_TENSOR{"src1_tensor"};
+    const TensorParamName DST_TENSOR{"dst_tensor"};
 
-    auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, &mesh_device);
-    uint32_t dram_buffer_src0_addr = src0_dram_buffer->address();
-    auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, &mesh_device);
-    uint32_t dram_buffer_dst_addr = dst_dram_buffer->address();
-
-    uint32_t src0_cb_index = 0;
     uint32_t num_buffer_tiles = 2;
-    CircularBufferConfig cb_src0_config =
-        CircularBufferConfig(num_buffer_tiles * single_tile_bytes, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, single_tile_bytes);
-    CreateCircularBuffer(program, core, cb_src0_config);
-
-    uint32_t src1_cb_index = 1;
-    CircularBufferConfig cb_src1_config =
-        CircularBufferConfig(num_buffer_tiles * single_tile_bytes, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, single_tile_bytes);
-    CreateCircularBuffer(program, core, cb_src1_config);
-
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
+    DataflowBufferSpec src0_dfb_spec{
+        .unique_id = SRC0_DFB,
+        .entry_size = single_tile_bytes,
+        .num_entries = num_buffer_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+    DataflowBufferSpec src1_dfb_spec{
+        .unique_id = SRC1_DFB,
+        .entry_size = single_tile_bytes,
+        .num_entries = num_buffer_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
     uint32_t num_output_buffer_tiles = 2;
-    CircularBufferConfig cb_output_config =
-        CircularBufferConfig(num_output_buffer_tiles * single_tile_bytes, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(ouput_cb_index, single_tile_bytes);
-    CreateCircularBuffer(program, core, cb_output_config);
+    DataflowBufferSpec out_dfb_spec{
+        .unique_id = OUT_DFB,
+        .entry_size = single_tile_bytes,
+        .num_entries = num_output_buffer_tiles,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
 
     vector<uint16_t> tiled_bcast_values;
     vector<uint16_t> ref_bcast_values;
@@ -183,83 +214,105 @@ void run_bcast_test(distributed::MeshDevice& mesh_device, BcastDim::Enum bcast_d
 
     auto bcast_tiled_u32 = u32_from_u16_vector(tiled_bcast_values);
     auto bcast_vals_nbytes = bcast_tiled_u32.size() * sizeof(bcast_tiled_u32[0]);
-    uint32_t src1_page_size = single_tile_bytes;
-    if (!multibank) {
-        src1_page_size = bcast_vals_nbytes;
-    }
+    TT_FATAL(bcast_vals_nbytes == num_bcast_tiles * single_tile_bytes, "Error");
 
-    auto src1_dram_buffer = distributed::MeshBuffer::create(
-        distributed::ReplicatedBufferConfig{.size = bcast_vals_nbytes},
-        {.page_size = src1_page_size, .buffer_type = BufferType::DRAM},
-        &mesh_device);
-    uint32_t dram_buffer_src1_addr = src1_dram_buffer->address();
-    slow_dispatch::WriteToBuffer(*src1_dram_buffer, bcast_tiled_u32);
+    auto src1_tensor =
+        MeshTensor::allocate_on_device(mesh_device, make_flat_dram_tensor_spec(single_tile_bytes, num_bcast_tiles));
+    slow_dispatch::WriteToBuffer(src1_tensor.mesh_buffer(), bcast_tiled_u32);
 
-    std::vector<uint32_t> reader_compile_time_args;
-    TensorAccessorArgs(src0_dram_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(src1_dram_buffer).append_to(reader_compile_time_args);
+    const auto arch = mesh_device.arch();
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
+    constexpr auto STRIDED = DFBAccessPattern::STRIDED;
 
-    const char* reader_name = get_reader_name(multibank, bcast_dim);
-    auto binary_reader_kernel = CreateKernel(
-        program,
-        reader_name,
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = reader_compile_time_args});
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(get_reader_name(multibank, bcast_dim)),
+        .num_threads = 1,
+        .dfb_bindings =
+            {{.dfb_spec_name = SRC0_DFB, .accessor_name = "in0", .endpoint_type = PRODUCER, .access_pattern = STRIDED},
+             {.dfb_spec_name = SRC1_DFB, .accessor_name = "in1", .endpoint_type = PRODUCER, .access_pattern = STRIDED}},
+        .tensor_bindings =
+            {{.tensor_parameter_name = SRC0_TENSOR, .accessor_name = "src0_tensor"},
+             {.tensor_parameter_name = SRC1_TENSOR, .accessor_name = "src1_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"NC", "Ht", "Wt", "nc1"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
 
-    std::vector<uint32_t> writer_compile_time_args;
-    if (multibank) {
-        writer_compile_time_args.emplace_back(tt::CBIndex::c_16);
-    }
-    TensorAccessorArgs(dst_dram_buffer).append_to(writer_compile_time_args);
-    auto unary_writer_kernel = CreateKernel(
-        program,
-        multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp"
-                  : "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = writer_compile_time_args});
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .tensor_bindings = {{.tensor_parameter_name = DST_TENSOR, .accessor_name = "dst_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
+
+    KernelSpec::CompilerOptions::Defines compute_defines;
+    compute_defines.emplace("BCAST_DIM", bdim_to_llkdim_define[bcast_dim]);
+    compute_defines.emplace("BCAST_OP", op_id_to_op_define[bcast_op]);
+    compute_defines.emplace("BCAST_LLKOP", op_id_to_llkop_define[bcast_op]);
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(get_compute_name(bcast_dim)),
+        .num_threads = 1,
+        .compiler_options = {.defines = compute_defines},
+        .dfb_bindings =
+            {{.dfb_spec_name = SRC0_DFB, .accessor_name = "in0", .endpoint_type = CONSUMER, .access_pattern = STRIDED},
+             {.dfb_spec_name = SRC1_DFB, .accessor_name = "in1", .endpoint_type = CONSUMER, .access_pattern = STRIDED},
+             {.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = PRODUCER, .access_pattern = STRIDED}},
+        .runtime_arg_schema = {.runtime_arg_names = {"B", "Ht", "Wt"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
+    ProgramSpec spec{
+        .name = "bcast",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers = {src0_dfb_spec, src1_dfb_spec, out_dfb_spec},
+        .tensor_parameters =
+            {
+                {.unique_id = SRC0_TENSOR, .spec = src0_tensor.tensor_spec()},
+                {.unique_id = SRC1_TENSOR, .spec = src1_tensor.tensor_spec()},
+                {.unique_id = DST_TENSOR, .spec = dst_tensor.tensor_spec()},
+            },
+        .work_units = {wu},
+    };
+    Program program = Program(mesh_device, spec);
 
     uint32_t nc1 = 0;
-    SetRuntimeArgs(
-        program,
-        binary_reader_kernel,
-        core,
-        {dram_buffer_src0_addr,
-         (std::uint32_t)0,
-         num_tensor_tiles,
-         dram_buffer_src1_addr,
-         (std::uint32_t)0,
-         num_bcast_tiles,
-         NC * Ht * Wt,
-         NC,
-         Ht,
-         Wt,
-         nc1});
-
-    SetRuntimeArgs(program, unary_writer_kernel, core, {dram_buffer_dst_addr, (std::uint32_t)0, num_tensor_tiles});
-
-    std::map<std::string, std::string> compute_defines = {
-        {"BCAST_DIM", bdim_to_llkdim_define[bcast_dim]},
-        {"BCAST_OP", op_id_to_op_define[bcast_op]},
-        {"BCAST_LLKOP", op_id_to_llkop_define[bcast_op]}};
-    auto eltwise_binary_kernel = CreateKernel(
-        program, get_compute_name(bcast_dim), core, ComputeConfig{.compile_args = {}, .defines = compute_defines});
-
-    SetRuntimeArgs(program, eltwise_binary_kernel, core, {uint(NC), uint(Ht), uint(Wt)});
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"NC", NC}, {"Ht", Ht}, {"Wt", Wt}, {"nc1", nc1}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tensor_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = COMPUTE,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"B", NC}, {"Ht", Ht}, {"Wt", Wt}}),
+        },
+    };
+    params.tensor_args = {
+        {SRC0_TENSOR, ProgramRunArgs::TensorArgument{src0_tensor}},
+        {SRC1_TENSOR, ProgramRunArgs::TensorArgument{src1_tensor}},
+        {DST_TENSOR, ProgramRunArgs::TensorArgument{dst_tensor}},
+    };
+    program.set_program_run_args(params);
 
     // Execute
     vector<uint32_t> src0_vec = create_random_vector_of_bfloat16(dram_buffer_bytes, 10.0f, 0x1234);
-    slow_dispatch::WriteToBuffer(*src0_dram_buffer, src0_vec);
+    slow_dispatch::WriteToBuffer(src0_tensor.mesh_buffer(), src0_vec);
 
     LaunchProgram(mesh_device, std::move(program));
 
     vector<uint32_t> result_vec;
-    slow_dispatch::ReadFromBuffer(*dst_dram_buffer, result_vec);
+    slow_dispatch::ReadFromBuffer(dst_tensor.mesh_buffer(), result_vec);
 
     // Validation
     auto comparison_function = [](float a, float b) {
@@ -284,8 +337,6 @@ void run_bcast_test(distributed::MeshDevice& mesh_device, BcastDim::Enum bcast_d
     EXPECT_TRUE(pass) << "Failure position=" << argfail;
 }
 
-}  // namespace
-
 TEST_F(UnitMeshFixture, BcastHAdd) { run_bcast_test(this->device(), BcastDim::H, BcastOp::ADD); }
 TEST_F(UnitMeshFixture, BcastHSub) { run_bcast_test(this->device(), BcastDim::H, BcastOp::SUB); }
 TEST_F(UnitMeshFixture, BcastHMul) { run_bcast_test(this->device(), BcastDim::H, BcastOp::MUL); }
@@ -297,3 +348,5 @@ TEST_F(UnitMeshFixture, BcastWMul) { run_bcast_test(this->device(), BcastDim::W,
 TEST_F(UnitMeshFixture, BcastHWAdd) { run_bcast_test(this->device(), BcastDim::HW, BcastOp::ADD); }
 TEST_F(UnitMeshFixture, BcastHWSub) { run_bcast_test(this->device(), BcastDim::HW, BcastOp::SUB); }
 TEST_F(UnitMeshFixture, BcastHWMul) { run_bcast_test(this->device(), BcastDim::HW, BcastOp::MUL); }
+
+}  // namespace test_bcast_ns

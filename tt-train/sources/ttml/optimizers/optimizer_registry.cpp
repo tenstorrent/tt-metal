@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <algorithm>
 #include <sstream>
 #include <unordered_set>
 #include <vector>
@@ -73,7 +74,7 @@ std::vector<ParamGroup> resolve_param_groups(const YAML::Node& config, const ser
     // A group that matches nothing (a typo, or a name the model does not use) would silently leave its params on
     // the top-level settings. With no params at all there is nothing to match, so that case is allowed. Under
     // pipeline parallelism each rank's optimizer only sees its own stage's params (tok_emb only on the first stage,
-    // fc only on the last), so a valid group can be empty on some ranks: trainers set allow_empty_param_groups.
+    // fc only on the last), so a valid group can be empty on some ranks: their config sets allow_empty_param_groups.
     if (!params.empty() && !config["allow_empty_param_groups"].as<bool>(false)) {
         for (size_t group_idx = 0; group_idx < groups.size(); ++group_idx) {
             if (groups[group_idx].params.empty()) {
@@ -161,6 +162,16 @@ OptimizerRegistry::OptimizerRegistry() {
 
 void OptimizerRegistry::register_optimizer(const std::string& type, OptimizerCreator creator) {
     m_creators[type] = std::move(creator);
+}
+
+std::vector<std::string> OptimizerRegistry::types() const {
+    std::vector<std::string> types;
+    types.reserve(m_creators.size());
+    for (const auto& [type, creator] : m_creators) {
+        types.push_back(type);
+    }
+    std::ranges::sort(types);
+    return types;
 }
 
 std::unique_ptr<OptimizerBase> OptimizerRegistry::create(

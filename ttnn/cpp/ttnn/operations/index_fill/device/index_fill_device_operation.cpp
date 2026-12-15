@@ -2,10 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 #include "index_fill_device_operation.hpp"
-#include "tt-metalium/buffer_types.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::operations::index_fill {
 
@@ -57,6 +58,9 @@ void IndexFillOperation::validate_on_program_cache_miss(
     TT_FATAL(index.is_allocated(), "Index fill: Index tensor must be allocated in buffer on device");
     TT_FATAL(index.logical_shape().rank() == 1, "Index fill: Index tensor must be 1D");
     TT_FATAL(
+        index.layout() == Layout::ROW_MAJOR,
+        "Index fill: Index tensor must be ROW_MAJOR (ttnn.index_fill untilizes a TILE index)");
+    TT_FATAL(
         index.dtype() == DataType::UINT32,
         "Index fill: Index tensor must have UINT32 dtype; got {}",
         index.dtype());
@@ -91,7 +95,7 @@ IndexFillOperation::spec_return_value_t IndexFillOperation::compute_output_specs
     const auto& old_spec = tensor_args.input.tensor_spec();
     return tt::tt_metal::TensorSpec(
         old_spec.logical_shape(),
-        tt::tt_metal::TensorLayout(
+        tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
             old_spec.tensor_layout().get_data_type(),
             old_spec.tensor_layout().get_page_config(),
             operation_attributes.memory_config,

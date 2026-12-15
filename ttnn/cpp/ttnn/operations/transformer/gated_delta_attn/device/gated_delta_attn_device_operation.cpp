@@ -6,7 +6,8 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/operation.hpp"
-#include <tt-metalium/constants.hpp>
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 using namespace tt::tt_metal;
 
@@ -15,13 +16,18 @@ namespace ttnn::prim {
 static void validate_tensor(const Tensor& t, const std::string& name) {
     TT_FATAL(t.storage_type() == StorageType::DEVICE, "{} must be on device", name);
     TT_FATAL(t.is_allocated(), "{} must be allocated", name);
-    TT_FATAL(t.buffer()->buffer_type() == BufferType::DRAM, "{} must be in DRAM", name);
+    TT_FATAL(t.memory_config().buffer_type() == BufferType::DRAM, "{} must be in DRAM", name);
     TT_FATAL(t.layout() == Layout::TILE, "{} must be tiled", name);
     TT_FATAL(t.dtype() == DataType::FLOAT32, "{} must be float32, got {}", name, t.dtype());
 }
 
 void GatedDeltaAttnSeqDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& in) {
+    // The kernel and every DFB are Float32, and the unpack modes in the program factory assume a 32-bit Dest.
+    const bool fp32_dest_acc_en =
+        std::get<2>(ttnn::get_compute_kernel_config_args(in.L_unit.device()->arch(), attrs.compute_kernel_config));
+    TT_FATAL(fp32_dest_acc_en, "gated_delta_attn_seq requires compute_kernel_config.fp32_dest_acc_en = true");
+
     validate_tensor(in.L_unit, "L_unit");
     validate_tensor(in.v_beta_sc, "v_beta_sc");
     validate_tensor(in.k_bd_sc, "k_bd_sc");

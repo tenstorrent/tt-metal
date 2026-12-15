@@ -58,6 +58,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_co
     uint32_t sequence_parallel_axis = 0,
     uint32_t input_column_offset = 0,
     std::optional<uint32_t> page_channels = std::nullopt,
+    const std::optional<ttnn::Tensor>& slab_index = std::nullopt,
+    uint32_t slab_index_scale = 1,
+    uint32_t slab_index_offset = 0,
     uint32_t segment_length = 0);
 
 }  // namespace ttnn::experimental::kda

@@ -499,3 +499,81 @@ TEST_F(RouterTurnSetTest, ExpressCardinalSeam_EveryWiredVc1TurnIsPlaceableDownst
         }
     }
 }
+
+// A line of meshes, one chip each. `both_ways` stores the reverse edge too; the hop check treats either as a link.
+InterMeshConnectivity mesh_line(uint32_t mesh_count, bool both_ways) {
+    InterMeshConnectivity connectivity(mesh_count);
+    for (uint32_t mesh = 0; mesh < mesh_count; ++mesh) {
+        connectivity[mesh].resize(1);
+    }
+    for (uint32_t mesh = 0; mesh + 1 < mesh_count; ++mesh) {
+        connectivity[mesh][0].emplace(MeshId{mesh + 1}, RouterEdge{RoutingDirection::Z, {0}, 1});
+        if (both_ways) {
+            connectivity[mesh + 1][0].emplace(MeshId{mesh}, RouterEdge{RoutingDirection::Z, {0}, 1});
+        }
+    }
+    return connectivity;
+}
+
+uint32_t sender_channel_total(const RouterVcShape& shape) {
+    uint32_t total = 0;
+    for (uint32_t count : shape.sender_counts) {
+        total += count;
+    }
+    return total;
+}
+
+IntermeshVCConfig inter_domain_with(bool pass_through) {
+    auto config = pass_through ? IntermeshVCConfig::full_mesh_with_pass_through() : IntermeshVCConfig::full_mesh();
+    config.requires_vc2 = true;
+    config.vc2_forwards = true;
+    return config;
+}
+
+TEST_F(RouterTurnSetTest, IntermeshHop_ExceedsOneOnlyPastADirectNeighbor) {
+    EXPECT_FALSE(intermesh_graph_exceeds_one_hop(mesh_line(1, true)));
+    EXPECT_FALSE(intermesh_graph_exceeds_one_hop(mesh_line(2, true)));
+    EXPECT_FALSE(intermesh_graph_exceeds_one_hop(mesh_line(2, false)));
+    EXPECT_TRUE(intermesh_graph_exceeds_one_hop(mesh_line(3, true)));
+    EXPECT_TRUE(intermesh_graph_exceeds_one_hop(mesh_line(3, false)));
+    EXPECT_TRUE(intermesh_graph_exceeds_one_hop(mesh_line(4, true)));
+
+    // A triangle: every pair is one hop, so no mesh has to forward for another.
+    InterMeshConnectivity triangle(3);
+    for (uint32_t mesh = 0; mesh < 3; ++mesh) {
+        triangle[mesh].resize(1);
+    }
+    for (uint32_t mesh = 0; mesh < 3; ++mesh) {
+        triangle[mesh][0].emplace(MeshId{(mesh + 1) % 3}, RouterEdge{RoutingDirection::Z, {0}, 1});
+    }
+    EXPECT_FALSE(intermesh_graph_exceeds_one_hop(triangle));
+}
+
+TEST_F(RouterTurnSetTest, InterDomainPassThrough_BoundaryVC1TargetsZAndZRouterServicesVC1) {
+    // Inter-domain plus pass-through: a boundary cardinal's VC1 turns to Z, and the Z router services
+    // VC1 so that sender drains. The same shapes stay inside the 13-sender ceiling (5 VC0 + 4 VC1 + 4 VC2).
+    const auto pass_through = inter_domain_with(true);
+    const auto cardinal = router_archetype(
+        Topology::Mesh, RoutingDirection::E, chip_with_z(EdgeCapability::INTERMESH), ExpressAxis::NONE, &pass_through);
+    EXPECT_TRUE(target_directions(cardinal.turns, 1).contains(RoutingDirection::Z));
+    expect_all_targets_on_vc(cardinal.turns, 1, 1);
+    EXPECT_TRUE(pass_through.vc1_serviced_for(/*is_inter_mesh=*/true));
+    check_vc_shape(cardinal.shape);
+    EXPECT_LE(sender_channel_total(cardinal.shape), builder_config::num_max_sender_channels);
+
+    const auto z_router = router_archetype(
+        Topology::Mesh, RoutingDirection::Z, chip_with_z(EdgeCapability::INTERMESH), ExpressAxis::NONE, &pass_through);
+    EXPECT_FALSE(z_router.turns[1].empty());
+    expect_all_targets_on_vc(z_router.turns, 1, 1);
+    check_vc_shape(z_router.shape);
+    EXPECT_LE(sender_channel_total(z_router.shape), builder_config::num_max_sender_channels);
+
+    // Two-mesh inter-domain stays on FULL_MESH: VC1 does not leave the mesh, and the Z router does not
+    // service VC1.
+    const auto full_mesh = inter_domain_with(false);
+    const auto full_mesh_cardinal = turn_set_for_router(
+        Topology::Mesh, RoutingDirection::E, chip_with_z(EdgeCapability::INTERMESH), ExpressAxis::NONE, &full_mesh);
+    EXPECT_FALSE(target_directions(full_mesh_cardinal, 1).contains(RoutingDirection::Z));
+    EXPECT_FALSE(full_mesh.vc1_serviced_for(/*is_inter_mesh=*/true));
+    EXPECT_TRUE(full_mesh.vc1_serviced_for(/*is_inter_mesh=*/false));
+}

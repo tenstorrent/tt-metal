@@ -13,10 +13,10 @@
 #include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <ranges>
 #include <optional>
@@ -580,7 +580,7 @@ ProgramDescriptor build_program_descriptor(
 
         // Set reader runtime args. Slot 0 is the input buffer; slot 1 is the caller-owned semaphore.
         std::vector<uint32_t> reader_rt_args = {
-            input_tensor.buffer()->address(),  // tensor_address0, replaced with the input Buffer*
+            input_tensor.mesh_buffer().address(),  // tensor_address0, replaced with the input Buffer*
             semaphore_address,
             input_tensor_shard_num_pages,
             worker_num_tiles_to_read,                            // num_tiles_to_read
@@ -600,8 +600,8 @@ ProgramDescriptor build_program_descriptor(
         bool wait_output_semaphore = (link == 0) && !enable_async_output_tensor;
         bool reset_global_semaphore = (link == 0) && !enable_async_output_tensor;
         std::vector<uint32_t> writer_rt_args = {
-            temp_tensor.buffer()->address(),  // tensor_address0, replaced with the buffer tensor Buffer*
-            semaphore_address,                // out_ready_sem_bank_addr (absolute address)
+            temp_tensor.mesh_buffer().address(),  // tensor_address0, replaced with the buffer tensor Buffer*
+            semaphore_address,                    // out_ready_sem_bank_addr (absolute address)
             input_tensor_shard_num_pages,
             worker_num_tiles_to_read,                             // num_tiles_to_read
             output_first_core_tile_start_offset,                  // first_core_tile_start_offset
@@ -704,8 +704,8 @@ ProgramDescriptor build_program_descriptor(
             // Slots 0 and 1 are buffer addresses. Slots 2 and 3 are local semaphore ids, stable for the program.
             KernelDescriptor::RTArgList reader_runtime_args;
             reader_runtime_args.reserve(6 + (2 * in_num_cores));
-            reader_runtime_args.push_back(temp_tensor.buffer());
-            reader_runtime_args.push_back(input_tensor.buffer());
+            reader_runtime_args.push_back(temp_tensor.mesh_tensor());
+            reader_runtime_args.push_back(input_tensor.mesh_tensor());
             reader_runtime_args.push_back(concat_semaphore_id);
             reader_runtime_args.push_back(concat_semaphore_id2);
             reader_runtime_args.append(noc_x_coords);
