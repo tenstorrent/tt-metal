@@ -706,8 +706,9 @@ The task is finished: nothing of it runs anywhere. Hand-off of run 7601: `done`.
   D against R on the device: audio rel 0.1401, video 0.0391. Sham = D's own bytes (floor about zero).
 - Reading by ltx-rt-mac's rule (>= 50 % reduction of the matched target-audio error, above the sham floor): 7.25 % is
   far under it, so the encoder repair is not selected on this row. The D-Q / Q-R gate is not touched.
-  Beside the old unmatched rows (D: audio 26.46 %, video 6.22 %): matching the state took audio to 17.31 %, video
-  stays (6.12 %). 16-17 % audio and 6-7 % video remain between the device forward and the fp32 CPU forward from the
+  Beside the old unmatched rows (D: audio 26.46 %, video 6.22 %): audio is 17.31 % here, video stays (6.12 %). The
+  drop is not assigned to one cause: the old device side was arm v6 on tree bd5ff4ccf50e (voice rows 6.91 % from the
+  rig's, before 0ef5cfaa8ead) and the old reference ran on the rig's own prompt, picture and voice rows. 16-17 % audio and 6-7 % video remain between the device forward and the fp32 CPU forward from the
   same state; cause not read (not this task's part; ltx-rt-mac owns the diagnosis).
 - Sent: rows to ltx-rt-mac as note 933ca807211ae355 (reply to e507442db34a726d, text `note-matched-rows.txt`, 881
   characters); the clock reply as note aafa99dcd61663eb (reply to 584063c11dbf8b5f, text `note-clock-383.txt`, 869
