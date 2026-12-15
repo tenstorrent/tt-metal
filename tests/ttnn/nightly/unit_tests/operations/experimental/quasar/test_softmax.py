@@ -335,6 +335,26 @@ def test_quasar_softmax_dim_h_vad_bev(device):
     _run_softmax(device, (1, 1, 10000, 32), True, compute_kernel_config=cfg, rtol=0.05, atol=1e-4, sum_tol=0.05, dim=-2)
 
 
+# Long rows with equal or near-equal inputs, where every exp is close to 1 and the running sum gets large. A bf16
+# running sum stops growing at 8192 (columns summed to 1.22), and a Float32 one read back through the TF32 source
+# registers lost a little on every block (near-equal inputs summed to 1.07). PCC cannot see either.
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True])
+@pytest.mark.parametrize("shape, dim", [((1, 1, 10000, 32), -2), ((1, 1, 32, 10000), -1)])
+@pytest.mark.parametrize("spread", [0.0, 0.1])
+def test_quasar_softmax_long_row_sum(device, shape, dim, fp32_dest_acc_en, spread):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = (torch.randn(shape) * spread).bfloat16()
+    cfg = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=True, fp32_dest_acc_en=fp32_dest_acc_en
+    )
+    tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.experimental.quasar.softmax(tx, dim=dim, numeric_stable=True, compute_kernel_config=cfg)
+    out = ttnn.to_torch(out).float()
+    _assert_rows_sum_to_one(out, 0.01, dim)
+
+
 @pytest.mark.parametrize("fp32_dest_acc_en, math_approx_mode", [(False, True), (False, False), (True, True)])
 @pytest.mark.parametrize("height", [4, 100])
 @pytest.mark.parametrize("numeric_stable", [True, False])

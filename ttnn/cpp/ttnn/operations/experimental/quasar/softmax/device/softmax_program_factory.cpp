@@ -91,7 +91,13 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     }
     TT_FATAL(num_pad < TILE_WIDTH, "softmax: {} padded elements, expected fewer than one tile", num_pad);
     const bool mask_padded = num_pad > 0;
-    const bool fp32_dest_acc_en = ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config);
+    // A Float16_b running sum keeps 8 bits, so on a long row each block's sum is soon below half a step of the total
+    // and is lost: with equal inputs the sum of 10000 exps stops at 8192. Past kMaxBf16SumTiles tiles the sum is kept
+    // in Float32 (32-bit Dest and statistics) whatever the compute config asks for. Measured on ttsim with
+    // near-equal inputs, a bf16 sum is within about 1.5% at 64 tiles and about 2% off at 128.
+    constexpr uint32_t kMaxBf16SumTiles = 64;
+    const bool fp32_dest_acc_en =
+        ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config) || Nt > kMaxBf16SumTiles;
 
     // Per-NEO window 2 * B with B a divisor of Nt: every ring's per-row stream (in: 2 or 3 x Nt, out: Nt)
     // is then a whole number of DM0 ISR credit batches, so the ~DataflowBuffer drains (reverse declaration
@@ -200,6 +206,10 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
     const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !operation_attributes.fast_and_approximate_mode;
     auto compute_defines = defines;
     auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
+    compute_hw.enable_32_bit_dest = fp32_dest_acc_en;
+    if (stats_df == tt::DataFormat::Float32) {
+        compute_defines.emplace("SUM_ON_SFPU", "1");
+    }
     if (fp32_sfpu_pre_exp) {
         compute_defines.emplace("FP32_SFPU_PRE_EXP", "1");
         if (fp32_sfpu_post_exp) {
@@ -212,8 +222,12 @@ ttnn::device_operation::ProgramArtifacts SoftmaxProgramFactory::create_program_a
         compute_hw.unpack_modes.emplace(EXPS, UnpackMode::UnpackToSrc);
         compute_hw.unpack_modes.emplace(RSUM, fp32_sfpu_post_exp ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc);
     } else if (stats_df == tt::DataFormat::Float32) {
-        for (const auto& name : {ROWMAX, EXPS, PSUM, ROWSUM, RSUM}) {
+        // rowsum and psum unpack to Dest for the SFPU add (SUM_ON_SFPU); the FPU reads the rest through Src.
+        for (const auto& name : {ROWMAX, EXPS, RSUM}) {
             compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+        }
+        for (const auto& name : {PSUM, ROWSUM}) {
+            compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
         }
     }
     KernelSpec compute{

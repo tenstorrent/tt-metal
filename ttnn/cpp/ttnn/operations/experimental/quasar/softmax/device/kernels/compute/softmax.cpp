@@ -40,7 +40,11 @@
 // unused.
 //
 // Compile-time args: Nt, block_size, compute_threads   Runtime args: NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP, SOFTMAX_DIM_H
+// SUM_ON_SFPU (set whenever the statistics are Float32): rowsum and psum unpack to Dest and rowsum += psum runs on the
+// SFPU. Through the TF32 source registers the FPU add would cut the running sum to a 10-bit mantissa on every block,
+// which on long rows pulls the sum low by several percent.
+//
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP, SUM_ON_SFPU, SOFTMAX_DIM_H
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
@@ -174,14 +178,14 @@ void kernel_main() {
         dst_obj.push_back(nb16);
     };
 
+#if defined(FP32_SFPU_PRE_EXP) && !defined(SUM_ON_SFPU)
+#error "FP32_SFPU_PRE_EXP needs SUM_ON_SFPU"
+#endif
 #if defined(FP32_SFPU_PRE_EXP) && defined(MASK_PADDED_DATA)
 #error "FP32_SFPU_PRE_EXP needs a tile-aligned last dim"
 #endif
 
-#ifdef FP32_SFPU_PRE_EXP
-    static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
-    constexpr uint32_t max_dst = 2;
-
+#ifdef SUM_ON_SFPU
     // Unpacks to Dest need a loan of the section from MATH; the loan ends before the tile is popped.
     auto copy_to_dst = [&](uint32_t src_dfb, auto& src_obj, uint32_t dst, bool pop) __attribute__((always_inline)) {
         src_obj.wait_front(1);
@@ -192,6 +196,11 @@ void kernel_main() {
             src_obj.pop_front(1);
         }
     };
+#endif
+
+#ifdef FP32_SFPU_PRE_EXP
+    static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
+    constexpr uint32_t max_dst = 2;
 
     // Dest tiles 0..nb-1 = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in.
     auto exp_block_dst = [&](uint32_t nb) __attribute__((always_inline)) {
@@ -312,6 +321,19 @@ void kernel_main() {
     };
 #endif
 
+    // Dest tile `dst` = the front tile of a buffer that unpacks through Src, popped. With SUM_ON_SFPU other buffers
+    // unpack to Dest, and that setting is kernel-wide, so the copy takes the same loan of Dest as copy_to_dst.
+    [[maybe_unused]] auto copy_through_src = [&](uint32_t src_dfb, auto& src_obj, uint32_t dst)
+                                                 __attribute__((always_inline)) {
+#ifdef SUM_ON_SFPU
+                                                     copy_to_dst(src_dfb, src_obj, dst, true);
+#else
+                                                     src_obj.wait_front(1);
+                                                     copy_tile(src_dfb, 0, dst);
+                                                     src_obj.pop_front(1);
+#endif
+                                                 };
+
     // exps[0..nb) = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in. With
     // `from_inm`, tile 0 comes from dfb::inm (the masked padded tile) and only nb - 1 from dfb::in.
     auto exp_block = [&](uint32_t nb, [[maybe_unused]] bool from_inm) __attribute__((always_inline)) {
@@ -331,9 +353,7 @@ void kernel_main() {
             } else {
                 reconfig_data_format_srca(dfb_inm);
                 copy_init(dfb_inm);
-                inm.wait_front(1);
-                copy_tile(dfb_inm, 0, 0);
-                inm.pop_front(1);
+                copy_through_src(dfb_inm, inm, 0);
             }
             i0 = 1;
         }
@@ -350,9 +370,7 @@ void kernel_main() {
             reconfig_data_format_srca(dfb_in);
             copy_init(dfb_in);
             for (uint32_t i = i0; i < nb; ++i) {
-                in.wait_front(1);
-                copy_tile(dfb_in, 0, i);
-                in.pop_front(1);
+                copy_through_src(dfb_in, in, i);
             }
         }
         exp_tile_init();
@@ -444,8 +462,8 @@ void kernel_main() {
             } else {
                 psum.push_back(1);
                 tile_regs_acquire();
-#ifdef FP32_SFPU_PRE_EXP
-                // rowsum and psum unpack to Dest (FP32 has no copy through Src), so they are added on the SFPU.
+#ifdef SUM_ON_SFPU
+                // rowsum and psum unpack to Dest so the running sum keeps all 32 bits; they are added on the SFPU.
                 reconfig_data_format_srca(dfb_rowsum);
                 copy_init(dfb_rowsum);
                 copy_to_dst(dfb_rowsum, rowsum, 0, true);
@@ -472,7 +490,7 @@ void kernel_main() {
 
         // rsum = 1 / rowsum
         tile_regs_acquire();
-#ifdef FP32_SFPU_PRE_EXP
+#ifdef SUM_ON_SFPU
         reconfig_data_format_srca(dfb_rowsum);
         copy_init(dfb_rowsum);
         copy_to_dst(dfb_rowsum, rowsum, dst0, true);
