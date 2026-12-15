@@ -6,7 +6,7 @@ from loguru import logger
 
 import torch
 import pytest
-from tests.ttnn.utils_for_testing import check_with_pcc_without_tensor_printout
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc, check_with_pcc_without_tensor_printout
 import ttnn
 from tests.ttnn.utils.docstring_support import (
     check_readable,
@@ -651,10 +651,14 @@ def _docstring_prepare_conv_weights(
     output, (output_height, output_width) = ttnn.conv2d(
         input_tensor=input_tensor, weight_tensor=weights, return_output_dim=True, **conv_args
     )
-    result = ttnn.to_torch(output).float().reshape(1, output_height, output_width, 64).permute(0, 3, 1, 2)
-    pcc = 0.98 if weights_dtype == ttnn.bfloat8_b else 0.99
-    passed, message = check_with_pcc_without_tensor_printout(torch.nn.functional.conv2d(x, w, padding=1), result, pcc)
-    assert passed, message
+    expected = torch.nn.functional.conv2d(x, w, padding=1)
+    actual = ttnn.to_torch(output).float().reshape(1, output_height, output_width, 64).permute(0, 3, 1, 2)
+    # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
+    # largest error by a fraction of the largest output.
+    pcc, tolerance = (0.995, 0.1) if weights_dtype == ttnn.bfloat8_b else (0.999, 0.04)
+    for channel in range(expected.shape[1]):
+        assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
+    assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
     return weights
 
 
