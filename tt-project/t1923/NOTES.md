@@ -154,3 +154,16 @@ numbers at seed 44. Verdict for every arm at the fast recipe's time: not shown.
 
 Next: read regions.jsonl, build the page /home/smarton/fasth3/private/erosmax-fast-aliasing/index.html, the point-2
 note, the reply to serving, the o944 receipt, free the raw frames on the box, result.json.
+
+### Run 7573, state at 18:02 PST 12-14 (after the third compaction)
+- Detached, one after another through the fasth3-cpu flock (run folder tt-project/state/runs/7573/):
+  t1923-diff (39 difference videos in /home/smarton/fasth3/private/erosmax-fast-aliasing/diff/: done; then region1923.py
+  -> clips/regions.jsonl), t1923-sharp2 (g2-x25 rows, 16-bit unsharp, -> sharp/sharp.jsonl), t1923-bg (bg1923.sh:
+  first_frames.jsonl, then bg.jsonl pairs against arm d; tools copied from origin/ltx-rt to data/t1923/tools/).
+- page1923.py <data/t1923> <page folder> builds index.html; it needs answer.html beside it (the answer block, by hand).
+- Left: read regions/sharp/first_frames/bg rows; write answer.html; build and check the page; ROWS point-2 note; reply
+  to serving (ttp note --reply 29b59f3e15810926); o944 receipt; free out/main/frames-*.npy on the box (one ssh call);
+  tp-commit --check; result.json with message (the full chat answer).
+- Draft answers: point 1 = the export sharpen (8-bit unsharp floors; 82 % of the S gap), teeth by look = Euler with one
+  refine forward; point 2 = not shown by the rule at the fast recipe's time; proposal for stream clips is the fast recipe
+  changed (sharpen off or not flooring), not a split recipe.
