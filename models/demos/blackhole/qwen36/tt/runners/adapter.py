@@ -38,10 +38,6 @@ _DEFAULT_CKPT = (
 _FULL_ATTENTION_INTERVAL = 4  # Qwen3.5: every 4th layer is full attention (3, 7, ..., 31)
 
 
-def _model_path() -> str:
-    return os.environ.get("PREFILL_HF_MODEL") or os.environ.get("HF_MODEL") or _DEFAULT_CKPT
-
-
 def layer_ids(num_layers: int, layer_types=None, mtp_levels: int = 0):
     """(K / V row ids, GDN layer ids): the text model's attention layers, then the MTP levels' rows (ids from
     ``num_layers`` on, after the trunk's, as decode numbers them)."""
@@ -113,10 +109,16 @@ class Qwen35PupPrefillAdapter(PrefillModelAdapter):
         self.media_reader = media_reader
 
     # --- HF config / weights -----------------------------------------------------------------------------------
+    @property
+    def hf_model_path(self) -> str:
+        """The checkpoint: PREFILL_HF_MODEL, else HF_MODEL, else the PUP snapshot. The one source of the weights, the
+        HF config, the tokenizer and the descriptor's ``model.id``."""
+        return os.environ.get("PREFILL_HF_MODEL") or os.environ.get("HF_MODEL") or self.hf_model_default
+
     def load_hf_config(self):
         from transformers import AutoConfig
 
-        cfg = AutoConfig.from_pretrained(_model_path())
+        cfg = AutoConfig.from_pretrained(self.hf_model_path)
         return getattr(cfg, "text_config", cfg)
 
     def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
@@ -171,7 +173,7 @@ class Qwen35PupPrefillAdapter(PrefillModelAdapter):
         from models.demos.blackhole.qwen36.tt.model import Qwen36Model
         from models.demos.blackhole.qwen36.tt.runners.runtime import RuntimeConfig, TtQwen35PupPrefillRuntime
 
-        os.environ["HF_MODEL"] = _model_path()  # Qwen36ModelArgs reads the checkpoint from HF_MODEL
+        os.environ["HF_MODEL"] = self.hf_model_path  # Qwen36ModelArgs reads the checkpoint from HF_MODEL
         cfg = self._serving_config(params)
         model = Qwen36Model.from_pretrained(
             mesh_device, max_batch_size=1, max_seq_len=cfg.max_seq_len, enable_mtp=False, prefill_profile="column"
@@ -223,7 +225,7 @@ class Qwen35PupPrefillAdapter(PrefillModelAdapter):
             from transformers import AutoTokenizer
 
             # the system turn ends at the first <|im_end|> (Qwen chat template): the snapshot boundary
-            end_tok = AutoTokenizer.from_pretrained(_model_path()).convert_tokens_to_ids("<|im_end|>")
+            end_tok = AutoTokenizer.from_pretrained(self.hf_model_path).convert_tokens_to_ids("<|im_end|>")
         return TtQwen35PupPrefillRuntime(
             mesh_device=mesh_device, model=model, config=rc, media_reader=reader, prefix_end_token=end_tok
         )

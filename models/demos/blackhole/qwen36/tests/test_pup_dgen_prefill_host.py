@@ -630,6 +630,109 @@ def test_media_wrong_size_or_missing(expect_error):
         pm.fetch_values(reader, [_ref(0, 10, 74, b"c" * 32)])
 
 
+class _DownReader:
+    """A store whose whole batch fails (Mooncake down)."""
+
+    def fetch_batch(self, requests):
+        from models.common.multimedia_store.reader import StoreUnavailable
+
+        raise StoreUnavailable("store down")
+
+
+_IDS = [7] * 10 + [IMG] * 64 + [7] * 26
+
+
+@pytest.mark.parametrize(
+    "reader, ref, why",
+    [
+        ("dict", _ref(0, 10, 74, b"c" * 32), "Missing"),  # not in the store
+        ("dict", _ref(0, 60, 130, b"a" * 32), "not inside the chunk"),
+        ("short", _ref(0, 10, 74, b"a" * 32), "stored 32 rows for a span of 64"),
+        ("down", _ref(0, 10, 74, b"a" * 32), "store down"),
+        (None, _ref(0, 10, 74, b"a" * 32), "no embedding store reader"),
+    ],
+)
+def test_chunk_media_fails_the_request_not_the_worker(reader, ref, why, expect_error):
+    """A ref the runtime cannot serve comes back as the request's error (the runtime reports it through
+    sink.chunk_failed and runs the request text only); with no sink to report it on, it is raised as before."""
+    _, v64 = _value(64, (1, 16, 16))
+    _, v32 = _value(32, (1, 8, 16))
+    reader = {
+        "dict": pm.DictEmbeddingReader({b"a" * 32: v64}),
+        "short": pm.DictEmbeddingReader({b"a" * 32: v32}),
+        "down": _DownReader(),
+        None: None,
+    }[reader]
+    refs, values, err = pm.chunk_media(reader, [ref], 0, 100, _IDS, IMG, can_fail=True)
+    assert refs == [] and values == [] and err is not None and why in str(err)
+    from models.common.multimedia_store.reader import StoreUnavailable
+
+    with expect_error((pm.MediaSpanError, StoreUnavailable), why):
+        pm.chunk_media(reader, [ref], 0, 100, _IDS, IMG, can_fail=False)
+
+
+def test_chunk_media_serves_good_refs():
+    rows, v = _value(64, (1, 16, 16))
+    reader = pm.DictEmbeddingReader({b"a" * 32: v})
+    refs, values, err = pm.chunk_media(reader, [_ref(0, 10, 74, b"a" * 32)], 0, 100, _IDS, IMG, can_fail=True)
+    assert err is None and len(refs) == 1 and np.array_equal(values[0][1], rows)
+    assert pm.chunk_media(None, [], 0, 100, _IDS, IMG, can_fail=False) == ([], [], None)
+
+
+def test_runtime_fails_a_media_request_before_its_first_ack_and_acks_every_layer():
+    """prefill_chunk with an unservable image: chunk_failed first, then every layer group's ack; the request runs
+    text only (no image rows, no grid) and the worker keeps serving."""
+    from models.demos.blackhole.qwen36.tt.runners.runtime import TtQwen35PupPrefillRuntime
+
+    events = []
+
+    class Sink:
+        def chunk_failed(self, slot_id, pos_start, pos_end):
+            events.append(("failed", slot_id, pos_start, pos_end))
+
+        def layers_completed(self, l0, l1, slot_id, pos_start, pos_end):
+            events.append(("layers", l0, l1))
+
+    staged = {}
+    rt = object.__new__(TtQwen35PupPrefillRuntime)
+    ids = torch.tensor([_IDS], dtype=torch.int32)
+    rt.__dict__.update(
+        mtp=None,
+        _captured=True,
+        _sink=Sink(),
+        media_reader=pm.DictEmbeddingReader({}),
+        image_token=IMG,
+        prefix_end_token=None,
+        prefix_align=128,
+        prefix_max=0,
+        _prefixes=[],
+        _slot_prefix=None,
+        _init_prefix=0,
+        buckets_rows=[128],
+        stats=dict(snapshots=0, restores=0, hits=0, misses=0, media_failures=0),
+        last_timing={},
+    )
+    bucket = types.SimpleNamespace(Tb=128)
+    rt._ids_for = lambda input_tensor, n: ids[:, :n]
+    rt._bucket_for = lambda n: bucket
+    rt._build_rope = lambda ids_, grid: staged.update(grid=grid)
+
+    def stage(b, tail, *, P, n, vis, mtp_row):
+        staged["vis"] = vis
+        return []
+
+    def run(b, slot_id, s, e, report):
+        events.append(("layers", 0, 33))
+
+    rt._stage, rt._run = stage, run
+    assert (
+        rt.prefill_chunk(None, None, slot_id=0, actual_start=0, actual_end=100, media_refs=[_ref(0, 10, 74, b"c" * 32)])
+        is None
+    )
+    assert events == [("failed", 0, 0, 100), ("layers", 0, 33)]
+    assert staged == {"grid": None, "vis": None} and rt.stats["media_failures"] == 1
+
+
 def test_mrope_positions_match_hf_get_rope_index():
     """The runtime's M-RoPE (``rope.build_request_rope`` -> ``rope_tp.get_rope_index``) gives HF Qwen3.5's 3-D
     (t, h, w) positions and decode delta on a prompt with two images of different grids, text between and after."""
@@ -655,3 +758,66 @@ def test_mrope_positions_match_hf_get_rope_index():
     # image rows really are 2-D (h, w differ inside an image), the text after resumes at max + 1
     first = slice(7, 7 + n_img[0])
     assert len(set(pos[1, 0, first].tolist())) == 2 and len(set(pos[2, 0, first].tolist())) == 3
+
+
+# --- GDN recurrent dtype, checkpoint path ---------------------------------------------------------------------------
+
+
+def test_published_and_snapshot_recurrent_state_is_the_contracts_fp32(monkeypatch):
+    """export_layer (the Snapshot slab) and the runtime's prefix snapshot take the recurrent state through one rule:
+    fp32 (KDA_RECURRENT_DTYPE) whatever the GDN scratch holds (bf16 under QWEN35_GDN_STATE_BF16=1)."""
+    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KDA_RECURRENT_DTYPE
+
+    assert KDA_RECURRENT_DTYPE == ttnn.float32
+    casts, copies, freed = [], [], []
+
+    def typecast(t, dtype):
+        casts.append((t.name, dtype))
+        return types.SimpleNamespace(name=t.name + "_fp32", dtype=dtype)
+
+    monkeypatch.setattr(ttnn, "typecast", typecast)
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t.name))
+    monkeypatch.setattr(
+        ttnn.experimental.quasar.kda,
+        "indexed_entry_copy",
+        lambda src, dst, slot, index_scale, index_offset: copies.append((dst, src.name, src.dtype, index_offset)),
+    )
+    monkeypatch.setattr(gs, "conv_rows_to_slab_rows", lambda rows, g: types.SimpleNamespace(name="rows", dtype=None))
+    states = types.SimpleNamespace(
+        layer_position=lambda li: 5, recurrent="REC", convolution="CONV", num_layers=24, geometry=R
+    )
+    fp32 = types.SimpleNamespace(name="s32", dtype=ttnn.float32)
+    bf16 = types.SimpleNamespace(name="s16", dtype=ttnn.bfloat16)
+    assert gs.recurrent_in_contract_dtype(fp32) is fp32 and casts == []
+    gs.export_layer(states, fp32, None, "slot", 6)
+    gs.export_layer(states, bf16, None, "slot", 6)
+    recs = [c for c in copies if c[0] == "REC"]
+    assert recs == [("REC", "s32", ttnn.float32, 5), ("REC", "s16_fp32", ttnn.float32, 5)]
+    assert casts == [("s16", ttnn.float32)] and "s16_fp32" in freed and "s32" not in freed
+
+
+def test_descriptor_model_id_is_the_checkpoint_the_weights_load_from(monkeypatch):
+    """One source: PREFILL_HF_MODEL, else HF_MODEL, else the PUP snapshot, for the HF config / weights / tokenizer
+    and for the runner's descriptor ``model.id`` (``ADAPTER.hf_model_path``)."""
+    import transformers
+
+    from models.demos.blackhole.qwen36.tt.runners.adapter import Qwen35PupPrefillAdapter
+
+    a = Qwen35PupPrefillAdapter()
+    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("HF_MODEL", raising=False)
+    assert a.hf_model_path == a.hf_model_default
+    monkeypatch.setenv("HF_MODEL", "/ckpt/hf")
+    assert a.hf_model_path == "/ckpt/hf"
+    loaded = []
+
+    def from_pretrained(path, *args, **kwargs):
+        loaded.append(path)
+        return types.SimpleNamespace()
+
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", from_pretrained)
+    a.load_hf_config()
+    assert loaded == ["/ckpt/hf"]
+    monkeypatch.setenv("PREFILL_HF_MODEL", "/ckpt/prefill")
+    a.load_hf_config()
+    assert loaded[-1] == a.hf_model_path == "/ckpt/prefill"

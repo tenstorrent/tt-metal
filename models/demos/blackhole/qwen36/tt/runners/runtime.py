@@ -194,7 +194,7 @@ class TtQwen35PupPrefillRuntime:
         self._captured = False
         self._slot_scalar = None
         self._host_ids = None  # (device input, host ids) of the last make_chunk_input
-        self.stats = dict(snapshots=0, restores=0, hits=0, misses=0)
+        self.stats = dict(snapshots=0, restores=0, hits=0, misses=0, media_failures=0)
         self.last_timing = {}
 
     # ------------------------------------------------------------------------------------------ runner contract --
@@ -450,7 +450,7 @@ class TtQwen35PupPrefillRuntime:
         m = self.model
         for dn in self.dn_list:
             gs, dst = self.scratch[id(dn)], snap.gdn[id(dn)]
-            rec = gs.rec if gs.rec.dtype == ttnn.float32 else ttnn.typecast(gs.rec, ttnn.float32)
+            rec = gdn_state.recurrent_in_contract_dtype(gs.rec)
             ttnn.copy(rec, dst["rec"])
             if rec is not gs.rec:
                 ttnn.deallocate(rec)
@@ -610,14 +610,17 @@ class TtQwen35PupPrefillRuntime:
         if not self._captured:
             self._capture()
         t0 = time.perf_counter()
-        refs = pup_media.check_refs(
-            pup_media.refs_in_chunk(media_refs, 0), actual_start, actual_end, ids[0].tolist(), self.image_token
+        refs, values, media_error = pup_media.chunk_media(
+            self.media_reader,
+            media_refs,
+            actual_start,
+            actual_end,
+            ids[0].tolist(),
+            self.image_token,
+            can_fail=self._sink is not None,
         )
         grid, rows = None, None
         if refs:
-            if self.media_reader is None:
-                raise pup_media.MediaSpanError("media refs but no embedding store reader is configured")
-            values = pup_media.fetch_values(self.media_reader, refs)
             grid = torch.tensor([list(h.grid_thw) for h, _ in values], dtype=torch.long)
             # copy now: a store view is valid only until the next fetch
             rows = [(int(r.start_pos), np.array(v)) for r, (_, v) in zip(refs, values)]
@@ -687,6 +690,14 @@ class TtQwen35PupPrefillRuntime:
         mrow = mtp_token_row(ids, lookahead, P, n, b.Tb) if self.mtp is not None else None
         keep = self._stage(b, ids[:, P:], P=P, n=n, vis=vis, mtp_row=mrow)
         t_stage = time.perf_counter()
+        if media_error is not None:
+            # the request fails alone, before its first layer ack; it still runs (text only) and acks every layer
+            self.stats["media_failures"] += 1
+            logger.error(
+                f"[qwen35_9b_pup] failing slot {slot_id} chunk [{actual_start}, {actual_end}): {media_error!r}; "
+                f"media failures so far: {self.stats['media_failures']}"
+            )
+            self._sink.chunk_failed(slot_id, actual_start, actual_end)
         self._run(b, slot_id, actual_start, actual_end, report=True)
         keep.clear()
         if snap is None:

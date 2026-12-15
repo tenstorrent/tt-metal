@@ -23,7 +23,7 @@ the published state is the state after position ``L - 2``.
 
 from __future__ import annotations
 
-from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KDA_RECURRENT_DTYPE, KdaContractGeometry, KdaStates
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 
 #: The table's GDN configs, in config-id order, and the KDA state kind each one is.
@@ -90,16 +90,28 @@ def conv_rows_to_slab_rows(conv_rows, geometry: KdaContractGeometry):
     return ttnn.reshape(x, [1, pages, k1 * KDA_CONVOLUTION_PAGE_CHANNELS])
 
 
+def recurrent_in_contract_dtype(rec):
+    """The recurrent state in the contract's dtype (fp32, ``KDA_RECURRENT_DTYPE``): ``rec`` itself, or a new typecast
+    tensor the caller deallocates. The GDN group scratch is bf16 under ``QWEN35_GDN_STATE_BF16=1``; the Snapshot
+    slab and the runtime's prefix snapshots are fp32 whatever the scratch."""
+    import ttnn
+
+    return rec if rec.dtype == KDA_RECURRENT_DTYPE else ttnn.typecast(rec, KDA_RECURRENT_DTYPE)
+
+
 def export_layer(states: KdaStates, rec_native, conv_rows_native, slot_tensor, layer_idx: int) -> None:
     """One GDN layer's native state -> slab batch ``slot * L + position`` (slot read on device, capturable).
 
-    ``rec_native``: ``[1, Hv_local, D, D]`` fp32 TILE interleaved DRAM. ``conv_rows_native``: ``[1, K-1, C]`` bf16
-    (any layout), the last K-1 conv inputs."""
+    ``rec_native``: ``[1, Hv_local, D, D]`` TILE interleaved DRAM, fp32 or bf16 (cast to the slab's fp32).
+    ``conv_rows_native``: ``[1, K-1, C]`` bf16 (any layout), the last K-1 conv inputs."""
     import ttnn
 
     pos = states.layer_position(layer_idx)
     copy = ttnn.experimental.quasar.kda.indexed_entry_copy
-    copy(rec_native, states.recurrent, slot_tensor, index_scale=states.num_layers, index_offset=pos)
+    rec = recurrent_in_contract_dtype(rec_native)
+    copy(rec, states.recurrent, slot_tensor, index_scale=states.num_layers, index_offset=pos)
+    if rec is not rec_native:
+        ttnn.deallocate(rec)
     rows = conv_rows_to_slab_rows(conv_rows_native, states.geometry)
     copy(rows, states.convolution, slot_tensor, index_scale=states.num_layers, index_offset=pos)
     ttnn.deallocate(rows)

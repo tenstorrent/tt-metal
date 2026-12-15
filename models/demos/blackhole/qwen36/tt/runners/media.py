@@ -20,7 +20,7 @@ from typing import Sequence
 
 import numpy as np
 
-from models.common.multimedia_store.reader import FetchRequest, Missing
+from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.blackhole.qwen36.vision import format as media_format
 
 
@@ -104,6 +104,24 @@ def fetch_values(reader, refs: Sequence):
             )
         out.append((header, rows))
     return out
+
+
+def chunk_media(reader, media_refs, actual_start: int, actual_end: int, token_ids, image_token, *, can_fail: bool):
+    """The chunk's ``(refs, [(header, rows)], None)``. A ref the runtime cannot serve (bad span, a value the store
+    lacks or cannot read, the wrong row count, the store unavailable) fails its request alone when ``can_fail``:
+    ``([], [], error)``, the image positions keep their token embeddings and the runtime reports the chunk through
+    ``sink.chunk_failed`` (Kimi-K3's ``fetch_media`` rule). Without ``can_fail`` (no completion sink) it is raised."""
+    try:
+        refs = check_refs(refs_in_chunk(media_refs, 0), actual_start, actual_end, token_ids, image_token)
+        if not refs:
+            return [], [], None
+        if reader is None:
+            raise MediaSpanError("media refs but no embedding store reader is configured")
+        return refs, fetch_values(reader, refs), None
+    except (MediaSpanError, StoreUnavailable) as e:
+        if not can_fail:
+            raise
+        return [], [], e
 
 
 def stored_value(rows_bf16_u16: np.ndarray, grid_thw, n_refs: int = 1, merge: int = 2) -> bytes:
