@@ -99,3 +99,22 @@ bin/fasth3-gap-row, result.json. If ltx-rt moves off 5b8e5dee0004: rebase, resta
 - Left: fetch (must be c17e9ede81bb), switch to the land branch, `ttp push --detach`, `landed:` note, serving note
   (tmp/n-serve.txt with the new sha), serve line (tmp/serve_line.py <full sha> <HH:MM> "jobs N, M") and its
   `ROWS serve line:` note, result.json.
+
+## State at 21:05 PST 12-14 (run 7586): the landing runs model-free
+- Landing head c43101b15110 (land branch, on c17e9ede81bb). CPU 21 passed. Final cell on this exact head: job 467 PASS
+  (rows/final-c43101b15110-p1.judge). Tell-first note to ltx-rt-mac sent for this head (d8c8292ada39510c).
+- THE WORKTREE IS ON THE LAND BRANCH and must stay there, clean, until the push: `ttp push` needs a passed
+  `ttp checks` on the commit in this worktree. Push checks: `ttp checks --target origin/ltx-rt --detach`, started 20:51
+  PST, pid 1013316, out runs/7586/checks.out; at 21:00 PST still waiting (no spill host; blx04 held by sulphur's stream).
+- Driver (detached, `ttp detach t1925-land`, pid 1573891): tmp/land/land1925.sh. Waits for the checks, requires
+  ltx-rt = c17e9ede81bb, runs `ttp push --detach`, waits for it, requires the exact sha on ltx-rt, writes
+  tmp/land/pushed.ok. log runs/7586/t1925-land.log, rc runs/7586/t1925-land.rc. It posts the `ROWS tabfirst, times:`
+  note itself at 22:20 and 23:20 PST if not landed. Exits: 3 checks failed; 4 ltx-rt moved before the push (rebase,
+  21 CPU tests, `bash tt-project/t1925/stage.sh <sha>`, `T1925_SHA=<sha> bash tt-project/t1925/chain.sh final`
+  detached with --step none, new note to ltx-rt-mac with --reply e507442db34a726d, new checks, driver again with new
+  SHA/BASE); 5 worktree not on the head or dirty; 6 landed as another sha (final job again on that head before the serve
+  line); 7 push did not start; 8 push ended without landing; 9 fetch failed. A rerun resumes (markers in tmp/land).
+- After rc 0: on_pass_cmd `python3 -I tmp/land/finish1925.py` (each step once, markers tmp/land/sent.*): landed note,
+  serving note (--reply 2b6c5549fcdfea25, text tmp/n-serve.txt), serve line (tmp/serve_line.py) + `ROWS serve line:`
+  note, these notes + worktree back to the notes branch, the done hand-off from tmp/land/final-result.json
+  (made by tmp/land/mkfinal.py) into $TTP_RESULT. By hand: the same commands in that order.
