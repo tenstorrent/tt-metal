@@ -340,8 +340,27 @@ async def parse_file(file: str, outf: Optional[TextIO]) -> list[Event]:
     return await parse_logs(sr, outf)
 
 
+def parse_filter(input: str, parser: ArgumentParser) -> str:
+    filter = ""
+    for part in input.lower().split(","):
+        part = part.strip()
+        if "persistentoptimalworkersalldrambanks" in part:
+            filter += "*PersistentOptimalWorkersAllDramBanks:"
+        elif "persistentallworkerssingledramsequentialsweep" in part:
+            filter += "*PersistentAllWorkersSingleDramSequentialSweep:"
+        elif "persistentpartitionedworkersalldrambanks" in part:
+            filter += "*PersistentPartitionedWorkersAllDramBanks:"
+        else:
+            parser.error(
+                f"Invalid test selection: {part}. Valid test names:\nPersistentOptimalWorkersAllDramBanks\nPersistentAllWorkersSingleDramSequentialSweep\nPersistentPartitionedWorkersAllDramBanks"
+            )
+            exit(1)
+    return filter.removesuffix(":")
+
+
 async def main():
     parser = ArgumentParser()
+    parser.add_argument("-t", type=str, help="Tests to be executed")
     parser.add_argument("-q", action="store_true", help="Don't print the logs as the tests run")
     parser.add_argument("-n", action="store_true", help="Don't print the summary")
     parser.add_argument("-v", action="store_true", help="Verbose output")
@@ -349,6 +368,8 @@ async def main():
     parser.add_argument("-o", type=str, help="Output path for the json file")
     parser.add_argument("-l", type=str, help="File path to output logs to")
     opts = parser.parse_args()
+
+    filter = parse_filter(opts.t, parser) if opts.t is not None else "*DramDeployment_*"
 
     logpath = opts.l if opts.l else None
     logf = open(logpath, "w") if logpath else None
@@ -367,7 +388,7 @@ async def main():
         evs = await parse_file(opts.i)
     else:
         program = "build/test/tt_metal/unit_tests_deployment"
-        args = ["--gtest_filter=*DramDeployment_*"]
+        args = [f"--gtest_filter={filter}"]
 
         env = os.environ
         if not opts.v:
