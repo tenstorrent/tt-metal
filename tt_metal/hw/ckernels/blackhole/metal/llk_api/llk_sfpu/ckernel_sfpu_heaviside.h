@@ -33,6 +33,9 @@ inline void calculate_heaviside(std::uint32_t value) {
     // so -0.0 keeps `value`; then 0.0 to those of them that SFPSETCC LT0 leaves enabled, the ones
     // whose sign bit is set (SFPSETCC only writes the flags of enabled lanes). It dispatches on the
     // sign bit rather than a float compare: a NaN with a clear sign bit is 1.0, with a set one 0.0.
+    // SFPENCC sets UseLaneFlagsForLaneEnable; it is false after reset, and the row's SFPLZ/SFPSETCC
+    // predicate the stores only while it is true.
+    TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0 /*lreg_c*/, 0 /*lreg_dest*/, sfpi::SFPENCC_MOD1_EI_RI);
     _sfpu_load_imm32_(p_sfpu::LREG4, value);
 
 #pragma GCC unroll 8
