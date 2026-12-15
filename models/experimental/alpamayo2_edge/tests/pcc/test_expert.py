@@ -61,9 +61,9 @@ def _expert_inputs(device, cfg) -> TtExpertInputs:
 # Weight-independent.
 @checkpoint_only
 def test_expert_inputs(device, cfg, sample_inputs, official):
-    """Decode steps advance the positions on device to the official prefix. The expert's mask built from them shows
-    the action tokens what the official mask over the prefix and the action tokens does, and nothing between, and its
-    rotary tables are those of the official action positions."""
+    """`advance`, as each decode step calls it, moves the positions on device to the official prefix. The expert's
+    mask built from them shows the action tokens what the official mask over the prefix and the action tokens does,
+    and nothing between, and its rotary tables are those of the official action positions."""
     prefix_len, n = int(official["offsets"][0]), cfg.action.n_waypoints
     rope_delta = int(sample_inputs.rope_deltas.reshape(-1)[0])
     steps = 5

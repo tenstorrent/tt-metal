@@ -32,7 +32,9 @@ class TtExpertInputs:
     """
 
     def __init__(self, device, rope: TtDecodeRope, cache_len: int, n_waypoints: int):
-        # Expert positions stay inside the table: the prefix ends by the action rows and the rope delta is at most 0.
+        # The prefix ends by the action rows and the rope delta is at most 0, so a table of cache_len positions
+        # holds every action token's position.
+        assert rope.max_position >= cache_len, f"a {rope.max_position}-position table does not cover the cache"
         self.rope = rope
         start = expert_cache_start(cache_len, n_waypoints)
         # Finite, unlike -inf: the mask multiplies it by zero on the rows it shows.

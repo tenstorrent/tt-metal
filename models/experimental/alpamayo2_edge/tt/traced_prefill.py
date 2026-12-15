@@ -89,7 +89,7 @@ class TtTracedPrefill:
         self.inputs = None
         self.groups = None
         self.chunks = None
-        self.trace = TtTrace(device, self.forward, TtLanguageModel.step_to_host)
+        self.trace = TtTrace(device, self.forward)
 
     def host_inputs(self, inputs: ModelInputs) -> PrefillInputs:
         n = prompt_len(inputs)
@@ -111,9 +111,10 @@ class TtTracedPrefill:
     def needs_new_inputs(self, inputs: ModelInputs) -> bool:
         return prompt_shape(inputs) != self.shape
 
-    def write(self, inputs: ModelInputs):
-        """Writes a prompt's inputs to the device: over the current ones if it has their shape, else to
-        new ones."""
+    def write(self, inputs: ModelInputs, seed: int):
+        """Writes a prompt's inputs to the device, over the current ones if it has their shape, else to
+        new ones, and the sampler's ``seed``."""
+        self.sampler.set_seed(seed)
         host = self.host_inputs(inputs)
         if not self.needs_new_inputs(inputs):
             copy_to_device(host.tensors(), self.inputs.tensors())
@@ -150,25 +151,21 @@ class TtTracedPrefill:
             self.prompt_embeddings(), self.chunks, self.inputs.last_token_selector, self.sampler
         )
 
-    def _write(self, inputs: ModelInputs, seed: int):
-        self.write(inputs)
-        self.sampler.set_seed(seed)
-
-    def __call__(self, inputs: ModelInputs, *, seed: int, read_logits: bool = False) -> tuple[torch.Tensor | None, int]:
-        """Writes the prompt and prefills it, and waits for it. Returns the next token's logits ``[vocab]`` if
-        ``read_logits``, and the token drawn from them with ``seed``, which the next decode step reads."""
-        self._write(inputs, seed)
-        return self.trace(read_logits=read_logits)
-
     def launch(self, inputs: ModelInputs, *, seed: int) -> PendingToken:
-        """Writes the prompt and prefills it without waiting for it; returns the drawn token on the way."""
-        self._write(inputs, seed)
-        return self.trace(wait=False)[1]
+        """Writes the prompt and prefills it without waiting for it; returns the token drawn with ``seed``,
+        which the next decode step reads, on its way to the host."""
+        self.write(inputs, seed)
+        return self.trace(lambda outputs: PendingToken(outputs[1]))
 
     def queue(self, inputs: ModelInputs, *, seed: int):
         """Writes the prompt and prefills it, reading nothing back."""
-        self._write(inputs, seed)
-        self.trace.execute()
+        self.write(inputs, seed)
+        self.trace()
+
+    def read_logits(self, inputs: ModelInputs, *, seed: int) -> torch.Tensor:
+        """Writes the prompt, prefills it and waits for the next token's logits, ``[vocab]``."""
+        self.write(inputs, seed)
+        return self.trace(lambda outputs: TtLanguageModel.logits_to_torch(outputs[0]))
 
     def release(self):
         """Frees the trace and the inputs; the tower keeps its position embeddings and masks."""

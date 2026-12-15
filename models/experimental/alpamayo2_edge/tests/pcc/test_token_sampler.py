@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.tests._util import checkpoint_only
+from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, traced_model
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler, logits_mask
 from models.experimental.alpamayo2_edge.tt.trace import TtTrace
@@ -22,8 +22,6 @@ SETTINGS_DRAWS = 64
 # under the 2 % that top-p 0.98 cuts; at temperature 1 it is about 8 %, so 64 draws all but surely include it.
 RUNNER_UP_GAP = 2.4
 
-trace_region = pytest.mark.parametrize("device_params", [{"trace_region_size": 16 << 20}], indirect=True)
-
 
 def _device_logits(logits: torch.Tensor, device) -> ttnn.Tensor:
     vocab = logits.shape[0]
@@ -34,18 +32,18 @@ def _device_logits(logits: torch.Tensor, device) -> ttnn.Tensor:
 
 def _drawer(device, sampler: TtTokenSampler, logits: ttnn.Tensor):
     """`draw(seed)` replays the sampler's trace with `seed`; release the returned trace."""
-    trace = TtTrace(device, lambda: sampler(logits), lambda token: int(ttnn.to_torch(token).reshape(-1)[0]))
+    trace = TtTrace(device, lambda: sampler(logits))
 
     def draw(seed: int) -> int:
         sampler.set_seed(seed)
-        return trace()
+        return trace(lambda token: int(ttnn.to_torch(token).reshape(-1)[0]))
 
     return draw, trace
 
 
 # Weight-independent.
 @checkpoint_only
-@trace_region
+@traced_model
 @pytest.mark.parametrize("row", range(3))
 def test_token_sampler(device, cfg, row):
     captured = load(cases.PROCESSORS)
@@ -75,8 +73,9 @@ def test_token_sampler(device, cfg, row):
         trace.release()
 
 
+# Weight-independent.
 @checkpoint_only
-@trace_region
+@traced_model
 def test_token_sampler_settings(device, cfg):
     """The default temperature and top-p leave only the leader of two close tokens; temperature 1 without top-p
     draws both."""

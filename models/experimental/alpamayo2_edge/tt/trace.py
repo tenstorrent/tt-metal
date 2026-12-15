@@ -8,9 +8,8 @@ import ttnn
 
 
 class TtTrace:
-    """A device-only ``step`` that returns a tensor or a tuple of them, replayed from a trace; each call
-    returns ``to_host`` of the outputs, given the call's keyword arguments, and ``execute`` runs it without
-    reading anything back.
+    """A device-only ``step`` that returns a tensor or a tuple of them, replayed from a trace. Each call
+    queues the step and returns ``read`` of its outputs; ``read`` runs before anything else is queued.
 
     ``step`` reads its inputs from device tensors that its owner overwrites from the host between calls,
     or that the step itself updates in place: each call runs it exactly once, since the capture records
@@ -25,22 +24,14 @@ class TtTrace:
     shapes changed.
     """
 
-    def __init__(self, device, step: Callable[[], ttnn.Tensor | tuple], to_host: Callable[..., object]):
+    def __init__(self, device, step: Callable[[], ttnn.Tensor | tuple]):
         self.device = device
         self.step = step
-        self.to_host = to_host
         self.compiled = False
         self.trace_id = None
         self.output = None
 
-    def __call__(self, **to_host_kwargs):
-        return self._run(lambda output: self.to_host(output, **to_host_kwargs))
-
-    def execute(self):
-        """Runs the step like a call, without waiting for it or reading its outputs."""
-        self._run(lambda output: None)
-
-    def _run(self, read: Callable[[object], object]):
+    def __call__(self, read: Callable[[object], object] = lambda outputs: None):
         if not self.compiled:
             output = self.step()
             self.compiled = True
