@@ -1027,15 +1027,17 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distribut
         .sub_device_id = local_cfg.sub_device_id};
     if (ref_buffer->buffer_type() == BufferType::L1 || ref_buffer->buffer_type() == BufferType::L1_SMALL) {
         if (ref_buffer->buffer_distribution_spec().has_value()) {
-            const auto& dist_cores = ref_buffer->buffer_distribution_spec()->cores();
+            const auto dist_cores = ref_buffer->buffer_distribution_spec()->cores_with_data();
             footprint.cores = CoreRangeSet(ttsl::Span<const CoreCoord>(dist_cores));
         } else if (ref_buffer->has_shard_spec()) {
             footprint.cores = ref_buffer->shard_spec().grid();
         }
         if (ref_buffer->impl().per_core_allocation_) {
-            const auto* mesh_device = mesh_buffer.device();
-            for (const auto& coord : mesh_device->get_view().get_local_mesh_coord_range()) {
-                const Buffer* dev_buf = mesh_buffer.get_device_buffer(coord);
+            for (const auto& [coord, entry] : mesh_buffer.buffers_) {
+                if (!entry.is_local()) {
+                    continue;
+                }
+                const Buffer* dev_buf = entry.value().get();
                 if (dev_buf == nullptr) {
                     continue;
                 }

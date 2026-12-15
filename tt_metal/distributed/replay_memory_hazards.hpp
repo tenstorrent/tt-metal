@@ -24,6 +24,7 @@ namespace tt::tt_metal::detail {
 // One static CB, DFB, or scratchpad L1 region recorded at build/capture time.
 struct EphemeralL1Region {
     SubDeviceId sub_device_id;
+    distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(distributed::MeshShape(0, 0));
     CoreRange core_range;
     DeviceAddr begin = 0;
     DeviceAddr end = 0;
@@ -38,7 +39,8 @@ struct EphemeralL1Footprints {
 
     bool empty() const { return regions.empty(); }
     void clear();
-    void append(const ProgramImpl& program, SubDeviceId sub_device_id);
+    void append(
+        const ProgramImpl& program, SubDeviceId sub_device_id, const distributed::MeshCoordinateRange& device_range);
 };
 
 // Logical cores a recorded program targets on a mesh coordinate range, used to re-check service-core claims at replay.

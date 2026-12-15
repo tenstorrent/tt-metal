@@ -127,14 +127,21 @@ void check_no_persistent_l1_overlap(
 }
 
 void append_metadata_regions(
-    EphemeralL1Footprints& dst, const EphemeralAllocationMetadata& metadata, SubDeviceId sub_device_id) {
+    EphemeralL1Footprints& dst,
+    const EphemeralAllocationMetadata& metadata,
+    SubDeviceId sub_device_id,
+    const distributed::MeshCoordinateRange& device_range) {
     for (const auto& lockstep_region : metadata.regions) {
         for (const auto& [begin, end] : lockstep_region.l1_regions) {
             if (end <= begin) {
                 continue;
             }
             dst.regions.push_back(
-                {.sub_device_id = sub_device_id, .core_range = lockstep_region.core_range, .begin = begin, .end = end});
+                {.sub_device_id = sub_device_id,
+                 .device_range = device_range,
+                 .core_range = lockstep_region.core_range,
+                 .begin = begin,
+                 .end = end});
             dst.max_end = std::max(dst.max_end, end);
         }
     }
@@ -148,10 +155,11 @@ void EphemeralL1Footprints::clear() {
     max_end = 0;
 }
 
-void EphemeralL1Footprints::append(const ProgramImpl& program, SubDeviceId sub_device_id) {
+void EphemeralL1Footprints::append(
+    const ProgramImpl& program, SubDeviceId sub_device_id, const distributed::MeshCoordinateRange& device_range) {
     const size_t before = regions.size();
-    append_metadata_regions(*this, program.cb_allocation_metadata(), sub_device_id);
-    append_metadata_regions(*this, program.dfb_allocation_metadata(), sub_device_id);
+    append_metadata_regions(*this, program.cb_allocation_metadata(), sub_device_id, device_range);
+    append_metadata_regions(*this, program.dfb_allocation_metadata(), sub_device_id, device_range);
     if (regions.size() > before &&
         std::find(sub_device_ids.begin(), sub_device_ids.end(), sub_device_id) == sub_device_ids.end()) {
         sub_device_ids.push_back(sub_device_id);
@@ -189,15 +197,6 @@ void verify_ephemeral_l1_footprints(
     const auto mesh_l1_ranges = mesh_allocator->get_allocated_ranges(BufferType::L1);
     std::unordered_map<SubDeviceId, RangeList> sub_device_l1_ranges;
 
-    std::vector<AllocatorImpl*> physical_allocators;
-    if (is_hybrid) {
-        const auto devices = mesh_device.impl().get_devices();
-        physical_allocators.reserve(devices.size());
-        for (IDevice* dev : devices) {
-            physical_allocators.push_back(dev->allocator_impl().get());
-        }
-    }
-
     for (const auto& region : footprints.regions) {
         if (const auto overlap = find_first_overlap(mesh_l1_ranges, region.begin, region.end)) {
             TT_FATAL(
@@ -234,8 +233,16 @@ void verify_ephemeral_l1_footprints(
         }
 
         if (is_hybrid) {
-            for (const CoreCoord& core : region.core_range) {
-                for (const AllocatorImpl* phys_alloc : physical_allocators) {
+            for (const auto& coord : region.device_range) {
+                if (!mesh_device.impl().is_local(coord)) {
+                    continue;
+                }
+                auto* dev = mesh_device.impl().get_device(coord);
+                if (dev == nullptr) {
+                    continue;
+                }
+                const auto& phys_alloc = dev->allocator_impl();
+                for (const CoreCoord& core : region.core_range) {
                     const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
                     if (bank_ids == nullptr || bank_ids->empty()) {
                         continue;
@@ -244,12 +251,13 @@ void verify_ephemeral_l1_footprints(
                     if (const auto overlap = find_first_overlap(per_core_ranges, region.begin, region.end)) {
                         TT_FATAL(
                             false,
-                            "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} overlaps a live per-core L1 "
-                            "allocation at [{:#x}, {:#x})",
+                            "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} (device {}) overlaps a live "
+                            "per-core L1 allocation at [{:#x}, {:#x})",
                             caller,
                             region.begin,
                             region.end,
                             core.str(),
+                            dev->id(),
                             overlap->first,
                             overlap->second);
                     }
@@ -287,6 +295,9 @@ void verify_no_service_cores_claimed(
     }
     for (const auto& usage : recorded_cores) {
         for (const auto& coord : usage.device_range) {
+            if (!mesh_device.impl().is_local(coord)) {
+                continue;
+            }
             auto* device = mesh_device.impl().get_device(coord);
             if (device == nullptr) {
                 continue;
@@ -366,6 +377,9 @@ void verify_bound_tensor_footprints(
         if (region.buffer_type == BufferType::L1 && !region.per_core_ranges.empty()) {
             const auto& lockstep_l1 = get_lockstep_ranges(*mesh_allocator, BufferType::L1, std::nullopt);
             for (const auto& entry : region.per_core_ranges) {
+                if (!mesh_device.impl().is_local(entry.device_coord)) {
+                    continue;
+                }
                 auto* dev = mesh_device.impl().get_device(entry.device_coord);
                 if (dev == nullptr) {
                     continue;

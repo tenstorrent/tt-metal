@@ -1192,8 +1192,7 @@ void CommandListBuilderImpl::add(
         ++worker->num_traced_programs_needing_go_signal_multicast;
     }
     for (auto& [device_range, program] : workload.get_programs()) {
-        (void)device_range;
-        ephemeral_l1_footprints.append(program.impl(), staged_node.sub_device_id);
+        ephemeral_l1_footprints.append(program.impl(), staged_node.sub_device_id, device_range);
     }
     staged_nodes.push_back(std::move(staged_node));
     if (binary_buffer) {

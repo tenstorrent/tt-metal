@@ -454,6 +454,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
                 program_dispatch::create_trace_node(program.impl(), mesh_device_, num_workers, use_prefetcher_cache)));
+            // Snapshot ephemeral L1 regions and core usage alongside the trace node, before any subsequent
+            // program mutation (e.g., UpdateCircularBufferTotalSize) can invalidate them prior to record_end().
+            trace_ctx_->ephemeral_l1_footprints.append(program.impl(), sub_device_id, device_range);
+            trace_ctx_->recorded_cores.push_back(
+                ::tt::tt_metal::detail::make_recorded_core_usage(device_range, program.impl()));
             // Snapshot the per-device runtime args with the node, as create_trace_node snapshots the program's own.
             std::shared_ptr<const PerDeviceRuntimeArgs> per_device_snapshot;
             if (const auto* per_device = mesh_workload.impl().per_device_runtime_args(device_range)) {
@@ -1636,6 +1641,9 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
         *mesh_device_, trace_inst->desc->recorded_cores, "Trace replay");
     ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(
         *mesh_device_, trace_inst->desc->ephemeral_l1_footprints, "Trace replay");
+    // Re-send any Tensor prefetcher requests captured during this trace's capture, after validation
+    // succeeds under the API lock so a rejected trace never queues requests without its consumers.
+    mesh_device_->impl().replay_tensor_prefetcher_trace(trace_id);
     in_use_ = true;
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {
@@ -2127,16 +2135,6 @@ void FDMeshCommandQueue::record_end() {
 
     for (auto& [sub_device_id, trace_worker_descriptor] : trace_ctx_->descriptors) {
         trace_ctx_->sub_device_ids.push_back(sub_device_id);
-    }
-
-    for (const auto& mesh_node : trace_nodes_) {
-        for (const auto& [device_range, node] : mesh_node.trace_nodes) {
-            if (node.program != nullptr) {
-                trace_ctx_->ephemeral_l1_footprints.append(*node.program, node.sub_device_id);
-                trace_ctx_->recorded_cores.push_back(
-                    ::tt::tt_metal::detail::make_recorded_core_usage(device_range, *node.program));
-            }
-        }
     }
 
     trace_nodes_.clear();

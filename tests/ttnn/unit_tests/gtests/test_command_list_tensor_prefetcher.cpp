@@ -22,6 +22,9 @@
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "ttnn/operations/experimental/test/prefetcher_consumer/dram_prefetcher_validator.hpp"
 #include "ttnn/tensor/layout/tensor_layout.hpp"
@@ -245,6 +248,126 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPrefetch
             device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
 
         // Destroying the pipes (even while the space or prefetcher stays active) must fail checked replay.
+        prefetch->pipes.clear();
+        EXPECT_ANY_THROW(EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetcherInputAndSelectorOverlap) {
+    constexpr uint32_t kNumGroups = 4;
+    auto prefetch = std::make_optional<PrefetchCase>(device_);
+    const uint32_t num_dram_banks = device_->allocator()->get_num_banks(BufferType::DRAM);
+    const uint32_t k = prefetch->ring_size * kKBlockTiles * TILE_HEIGHT;
+    const uint32_t n = num_dram_banks * kTilesPerReceiver * TILE_WIDTH;
+
+    // A grouped receiver-contiguous DRAM weight is required to attach a group_selector.
+    const MemoryConfig grouped_weight_mem_config(
+        BufferType::DRAM,
+        tt::tt_metal::NdShardSpec{
+            ttnn::Shape({kNumGroups, k, n / num_dram_banks}),
+            CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(num_dram_banks - 1, 0))),
+            ShardOrientation::ROW_MAJOR,
+            tt::tt_metal::ShardDistributionStrategy::ROUND_ROBIN_1D});
+    const TensorSpec grouped_weight_spec(
+        ttnn::Shape({1, kNumGroups, k, n}),
+        TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), grouped_weight_mem_config));
+    std::optional<Tensor> grouped_weight =
+        Tensor::from_vector(
+            std::vector<::bfloat16>(static_cast<size_t>(kNumGroups) * k * n, ::bfloat16(1.0f)), grouped_weight_spec)
+            .to_device(device_);
+
+    const MemoryConfig dram_interleaved(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    const TensorSpec mask_spec(
+        ttnn::Shape({1, 1, 1, kNumGroups}),
+        TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), dram_interleaved));
+    std::optional<Tensor> selector_mask =
+        Tensor::from_vector(std::vector<uint16_t>{1, 1, 1, 1}, mask_spec).to_device(device_);
+
+    // Build a minimal workload that does NOT bind grouped_weight or selector_mask as program TensorParameters,
+    // so only AddTensorPrefetcherRequest's auxiliary_buffer_regions track them.
+    tt::tt_metal::Program blank_program = tt::tt_metal::CreateProgram(*device_);
+    tt::tt_metal::CreateKernel(
+        blank_program,
+        "tt_metal/kernels/dataflow/blank.cpp",
+        CoreRange({0, 0}, {0, 0}),
+        tt::tt_metal::DataMovementConfig{
+            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default});
+    tt::tt_metal::distributed::MeshWorkload blank_workload;
+    blank_workload.add_program(
+        tt::tt_metal::distributed::MeshCoordinateRange(device_->shape()), std::move(blank_program));
+
+    const tt::tt_metal::DeviceAddr weight_addr = grouped_weight->mesh_tensor().mesh_buffer().address();
+    const tt::tt_metal::DeviceAddr weight_size = grouped_weight->mesh_tensor().mesh_buffer().aligned_size_per_bank();
+    const tt::tt_metal::DeviceAddr mask_addr = selector_mask->mesh_tensor().mesh_buffer().address();
+    const tt::tt_metal::DeviceAddr mask_size = selector_mask->mesh_tensor().mesh_buffer().aligned_size_per_bank();
+
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        CommandListBuilder builder(*device_);
+        const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
+            {.tensor = grouped_weight->mesh_tensor(),
+             .block_count = prefetch->ring_size,
+             .group_selector = metal_exp::TensorPrefetcherGroupSelector{selector_mask->mesh_tensor()}}};
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch->pipe_refs(), std::nullopt, inputs);
+        builder.add(device_->mesh_command_queue(0), blank_workload);
+        auto command_list = builder.build(device_->mesh_command_queue(0));
+
+        // Free request-only weight and place a smaller DRAM buffer inside its freed range -> must throw.
+        grouped_weight.reset();
+        const tt::tt_metal::DeviceAddr small_page = device_->allocator()->get_alignment(BufferType::DRAM);
+        auto weight_intruder = tt::tt_metal::distributed::MeshBuffer::create(
+            tt::tt_metal::distributed::ReplicatedBufferConfig{.size = small_page * num_dram_banks},
+            tt::tt_metal::distributed::DeviceLocalBufferConfig{
+                .page_size = small_page, .buffer_type = BufferType::DRAM},
+            device_);
+        ASSERT_LT(weight_intruder->aligned_size_per_bank(), weight_size);
+        ASSERT_LT(weight_intruder->address(), weight_addr + weight_size);
+        ASSERT_GT(weight_intruder->address() + weight_intruder->aligned_size_per_bank(), weight_addr);
+        EXPECT_ANY_THROW(EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        weight_intruder.reset();
+
+        // Free selector mask and place a larger DRAM buffer overlapping its freed range -> must throw.
+        selector_mask.reset();
+        auto mask_intruder = tt::tt_metal::distributed::MeshBuffer::create(
+            tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 2 * mask_size * num_dram_banks},
+            tt::tt_metal::distributed::DeviceLocalBufferConfig{.page_size = mask_size, .buffer_type = BufferType::DRAM},
+            device_);
+        ASSERT_GT(mask_intruder->aligned_size_per_bank(), mask_size);
+        ASSERT_LT(mask_intruder->address(), mask_addr + mask_size);
+        ASSERT_GT(mask_intruder->address() + mask_intruder->aligned_size_per_bank(), mask_addr);
+        EXPECT_ANY_THROW(EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsProgramDerivedDestroyedPrefetcherPipe) {
+    auto prefetch = std::make_optional<PrefetchCase>(device_);
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        // Do NOT call AddTensorPrefetcherRequest on the builder, so pipe liveness records must come solely
+        // from program_impl.get_per_core_prefetcher_pipes() in CommandListBuilderImpl::add().
+        CommandListBuilder builder(*device_);
+        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+            device_,
+            prefetch->weight,
+            /*num_layers=*/1,
+            /*print_stride=*/0,
+            prefetch->pipes,
+            prefetch->bank_to_receivers);
+        builder.add(device_->mesh_command_queue(0), validator);
+        auto command_list = builder.build(device_->mesh_command_queue(0));
+
+        // While pipes are live, queuing the prefetcher request externally lets checked replay pass and complete.
+        metal_exp::QueueTensorPrefetcherRequest(
+            *device_, prefetch->pipe_refs(), std::nullopt, prefetch->inputs(), &device_->mesh_command_queue(0));
+        EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+
+        // Destroying the pipes must cause checked replay to fail via the program-derived liveness record.
         prefetch->pipes.clear();
         EXPECT_ANY_THROW(EnqueueCommandList(
             device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
