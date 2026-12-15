@@ -32,3 +32,26 @@ cells: draft-check, charter-actions, section-ends, notes-trim, sizes, reply
 - section-ends: DONE, `section-ends.md` (all 11 ends over; 22 dated sections retire).
 - agent-orders: list done (`agent-orders.md`); exception texts still to write into charter-actions.json.
 - NEXT: (3) notes-trim in `harness/prompts/coordinator.md` lines 304-813 (subagent edit + my token check), commit in harness repo; then charter-actions.json + risk-list.md; `bin/fasth3-limit-cites`; sizes; reply `ttp note --reply a230c7f94061c4ac`; result.json with cells.
+
+## State 14:58 PST (after the 5th compaction)
+
+Done cells: draft-check (`draft-check.md`), section-ends (`section-ends.md`), notes-trim.
+- notes-trim: harness commit 5b91bfee. `prompts/coordinator.md` 115,165 -> 107,041 B (-8,124 B); the 28
+  note sections 47,293 -> about 39,170 B. Role text (lines 1-303) and the 4 local markers unchanged.
+  Checked by my script (`scratch/notescheck.py`) and by an independent audit: 28 of 28 sections no finding.
+- `ttp checks --purpose harness` (detached, checks1938): not run, rc 1: no spill host (Quad window on
+  yyz2-c31u02), blx04 load 72-79 over its ceiling 56, then the head moved (memory commits on main).
+  Start it again once: `ttp detach checks1938b --step none -- ttp checks --purpose harness`.
+- `bin/fasth3-limit-cites`: 3 warn lines without a cite (`scratch/limit-cites.out`).
+
+Open cells, in order:
+1. charter-actions: write `charter-actions.json` by script (22 `replaces` + `over` retirements, newest
+   first: 7083.10, 7074.12, 7074.11, 7072.5, 7072.4, 7072.3, 7064.2, 7054.8..7054.5, 7032.4..7032.2,
+   7026.9..7026.7, 7013.5, 7013.4, 6938.7..6938.5, 6692.2; then paperwork: Prodia Resources line, the 3
+   limit-cites lines, exception texts for open owner's-agent orders) and `risk-list.md`.
+2. sizes: printed bytes the 22 retirements remove (from the draft folder's `src/restrictions.orig.md`);
+   system.md before 299,452 B; after the note trim expected about 291,328 B.
+3. reply: `ttp note --reply a230c7f94061c4ac "<few lines> [Authored by AI]"`; record the note id.
+4. tp-commit the task files by path, `tp-commit --check`, result.json with
+   `cells: draft-check, charter-actions, section-ends, notes-trim, sizes, reply`.
+No more subagents (pace).
