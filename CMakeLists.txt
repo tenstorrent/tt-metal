@@ -373,15 +373,6 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
             all_generated_files
         COMMENT "Generating clangd compile_commands.json -> ${_clangd_cdb_target}"
     )
-    add_custom_target(
-        clangd_verify
-        COMMAND
-            python3 "${PROJECT_SOURCE_DIR}/scripts/verify_clangd_setup.py" --repo-root "${PROJECT_SOURCE_DIR}"
-            --compile-commands "${PROJECT_SOURCE_DIR}/compile_commands.json"
-        DEPENDS
-            clangd_setup
-        COMMENT "Verifying clangd compile_commands.json"
-    )
 endif()
 
 ############################################################################################################################

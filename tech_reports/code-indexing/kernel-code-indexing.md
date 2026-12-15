@@ -10,12 +10,6 @@ Alternatively, run the `clangd` CMake workflow to configure, generate build-time
 cmake --workflow --preset clangd
 ```
 
-To verify that `compile_commands.json` covers all target families, has valid include paths, and parses representative host/kernel/`tt-llk`/`hw/ckernels` files with Clang:
-
-```bash
-cmake --build .build/clangd --target clangd_verify
-```
-
 Kernels are compiled and linked in runtime with `riscv-tt-elf-g++` (SFPI), and they naturally aren't part of the CMake host build, so code indexing doesn't work there without one of the approaches below.
 
 > For **static analysis (clang-tidy)** on kernel code rather than IDE indexing, see [kernel-clang-tidy.md](./kernel-clang-tidy.md). It captures compiles much as approach 2 below does, but keeps the real wrapper TUs so TRISC roles stay distinct, and translates the flags so clang can parse the code.
