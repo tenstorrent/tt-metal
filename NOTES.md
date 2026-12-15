@@ -1602,3 +1602,26 @@ origin/ltx-rt` again, a new tell-first note to ltx-rt-mac, then the push. After 
   6e3ab229be9b and c17e9ede81bb: correct them if a rebase changes the commits). The hand-off script:
   `tmp/handoff/mk_waiting.py` (not tracked). No `upstream:` follow-up filed yet for the spec form the push tool does
   not read: put it in the final hand-off.
+
+## Run 7591 (task #1926): the landing line arrived, the push started (written 20:36 PST 12-14)
+
+- Woken by the probe at 20:33 PST: the coordinator's update of 20:34 PST carries the line
+  "Land on ltx-rt with `ttp push`." and the steps (tell-first note, push, after-landing notes,
+  the 442-kernel rebuild as a follow-up only).
+- Tell-first note to ltx-rt-mac sent 20:36 PST (`--reply 72d013482ae29cd5`, filed as a2d073ef5e923d63).
+  Stored 1180 characters: my text was 835 bytes, the harness appended the live record of the task the
+  text named ("task #1926"). Over the 900 limit as stored: my miss. The after-landing drafts name no
+  task number, so they get no such suffix.
+- origin/ltx-rt still 5b8e5dee0004 at 20:35 PST; land head c17e9ede81bb unchanged.
+- `ttp push --detach` in tmp/land started 20:35 PST (pid 54796):
+  marker /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1926-20261215-043558-53773.json
+  log    /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1926-20261215-043558-53773.log
+  probe  /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result <marker>
+- Exact next step: run the probe. "pushed <sha>": check the two landed shas against 6e3ab229be9b and
+  c17e9ede81bb (if the push rebased them, the proof is not on the exact head: one proof job on the new
+  head through the broker, then say so). Then `ttp note "landed: <sha> <one line>"`, the two drafts in
+  tt-project/t1926/drafts/ (`--reply 94150c248a888034` to serving, `--reply aeee52ee9f426306` to
+  ltx-rt-mac), a `ROWS preset landed:` note with the time, `git worktree remove --force tmp/base`,
+  the final hand-off `done` with `no_push` and the first-order kernel rebuild follow-up.
+  "not pushed": exit 3 rebase conflict (task 1925 landed first): resolve, host tests, one job on the new
+  head, review and checks again; exit 4: hand off failed with the output; killed: rerun once.
