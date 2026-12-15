@@ -220,3 +220,14 @@ libraries on the box first, `fasth3-build --key`). If the serve line cannot be m
 1. `cat $RUN/t1916-sec2.rc; cat tt-project/t1916/rows/sec2.jsonl` (RUN = state/runs/7549): arms N, O, T timed rows.
 2. Push state: the `retry_when` of `ttp push --detach` (in result.json of run 7549). After the landing: `landed:` note, serve
    line, `ROWS serve line:` note, note to serving (`--reply 2b6c5549fcdfea25`), `ROWS set-up fix:` notes, receipts o939 and o942.
+
+## 16:24 PST: sec2 (job 381) read; push starts
+- sec2, one job, capture-first then tabfirst (tables for 128 rows allocated before the traces), LightX2V plain first + last 243 frames,
+  serving's set, build a29b: N (32 rows a call) 12.395 / 12.408 / 12.419 s, O (one call) 12.278 / 12.312 s, T (tabfirst)
+  12.232 / 12.301 / 12.237 s (4th-last 12.548 right after the warm clip). T clip sha 7af952b15179b38c (forward-first bytes).
+  QUIET row: 1 clean clip of 7, load 7.7-10.5, clock 1256-1350 MHz at the end: the T rows ran at the higher load and are still
+  0.15-0.17 s under N and level with O. So tabfirst is cheaper by about the prepare itself (0.154 s).
+- Decision stands: land 03e000630779 now (the 32-row prepare is the path of every schedule that does not fit the tables, so it is
+  part of either design); tabfirst as a follow-up with its own memory proof on serving's set.
+- Push: from the land branch in this worktree; the worktree stays on the land branch until the push ends (ttp push works in the
+  live worktree). Switch back to the task branch afterwards: `git switch ttp/t1916-set-up-dependence-fix-the-adaln-table-a-`.
