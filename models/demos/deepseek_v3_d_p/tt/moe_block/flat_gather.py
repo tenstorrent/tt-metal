@@ -154,7 +154,7 @@ def _pages(regions: list, banks: int) -> torch.Tensor:
 def flat_face_map(H: int, I: int, E: int, lay: dict) -> dict:
     """{"w_gu" / "w_d": int32 [pages, 4]} - each dest page's 4 faces' sources (module docstring)."""
     NT = (H // 32) * (I // 32)
-    assert (E * 3 * NT * 4) * 256 + 256 < 2**31, "index values past int32"
+    assert (E * 3 * NT * 4) * 256 + 256 < 2**32, "index values past uint32"
     W_l = [
         (
             _ids(3 * e, NT, H, I).to(torch.int32),
@@ -171,6 +171,8 @@ def flat_face_map(H: int, I: int, E: int, lay: dict) -> dict:
         tiles = _pages(regs, lay["dram_banks"])  # [pages, 32, 32]
         P = tiles.shape[0]
         faces = tiles.reshape(P, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(P, 4, 256).to(torch.int64)
+        if E * 3 * NT * 1024 >= 2**31:
+            faces.bitwise_and_(0xFFFFFFFF)  # Recover uint32 ids stored in signed int32 host pages.
         first = faces[:, :, 0]
         pad = first == 0
         assert bool((faces[pad] == 0).all()), f"{name}: a face partly padding"

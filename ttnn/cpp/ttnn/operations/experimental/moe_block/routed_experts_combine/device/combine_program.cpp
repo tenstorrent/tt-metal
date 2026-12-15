@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "combine_program.hpp"
+#include <cstdlib>
 #include <tuple>
 #include <optional>
 #include <map>
@@ -717,7 +718,15 @@ CombineHandles add_combine_program(
     std::array<Pend, 4> pend;
     // the combine's options, every combine data-movement kernel's named compile-time args
     // (kernels/dataflow/combine_options.hpp)
+    const char* tune = std::getenv("MOE_FLAT_FUSED_TUNE");
+    const char* policy = std::getenv("MOE_RE_POLICY");
+    const bool adaptive = tune && std::atoi(tune) == 1 && (!policy || std::atoi(policy) != 0);
+    // Advance at most three of each ring's free slots. Larger advances can
+    // backpressure dense routing. Shared pools already issue explicit grants.
+    const bool galaxy = N == 16 || N == 32;
+    const uint32_t early = adaptive && galaxy && !plan.shared_landing ? 3u : 0u;
     const NamedArgs options = {
+        {"early_ring_credits", early},
         {names::kAccumulatorsOnPorts, plan.accumulators_on_ports ? 1u : 0u},
         {names::kPerChipAccumulatorTable, plan.per_chip_accumulator_table ? 1u : 0u},
         {names::kSharedLanding, plan.shared_landing ? 1u : 0u},

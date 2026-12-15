@@ -34,6 +34,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
+#include "api/compute/experimental/custom_mm.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
@@ -92,12 +93,15 @@ uint32_t first_unit_offset = 0;
 // pair, with half-width units the tile of its first unit.
 FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset; }
 
+// Full-tile custom_mm walks the rows itself. Column passes need an independent weight stride.
+constexpr bool full_tile_mm = get_named_compile_time_arg_val("gate_up_full_tile_mm") && col_pass_units == 0;
+
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 uint32_t col_pass_width = 0;       // the column-pass width the matmul is set up for
 uint32_t x_blocks_freed = 0;       // x blocks popped (column-pass ring wrap tracking)
 
 FORCE_INLINE void matmul_rows_init(uint32_t rows) {
-    if (rows != matmul_rows) {
+    if (!full_tile_mm && rows != matmul_rows) {
         matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
         matmul_rows = rows;
     }
@@ -148,7 +152,9 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
 
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
-    if (rows == FULL) [[likely]] {
+    if constexpr (full_tile_mm) {
+        custom_mm_block(x_cb, weight_cb, x_index, w_index, 0, x_block_k_tiles, row_width, rows);
+    } else if (rows == FULL) [[likely]] {
         matmul_block_k(
             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
     } else {
@@ -348,7 +354,11 @@ void kernel_main() {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    if constexpr (full_tile_mm) {
+        custom_mm_block_init(x_cb, weight_cb, out_cb, row_width);
+    } else {
+        matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    }
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {

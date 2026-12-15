@@ -187,6 +187,14 @@ void kernel_main() {
     const uint32_t calls_ = misc[fmt::kMiscAccCalls] + 1;
     misc[fmt::kMiscAccCalls] = calls_;
     const uint32_t tag = (calls_ - 1) % 255 + 1;
+    // Of d initially empty slots, grant min(early, d) explicitly. The sender
+    // deducts these from its initial allowance. The total sent over the call stays
+    // exactly want[k]. A credit can never enable overwriting a live slot.
+    constexpr uint32_t early = get_named_compile_time_arg_val("early_ring_credits");
+    auto credit = [&](uint32_t k, uint32_t n) {
+        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), n);
+        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), n);
+    };
     uint32_t rbase[N], rdep[N], t0[N];
     {
         uint32_t nz = 0, tw = 0;
@@ -241,6 +249,11 @@ void kernel_main() {
                     noc_inline_dw_write(
                         get_noc_addr(px[k], py[k], area + LAYO + 4 * (k * AP + me)),
                         fmt::ring_layout(tag, rbase[k], d));
+                    if constexpr (early > 0) {
+                        if (d) {
+                            credit(k, d < early ? d : early);
+                        }
+                    }
                 }
             }
         }
@@ -367,6 +380,20 @@ void kernel_main() {
         }
         return true;
     };
+    auto consumed = [&](uint32_t k, uint32_t n) {
+        if constexpr (early > 0) {
+            // want has already been decremented by n. Only the prefix
+            // before the last prepaid rows needs a new credit.
+            const uint32_t lead = rdep[k] < early ? rdep[k] : early;
+            if (want[k] + n <= lead) {
+                return;
+            }
+            if (want[k] < lead) {
+                n -= lead - want[k];
+            }
+        }
+        credit(k, n);
+    };
     auto take_ring = [&](uint32_t k) -> bool {  // the next row of source k's ring, if it landed
         const uint32_t tk = taken[k];
         const uint32_t s = ring_slot(k, tk);
@@ -379,8 +406,7 @@ void kernel_main() {
         taken[k] = tk + 1;
         --want[k];
         ++done;
-        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), 1);
-        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), 1);
+        consumed(k, 1);
         return true;
     };
     // landing on the flat expert cores: the landed rows of the probed slots, landing_reads_in_flight row reads in
@@ -563,8 +589,7 @@ void kernel_main() {
                 noc_async_write_barrier();
                 for (uint32_t k = 0; k < N; ++k) {
                     if (got[k]) {
-                        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + RET + 4 * (k * AP + me)), got[k]);
-                        noc_semaphore_inc(get_noc_addr(px[k], py[k], area + MISC + 4 * (MRTOT + k)), got[k]);
+                        consumed(k, got[k]);
                     }
                 }
             }

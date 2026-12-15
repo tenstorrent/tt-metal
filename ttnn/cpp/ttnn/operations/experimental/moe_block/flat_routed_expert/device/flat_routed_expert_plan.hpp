@@ -89,6 +89,8 @@ struct FlatRoutedExpertPlan {
     // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
     // a half-sync DST (the matmul costs ~30% less); 0: one pass
     uint32_t gate_up_col_pass_units = 0;
+    // True when DRISC service seats stream gate/up weights to gate/up cores (2 seats per DRAM bank, credit-paced).
+    bool gate_up_drisc_stream = false;
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
@@ -101,10 +103,7 @@ struct FlatRoutedExpertPlan {
     // gate/up core j of weight slot r
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
-    // ---- the x relays
-    uint32_t helper_relays_per_primary = 1;
-    uint32_t relay_landing_slots = 3;   // super-block slots in a primary relay's landing rings
-    uint32_t relay_stride = 2;          // super-blocks rotate over the relays: 1 + helper_relays_per_primary
+    // ---- the x feeders
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
@@ -133,7 +132,7 @@ struct FlatRoutedExpertPlan {
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
-    // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
+    // h buffers, output; the x feeders: row-major chunks at 0, super-blocks; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
