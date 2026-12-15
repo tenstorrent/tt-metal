@@ -66,9 +66,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     v_if(a == b) { result = sfpi::vFloat(0.0f); }
     v_endif;
 
-    // fmod takes the sign of a. SFPMUL rather than copysgn: a zero result stays +0, as
-    // the signed MAD chain produced it, since SFPMAD flushes -0 to +0. Placed after the
-    // a == b override so that a dies here and the sign copy needs no register move.
+    // fmod takes the sign of a. SFPMUL rather than copysgn: it is a MAD with a +0 addend, so a
+    // zero result is always +0 (the sign of a zero result is not preserved, also for a = -0).
+    // Placed after the a == b override so that a dies here and the sign copy needs no register move.
     result = result * sfpi::copysgn(sfpi::vFloat(1.0f), a);
 
     // Handle division by zero - return NaN
