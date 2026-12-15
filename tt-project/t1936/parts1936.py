@@ -2,7 +2,8 @@
 # as arms beside the base of another job of the same box.
 #   parts1936.py <base lane folder> <arm name>=<part lane folder> [...]
 # Writes a view folder /home/smarton/fasth3/data/t1936/parts/<base folder name>/ (measures.jsonl, shim.txt,
-# first_frames.jsonl: the base folder's reference and base rows plus each part's base rows under the arm's name),
+# first_frames.jsonl: the base folder's reference and base rows plus each part's base rows under the arm's name;
+# the clips as symlinks under those names),
 # runs table1936.py on it (table.txt there) and prints the seconds of each clip from the folders' rows.jsonl.
 # Seconds: the first clip of a process is cold and left out of the steady mean; base and parts are separate jobs
 # (the keys are read at model build), so each row carries its own job's 1-minute load and chip clock.
@@ -39,6 +40,13 @@ for name, d in parts:
         b = os.path.basename(r["clip"])
         if b.startswith("base-s"):
             ff.append(dict(r, clip=os.path.join(d, name + b[4:])))
+# the clips under the view's names, as symlinks, so sheet1936.sh reads the view like a lane folder
+for name, d in [("base", base)] + have:
+    for b in sorted(os.listdir(d)):
+        if b.startswith("base-s") and b.endswith(".mp4"):
+            dst = os.path.join(view, name + b[4:])
+            if not os.path.lexists(dst):
+                os.symlink(os.path.realpath(os.path.join(d, b)), dst)
 for fn, rows in (("measures.jsonl", meas), ("first_frames.jsonl", ff)):
     with open(os.path.join(view, fn + ".tmp"), "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
@@ -87,18 +95,27 @@ def secs(d):
     return out
 
 
+SEC_LINES = []
+
+
+def out(*a):
+    SEC_LINES.append(" ".join(a))
+    print(*a)
+
+
 KEYS = ("wall_s", "small_s", "small_ms_step", "upscale_s", "full_s", "full_first_step_s", "decode_wall_s", "decode_dev_s")
 steady = {}
 for name, d in [("base", base)] + have:
     rs = secs(d)
     for r in rs:
-        print("SEC", name, json.dumps(r))
+        out("SEC", name, json.dumps(r))
     st = [r for r in rs if not r["cold"]]
     if st:
         steady[name] = {k: round(sum(r[k] for r in st if r[k] is not None) / max(1, sum(1 for r in st if r[k] is not None)), 3) for k in KEYS}
         steady[name]["n"] = len(st)
         steady[name]["load1"] = [r["load1"] for r in st]
-        print("STEADY", name, json.dumps(steady[name]))
+        out("STEADY", name, json.dumps(steady[name]))
 for name, _ in have:
     if name in steady and "base" in steady:
-        print("DELTA", name, json.dumps({k: round(steady[name][k] - steady["base"][k], 3) for k in KEYS}))
+        out("DELTA (part minus base, steady)", name, json.dumps({k: round(steady[name][k] - steady["base"][k], 3) for k in KEYS}))
+open(os.path.join(view, "seconds.txt"), "w").write("\n".join(SEC_LINES) + "\n")
