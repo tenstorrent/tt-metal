@@ -10,10 +10,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from ttml.distributed_checkpointing.formats.hf import HfSpec, HfTensors
+    from ttml.formats.hf import HfSpec
 
 import numpy as np
 import ttnn
@@ -212,18 +212,6 @@ class LlamaConfig:
             rope_scaling=rope_scaling,
         )
         return cls(**{**architecture, **overrides})
-
-    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
-        """Map each parameter of a Llama built from this config to the HF tensors its rows hold."""
-        return hf_layout(self, parameter_names)
-
-    def hf_spec(self, parameter_names: Optional[Iterable[str]] = None) -> HfSpec:
-        """The HuggingFace conversion spec for a Llama built from this config."""
-        return hf_spec(self, parameter_names)
-
-    def patch_hf_config(self, hf_config: dict[str, Any]) -> None:
-        """Keep a copied Llama ``config.json`` consistent with weights exported from this config."""
-        patch_hf_config(self, hf_config)
 
 
 class Llama(AbstractModuleBase):
@@ -434,16 +422,18 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
-    def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
-        """Map each parameter of this Llama to the HF tensors its rows hold."""
-        return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
+    @classmethod
+    def hf_spec(
+        cls,
+        config: LlamaConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a Llama built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
 
-    def hf_spec(self, parameter_names: Optional[Iterable[str]] = None) -> HfSpec:
-        """The HuggingFace conversion spec for this Llama."""
-        return hf_spec(self.config, self.parameters() if parameter_names is None else parameter_names)
 
-
-from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors, patch_hf_config
+from .safetensors_loader import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -451,8 +441,6 @@ __all__ = [
     "LlamaConfig",
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
-    "hf_layout",
-    "hf_spec",
     "load_from_safetensors",
     "patch_hf_config",
 ]

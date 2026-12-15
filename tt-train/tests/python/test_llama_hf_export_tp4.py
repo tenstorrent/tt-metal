@@ -22,7 +22,7 @@ from llama_safetensors_helpers import (
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from ttml.distributed_checkpointing.formats import hf
+from ttml.formats import hf
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
 from ttml.parallel import TPStrategy
@@ -67,5 +67,5 @@ def test_a_tp4_model_and_its_checkpoint_export_the_files_it_was_loaded_from(tp4_
     assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
     assert_same_tensors(read_safetensors_dir(offline), hf_expected)

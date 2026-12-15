@@ -45,8 +45,8 @@ trains, and their optimizer state, with ``trainable_only``:
     for name, array in dcp.iter_canonical(ckpt_dir): ...
 """
 
-from . import formats
-from ._canonical import assign_canonical, canonical_parameters, iter_canonical
+from ._boxes import Box
+from ._canonical import assign_canonical, canonical_parameters, inspect_model, iter_canonical
 from ._errors import (
     CheckpointError,
     CheckpointFatalError,
@@ -62,34 +62,48 @@ from ._errors import (
     UnexpectedKeyError,
     VersionError,
 )
-from ._index import find_latest, is_complete, read_index, step_dir_name
+from ._index import Entry, Index, alias_map, find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
+from ._layouts import Identity, Pad, Segments, Transform, fused_segments
 from ._load import LoadResult, load
+from ._planner import TensorInfo
 from ._save import SaveResult, save
+from ._topology import Label, Placement
 from ._train_state import capture_rng, read_train_state, restore_rng
 
-
 __all__ = [
+    "Box",
     "CheckpointError",
     "CheckpointFatalError",
     "CoverageError",
     "DtypeMismatchError",
+    "Entry",
+    "Identity",
     "IncompleteCheckpointError",
+    "Index",
+    "Label",
     "LayoutError",
     "LazyParameterError",
     "LoadResult",
     "MissingKeyError",
+    "Pad",
+    "Placement",
     "RoleMismatchError",
     "SaveResult",
+    "Segments",
     "ShapeMismatchError",
+    "TensorInfo",
     "TopologyError",
+    "Transform",
     "UnexpectedKeyError",
     "VersionError",
+    "alias_map",
     "assign_canonical",
     "canonical_parameters",
     "capture_rng",
     "find_latest",
-    "formats",
+    "fused_segments",
+    "inspect_model",
     "is_complete",
     "iter_canonical",
     "load",
