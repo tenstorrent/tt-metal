@@ -606,6 +606,7 @@ def open_ring_joint_sdpa_runtime(
     full_mesh: bool = False,
     num_global_semaphores: int = 3,
     fabric_config: ttnn.FabricConfig = None,
+    sub_device_skips_last_row: bool = False,
 ):
     if full_mesh:
         # The caller asks for a full-mesh gather; the op resolves whether that route closes.
@@ -643,8 +644,9 @@ def open_ring_joint_sdpa_runtime(
         mesh_device = ttnn.open_mesh_device(**mesh_device_kwargs)
 
         full_compute_grid = mesh_device.compute_with_storage_grid_size()
+        last_row = full_compute_grid.y - (2 if sub_device_skips_last_row else 1)
         ccl_sub_device_crs = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, full_compute_grid.y - 1))}
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, last_row))}
         )
         worker_sub_device = ttnn.SubDevice([ccl_sub_device_crs])
         worker_sub_device_id = ttnn.SubDeviceId(0)
@@ -5946,7 +5948,8 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
 # [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
-# "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row. "heads": local heads (one
+# "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row; "sub_device_skips_last_row":
+# the worker sub-device leaves out the CCL row. "heads": local heads (one
 # MHA head takes the shared-K chain). "d": the head dim, "chunked": Q half as long as K (chunked prefill),
 # "metadata": pass slot_id and kv_actual_isl_tensor, "sink": an attention sink (its own checks pass: fp32 dest off),
 # "bf8_kv": K, V and their buffers in bf8. The latent-V and missing-V refusals are C++-only (no Python call reaches them):
@@ -6062,6 +6065,10 @@ OPT_IN_REFUSALS = {
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_k_splits": ({"x0": 4, "k_splits": 2}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_full_height": ({"x0": 4, "full_height": True}, "are not all worker cores of the op's sub-device"),
+    "ccl_row_outside_sub_device": (
+        {"x0": 4, "sub_device_skips_last_row": True},
+        "are not all worker cores of the op's sub-device",
+    ),
     "ccl_row_shared_k": ({"x0": 4, "heads": 1}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_sliding": ({"x0": 4, "sliding_window_size": 128}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
@@ -6095,9 +6102,12 @@ OPT_IN_REFUSALS = {
 
 @pytest.fixture(scope="class")
 def refusal_runtime(request):
-    """One runtime per fp32_dest_acc_en value (request.param) for the refusal cases, which run no kernels: pytest groups
-    the cases by it and closes one before opening the next, so no mesh outlives the class."""
-    runtime = open_ring_joint_sdpa_runtime(MESH_CONFIG, fp32_dest_acc_en=request.param)
+    """One runtime per (fp32_dest_acc_en, sub_device_skips_last_row) pair (request.param) for the refusal cases, which run
+    no kernels: pytest groups the cases by it and closes one before opening the next, so no mesh outlives the class."""
+    fp32_dest_acc_en, sub_device_skips_last_row = request.param
+    runtime = open_ring_joint_sdpa_runtime(
+        MESH_CONFIG, fp32_dest_acc_en=fp32_dest_acc_en, sub_device_skips_last_row=sub_device_skips_last_row
+    )
     yield runtime
     close_ring_joint_sdpa_runtime(runtime)
 
@@ -6105,7 +6115,10 @@ def refusal_runtime(request):
 class TestRingJointSdpaOptInRefusals:
     @pytest.mark.parametrize(
         "refusal_runtime, case",
-        [(change.get("fp32", False), case) for case, (change, _) in OPT_IN_REFUSALS.items()],
+        [
+            ((change.get("fp32", False), change.get("sub_device_skips_last_row", False)), case)
+            for case, (change, _) in OPT_IN_REFUSALS.items()
+        ],
         indirect=["refusal_runtime"],
         ids=list(OPT_IN_REFUSALS),
     )
