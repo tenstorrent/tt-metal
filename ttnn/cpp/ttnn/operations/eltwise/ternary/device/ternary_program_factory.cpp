@@ -4,13 +4,14 @@
 
 #include "ternary_device_operation.hpp"
 #include "ternary_op_utils.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/binary_ng_utils.hpp"
+#include <tt-metalium/data_formats/bfloat16.hpp>
 
 using namespace tt::tt_metal;
 using namespace tt::tt_metal::experimental;
@@ -53,50 +54,52 @@ void detect_broadcasts(
         pred_is_bcast = true_is_bcast = false_is_bcast = false;
     } else if (broadcast_type == TernaryBroadcastType::COL_BCAST) {
         // Column broadcast detection
-        auto pred_w = pred_shape[pred_shape.rank() - 1];
+        auto pred_w = pred_shape[-1];
 
         if (variant == TernaryVariant::TTS) {
             auto true_shape = value_true_tensor.value().logical_shape();
-            auto true_w = true_shape[true_shape.rank() - 1];
+            auto true_w = true_shape[-1];
             pred_is_bcast = (pred_w == 1 && true_w > 1);
             true_is_bcast = (true_w == 1 && pred_w > 1);
             false_is_bcast = false;  // False is scalar for TTS
         } else if (variant == TernaryVariant::TST) {
             auto false_shape = value_false_tensor.value().logical_shape();
-            auto false_w = false_shape[false_shape.rank() - 1];
+            auto false_w = false_shape[-1];
             pred_is_bcast = (pred_w == 1 && false_w > 1);
             false_is_bcast = (false_w == 1 && pred_w > 1);
             true_is_bcast = false;  // True is scalar for TST
         } else {                    // TTT
             auto true_shape = value_true_tensor.value().logical_shape();
             auto false_shape = value_false_tensor.value().logical_shape();
-            auto true_w = true_shape[true_shape.rank() - 1];
-            auto false_w = false_shape[false_shape.rank() - 1];
+            auto true_w = true_shape[-1];
+            auto false_w = false_shape[-1];
             pred_is_bcast = (pred_w == 1 && (true_w > 1 || false_w > 1));
             true_is_bcast = (true_w == 1 && (pred_w > 1 || false_w > 1));
             false_is_bcast = (false_w == 1 && (pred_w > 1 || true_w > 1));
         }
     } else if (broadcast_type == TernaryBroadcastType::ROW_BCAST) {
         // Row broadcast detection
-        auto pred_h = pred_shape[pred_shape.rank() - 2];
+        // Index from the end: for a rank-1 operand shape[-2] is 1 (ShapeBase pads the leading dims with 1), as in
+        // get_broadcast_type and compute_program_hash. shape[rank() - 2] would wrap to the width (rank() is size_t).
+        auto pred_h = pred_shape[-2];
 
         if (variant == TernaryVariant::TTS) {
             auto true_shape = value_true_tensor.value().logical_shape();
-            auto true_h = true_shape[true_shape.rank() - 2];
+            auto true_h = true_shape[-2];
             pred_is_bcast = (pred_h == 1 && true_h > 1);
             true_is_bcast = (true_h == 1 && pred_h > 1);
             false_is_bcast = false;  // False is scalar for TTS
         } else if (variant == TernaryVariant::TST) {
             auto false_shape = value_false_tensor.value().logical_shape();
-            auto false_h = false_shape[false_shape.rank() - 2];
+            auto false_h = false_shape[-2];
             pred_is_bcast = (pred_h == 1 && false_h > 1);
             true_is_bcast = false;  // True is scalar for TST
             false_is_bcast = (false_h == 1 && pred_h > 1);
         } else {  // TTT
             auto true_shape = value_true_tensor.value().logical_shape();
             auto false_shape = value_false_tensor.value().logical_shape();
-            auto true_h = true_shape[true_shape.rank() - 2];
-            auto false_h = false_shape[false_shape.rank() - 2];
+            auto true_h = true_shape[-2];
+            auto false_h = false_shape[-2];
             pred_is_bcast = (pred_h == 1 && (true_h > 1 || false_h > 1));
             true_is_bcast = (true_h == 1 && (pred_h > 1 || false_h > 1));
             false_is_bcast = (false_h == 1 && (pred_h > 1 || true_h > 1));
@@ -250,7 +253,7 @@ void overwrite_compute_kernel_name_and_defines(
 // Get operation-specific compute kernel defines
 std::map<std::string, std::string> get_ternary_compute_defines(
     const TernaryDeviceOperation::operation_attributes_t& operation_attributes, ttnn::DataType dtype) {
-    return get_compute_defines(operation_attributes.ternary_op_type, dtype);
+    return get_compute_defines(operation_attributes.ternary_op_type, dtype, operation_attributes.fast_interpolate);
 }
 
 // Helper function to get shape dimensions
@@ -628,16 +631,39 @@ TernaryCorePartition compute_core_partition(
     return p;
 }
 
+bool uses_fp32_dest(
+    const TernaryDeviceOperation::tensor_args_t& tensor_args,
+    const TernaryDeviceOperation::tensor_return_value_t& output) {
+    const auto& [predicate_tensor, value_true_tensor, value_false_tensor, optional_output_tensor] = tensor_args;
+    const auto is_32bit = [](DataType dtype) {
+        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
+    };
+    return is_32bit(output.dtype()) || is_32bit(predicate_tensor.dtype()) ||
+           (value_true_tensor.has_value() && is_32bit(value_true_tensor->dtype())) ||
+           (value_false_tensor.has_value() && is_32bit(value_false_tensor->dtype()));
+}
+
 // Single source of truth for packing the (hash-excluded, dynamic) compute-kernel scalar arg.
 uint32_t pack_compute_scalar_arg(
-    const TernaryDeviceOperation::operation_attributes_t& operation_attributes, DataType output_dtype) {
+    const TernaryDeviceOperation::operation_attributes_t& operation_attributes,
+    DataType output_dtype,
+    bool fp32_dest_acc_en) {
     TernaryVariant variant = operation_attributes.ternary_variant;
+    const auto op_type = operation_attributes.ternary_op_type;
+    const bool round_scalar = !fp32_dest_acc_en && output_dtype == DataType::BFLOAT16 &&
+                              op_type != TernaryOpType::ADDCMUL && op_type != TernaryOpType::ADDCDIV;
+    const auto pack = [&](const auto& scalar) {
+        const uint32_t bits = pack_scalar_runtime_arg(scalar, output_dtype);
+        return round_scalar ? std::bit_cast<uint32_t>(static_cast<float>(bfloat16(std::bit_cast<float>(bits)))) : bits;
+    };
     if (variant == TernaryVariant::TTS) {
-        return pack_scalar_runtime_arg(operation_attributes.scalar_input_b.value(), output_dtype);
+        return pack(operation_attributes.scalar_input_b.value());
     }
-    if (variant == TernaryVariant::TST || ((operation_attributes.ternary_op_type == TernaryOpType::ADDCMUL ||
-                                            operation_attributes.ternary_op_type == TernaryOpType::ADDCDIV) &&
-                                           operation_attributes.scalar_input_a.has_value())) {
+    if (variant == TernaryVariant::TST) {
+        return pack(operation_attributes.scalar_input_a.value());
+    }
+    if ((op_type == TernaryOpType::ADDCMUL || op_type == TernaryOpType::ADDCDIV) &&
+        operation_attributes.scalar_input_a.has_value()) {
         return pack_scalar_runtime_arg(operation_attributes.scalar_input_a.value(), output_dtype);
     }
     return 0u;
@@ -693,6 +719,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
     TernaryVariant variant = operation_attributes.ternary_variant;
 
     TernaryPerCoreArgs result;
+    const bool fp32_dest_acc_en = uses_fp32_dest(tensor_args, output);
 
     auto partition = compute_core_partition(operation_attributes, tensor_args, output);
     const auto& cores = partition.cores;
@@ -882,7 +909,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
         // Compute runtime args.  scalar_arg is the packed scalar_input_a/scalar_input_b; it is
         // EXCLUDED from compute_program_hash and therefore DYNAMIC -- like every other arg here it is
         // re-derived by this builder on each cache hit. Packed via the shared single-source-of-truth helper.
-        const uint32_t scalar_arg = pack_compute_scalar_arg(operation_attributes, output.dtype());
+        const uint32_t scalar_arg = pack_compute_scalar_arg(operation_attributes, output.dtype(), fp32_dest_acc_en);
         auto [freq, counter] = [&] {
             switch (broadcast_type) {
                 case TernaryBroadcastType::ROW_COL_BCAST:
@@ -1335,10 +1362,8 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         }
     }
 
-    // The LLK row-broadcast compute kernels stage each row-broadcast operand in a DFB of its own.
-    // The kernel broadcasts the operand's first row into that DFB, then reads the tile back from it.
-    // A staging DFB exists only when one of those kernels runs and that operand is row-broadcast
-    // (BCAST_A / BCAST_B / BCAST_C, which the kernels test before they touch the DFB).
+    // Only the addc row-broadcast kernels stage a row-broadcast operand in its own DFB; the SFPU TTT kernel
+    // broadcasts straight into DEST.
     Group<std::pair<DFBSpecName, std::string>> llk_bcast_dfbs;  // {spec name, accessor name}
     std::map<std::string, std::string> kernel_defines;
     if (variant == TernaryVariant::TTT) {
@@ -1351,6 +1376,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
             CMAKE_UNIQUE_NAMESPACE::overwrite_compute_kernel_name_and_defines(
                 compute_kernel, broadcast_type, operation_attributes.ternary_op_type);
             reader_defines["BCAST_LLK"] = "1";
+            const bool stages_llk_bcast = compute_kernel == KernelName::ComputeRowBcastAddcOp;
 
             auto add_llk_bcast_dfb = [&](const DFBSpecName& name, uint32_t tile_size, DataFormat data_format) {
                 spec.dataflow_buffers.push_back(DataflowBufferSpec{
@@ -1361,13 +1387,13 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 });
                 llk_bcast_dfbs.emplace_back(name, name.get());
             };
-            if (pred_is_bcast) {
+            if (stages_llk_bcast && pred_is_bcast) {
                 add_llk_bcast_dfb(BCAST_A_DFB, predicate_single_tile_size, predicate_data_format);
             }
-            if (true_is_bcast) {
+            if (stages_llk_bcast && true_is_bcast) {
                 add_llk_bcast_dfb(BCAST_B_DFB, value_true_single_tile_size, value_true_data_format);
             }
-            if (false_is_bcast) {
+            if (stages_llk_bcast && false_is_bcast) {
                 add_llk_bcast_dfb(BCAST_C_DFB, value_false_single_tile_size, value_false_data_format);
             }
         } else {
@@ -1487,8 +1513,7 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
     auto is_32bit_format = [](tt::DataFormat format) {
         return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
     };
-    bool fp32_dest_acc_en = is_32bit_format(output_data_format) || is_32bit_format(predicate_data_format) ||
-                            is_32bit_format(value_true_data_format) || is_32bit_format(value_false_data_format);
+    bool fp32_dest_acc_en = CMAKE_UNIQUE_NAMESPACE::uses_fp32_dest(tensor_args, output);
 
     // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  Every other DFB
     // has no entry and takes the default path through SrcA / SrcB.
@@ -1539,6 +1564,9 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
         kernel_defines["BCAST_A"] = pred_is_bcast ? "1" : "0";
         kernel_defines["BCAST_B"] = true_is_bcast ? "1" : "0";
         kernel_defines["BCAST_C"] = false_is_bcast ? "1" : "0";
+        // where tests the condition's raw bits, so its -0.0 and subnormals must read as +0.0 (false).
+        kernel_defines["BCAST_A_FLUSH_ZEROS"] =
+            operation_attributes.ternary_op_type == TernaryOpType::WHERE ? "1" : "0";
     } else if (
         (variant == TernaryVariant::TTS || variant == TernaryVariant::TST) &&
         (broadcast_type == TernaryBroadcastType::COL_BCAST || broadcast_type == TernaryBroadcastType::ROW_COL_BCAST)) {
@@ -1666,10 +1694,16 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
                 {"scalar_is_true", scalar_is_true_value},
             },
         .runtime_arg_schema = {.runtime_arg_names = runtime_arg_names(kComputeArgNames)},
-        // The legacy config set only these two fields.  Every other field keeps its default, and each
-        // default equals the legacy default.
+        // The legacy config set only enable_32_bit_dest and unpack_modes.  Every other field keeps its default,
+        // and each default equals the legacy default, except fpu_math_fidelity:
+        // due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole,
+        // so the FPU (addcmul/addcdiv) path uses HiFi3 when fp32_dest_acc_en is True on Wormhole.
         .hw_config =
             ComputeHardwareConfig{
+                .fpu_math_fidelity =
+                    (is_fpu && fp32_dest_acc_en && predicate_tensor.device()->arch() == tt::ARCH::WORMHOLE_B0)
+                        ? MathFidelity::HiFi3
+                        : MathFidelity::HiFi4,
                 .enable_32_bit_dest = fp32_dest_acc_en,
                 .unpack_modes = std::move(unpack_modes),
             },
@@ -1719,7 +1753,7 @@ ProgramRunArgs TernaryDeviceOperation::TernaryProgramFactory::override_runtime_a
     auto per_core =
         build_per_core_runtime_args(operation_attributes, tensor_args, output, operation_attributes.broadcast_type);
 
-    // UpdateProgramRunArgs keeps the old value of any arg it is not given.  The cached kernels run on
+    // Program::update_program_run_args keeps the old value of any arg it is not given.  The cached kernels run on
     // every core of the worker grid, and a core can switch between work and noop across hits.  The
     // builder must therefore give every one of those cores a full set of args.
     TT_FATAL(

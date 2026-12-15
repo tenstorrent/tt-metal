@@ -6,6 +6,10 @@ user_invocable: true
 
 # Quasar Perf Test
 
+Start with `test-development`. If the functional module or sweep is new or
+changes, apply `functional-test` and `quasar-test-coverage` before the perf
+workflow.
+
 The perf-test contract is the same on every architecture, so it lives in one
 skill. For Quasar work:
 
@@ -19,6 +23,8 @@ skill. For Quasar work:
    `select_perf_tile_sizes()` and `generate_perf_input_dimensions()`, wait
    masks, `set_up_dest_dvalid_per_thread`, and the known Quasar stand-in
    counts.
+
+Axis, argument and CSV column names: `perf-test`, "Canonical axis names".
 
 Related: `quasar-test-coverage` chooses the functional sweep that perf
 inherits; `perf-coverage` compares Quasar test versus perf, and Blackhole

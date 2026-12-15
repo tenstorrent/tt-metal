@@ -6,20 +6,23 @@
 
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 
 void kernel_main() {
-    constexpr uint32_t qk_im_cb = get_compile_time_arg_val(0);
-    constexpr uint32_t prev_max_cb = get_compile_time_arg_val(1);
-    constexpr uint32_t out_max_cb = get_compile_time_arg_val(2);
-    constexpr uint32_t scale_cb = get_compile_time_arg_val(3);
-    constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(4);
-    constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);
-    constexpr uint32_t do_eltwise = get_compile_time_arg_val(6);
+    // The buffers are DataflowBuffers that this kernel is both the producer and the consumer of; each borrows the
+    // memory of a host-preloaded L1 tensor.
+    constexpr uint32_t qk_im_cb = dfb::qk_im;
+    constexpr uint32_t prev_max_cb = dfb::prev_max;
+    constexpr uint32_t out_max_cb = dfb::out_max;
+    constexpr uint32_t scale_cb = dfb::scale;
+    constexpr uint32_t Sq_chunk_t = get_arg(args::Sq_chunk_t);
+    constexpr uint32_t Sk_chunk_t = get_arg(args::Sk_chunk_t);
+    constexpr uint32_t do_eltwise = get_arg(args::do_eltwise);
 
     // Init compute
     compute_kernel_hw_startup<SrcOrder::Reverse>(qk_im_cb, qk_im_cb, qk_im_cb);
-    matmul_init(qk_im_cb, qk_im_cb);
 
     // Inputs: qk_im (rows * cols tiles), prev_max (rows tiles if used), scale (1 tile)
     cb_push_back(qk_im_cb, Sq_chunk_t * Sk_chunk_t);

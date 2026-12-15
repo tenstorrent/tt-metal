@@ -86,7 +86,7 @@ BenchResult run_bench(distributed::MeshDevice& mesh_device, const BenchParams& p
         .kernels = kernels,
         .work_units = {WorkUnitSpec{.name = "main", .kernels = wu_kernels, .target_nodes = crs}},
     };
-    Program program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program program(mesh_device, spec);
 
     // The streamer writes to a different half of the destination than the measurer would, but the
     // contents never matter here, so both share one source and one destination.
@@ -107,7 +107,7 @@ BenchResult run_bench(distributed::MeshDevice& mesh_device, const BenchParams& p
         run_args.kernel_run_args.push_back(
             ProgramRunArgs::KernelRunArgs{.kernel = STREAMER, .runtime_arg_values = args});
     }
-    experimental::SetProgramRunArgs(program, run_args);
+    program.set_program_run_args(run_args);
 
     const uint32_t result_addr = static_cast<uint32_t>(result_buffer->address());
     std::vector<uint32_t> zeros(NUM_RESULT_WORDS, 0u);
@@ -116,7 +116,7 @@ BenchResult run_bench(distributed::MeshDevice& mesh_device, const BenchParams& p
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range(mesh_device.shape());
     workload.add_program(device_range, std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/true);
 
     BenchResult r;
     slow_dispatch::ReadFromL1(mesh_device, core, result_addr, NUM_RESULT_WORDS * sizeof(uint32_t), r.words);

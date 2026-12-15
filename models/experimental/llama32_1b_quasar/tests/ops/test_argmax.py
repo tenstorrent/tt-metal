@@ -26,6 +26,7 @@ import ttnn
 from models.experimental.llama32_1b_quasar.tests.ops import op_utils as U
 
 
+@U.xfail_on_quasar("argmax's data-movement kernel both writes and reads its own buffers, which Quasar rejects (#55526)")
 @U.with_default_mesh()
 @pytest.mark.parametrize("width", [pytest.param(w, id=f"w{w}") for w in (1024, 2048)])
 @pytest.mark.parametrize("batch", [pytest.param(b, id=f"b{b}") for b in U.DECODE_BATCHES])
