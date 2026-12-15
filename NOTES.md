@@ -15,7 +15,7 @@
 - Name the lxvs cell's `first` order row in the first `ROWS tabfirst:` note.
 - Told times: rows about 20:30 PST, on ltx-rt about 21:30 PST, latest 23:30 PST. A slip: `ROWS tabfirst, times:` note.
 
-## Next steps (state at 17:53 PST 12-14)
+## Next steps (state at 18:00 PST 12-14)
 Done since: self-stop in drive1908.py + job1925.sh (staged on the box), judge.py (zero-miss rule), chain.sh pass loop,
 all.sh, ledger entry #10704; timing rig (jobt1925.sh, time1925.py staged in $Q/bin; time.sh, tread.py here), armed
 with tt-project/t1925/time.ready (commit 18a95d921198). origin/ltx-rt still 5b8e5dee0004 at 17:48 PST. Added lines 44.
@@ -26,10 +26,16 @@ RUNNING: `ttp detach t1925-all` = tt-project/t1925/all.sh (chain.sh cells -> tim
   rows/<tag>.ok; timing: tt-project/t1925/time.log (TIMED/ARM/PAIR/Q/VERDICT/SECONDS lines), rows/sec-p<n>.read
   rc 0 all proven; 8 no verdict; 9 unequal hash (stops the landing); 10 a cell not proven after its passes; a relaunch
   resumes (cells with .ok are skipped). Never edit chain.sh / all.sh / time.sh in place while it runs.
-Results so far:
-  job 431 lxvs p1: lazy cb3e5994dbb07653 / 6de36759eb4e705f EQUAL (42 kernels compiled, 'adaLN tables: wrote 48 rows,
-  1 schedule(s) resident'); first arm stopped itself after 314.8 s, 395 kernels compiled, job rc 0 (self-stop works
-  on the device). `FIRST:` note sent 17:52 PST. Job 432 = lxvs p2 sent about 17:50 PST.
+Results so far (18:00 PST):
+  job 431 lxvs p1: lazy cb3e5994dbb07653 / 6de36759eb4e705f EQUAL (42 kernels compiled); first arm stopped itself after
+  314.8 s, 395 kernels compiled, job rc 0 (the self-stop works on the device). `FIRST:` note sent.
+  job 432 lxvs p2: lazy and first both cb3e5994dbb07653 / 6de36759eb4e705f EQUAL, 0 kernels compiled, both log
+  'adaLN tables: wrote 48 rows, 1 schedule(s) resident' -> CELL lxvs PASS (= memory-10s too). Job 433 = lxfl p1.
+  A pass takes 5-8 min with the queue; expect cells done about 19:00, timing about 19:40, mem15 about 20:05 PST.
+WATCHER: `ttp detach t1925-rowsnote` = tt-project/t1925/rowsnote.sh posts one `ROWS tabfirst:` note per proven cell
+  (lxvs lxfl lxtext eros fltext mem15), marks rows/<tag>.noted (lxvs noted 17:59 PST). A proven cell with no .noted
+  file at the wake: post its note by hand (`bash tt-project/t1925/rowsnote.sh dry` prints the texts). The seconds
+  notes (sec, secf) are written by hand from time.log.
 1. Notes as cells finish: `ROWS tabfirst:` (first one names the lxvs `first` order row: sha, kernels compiled, the
    `adaLN tables: wrote ... resident` line), memory-10s (lxvs first arm ran to its end), memory-15s (mem15), seconds
    (time.log: medians, PAIR line, load1, AICLK, clean flag, stage split; secf = LightX2V with the DiT weights sharded,
@@ -38,3 +44,12 @@ Results so far:
    (`ttp note --reply e507442db34a726d`), `ttp push --detach` of 1f1a3ed0714e (rebase + rerun lxvs if the tip moved),
    `landed:` note, serving note (`ttp note --reply 2b6c5549fcdfea25`), serve line, fasth3-gap-row.
 Told times: rows 20:30 PST, on ltx-rt 21:30 PST, latest 23:30 PST; a slip -> `ROWS tabfirst, times:` note at once.
+Draft, note to ltx-rt-mac before the push (`ttp note --reply e507442db34a726d`; needs the fltext cell proven):
+  "FastH3 is about to push one commit to ltx-rt: 1f1a3ed0714e 'minimax_h3: the resident AdaLN tables are allocated at
+  the build'. It touches the shared base pipeline file pipelines/minimax_h3/pipeline_minimax_h3.py and the shared
+  transformer block transformer_block_minimax_h3.py (plus one unit test). Flash text 10 s, seed 42, both start orders,
+  serving's device set: clip 004e7d66061566a2 / sound 3a4914c03fc0b7ce, equal to before. No answer needed."
+Draft, note to serving after the landing (`ttp note --reply 2b6c5549fcdfea25`): the commit; the PAIR rows of sec and
+  secf (medians, load1, AICLK, clean flag); no clip changes (five cells, both start orders, hashes equal); it needs no
+  rollout of its own and rides their next ordinary fleet move (the owner's agent's word, message id 6143); capture-
+  first workers hold about 100 MB a device more from the build; a swapped-in transformer still takes the lazy path.
