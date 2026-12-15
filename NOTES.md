@@ -118,3 +118,7 @@ bin/fasth3-gap-row, result.json. If ltx-rt moves off 5b8e5dee0004: rebase, resta
   serving note (--reply 2b6c5549fcdfea25, text tmp/n-serve.txt), serve line (tmp/serve_line.py) + `ROWS serve line:`
   note, these notes + worktree back to the notes branch, the done hand-off from tmp/land/final-result.json
   (made by tmp/land/mkfinal.py) into $TTP_RESULT. By hand: the same commands in that order.
+
+## Landed (written by tmp/land/finish1925.py at 21:33 12-14 PST)
+- c43101b15110 is on ltx-rt since 21:32 12-14 PST. Sent: the `landed:` note, the note to the serving project (thread 2b6c5549fcdfea25), line 1 of LTX-RT-SERVE.txt moved to it, the `ROWS serve line:` note.
+- Nothing is left of this task.
