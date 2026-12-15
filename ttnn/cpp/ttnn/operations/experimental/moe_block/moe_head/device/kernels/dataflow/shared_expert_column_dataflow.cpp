@@ -461,6 +461,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         }
         cb_pop_front(router_out_cb, pages);
     };
+    // With resident router weights every receiver can release the first
+    // shared slot as soon as the router has popped the last K chunk. Let
+    // the first owner multicast W before sending its own partial logits.
+    constexpr bool early_credit = retain_router_weights && !iterating;
+    const bool weights_first = early_credit && first_round == 0;
+    const bool defer_logits = router_out_deferred || weights_first;
     for (uint32_t iteration = 0; iteration < router_iterations;
          ++iteration) {  // (router iterations: my rows iteration x router_core_row_tiles ..)
         {
@@ -579,9 +585,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
                 }
             }
         }
-        // (router_out_deferred: the last iteration's partials go from the W stream's loop below once router core 0's
-        // go came - the W stream starts meanwhile; the go waits on every router core and logits port, ~45 us at 5k)
-        if (!(router_out_deferred && iteration + 1 == router_iterations)) {
+        if constexpr (early_credit) {
+            cb_reserve_back(cb_w, w_slot_tiles);
+            noc_semaphore_inc(get_noc_addr(args.column_noc_x, credit_y[0], get_semaphore(w_free_semaphore_id)), 1);
+        }
+        if (!(defer_logits && iteration + 1 == router_iterations)) {
             DeviceZoneScopedN("SE-RTROUT");
             if (iterating && !buffered_logits && iteration > 0) {
                 while (*args.phase_word(router_go_flag_id) < iteration) {
@@ -591,7 +599,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             send_router_out(iteration);
         }
     }  // (router iterations)
-    bool router_out_pending = router_out_deferred;  // (the last iteration's partials: from the loop below)
+    bool router_out_pending = defer_logits;  // (the last iteration's partials: from the loop below)
     auto finish_router_phase = [&]() {
         if constexpr (iterating && !buffered_logits) {
             *args.phase_word(router_go_flag_id) =
@@ -626,7 +634,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
     if constexpr (w_ring) {
         prefetch_rounds = w_rounds;
     }
-    uint32_t send_index = 0, send_round = first_round, credited_rounds = 0;
+    uint32_t send_index = 0, send_round = first_round, credited_rounds = early_credit ? 1 : 0;
     // (down + reduce-scatter) arrivals per direction in zone-slot order: slot i credited (its pages pushed - the
     // word's high half: P, or with compact zones my tiles of its block) once my arrival counter reached its threshold
     // (the low half; 0: nothing comes - a block I hold no tile of); the final sub-block to y
@@ -863,7 +871,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
            final_tiles_written < live_chunks * final_tiles || final_free_pushed < final_free_credits ||
            latent_chunks_ready < latent_chunks || prep_units_written < prep_units) {
         invalidate_l1_cache();
-        if (router_out_pending && *args.phase_word(router_go_flag_id) >= router_iterations - 1) {
+        if (router_out_pending &&
+            (iterating ? *args.phase_word(router_go_flag_id) >= router_iterations - 1 : send_round > 0)) {
             DeviceZoneScopedN("SE-RTROUT");
             send_router_out(router_iterations - 1);
             finish_router_phase();
@@ -895,9 +904,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
             ++w_blocks_sent;
             weights.next_credits += engine_rows;
         }
-        // (a W round to the compute - the down pass's first held until my partials are out: ro may overlay the
-        // regions the down pass writes)
-        if (pushed_rounds < w_rounds && !(router_out_pending && pushed_rounds >= first_down_round) &&
+        // A single iteration may reuse the logits area for H or latent.
+        // Publish no weights on the first owner until its logits have left.
+        // With several iterations only the down projection needs to wait.
+        if (pushed_rounds < w_rounds && (!router_out_pending || (iterating && pushed_rounds < first_down_round)) &&
             *semaphore_word(w_valid_semaphore_id) >= weights.rounds + pushed_rounds + 1) {
             cb_reserve_back(cb_w, w_slot_tiles);
             cb_push_back(cb_w, w_slot_tiles);
