@@ -1220,6 +1220,11 @@ void process_go_signal_mcast_cmd() {
         // Ensure the offset with respect to L1_ALIGNMENT is the same for the source and destination.
         uint32_t storage_offset = (go_addr % L1_ALIGNMENT) / sizeof(uint32_t);
         aligned_go_signal_storage_uncached[storage_offset] = go_signal_value;
+#if defined(ARCH_QUASAR)
+        // The NOC write below reads this word from L1, and on Quasar nothing orders a RoCC-issued NOC command after an
+        // earlier store. Without the fence it can multicast the previous go signal, and the workers never start.
+        asm volatile("fence" ::: "memory");
+#endif
 
         cq_noc_async_write_init_state<CQ_NOC_SNDL, true>(
             static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&aligned_go_signal_storage[storage_offset])),
