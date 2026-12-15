@@ -178,9 +178,11 @@ MoeRouterScoresDeviceOperation::spec_return_value_t MoeRouterScoresDeviceOperati
     if (op.top_k > 0) {
         // the packed routing (moe_router_topk's packed spec), and one unused tile: the program cache patches
         // buffer addresses per tensor slot, so the two slots must not share a buffer
+        const uint32_t count_pages =
+            op.index_ranks ? tt::div_up(tt::round_up(xs[0] * t.gate.logical_shape()[-1], 16u) * 4, 2048u) : 1;
         return {
             tiles_spec(ttnn::Shape({xs[0], xs[1], 3 * op.top_k}), DataType::UINT16),
-            tiles_spec(ttnn::Shape({1, TILE_DIM, TILE_DIM}), DataType::UINT16)};
+            tiles_spec(ttnn::Shape({1, TILE_DIM, TILE_DIM * count_pages}), DataType::UINT16)};
     }
     const TensorSpec spec(
         ttnn::Shape({xs[0], xs[1], t.gate.logical_shape()[-1]}),
@@ -243,6 +245,7 @@ ProgramDescriptor router_fused_descriptor(
     const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
     Tensor& routing,
+    const Tensor& counts,
     CoreCoord grid_size,
     const std::optional<Tensor>& pack_rest,
     uint32_t pack_rest_units) {
@@ -261,7 +264,13 @@ ProgramDescriptor router_fused_descriptor(
     const uint32_t sub_tiles = std::min(FUSED_SUB_TILES, expert_tiles);
     const uint32_t top_k = op.top_k;
     constexpr uint32_t NG = moe_router::kGatePieces, NX = moe_router::kXPieces;
-    const uint64_t pack_bytes = pack_rest.has_value() ? uint64_t{d_tiles} * BF16_TILE : 0;
+    // (the packing staging; with ranks every unit's routing tiles and the column phase's words stay in L1)
+    const uint64_t pack_bytes =
+        (pack_rest.has_value() ? uint64_t{d_tiles} * BF16_TILE : 0) +
+        (op.index_ranks ? (tt::div_up(heads * row_tiles, grid.num_cores) - 1) * tt::div_up(3 * op.top_k, TILE_DIM) *
+                                  (TILE_DIM * TILE_DIM * 2) +
+                              2 * tt::round_up(heads * experts, 16u) * 4 + (grid.num_cores + 1) * 64
+                        : 0);
     const uint32_t buffers = fused_footprint(d_tiles, expert_tiles, top_k, 2) + pack_bytes <= l1_budget(t.x) ? 2 : 1;
     TT_FATAL(
         fused_footprint(d_tiles, expert_tiles, top_k, buffers) + pack_bytes <= l1_budget(t.x),
@@ -297,13 +306,26 @@ ProgramDescriptor router_fused_descriptor(
     add_cb(desc, grid.cores, CB_SELECTED, top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_SCALE, 2, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_WEIGHTS, top_k, tt::DataFormat::Float32, FP32_TILE);
-    add_cb(
-        desc,
-        grid.cores,
-        CB_STAGING,
-        1,
-        tt::DataFormat::UInt32,
-        routing_tiles * (TILE_DIM * TILE_DIM * 2) + 2 * FUSED_IDS_BYTES);
+    // ranks: every unit's routing tiles stay in L1, then the core's pairs per expert, their prefix and a column scratch
+    const bool ranks = op.index_ranks;
+    const uint32_t max_units = tt::div_up(num_units, grid.num_cores);
+    const uint32_t groups = heads * experts;
+    const uint32_t groups_w = tt::round_up(groups, 16u);  // the writer's 64-byte column blocks
+    if (ranks) {
+        TT_FATAL(
+            4 * top_k <= routing_tiles * TILE_DIM && t.x.logical_shape()[1] <= 0xFFFF,
+            "moe_router: the routing's ranks need 4 top_k ({}) columns within its tiles and at most 65535 rows",
+            4 * top_k);
+    }
+    const uint32_t staging_bytes = (ranks ? max_units : 1) * routing_tiles * (TILE_DIM * TILE_DIM * 2) +
+                                   2 * FUSED_IDS_BYTES +
+                                   (ranks ? 2 * groups_w * 4 + (grid.num_cores + 1) * 64 : 0);
+    add_cb(desc, grid.cores, CB_STAGING, 1, tt::DataFormat::UInt32, staging_bytes);
+    uint32_t sem_arrive = 0, sem_go = 0;
+    if (ranks) {
+        sem_arrive = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
+        sem_go = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
+    }
 
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"cb_x", CB_X},
@@ -339,6 +361,12 @@ ProgramDescriptor router_fused_descriptor(
         // the reader packs x's tile-rows >= pack_rest_units into pack_rest (moe_pack_rows' layout); 0: off
         {"pack_rest_units", pack_rest.has_value() ? pack_rest_units : 0u},
         {"cb_pack", CB_PACK},
+        {"ranks", ranks ? 1u : 0u},
+        {"max_units", max_units},
+        {"num_groups", groups},
+        {"sem_arrive", sem_arrive},
+        {"sem_go", sem_go},
+        {"ag_args_at", 2 + grid.num_cores},  // the writer's common args: routing, counts, cores, then the AG's
     };
     if (pack_rest.has_value()) {
         TT_FATAL(pack_rest_units > 0, "moe_router: pack_rest_units must be > 0");
@@ -353,8 +381,20 @@ ProgramDescriptor router_fused_descriptor(
     reader.emplace_common_runtime_args({t.x.buffer(), t.gate.buffer(), t.bias.buffer(), rest_buffer});
 
     auto writer = kernel("writer_moe_router_fused.cpp", grid, named, WriterConfigDescriptor{});
+    Buffer* counts_buffer = ranks ? counts.buffer() : routing.buffer();  // (no ranks: not written)
     TensorAccessorArgs(routing.buffer()).append_to(writer.compile_time_args);
-    writer.emplace_common_runtime_args({routing.buffer()});
+    TensorAccessorArgs(counts_buffer).append_to(writer.compile_time_args);
+    KernelDescriptor::RTArgList writer_args;
+    writer_args.push_back(routing.buffer());
+    writer_args.push_back(counts_buffer);
+    // the cores' NoC coordinates, core c = x * grid_y + y (the kernels' numbering)
+    for (uint32_t x = 0; x < grid_size.x; ++x) {
+        for (uint32_t y = 0; y < grid_size.y; ++y) {
+            const auto core = t.x.device()->worker_core_from_logical_core(CoreCoord{x, y});
+            writer_args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
+        }
+    }
+    writer.emplace_common_runtime_args(writer_args);
 
     // full sync: the split needs 2 + kXPieces fp32 dest tiles at once; the weights' inputs unpack to dest as fp32
     auto compute = kernel(
@@ -379,7 +419,8 @@ ProgramDescriptor router_scores_descriptor(
     const std::optional<Tensor>& pack_rest,
     uint32_t pack_rest_units) {
     if (op.top_k > 0) {
-        return router_fused_descriptor(op, t, std::get<0>(out), grid_size, pack_rest, pack_rest_units);
+        return router_fused_descriptor(
+            op, t, std::get<0>(out), std::get<1>(out), grid_size, pack_rest, pack_rest_units);
     }
     TT_FATAL(!pack_rest.has_value(), "moe_router: packing x's rows needs the fused top-k");
     ProgramDescriptor desc;
@@ -705,11 +746,138 @@ ProgramDescriptor MoeRoutingIndexDeviceOperation::create_descriptor(
     return routing_index_descriptor(op, t, out, t.indices.device()->compute_with_storage_grid_size());
 }
 
+namespace {
+
+// The index merged from the senders' ranks and counts (moe_routing_index_merge.cpp).
+ProgramDescriptor routing_index_merge_descriptor(
+    const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
+    const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
+    MoeRoutingIndexDeviceOperation::tensor_return_value_t& out,
+    CoreCoord grid_size) {
+    ProgramDescriptor desc;
+    const Grid grid = compute_grid(t.indices, grid_size);
+    auto& [counts, offsets, x_row_index, combine_row_index] = out;
+    const Tensor& counts_all = *t.counts_all;
+    const uint32_t top_k = index_top_k(t.indices);
+    const uint32_t rows = index_rows(t.indices);
+    const uint32_t local = t.global_expert_idx_table.logical_shape()[-1];
+    const uint32_t experts = op.num_experts;
+    const uint32_t ring = std::max(op.ring_size, 1u);
+    const uint32_t workers = 2 * grid.num_cores;
+    const uint32_t ids_rows = t.indices.logical_shape()[-2];
+    const auto& cs = counts_all.padded_shape();
+    const uint32_t devices = cs[-2] / TILE_DIM, counts_pages = cs[-1] / TILE_DIM;
+    TT_FATAL(
+        t.indices.layout() == Layout::TILE && ids_rows % TILE_DIM == 0 && ids_rows % devices == 0 &&
+            (ids_rows / devices) % TILE_DIM == 0 && 4 * top_k <= TILE_DIM && counts_pages * 512 >= experts,
+        "moe_routing_index: the merge needs the packed routing with ranks, whole tiles per device and head, 4 k <= "
+        "32, and the counts of every expert");
+    const uint32_t chunk_rows = tt::round_up(tt::div_up(rows, workers), TILE_DIM);
+    const uint32_t entries = static_cast<uint32_t>(x_row_index.logical_shape()[-1]);
+    const uint32_t block_entries = tt::round_up(tt::div_up(entries, workers), 16u);
+
+    uint32_t bytes = 0;
+    const auto region = [&](uint64_t size) {
+        const uint32_t at = bytes;
+        bytes += tt::round_up(static_cast<uint32_t>(size), 64);
+        return at;
+    };
+    const uint32_t counts_stride = tt::round_up(experts * 4, 64);
+    const uint32_t o_table = region(local * 4);
+    const uint32_t o_map = region(experts * 2);
+    const uint32_t o_total = region(experts * 4);
+    const uint32_t o_prefix = region(uint64_t{devices} * local * 4);
+    const uint32_t o_slots = region(4ull * local * 4);
+    const uint32_t o_page = region(2048);
+    const uint32_t o_out_rows = region(INDEX_BATCH_ROWS * ROW_STRIDE);
+    const uint32_t o_experts = region(2ull * counts_stride);
+    const uint32_t o_block = region(uint64_t{block_entries} * 4);
+    const uint64_t per_worker = l1_budget(t.indices) / 2;
+    TT_FATAL(
+        bytes <= per_worker,
+        "moe_routing_index: the merge needs {} B of L1 per worker, more than {}",
+        bytes,
+        per_worker);
+
+    constexpr uint32_t CB_SCRATCH = 0, SEM_ARRIVE = 0, SEM_GO = 1;
+    add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, 2 * bytes);
+    for (uint32_t id : {SEM_ARRIVE, SEM_GO}) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = grid.cores, .initial_value = 0});
+    }
+    KernelDescriptor::NamedCompileTimeArgs named = {
+        {"cb_scratch", CB_SCRATCH},
+        {"num_rows", rows},
+        {"top_k", top_k},
+        {"num_local", local},
+        {"num_experts", experts},
+        {"ring_size", ring},
+        {"experts_per_device", std::max(op.experts_per_device, 1u)},
+        {"num_devices", devices},
+        {"num_cores", grid.num_cores},
+        {"grid_y", grid.grid_y},
+        {"chunk_rows", chunk_rows},
+        {"x_row_index_entries", entries},
+        {"block_entries", block_entries},
+        {"scratch_bytes", bytes},
+        {"counts_pages", counts_pages},
+        {"o_table", o_table},
+        {"o_map", o_map},
+        {"o_total", o_total},
+        {"o_prefix", o_prefix},
+        {"o_slots", o_slots},
+        {"o_page", o_page},
+        {"o_out_rows", o_out_rows},
+        {"o_experts", o_experts},
+        {"o_block", o_block},
+        {"sem_arrive", SEM_ARRIVE},
+        {"sem_go", SEM_GO},
+        {"counts_stride", counts_stride},
+        {"ids_rows", ids_rows},
+        {"risc", 0u},
+    };
+    std::vector<Buffer*> buffers = {
+        t.indices.buffer(),
+        t.global_expert_idx_table.buffer(),
+        counts.buffer(),
+        offsets.buffer(),
+        x_row_index.buffer(),
+        combine_row_index.buffer(),
+        counts_all.buffer()};
+    KernelDescriptor::RTArgList args;
+    for (auto* b : buffers) {
+        args.push_back(b);
+    }
+    auto* device = t.indices.device();
+    for (uint32_t x = 0; x < grid_size.x; ++x) {
+        for (uint32_t y = 0; y < grid_size.y; ++y) {
+            const auto core = device->worker_core_from_logical_core(CoreCoord{x, y});
+            args.push_back(static_cast<uint32_t>(core.x | (core.y << 16)));
+        }
+    }
+    for (uint32_t risc = 0; risc < 2; ++risc) {
+        named.back().second = risc;
+        auto index = risc == 0 ? kernel("moe_routing_index_merge.cpp", grid, named, ReaderConfigDescriptor{})
+                               : kernel("moe_routing_index_merge.cpp", grid, named, WriterConfigDescriptor{});
+        for (auto* b : buffers) {
+            TensorAccessorArgs(b).append_to(index.compile_time_args);
+        }
+        index.emplace_common_runtime_args(args);
+        desc.kernels.push_back(std::move(index));
+    }
+    return desc;
+}
+
+}  // namespace
+
 ProgramDescriptor routing_index_descriptor(
     const MoeRoutingIndexDeviceOperation::operation_attributes_t& op,
     const MoeRoutingIndexDeviceOperation::tensor_args_t& t,
     MoeRoutingIndexDeviceOperation::tensor_return_value_t& out,
     CoreCoord grid_size) {
+    if (t.counts_all.has_value()) {
+        return routing_index_merge_descriptor(op, t, out, grid_size);
+    }
     ProgramDescriptor desc;
     const Grid grid = compute_grid(t.indices, grid_size);
     auto& [counts, offsets, x_row_index, combine_row_index] = out;

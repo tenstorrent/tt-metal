@@ -23,7 +23,8 @@ MoeRouterScoresDeviceOperation::tensor_args_t scores_args(const MoeRouterScoresA
     return {.x = t.x, .gate = t.gate, .bias = t.bias};
 }
 
-constexpr const char* PHASED_KERNELS ="ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
+constexpr const char* PHASED_KERNELS =
+    "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
 
 // The routing's all-gather as a second phase of the all-gather's workers (moe_ag_phased_reader / _writer.cpp): their
 // kernels swapped for the phased copies and given the routing's tensors; the fused router's writers signal the
@@ -33,6 +34,7 @@ void add_routing_phase(
     const Tensor& x,
     const Tensor& routing,
     const Tensor& routing_all,
+    const std::optional<std::pair<Tensor, Tensor>>& counts,
     uint32_t num_router_cores) {
     using tt::tt_metal::KernelDescriptor;
     auto& reader = desc.kernels[0];
@@ -48,6 +50,7 @@ void add_routing_phase(
     const uint32_t ready_sem = ttnn::experimental::ccl::add_semaphore_descriptor(desc, reader.core_ranges);
     for (auto* k : {&reader, &writer}) {
         KernelDescriptor::RTArgList args;
+        args.push_back(counts.has_value() ? 2u : 1u);  // phases after the rows
         args.push_back(routing.buffer());
         args.push_back(routing_all.buffer());
         args.push_back(static_cast<uint32_t>(rs[1] / TILE));  // input_Ht
@@ -55,6 +58,16 @@ void add_routing_phase(
         args.push_back(static_cast<uint32_t>(rs[0]));         // batch_head_count
         args.push_back(ready_sem);
         args.push_back(num_router_cores);
+        if (counts.has_value()) {  // the device's pairs per expert (written before the router's signal)
+            const auto& cs = counts->first.padded_shape();
+            args.push_back(counts->first.buffer());
+            args.push_back(counts->second.buffer());
+            args.push_back(static_cast<uint32_t>(cs[-2] / TILE));
+            args.push_back(static_cast<uint32_t>(cs[-1] / TILE));
+            args.push_back(static_cast<uint32_t>(cs.volume() / (cs[-2] * cs[-1])));
+            args.push_back(0u);
+            args.push_back(0u);
+        }
         k->emplace_common_runtime_args(args);
     }
     // the router's writer: after its last routing tile, one increment on every all-gather reader's semaphore
@@ -100,7 +113,11 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         op.scores, scores_args(t), scores_out, CoreCoord(grid.x, ag.free_rows), rest, rest_units);
     auto desc = tt::tt_metal::merge_program_descriptors({ag.desc, scores_desc});
     if (op.gather_routing) {
-        add_routing_phase(desc, t.x, out[0], out[3], grid.x * ag.free_rows);
+        std::optional<std::pair<Tensor, Tensor>> counts;
+        if (op.scores.index_ranks) {
+            counts = std::make_pair(out[1], out[4]);
+        }
+        add_routing_phase(desc, t.x, out[0], out[3], counts, grid.x * ag.free_rows);
     }
     return desc;
 }
@@ -150,6 +167,9 @@ void MoeRouterScoresAllGatherDeviceOperation::validate_on_program_cache_miss(
         "moe_router_scores_all_gather runs the minimal default all-gather only");
     TT_FATAL(!t.rows.memory_config().is_sharded(), "moe_router_scores_all_gather: the rows must be interleaved");
     TT_FATAL(!op.all_gather.sub_core_grid.has_value(), "moe_router_scores_all_gather takes no sub_core_grids");
+    TT_FATAL(
+        !op.scores.index_ranks || op.gather_routing,
+        "moe_router_scores_all_gather: the routing's ranks (index_ranks) need gather_routing");
     if (op.gather_routing) {
         TT_FATAL(op.scores.top_k > 0, "moe_router_scores_all_gather: gather_routing needs the fused top-k");
         TT_FATAL(
@@ -191,6 +211,16 @@ MoeRouterScoresAllGatherDeviceOperation::compute_output_specs(
                 tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
                 tt::tt_metal::MemoryConfig{
                     tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM})));
+        if (op.scores.index_ranks) {  // every device's pairs per expert: [1, 1, ring_size * 32, counts' width]
+            const auto& cs = biased.logical_shape();
+            specs.push_back(TensorSpec(
+                ttnn::Shape({1, 1, cs[-2] * op.all_gather.ring_size, cs[-1]}),
+                tt::tt_metal::TensorLayout(
+                    tt::tt_metal::DataType::UINT16,
+                    tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{
+                        tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM})));
+        }
     }
     if (op.pack_rest_from > 0) {
         const auto& xs = t.x.logical_shape();  // [H, T, d]: moe_pack_rows_split's rest of [1, H, T, d]
@@ -226,6 +256,9 @@ std::vector<tt::tt_metal::TensorTopology> MoeRouterScoresAllGatherDeviceOperatio
     std::vector<tt::tt_metal::TensorTopology> topologies{x_topology, x_topology, gathered};
     if (op.gather_routing) {
         topologies.push_back(gathered);
+        if (op.scores.index_ranks) {
+            topologies.push_back(gathered);
+        }
     }
     if (op.pack_rest_from > 0) {
         topologies.push_back(x_topology);
@@ -240,6 +273,7 @@ ttsl::hash::hash_t MoeRouterScoresAllGatherDeviceOperation::compute_program_hash
         op.scores.apply_sigmoid,
         op.scores.top_k,
         op.scores.route_scale,
+        op.scores.index_ranks,
         op.gather_routing,
         op.pack_rest_from,
         ag.dim,
@@ -277,7 +311,8 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     uint32_t top_k,
     float route_scale,
     bool gather_routing,
-    uint32_t pack_rest_from) {
+    uint32_t pack_rest_from,
+    bool index_ranks) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRouterScoresAllGatherDeviceOperation;
     auto [ag, ag_inputs] = pc::all_gather_part_args(
@@ -293,7 +328,11 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
         num_buffers_per_channel);
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
-            .scores = {.apply_sigmoid = apply_sigmoid, .top_k = top_k, .route_scale = route_scale},
+            .scores =
+                {.apply_sigmoid = apply_sigmoid,
+                 .top_k = top_k,
+                 .route_scale = route_scale,
+                 .index_ranks = index_ranks && top_k > 0},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs),
             .gather_routing = gather_routing,

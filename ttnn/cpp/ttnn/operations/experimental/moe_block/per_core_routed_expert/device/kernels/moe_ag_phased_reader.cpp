@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The minimal default all-gather's reader (all_gather_async/device/kernels/minimal_default_reader.cpp: interleaved
-// tensors, no fused-op signaling) run for two tensors in a row on the same workers and fabric connections: phase 0
-// the all-gather's own tensor (its compile-time shape), then phase 1 a second tensor of the same page size gathered on
-// dim 2 (common args after AllGatherCommonArgs: input, output, input_Ht, input_Wt, batch_head_count, the local
-// semaphore its input waits on and the count to wait for). Phase 1's local slice is read only once that semaphore
-// reaches the count (its producers in the same program have written it).
+// tensors, no fused-op signaling) run for several tensors in a row on the same workers and fabric connections: phase 0
+// the all-gather's own tensor (its compile-time shape), then further tensors of the same page size gathered on dim 2
+// (common args after AllGatherCommonArgs: their count, then per tensor: input, output, input_Ht, input_Wt,
+// batch_head_count, a local semaphore and the count it must reach before the tensor's local slice is read (0: no
+// wait), e.g. when its producers run in the same program).
 
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
@@ -46,8 +46,9 @@ constexpr uint32_t ct_idx = 16;
 constexpr auto input_tensor_args = TensorAccessorArgs<ct_idx>();
 constexpr auto output_tensor_args = TensorAccessorArgs<ct_idx + input_tensor_args.num_compile_time_args()>();
 
-// phase 1's common args
+// the later phases' common args: their count, then per phase PHASE_ARGS words
 constexpr uint32_t P1 = ttnn::ccl::AllGatherCommonArgs::count;
+constexpr uint32_t PHASE_ARGS = 7;
 
 struct Phase {
     uint32_t input_address, output_address;
@@ -312,23 +313,26 @@ void kernel_main() {
             0,
             0);
     }
-    // phase 1: both of its tensors are interleaved in DRAM like phase 0's (checked on the host)
-    const uint32_t wt1 = get_common_arg_val<uint32_t>(P1 + 3);
-    const Phase p1{
-        .input_address = get_common_arg_val<address_t>(P1 + 0),
-        .output_address = get_common_arg_val<address_t>(P1 + 1),
-        .gather_dim = 2,
-        .batch_head_count = get_common_arg_val<uint32_t>(P1 + 4),
-        .input_Wt = wt1,
-        .input_C = 1,
-        .output_Wt = wt1,
-        .output_C = 1,
-        .input_Ht = get_common_arg_val<uint32_t>(P1 + 2)};
-    {
-        const auto in = TensorAccessor(input_tensor_args, p1.input_address);
-        const auto out = TensorAccessor(output_tensor_args, p1.output_address);
+    // the later phases: their tensors are interleaved in DRAM like phase 0's (checked on the host)
+    const uint32_t phases = get_common_arg_val<uint32_t>(P1);
+    for (uint32_t i = 0; i < phases; ++i) {
+        const uint32_t a = P1 + 1 + i * PHASE_ARGS;
+        const uint32_t wt = get_common_arg_val<uint32_t>(a + 3);
+        const Phase p{
+            .input_address = get_common_arg_val<address_t>(a + 0),
+            .output_address = get_common_arg_val<address_t>(a + 1),
+            .gather_dim = 2,
+            .batch_head_count = get_common_arg_val<uint32_t>(a + 4),
+            .input_Wt = wt,
+            .input_C = 1,
+            .output_Wt = wt,
+            .output_C = 1,
+            .input_Ht = get_common_arg_val<uint32_t>(a + 2)};
+        const auto in = TensorAccessor(input_tensor_args, p.input_address);
+        const auto out = TensorAccessor(output_tensor_args, p.output_address);
+        const uint32_t wait = get_common_arg_val<uint32_t>(a + 6);
         run_phase(
-            p1,
+            p,
             in,
             out,
             cb_output,
@@ -339,8 +343,8 @@ void kernel_main() {
             global_worker_count,
             chunks_per_sync_or_zero,
             sem_target,
-            get_semaphore(get_common_arg_val<uint32_t>(P1 + 5)),
-            get_common_arg_val<uint32_t>(P1 + 6));
+            wait > 0 ? get_semaphore(get_common_arg_val<uint32_t>(a + 5)) : 0,
+            wait);
     }
 
     noc_semaphore_inc(get_noc_addr(out_ready_sem), uint32_t{0} - sem_target);

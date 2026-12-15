@@ -75,7 +75,8 @@ inline constexpr uint32_t output_args_start_idx =
     rt_arg_count + 2 * (ccl_routing_utils::num_line_unicast_args + ccl_routing_utils::num_line_multicast_args);
 constexpr auto output_tensor_args = TensorAccessorArgs<output_args_start_idx>();
 
-constexpr uint32_t P1 = ttnn::ccl::AllGatherCommonArgs::count;
+constexpr uint32_t P1 = ttnn::ccl::AllGatherCommonArgs::count;  // the later phases (moe_ag_phased_reader.cpp)
+constexpr uint32_t PHASE_ARGS = 7;
 
 struct Phase {
     uint32_t output_address;
@@ -512,29 +513,33 @@ void kernel_main() {
         global_worker_id,
         global_worker_count,
         chunks_per_sync_or_zero);
-    const uint32_t wt1 = get_common_arg_val<uint32_t>(P1 + 3);
-    const Phase p1{
-        .output_address = get_common_arg_val<address_t>(P1 + 1),
-        .gather_dim = 2,
-        .batch_head_count = get_common_arg_val<uint32_t>(P1 + 4),
-        .input_Wt = wt1,
-        .input_C = 1,
-        .output_Wt = wt1,
-        .output_C = 1,
-        .input_Ht = get_common_arg_val<uint32_t>(P1 + 2)};
-    run_phase(
-        p1,
-        fabric_direction_connection,
-        pkt_scatter_hdr,
-        pkt_unicast_hdr,
-        pkt_hdr_sem_inc,
-        cb_output,
-        noc_obj,
-        direction,
-        out_ready_sem_noc_addr_in_pkt,
-        global_worker_id,
-        global_worker_count,
-        chunks_per_sync_or_zero);
+    const uint32_t phases = get_common_arg_val<uint32_t>(P1);
+    for (uint32_t i = 0; i < phases; ++i) {
+        const uint32_t a = P1 + 1 + i * PHASE_ARGS;
+        const uint32_t wt = get_common_arg_val<uint32_t>(a + 3);
+        const Phase p{
+            .output_address = get_common_arg_val<address_t>(a + 1),
+            .gather_dim = 2,
+            .batch_head_count = get_common_arg_val<uint32_t>(a + 4),
+            .input_Wt = wt,
+            .input_C = 1,
+            .output_Wt = wt,
+            .output_C = 1,
+            .input_Ht = get_common_arg_val<uint32_t>(a + 2)};
+        run_phase(
+            p,
+            fabric_direction_connection,
+            pkt_scatter_hdr,
+            pkt_unicast_hdr,
+            pkt_hdr_sem_inc,
+            cb_output,
+            noc_obj,
+            direction,
+            out_ready_sem_noc_addr_in_pkt,
+            global_worker_id,
+            global_worker_count,
+            chunks_per_sync_or_zero);
+    }
 
     noc_obj.async_write_barrier();
     noc_obj.async_atomic_barrier();

@@ -186,12 +186,16 @@ class Layer:
             **kwargs,
         )
 
-    def router_gather_rows(self, x, rows, num_workers_per_link=None, gather_routing=False, pack_rest_from=0):
+    def router_gather_rows(
+        self, x, rows, num_workers_per_link=None, gather_routing=False, pack_rest_from=0, index_ranks=False
+    ):
         hyper = self.ccl.get_ag_hyperparams(rows.shape)
         if num_workers_per_link is not None:
             hyper["num_workers_per_link"] = num_workers_per_link
         if gather_routing:
             hyper["gather_routing"] = True
+        if index_ranks:
+            hyper["index_ranks"] = True
         if pack_rest_from:
             hyper["pack_rest_from"] = pack_rest_from
         return ops.moe_router_packed_all_gather(
@@ -227,10 +231,12 @@ class Layer:
         )
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
-    def index_gather_rows(self, ids_all, x, num_workers_per_link=None):
+    def index_gather_rows(self, ids_all, x, num_workers_per_link=None, counts_all=None):
         hyper = self.ccl.get_ag_hyperparams(x.shape)
         if num_workers_per_link is not None:
             hyper["num_workers_per_link"] = num_workers_per_link
+        if counts_all is not None:
+            hyper["counts_all"] = counts_all
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
             self.table,
@@ -282,23 +288,33 @@ class Layer:
         gather_routing=False,
         pack_rest=False,
         index_workers=None,
+        merge_index=False,
     ):
         """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index.
         gather_routing: the routing's all-gather in the router's program (fused top-k); pack_rest (with it): the
-        rest of x packed by the router's reader (only the first part by moe_pack_rows)."""
+        rest of x packed by the router's reader (only the first part by moe_pack_rows); merge_index (with it): the
+        routing index merged from the senders' ranks and counts."""
         if split in (0, HEADS_PER_DEVICE):
             return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
-        if pack_rest:
-            x_first = ops.moe_pack_rows(x, first_heads=split)
-            _, x_first_all, routing_all, x_rest = self.router_gather_rows(x, x_first, num_workers_per_link, True, split)
-        elif gather_routing:
-            x_first, x_rest = ops.moe_pack_rows_split(x, split)
-            _, x_first_all, routing_all = self.router_gather_rows(x, x_first, num_workers_per_link, True)
+        counts_all = None
+        if gather_routing or pack_rest or merge_index:
+            if pack_rest:
+                x_first = ops.moe_pack_rows(x, first_heads=split)
+            else:
+                x_first, x_rest = ops.moe_pack_rows_split(x, split)
+            out = self.router_gather_rows(
+                x, x_first, num_workers_per_link, True, split if pack_rest else 0, merge_index
+            )
+            _, x_first_all, routing_all, *more = out
+            if merge_index:
+                counts_all = more.pop(0)
+            if pack_rest:
+                x_rest = more.pop(0)
         else:
             x_first, x_rest = ops.moe_pack_rows_split(x, split)
             routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
             routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
-        index, x_rest_all = self.index_gather_rows(routing_all, x_rest, index_workers)
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest, index_workers, counts_all)
         y = self.experts(x_first_all, index, x_tail=x_rest_all)
         if fuse_back:
             return self.combine_reduce_scatter(y, index, routing_all)
@@ -467,12 +483,23 @@ VARIANTS = {
         {"MOE_PACK_NOC": "1"},
         lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
     ),
-    # all of the front's switches: fused top-k, routing and x[1:]'s packing in the router's program, NoC packing,
-    # 6 workers a link for x[1:]
+    # split_fuse_pr with the routing index merged from the senders' ranks and counts
+    "split_fuse_ix": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True, merge_index=True
+    ),
+    # all of the front's switches: fused top-k, routing and x[1:]'s packing in the router's program, merged index,
+    # NoC packing, 6 workers a link for x[1:]
     "split_fuse_best": with_env(
         {"MOE_PACK_NOC": "1"},
         lambda layer, x: layer.layer_split_front(
-            x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True, index_workers=6
+            x,
+            split=1,
+            num_workers_per_link=2,
+            fuse_back=True,
+            gather_routing=True,
+            pack_rest=True,
+            index_workers=6,
+            merge_index=True,
         ),
     ),
 }
@@ -503,7 +530,7 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_ft",
         "split_fuse,split_fuse_ft,split_fuse_rg",
         "split_fuse,split_fuse_ft,split_fuse_rg,split_fuse_pr",
-        "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_w6,split_fuse_pn,split_fuse_best",
+        "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_ix,split_fuse_w6,split_fuse_pn,split_fuse_best",
     ],
     ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg", "front_pr", "frontab"],
 )
@@ -602,6 +629,22 @@ def test_moe_split_front(mesh_device, device_params):
             assert torch.equal(per_device(rest), want_packed[:, split:]), f"pack_rest_from, split {split}"
             assert torch.equal(per_device(routing_all), want_routing_all), f"pack_rest_from: routing all-gather"
             assert torch.equal(per_device(first_all), want_all[:, :split]), f"pack_rest_from: rows, split {split}"
+    # the routing index merged from the senders' ranks and counts: the scan's outputs, bit for bit
+    def u32(t):
+        return per_device(t).to(torch.int64) & 0xFFFFFFFF
+
+    first, rest = ops.moe_pack_rows_split(x, 1)
+    for call in range(2):
+        _, _, routing_all, counts_all = layer.router_gather_rows(x, first, 2, True, 0, True)
+        scan, _ = layer.index_gather_rows(routing_all, rest)
+        merged, _ = layer.index_gather_rows(routing_all, rest, None, counts_all)
+        counts, offsets = u32(scan[0]), u32(scan[1])
+        for name, a, b in zip(("counts", "offsets", "combine_row_index"), (scan[0], scan[1], scan[3]), (merged[0], merged[1], merged[3])):
+            assert torch.equal(u32(a), u32(b)), f"merged index, call {call}: {name}"
+        xs, xm = u32(scan[2]), u32(merged[2])
+        for dev in range(xs.shape[0]):
+            for o, c in zip(offsets[dev].flatten().tolist(), counts[dev].flatten().tolist()):
+                assert torch.equal(xs[dev].flatten()[o : o + c], xm[dev].flatten()[o : o + c]), "merged x_row_index"
     ref = layer.to_host(VARIANTS["all"](layer, x)).float()
     for split in range(HEADS_PER_DEVICE + 1):
         for workers in (None, 2):
@@ -612,6 +655,8 @@ def test_moe_split_front(mesh_device, device_params):
                 assert torch.equal(out, ref), f"layer with gather_routing, split {split}, {workers} workers a link"
                 out = layer.to_host(layer.layer_split_front(x, split, workers, pack_rest=True)).float()
                 assert torch.equal(out, ref), f"layer with pack_rest, split {split}, {workers} workers a link"
+                out = layer.to_host(layer.layer_split_front(x, split, workers, pack_rest=True, merge_index=True)).float()
+                assert torch.equal(out, ref), f"layer with the merged index, split {split}, {workers} workers a link"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")

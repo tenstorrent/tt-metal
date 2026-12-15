@@ -207,8 +207,10 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
     bool gather_routing,
-    uint32_t pack_rest_from) {
-    std::optional<ttnn::Tensor> gathered, routing_all, rest;
+    uint32_t pack_rest_from,
+    bool index_ranks) {
+    std::optional<ttnn::Tensor> gathered, routing_all, counts_all, rest;
+    TT_FATAL(!index_ranks || gather_routing, "moe_router_packed_all_gather: index_ranks needs gather_routing");
     const bool fused_only = gather_routing || pack_rest_from > 0;
     auto out = route(
         x,
@@ -237,11 +239,15 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
                 top_k,
                 scale,
                 gather_routing && top_k > 0,
-                top_k > 0 ? pack_rest_from : 0u);
+                top_k > 0 ? pack_rest_from : 0u,
+                index_ranks && top_k > 0);
             gathered = r[2];
             size_t next = 3;
             if (gather_routing && top_k > 0) {
                 routing_all = r[next++];
+                if (index_ranks) {
+                    counts_all = r[next++];
+                }
             }
             if (pack_rest_from > 0 && top_k > 0) {
                 rest = r[next++];
@@ -255,6 +261,9 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     std::vector<ttnn::Tensor> result{routing, *gathered};
     if (gather_routing) {
         result.push_back(*routing_all);
+    }
+    if (index_ranks) {
+        result.push_back(*counts_all);
     }
     if (pack_rest_from > 0) {
         result.push_back(*rest);
@@ -286,7 +295,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     uint32_t experts_per_device,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<uint32_t> num_buffers_per_channel,
+    const std::optional<ttnn::Tensor>& counts_all) {
     auto out = ttnn::prim::moe_routing_index_all_gather(
         indices,
         global_expert_idx_table,
@@ -302,7 +312,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
         topology,
         chunks_per_sync,
         num_workers_per_link,
-        num_buffers_per_channel);
+        num_buffers_per_channel,
+        counts_all);
     return {out[0], out[1], out[2], out[3], out[4]};
 }
 

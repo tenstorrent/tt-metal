@@ -226,6 +226,9 @@ void bind_ops(::nanobind::module_& mod) {
                 workers after the rows (dim 2: [1, H, ring * T, 3 k]). Defaults to False.
             pack_rest_from (int): > 0: the router's reader also packs x's heads [pack_rest_from, H) as
                 moe_pack_rows_split's rest (returned last; the fused top-k). Defaults to 0.
+            index_ranks (bool): with gather_routing, each pair's rank among its device's pairs of its expert in the
+                routing's padding columns and every device's pairs per expert, gathered (returned after the gathered
+                routing) for moe_routing_index_all_gather(counts_all=...). Defaults to False.
 
         Returns:
             List[ttnn.Tensor]: moe_router_packed's routing, the gathered rows (and the gathered routing).
@@ -249,7 +252,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
         nb::arg("gather_routing") = false,
-        nb::arg("pack_rest_from") = 0);
+        nb::arg("pack_rest_from") = 0,
+        nb::arg("index_ranks") = false);
 
     ttnn::bind_function<"moe_routing_index", NS>(
         mod,
@@ -303,6 +307,8 @@ void bind_ops(::nanobind::module_& mod) {
             barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
                 as all_gather_async.
             ring_size, experts_per_device: as moe_routing_index.
+            counts_all (ttnn.Tensor, optional): moe_router_packed_all_gather's gathered counts (index_ranks; the
+                indices then carry each pair's rank): the same outputs merged from the senders' ranks, no scan.
 
         Returns:
             Tuple: moe_routing_index's four tensors, then the gathered x.
@@ -323,7 +329,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("experts_per_device") = 0,
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
-        nb::arg("num_buffers_per_channel") = nb::none());
+        nb::arg("num_buffers_per_channel") = nb::none(),
+        nb::arg("counts_all") = nb::none());
 
     ttnn::bind_function<"moe_routed_combine", NS>(
         mod,

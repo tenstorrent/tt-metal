@@ -28,9 +28,14 @@ struct MoeRouterScoresDeviceOperation {
         bool apply_sigmoid = true;
         uint32_t top_k = 0;
         float route_scale = 1.0f;
+        // with top_k > 0: each pair's rank among the device's pairs of its expert (token order) in the routing's
+        // columns [3 top_k, 4 top_k) and the device's pairs per global expert in the second output (u32 words in
+        // 2 KB pages of a UINT16 TILE [1, 32, 32 * pages]): moe_routing_index_all_gather merges these
+        bool index_ranks = false;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale");
-        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale); }
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "index_ranks");
+        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -109,6 +114,9 @@ struct MoeRoutingIndexDeviceOperation {
     struct tensor_args_t {
         Tensor indices;
         Tensor global_expert_idx_table;
+        // the senders' pairs per expert (moe_router_packed_all_gather with index_ranks; the indices then carry each
+        // pair's rank): the outputs are merged from these instead of scanned (moe_routing_index_merge.cpp)
+        std::optional<Tensor> counts_all = std::nullopt;
     };
     using spec_return_value_t = std::
         tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;

@@ -45,7 +45,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     MoeRoutingIndexDeviceOperation::tensor_return_value_t index_out{out[0], out[1], out[2], out[3]};
     const auto index_desc = routing_index_descriptor(
         op.index,
-        {.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table},
+        {.indices = t.indices, .global_expert_idx_table = t.global_expert_idx_table, .counts_all = t.counts_all},
         index_out,
         CoreCoord(grid.x, ag.free_rows));
     return tt::tt_metal::merge_program_descriptors({ag.desc, index_desc});
@@ -268,7 +268,8 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<uint32_t> num_buffers_per_channel,
+    const std::optional<ttnn::Tensor>& counts_all) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutingIndexAllGatherDeviceOperation;
     auto [ag, ag_inputs] = pc::all_gather_part_args(
@@ -287,7 +288,8 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
             .index = {.num_experts = num_experts, .ring_size = ring_size, .experts_per_device = experts_per_device},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs)},
-        Op::tensor_args_t{.indices = indices, .global_expert_idx_table = global_expert_idx_table, .x = x});
+        Op::tensor_args_t{
+            .indices = indices, .global_expert_idx_table = global_expert_idx_table, .x = x, .counts_all = counts_all});
 }
 
 }  // namespace ttnn::prim

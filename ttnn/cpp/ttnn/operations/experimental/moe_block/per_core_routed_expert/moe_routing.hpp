@@ -67,6 +67,9 @@ ttnn::Tensor moe_router_packed(
 // moe_router_packed. The routing is moe_router_packed's exactly. The all-gather takes all_gather_async's arguments.
 // Returns (routing, gathered rows); gather_routing (the fused top-k): (routing, gathered rows, the routing
 // all-gathered on dim 2 as [1, H, ring * T, 3 k]), the routing's all-gather a second phase of the same workers.
+// index_ranks (with gather_routing): each pair's rank among its device's pairs of its expert in the routing's padding
+// columns [3 k, 4 k), and every device's pairs per expert gathered (returned after the routing all-gather), for
+// moe_routing_index_all_gather(counts_all=...).
 // pack_rest_from > 0 (the fused top-k): last, x's heads [pack_rest_from, H) packed as moe_pack_rows_split's rest.
 std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     const ttnn::Tensor& x,
@@ -86,7 +89,8 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
     bool gather_routing = false,
-    uint32_t pack_rest_from = 0);
+    uint32_t pack_rest_from = 0,
+    bool index_ranks = false);
 
 // Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
 // num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for
@@ -111,7 +115,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_i
 // default, on its worker and mux cores in the last rows of the grid) moves x while the routing index runs on the
 // other cores; neither waits for the other. The same arguments as moe_routing_index, then x and the all-gather's
 // (dim, cluster_axis, semaphores, link and worker settings, as all_gather_async takes them). Returns the routing
-// index's four tensors and the gathered x.
+// index's four tensors and the gathered x. counts_all (moe_router_packed_all_gather with index_ranks, its indices
+// carrying the ranks): the index merged from the senders' ranks and counts, the same outputs without the scan.
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index_all_gather(
     const ttnn::Tensor& indices,
     const ttnn::Tensor& global_expert_idx_table,
@@ -127,7 +132,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     uint32_t experts_per_device = 0,
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    const std::optional<ttnn::Tensor>& counts_all = std::nullopt);
 
 // Combine (Blackhole): out[r] = sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]] over the pairs
 // whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR

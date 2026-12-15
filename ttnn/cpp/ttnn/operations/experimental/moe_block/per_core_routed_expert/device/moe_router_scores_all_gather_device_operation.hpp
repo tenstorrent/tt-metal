@@ -128,6 +128,7 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     uint32_t top_k = 0,
     float route_scale = 1.0f,
     bool gather_routing = false,
-    uint32_t pack_rest_from = 0);
+    uint32_t pack_rest_from = 0,
+    bool index_ranks = false);
 
 }  // namespace ttnn::prim
