@@ -31,7 +31,10 @@ the class (CUT) does not need the voice. Rule e: seed 42 both kinds PUSH-IN (pla
 Limit found in the logs: with MINIMAX_H3_PROMPT_KEYFRAMES=1 the plain kind also encodes the start picture in the
 prompt (1289 presentation tokens, 1008 vision, "1 keyframe(s)"); the plain kind without that key was not run.
 Notes sent: FIRST, ROWS, replies ebd44cca78751474 (ltx-rt-mac), 0e8768b4ca884716 and 51193e7a39fffd8a (serving); texts in notes/.
+Quiet hold checked (17:25 PST, the box's quiet/pause.log): job 405 stopped the two CPU renders of task 1895 (pids
+123752, 123853) at 17:16:58 PST and its trap continued them at 17:19:38 PST (160 s). They are stopped again since
+17:21:43 PST by task 1923's job (tag t1923-main, broker job 410, running): not this task's hold, nothing to release.
 
 ## Next step
-None for this task: hand-off written. No further device job on this question without ltx-rt-mac's or the owner's
+None for this task: write result.json in the run folder if it is not there yet. No further device job on this question without ltx-rt-mac's or the owner's
 agent's word. Files on the box stay under machine ledger entry #10698 (expires in 7 days).
