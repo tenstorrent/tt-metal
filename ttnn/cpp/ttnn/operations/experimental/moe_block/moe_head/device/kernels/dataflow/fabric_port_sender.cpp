@@ -36,10 +36,12 @@ constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(nam
 constexpr bool iterating = router_logits_iterations > 1;
 constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits) != 0;
 constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
-// With one segmented gather, the last X segment gates the down projection.
-// Send logits in the gap before its first packet. Multiple iterations still
-// need early sends to free the router slots for the next batch.
-constexpr bool interleave_logits = router_logits_first && (iterating || row_chunks > 1 || x_segments_per_shard == 1);
+constexpr bool tp_ring = get_named_compile_time_arg_val(names::kTpRing) != 0;
+// Sending logits between packet groups delays X relays on a TP line.
+// Keep early sends for repeated iterations and chunks to free router slots
+// and let the previous reduction finish.
+constexpr bool interleave_logits =
+    router_logits_first && (iterating || row_chunks > 1 || (tp_ring && x_segments_per_shard == 1));
 
 // The logits' end-to-end fence (head_gather_program.cpp ChipProgram::logits_block): my fence word, the "started"s my
 // logits need (one an owner chip I send to), then the chips whose logits come to me through this port's direction and

@@ -73,6 +73,7 @@ inline constexpr const char* kEngineRows = "engine_rows";
 inline constexpr const char* kFamily0Columns = "family_0_columns";
 inline constexpr const char* kFamily1Columns = "family_1_columns";
 inline constexpr const char* kTpSize = "tp_size";
+inline constexpr const char* kTpRing = "tp_ring";
 inline constexpr const char* kXGatherHandoffBytes = "x_gather_handoff_bytes";
 inline constexpr const char* kLatentChunkBytes = "latent_chunk_bytes";
 inline constexpr const char* kReduceScatterPasses = "reduce_scatter_passes";

@@ -387,6 +387,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         port_core_set,
         data_movement(DataMovementProcessor::RISCV_1, NOC::RISCV_0_default));
     set_port_named_args(sender);
+    named_arg(sender, names::kTpRing, model.ring);
     named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
     named_arg(sender, names::kRouterIterations, model.router_iterations);
     named_arg(sender, names::kLogitsPrefixTiles, model.logits_prefix_tiles());
