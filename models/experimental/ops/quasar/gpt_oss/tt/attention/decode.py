@@ -143,7 +143,9 @@ def _decode_forward_batch(
         if (is_quasar() and batch_size > 1)
         else ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
     )
-    tt_out = prefetch.experimental_linear(tt_sdpa_out, weights.o_proj, dtype=ttnn.bfloat16, memory_config=o_proj_mem_cfg)
+    tt_out = prefetch.experimental_linear(
+        tt_sdpa_out, weights.o_proj, dtype=ttnn.bfloat16, memory_config=o_proj_mem_cfg
+    )
 
     tt_sdpa_out.deallocate(True)
     tt_out = ttnn.add(tt_out, weights.o_proj_bias, memory_config=ttnn.L1_MEMORY_CONFIG)
@@ -239,6 +241,11 @@ def decode_forward(
         if (transformation_mat is not None and transformation_mat.is_sharded())
         else transformation_mat
     )
+    trans_tile = (
+        ttnn.slice(trans_dram, (0, 0, 0, 0), (1, 1, ttnn.TILE_SIZE, ttnn.TILE_SIZE))
+        if (trans_dram is not None and trans_dram.shape[2] > ttnn.TILE_SIZE)
+        else trans_dram
+    )
     outs = []
     for start in range(0, batch_size, grid_cores):
         end = min(start + grid_cores, batch_size)
@@ -260,7 +267,7 @@ def decode_forward(
         for r in rope_slices:
             r.deallocate(True)
 
-        if trans_dram is not None:
+        if trans_tile is not None:
             trans_sharded_cfg = ttnn.create_sharded_memory_config(
                 shape=(ttnn.TILE_SIZE, ttnn.TILE_SIZE),
                 core_grid=chunk_grid,
@@ -268,12 +275,10 @@ def decode_forward(
                 orientation=ttnn.ShardOrientation.ROW_MAJOR,
                 use_height_and_width_as_shard_shape=True,
             )
-            trans_tile = ttnn.slice(trans_dram, (0, 0, 0, 0), (1, 1, ttnn.TILE_SIZE, ttnn.TILE_SIZE))
             trans_chunk = ttnn.repeat(trans_tile, (1, 1, chunk_b, 1)) if chunk_b > 1 else trans_tile
             trans_chunk_sharded = ttnn.interleaved_to_sharded(trans_chunk, trans_sharded_cfg)
             if chunk_b > 1:
                 trans_chunk.deallocate(True)
-            trans_tile.deallocate(True)
         else:
             trans_chunk_sharded = None
 
@@ -313,6 +318,8 @@ def decode_forward(
     for r_d, r_orig in zip(rope_dram, rope_mats):
         if r_d is not r_orig:
             r_d.deallocate(True)
+    if trans_tile is not None and trans_tile is not trans_dram:
+        trans_tile.deallocate(True)
     if trans_dram is not None and trans_dram is not transformation_mat:
         trans_dram.deallocate(True)
 
