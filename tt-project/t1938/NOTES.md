@@ -55,3 +55,17 @@ Open cells, in order:
 4. tp-commit the task files by path, `tp-commit --check`, result.json with
    `cells: draft-check, charter-actions, section-ends, notes-trim, sizes, reply`.
 No more subagents (pace).
+
+## State 15:04 PST (after the 6th compaction)
+
+Done and committed: draft-check.md, section-ends.md, agent-orders.md, notes trim (harness commit 5b91bfee).
+Open, in order: (1) `scratch/mkactions.py` writes `charter-actions.json` (batch A: 22 retirements by
+`replaces` + `over`, newest first; batch B: Prodia Resources line, cites for charter lines 22 and 38;
+batch C: scoped exceptions for the open orders 5889, 6302 with 6339, 6345; not-actions lists);
+(2) `risk-list.md`; (3) sizes: system.md 299,452 B before, about 291,328 B after the notes trim, plus the
+printed bytes the 22 retirements remove; (4) `ttp note --reply a230c7f94061c4ac`; (5) commit with
+tp-commit, `tp-commit --check`, result.json.
+Checks: `ttp checks --purpose harness` did not run twice (no spill host until 15:45 PST, blx04 load 73 over
+56, and memory commits moved the harness head each time). Report as not run unless a third try passes.
+A script must not hold the served tree's path as a literal (the guard reads it as a write there): read
+charter lines 22 and 38 from CHARTER.md instead.
