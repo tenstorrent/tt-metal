@@ -79,7 +79,8 @@ class Qwen35TextEncoderMagi2:
     ):
         """Config and weights from the checkpoint dir in HF_MODEL (MAGI-2 `text_encoder`). `hf_state_dict`
         (Qwen3_5TextModel or Qwen3_5ForCausalLM keys) replaces the checkpoint weights and then needs a fresh
-        `cache_dir` (qwen36 always writes a weight cache). Needs a 1xN mesh (TP)."""
+        `cache_dir` (qwen36 always writes a weight cache). Needs a 1xN or RxN mesh: TP along axis 1, the rows
+        replicas."""
         assert mesh_device.get_num_devices() > 1, "runs the qwen36 TP prefill path"
         args = Qwen36ModelArgs(mesh_device=mesh_device, max_batch_size=1, max_seq_len=max_seq_len, enable_mtp=False)
         args.n_layers -= skip_layer
@@ -103,6 +104,20 @@ class Qwen35TextEncoderMagi2:
             norms += [n.norm for n in norms if hasattr(n, "norm")]
             for module in [layer.attention, layer.feed_forward, *norms]:
                 _set_hifi4(module)
+        self._drop_decode_weights()
+
+    def _drop_decode_weights(self) -> None:
+        """Frees the weights only qwen36's decode paths read: the LM head, each MLP's separate gate / up (prefill runs
+        the packed gate_up) and each DeltaNet's row-parallel out-projection (prefill runs the column-parallel one)."""
+        ttnn.deallocate(self.model.lm_head_weight)
+        small_m = self.model.args.prefill_small_m_max > 0
+        for layer in self.model.layers:
+            mlp, w = layer.feed_forward, layer.feed_forward.weights
+            if mlp._fuse_gateup_agmm and w.w_gate_up is not None and not small_m:
+                ttnn.deallocate(w.w1)
+                ttnn.deallocate(w.w3)
+            if getattr(layer.attention, "_out_colpar_prefill", False):
+                ttnn.deallocate(layer.attention.tw["out"])
 
     def encode(self, token_ids: torch.Tensor) -> torch.Tensor:
         """token_ids [1, T] -> [1, T, hidden] bf16."""
@@ -129,6 +144,7 @@ class Qwen35TextEncoderMagi2:
 
         for layer in m.layers:
             x = layer.forward(x, cos=cos, sin=sin, mode="prefill", chunk_size=GDN_CHUNK, valid_len=T)
-        # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device.
-        full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=3))
+        # The TP residual stream is fractured along hidden: [1, 1, T_pad, dim / tp] per device, each row a replica.
+        mesh_shape = tuple(self.mesh_device.shape)
+        full = ttnn.to_torch(x, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh_device, mesh_shape, dims=(0, 3)))
         return full[0, :, :T]

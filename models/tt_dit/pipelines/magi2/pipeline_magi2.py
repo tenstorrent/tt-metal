@@ -5,7 +5,7 @@
 """MAGI-2 text-to-video+audio pipeline on a Blackhole Galaxy (SandAI-org/MAGI-2-preview @ f68a0f9,
 `inference/pipeline/inference_engine.py`).
 
-Prompt -> Qwen3.5-27B `hidden_states[-3]` (1x8 row of the mesh) -> preview DiT on the 4x8 mesh at 896x512, UniPC
+Prompt -> Qwen3.5-27B `hidden_states[-3]` (TP 8 over axis 1) -> preview DiT on the 4x8 mesh at 896x512, UniPC
 (flow, shift 7) with CFG against the negative prompt (video 5, audio 7; conditional and unconditional in one forward)
 -> refiner DiT at 1920x1088 (preview latent upsampled to 2T - 1 latent frames, 5 UniPC steps, CFG 2, as
 `evaluate_magi2_refiner_with_latent` with configs/magi2_refiner.json) -> TurboVAED sliding-window video decode and the
@@ -18,7 +18,6 @@ Checkpoint: the `sand-ai/MAGI-2-preview` directory (`preview/`, `refiner/`, `tex
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import time
@@ -163,9 +162,9 @@ class Magi2Pipeline:
                  refiner_config: Magi2RefinerConfig | None = None, text_encoder_dir: str | None = None,
                  preview_cache_dir: str | None = None, refiner_cache_dir: str | None = None,
                  low_precision: bool = False, trace: bool = False):  # fmt: skip
-        """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on a 1x8 row of it; it is built,
-        used for the prompts and released before the DiTs are loaded. `text_encoder_dir` overrides
-        `<checkpoint_dir>/text_encoder` (qwen36 derives the model name from the directory name).
+        """`mesh_device`: the 4x8 Galaxy mesh (FABRIC_1D_RING). The text encoder runs on it too (tensor-parallel along
+        axis 1, the rows replicas). `text_encoder_dir` overrides `<checkpoint_dir>/text_encoder` (qwen36 derives the
+        model name from the directory name).
         `preview_cache_dir` / `refiner_cache_dir`: the DiTs' tensor caches (see load_transformer / load_refiner).
         `low_precision`: the DiTs' and the decoders' lossy configuration (bf8 weights, lower math fidelity). `trace`:
         the preview DiT's layers run as a captured trace."""
@@ -179,6 +178,7 @@ class Magi2Pipeline:
         ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
         self.layout = MeshLayout(mesh_device, ccl, sp_axis=1, tp_axis=0)
         self.preview_cache_dir, self.refiner_cache_dir = preview_cache_dir, refiner_cache_dir
+        self.text_encoder = None
         self.transformer = None
         self.refiner = None
         self.vae = None
@@ -198,50 +198,45 @@ class Magi2Pipeline:
         tok.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence([cjk, tok.backend_tokenizer.pre_tokenizer])
         return tok
 
+    def load_text_encoder(self) -> None:
+        """Qwen3.5-27B without its last `text_skip_layer` layers, for prompts up to `text_max_length` tokens."""
+        from ...encoders.magi2.encoder_qwen35_magi2 import GDN_CHUNK, Qwen35TextEncoderMagi2
+
+        t0 = time.time()
+        hf_model = os.environ.get("HF_MODEL")
+        os.environ["HF_MODEL"] = self.text_encoder_dir  # qwen36's model args read the checkpoint from it
+        try:
+            max_len = GDN_CHUNK * -(-self.config.text_max_length // GDN_CHUNK)
+            self.text_encoder = Qwen35TextEncoderMagi2(self.mesh_device, skip_layer=self.config.text_skip_layer,
+                                                       max_seq_len=max_len)  # fmt: skip
+        finally:
+            if hf_model is None:
+                del os.environ["HF_MODEL"]
+            else:
+                os.environ["HF_MODEL"] = hf_model
+        self.timings["text_encoder_load_s"] = time.time() - t0
+
     def encode_prompts(self, prompts: list[str], *, warm_runs: int = 0) -> list[torch.Tensor]:
         """Each prompt -> [T, 5120] bf16 (`hidden_states[-3]` of Qwen3.5-27B). `warm_runs`: encode the prompts that
         many more times and record the fastest as `text_encode_warm_s`."""
-        from ...encoders.magi2.encoder_qwen35_magi2 import Qwen35TextEncoderMagi2
-
-        t0 = time.time()
         tok = self._tokenizer()
         ids = [
             tok([p], return_tensors="pt", padding="longest", max_length=self.config.text_max_length,
                 truncation=True)["input_ids"]
             for p in prompts
         ]  # fmt: skip
-        row = self.mesh_device.create_submesh(ttnn.MeshShape(1, tuple(self.mesh_device.shape)[1]))
-        # Only one of a mesh and its submesh may hold the command queues: hand them over both ways (as the
-        # flux3_klein upsampler does), else closing the mesh throws.
-        self.mesh_device.quiesce_devices()
-        encoder = None
-        try:
-            max_len = max(128 * ((i.shape[1] + 127) // 128) for i in ids)
-            hf_model = os.environ.get("HF_MODEL")
-            os.environ["HF_MODEL"] = self.text_encoder_dir  # qwen36's model args read the checkpoint from it
-            try:
-                encoder = Qwen35TextEncoderMagi2(row, skip_layer=self.config.text_skip_layer,
-                                                 max_seq_len=max(max_len, 1024))  # fmt: skip
-            finally:
-                if hf_model is None:
-                    del os.environ["HF_MODEL"]
-                else:
-                    os.environ["HF_MODEL"] = hf_model
-            self.timings["text_encoder_load_s"] = time.time() - t0
+        if self.text_encoder is None:
+            self.load_text_encoder()
+        t0 = time.time()
+        out = [self.text_encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
+        self.timings["text_encode_s"] = time.time() - t0
+        logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
+        for _ in range(warm_runs):
             t0 = time.time()
-            out = [encoder.encode(i)[0].to(torch.bfloat16) for i in ids]
-            self.timings["text_encode_s"] = time.time() - t0
-            logger.info(f"text encoder: token counts {[i.shape[1] for i in ids]}, {self.timings['text_encode_s']:.1f} s")
-            for _ in range(warm_runs):
-                t0 = time.time()
-                for i in ids:
-                    encoder.encode(i)
-                dt = time.time() - t0
-                self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
-        finally:
-            del encoder
-            gc.collect()
-            row.quiesce_devices()
+            for i in ids:
+                self.text_encoder.encode(i)
+            dt = time.time() - t0
+            self.timings["text_encode_warm_s"] = min(dt, self.timings.get("text_encode_warm_s", dt))
         return out
 
     def load_transformer(self, cache_dir: str | None = None) -> None:
@@ -474,16 +469,13 @@ class Magi2Pipeline:
         """prompt -> {"video": uint8 (T, H, W, 3) at "fps", "video_latent", "audio_latent"[, "preview_latent"]
         [, "audio" float32 (samples, 2), "audio_sample_rate"]}. With `refine` (the production run) the video is the
         refiner's 1920x1088 at twice the preview frame rate and `preview_latent` holds the preview's latent; without,
-        the preview's 896x512. Models not loaded yet are loaded; with `refine` the preview DiT is released before the
-        refiner runs and loaded again by the next call."""
+        the preview's 896x512. Models not loaded yet are loaded and stay loaded for the next call."""
         text, null_text = self.encode_prompts([prompt, NEGATIVE_PROMPT])
         if self.transformer is None:
             self.load_transformer()
         latent, audio = self.sample(text, null_text, seed=seed)
         result = {"fps": self.config.fps, "audio_latent": audio}
         if refine:
-            self.transformer.deallocate_weights()
-            self.transformer = None
             if self.refiner is None:
                 self.load_refiner()
             result["preview_latent"], latent = latent, self.refine(latent, text, null_text, seed=seed)

@@ -102,9 +102,12 @@ class CoreMultiHeadMoE(Module):
 
     def prepare(self) -> None:
         """Derives the expert op's weights, the router's gate pieces and the local -> global expert table from the
-        loaded weights (once; the first forward does it otherwise)."""
+        loaded weights (once; the first forward does it otherwise). The loaded expert weights are freed after: only
+        the derived ones are read (save a cache before this)."""
         if self._experts is None:
             self._experts = self._expert_weights()
+            for w in (self.w_gate, self.w_up, self.w_down_t):
+                w.deallocate()
         if self._gate_pieces is None:
             ta = self.layout.tp_axis
             gate = tensor.to_torch(self.gate.data, mesh_axes=[ta, None, None]).float()

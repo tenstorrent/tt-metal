@@ -37,10 +37,11 @@ ENCODER_RMSE = 0.03
 )
 @pytest.mark.parametrize("mesh_device", [(4, 8)], ids=["4x8"], indirect=True)
 @pytest.mark.parametrize("tp", [8])
-def test_text_encoder_magi2(mesh_device, tp, tmp_path, monkeypatch, reset_seeds, ensure_gc):
-    # A 1x8 fabric does not come up on the Galaxy: open the full mesh, run qwen36 TP on one row.
-    if tuple(mesh_device.shape) != (1, tp):
-        mesh_device = mesh_device.create_submesh(ttnn.MeshShape(1, tp))
+@pytest.mark.parametrize("rows", [1, 4], ids=["1xtp", "4xtp"])  # one row, or rows holding replicas (the pipeline's)
+def test_text_encoder_magi2(mesh_device, rows, tp, tmp_path, monkeypatch, reset_seeds, ensure_gc):
+    # A 1x8 fabric does not come up on the Galaxy: open the full mesh, run qwen36 TP on one row of it.
+    if tuple(mesh_device.shape) != (rows, tp):
+        mesh_device = mesh_device.create_submesh(ttnn.MeshShape(rows, tp))
 
     # Named like the checkpoint so ModelArgs derives the same model name; holds config.json only.
     ckpt = write_checkpoint_config(tmp_path / "Qwen3.5-27B", NUM_LAYERS)

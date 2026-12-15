@@ -35,10 +35,20 @@ from models.tt_dit.utils.test import ring_params_8k_req_exact_devices
 
 # The model is trained on long structured captions (the reference's prompt-enhancement format: global caption, shot and
 # audio timelines); a short plain prompt is outside that range and gives oversaturated, speckled frames.
-with open(os.path.join(os.path.dirname(__file__), "prompts", "fox_t2v.txt")) as _f:
-    PROMPT = _f.read().strip()
-# CLIP reads 77 tokens: score against the structured prompt's core caption.
-CLIP_TEXT = next(line.split(":", 1)[1].strip() for line in PROMPT.splitlines() if line.startswith("core_caption:"))
+def _prompt(name: str) -> str:
+    with open(os.path.join(os.path.dirname(__file__), "prompts", name)) as f:
+        return f.read().strip()
+
+
+PROMPT = _prompt("fox_t2v.txt")
+PROMPT2 = _prompt("lighthouse_t2v.txt")
+
+
+def clip_text(prompt: str) -> str:
+    """CLIP reads 77 tokens: the structured prompt's core caption."""
+    return next(line.split(":", 1)[1].strip() for line in prompt.splitlines() if line.startswith("core_caption:"))
+
+
 # Floor for the mean CLIP score (x100): the Wan2.2 text-to-video floor (typical 37), low enough to only catch a broken
 # pipeline (noise, blank, static or unrelated frames).
 CLIP_FLOOR = 30.0
@@ -88,8 +98,8 @@ def test_build_refiner_cache(mesh_device):
     assert pipe.refiner.cache_exists(cache)
 
 
-def check_frames(frames: np.ndarray, out_dir: str) -> float:
-    """Writes 8 evenly spaced frames and returns their mean CLIP score against CLIP_TEXT."""
+def check_frames(frames: np.ndarray, out_dir: str, prompt: str = PROMPT) -> float:
+    """Writes 8 evenly spaced frames and returns their mean CLIP score against the prompt's core caption."""
     from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
 
     clip = CLIPEncoder()
@@ -97,7 +107,7 @@ def check_frames(frames: np.ndarray, out_dir: str) -> float:
     for i in np.linspace(0, frames.shape[0] - 1, min(8, frames.shape[0]), dtype=int):
         img = Image.fromarray(frames[i])
         img.save(os.path.join(out_dir, f"frame_{i:03d}.png"))
-        scores.append(clip.get_clip_score(CLIP_TEXT, img).item() * 100.0)
+        scores.append(clip.get_clip_score(clip_text(prompt), img).item() * 100.0)
     mean = sum(scores) / len(scores)
     logger.info(f"CLIP scores {[round(s, 2) for s in scores]}, mean {mean:.2f} (floor {CLIP_FLOOR})")
     return mean
@@ -152,25 +162,31 @@ def test_pipeline_magi2_refined(mesh_device, tmp_path):
     refiner_cache = os.environ.get("MAGI2_REFINER_CACHE")
     if not refiner_cache:
         pytest.skip("set MAGI2_REFINER_CACHE (test_build_refiner_cache writes it)")
-    out_dir = output_dir(tmp_path, "refined")
     pipe = Magi2Pipeline(mesh_device, checkpoint_dir(), config=Magi2Config(seconds=TEST_SECONDS),
                          text_encoder_dir=os.environ.get("MAGI2_TEXT_ENCODER"),
                          preview_cache_dir=os.environ.get("MAGI2_DIT_CACHE"), refiner_cache_dir=refiner_cache)  # fmt: skip
-    result = pipe(PROMPT, seed=SEED, decode_audio=False)
-    # a second call loads the preview DiT again (the first released it for the refiner) and gives the same result
-    again = pipe(PROMPT, seed=SEED, decode_audio=False)
-    assert torch.equal(result["video_latent"], again["video_latent"])
-    refined, latent = result["video_latent"], result["preview_latent"]
-    logger.info(f"refined latent {tuple(refined.shape)}: std {refined.std():.3f} (preview {latent.std():.3f})")
-    assert tuple(refined.shape[2:]) == pipe.refiner_latent_shape(latent.shape[2]) and torch.isfinite(refined).all()
+    # three calls on the same pipeline: the models load in the first and stay; the third repeats the first exactly
+    results = []
+    for prompt in (PROMPT, PROMPT2, PROMPT):
+        pipe.timings = {}
+        results.append(pipe(prompt, seed=SEED, decode_audio=False))
+        loads = [k for k in pipe.timings if k.endswith("_load_s")]
+        assert not loads or len(results) == 1, f"call {len(results)} loaded {loads}"
+    first, second, third = results
+    assert torch.equal(first["video_latent"], third["video_latent"])
+    assert not torch.equal(first["video_latent"], second["video_latent"])
 
-    frames = result["video"]
     rc = pipe.refiner_config
-    assert frames.shape == (4 * refined.shape[2] - 3, rc.height, rc.width, 3), frames.shape
-    write_video(frames, result["fps"], out_dir)
-
-    mean = check_frames(frames, out_dir)
-    assert mean >= CLIP_FLOOR, f"mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
+    for name, prompt, result in (("refined", PROMPT, first), ("refined_2", PROMPT2, second)):
+        refined, latent = result["video_latent"], result["preview_latent"]
+        logger.info(f"{name}: refined latent {tuple(refined.shape)}, std {refined.std():.3f} / {latent.std():.3f}")
+        assert tuple(refined.shape[2:]) == pipe.refiner_latent_shape(latent.shape[2]) and torch.isfinite(refined).all()
+        frames = result["video"]
+        assert frames.shape == (4 * refined.shape[2] - 3, rc.height, rc.width, 3), frames.shape
+        out_dir = output_dir(tmp_path, name)
+        write_video(frames, result["fps"], out_dir)
+        mean = check_frames(frames, out_dir, prompt)
+        assert mean >= CLIP_FLOOR, f"{name}: mean CLIP {mean:.2f} below floor {CLIP_FLOOR}"
 
 
 def _reference_scheduler_class():
