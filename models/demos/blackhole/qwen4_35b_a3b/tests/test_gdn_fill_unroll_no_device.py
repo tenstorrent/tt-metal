@@ -24,9 +24,10 @@ ORIGINAL_BODY = """void fill_words(uint32_t l1_addr, uint32_t words, uint32_t va
     }
 }
 """
-CONSTANTS = {"fp32_tile_bytes": 4096, "bf16_tile_bytes": 2048, "qkv_tiles": 12}
-# every fill of the reader (words per call): scalers 2 x 1024, a / b 1024, decay + beta 2 x 1024, mask 512; the taps NaN fill only for QWEN4_GDN_TAPS_ROW=2
-EXPECTED_SITES = [1024, 1024, 1024, 24576, 1024, 1024, 512]
+CONSTANTS = {"fp32_tile_bytes": 4096, "bf16_tile_bytes": 2048, "qkv_tiles": 12, "head_tiles": 4, "tile_words": 1024}
+# every fill of the reader (words per call), in source order: scalers 2 x 1024, a / b 1024, the taps NaN fill (only for QWEN4_GDN_TAPS_ROW=2), then G-A0b / G-A0c: the replay row tiles k / u 2 x 4096 + decay 1024,
+# the chunk's masks 4 x 1024 + 1024 (skipped when the writer builds them, GDN_CHUNK_OPT & 3), the G-A0b per-row decay + beta 2 x 1024 + mask 512, then the base item's decay + beta 2 x 1024 + mask 512
+EXPECTED_SITES = [1024, 1024, 1024, 24576, 4096, 4096, 1024, 4096, 1024, 1024, 1024, 512, 1024, 1024, 512]
 
 
 def split_branches(src):
@@ -143,7 +144,9 @@ MUTANTS = {
         i,
     ),
     "m9_call_site_words": lambda r, i: (
-        mutate(r, "fill_words(mask_l1, bf16_tile_bytes / 4, 0);", "fill_words(mask_l1, bf16_tile_bytes / 4 + 1, 0);"),
+        mutate(
+            r, "fill_words(ab_l1, 2 * bf16_tile_bytes / 4, 0);", "fill_words(ab_l1, 2 * bf16_tile_bytes / 4 + 1, 0);"
+        ),
         i,
     ),
     "m10_define_in_head_defines": lambda r, i: (

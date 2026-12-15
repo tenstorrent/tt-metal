@@ -1,4 +1,4 @@
-# KA_DESIGN: the real K-A kernel (multi-row GDN verify, W <= 8, B = 4 first), v1 at G-A0b (D-711), v2 at G-A0c (D-719, 2026-12-15, fork, host-only, no chip)
+# KA_DESIGN: the real K-A kernel (multi-row GDN verify, W <= 8, B = 4 first), v1 at G-A0b (D-711), v2 at G-A0c (D-719, 2026-12-15, fork), v3 = G-A0c on silicon + the cut of the fixed chunk overhead (section 12, D-719 addendum)
 
 Worktree `/home/ttuser/ssinghal/wt/qwen4_dfl_ka` (ssinghal/qwen4-dfl-ka). Copy in the tree: `models/demos/blackhole/qwen4_35b_a3b/tests/perf/gdn/KA_DESIGN.md`. Evidence tags: [M] measured (silicon G-A0, ttsim, host torch), [E] modelled, nothing here is a chip number for the new kernel.
 
@@ -11,6 +11,7 @@ Worktree `/home/ttuser/ssinghal/wt/qwen4_dfl_ka` (ssinghal/qwen4-dfl-ka). Copy i
 3. SERIAL per-row form (`gdn_step` repeated, or its G-A0b multi-row proxy) stays as fallback AND as the bit-level oracle. Its slope is 13.0 [M] (stub) or 7 .. 9 (optimised sequential [E]): it CANNOT meet <= 6 by construction.
 4. The price of the batched form: results are no longer bit-identical to the serial chain (fp32 reassociation + tf32 operands). Operand ladder (section 7.1, 128 rounds): tf32 matmuls + tf32 solve = 1.45x the serial chain's own tf32 error vs fp64 (o 1.3e-3, S 1.0e-3 vs 9.4e-4 / 7.8e-4), no growth with W or rounds; it is the cheapest set that qualifies and the only affordable one (fp32-class = 3-pass, t8 = 115). A token-identity A/B gate (TI, section 7.1) is mandatory and needs the user's sign-off.
 5. V2 is primary (K-B1, D-718: V1 commit 442 us/round vs V2 128 us at B = 4, W = 8; D-716: no S_1..S_{W-1} writes: 7 x 64 KB x 32 items = 14.7 MB/layer/chip = 32 us/layer = ~1 ms/round of snapshot traffic alone). V1 = fallback only.
+0. **SILICON (section 12, chip 2, 2026-12-15): the first G-A0c window read t(4/5/8) = 103.8 / 106.1 / 115.1 us (AMBER, t8 over the 100 line); after the cut below the same stub reads t(4/5/8) = 76.5 / 80.2 / 83.8 us per layer at B = 4 (PASS; with the production fill lever F1 73.8 / 77.4 / 81.0), fit slope 1.67 us/row/layer, slope (t8 - t1)/7 = 2.5 us (D-716 line 6: PASS), B = 8 W = 4 79.8 (t_base 69.8; 77.1 with F1); ttsim + silicon smoke PASS.** The ~26 us above the model were not the 106 packs: 23 us were a lever missing from the bench (F1), the rest reader / writer RISC work on the critical path (section 12).
 6. **G-A0c is built** (host part DONE, section 9 / 11): the census stub of the chunked form is a REAL chunk on real data (ttsim PASS against the serial chain at B = 4 R = 4, 5, 8 and B = 8 R = 4, Neumann and SFPU solve), window script `rows_full_ga0bc_window.sh` (G-A0b then G-A0c on ONE chip, <= 40 min, NOT run). Pass t8 <= 100 us, stop > 150.
 
 ## 1. Contract with K-B1 / K-H / K-F (frozen; `ttnn/dfl/iface.py`, `ttnn/dfl/commit.py` on ssinghal/qwen4-wide-b 8b1ef27f45a; NOT redefined here)
@@ -214,3 +215,54 @@ Pre-registered numeric gates for G-A1 (replaces the v1 absolute 1e-3 / 1.5e-3 by
 - Found while building it (would have been silent on silicon): an FPU op reading a copy-only (unpack-to-dest) CB is undefined behaviour in ttsim (`cb_vread` = 22 as a bcast operand); the real kernel's FP32_COPY_CBS (5, 7, 18, 19, 22) must never feed an FPU op.
 - Off-path ELF proof PASS (`rows_full_offpath.sh`: reader / writer / compute byte-identical to ssinghal/qwen4-1m-integ with the flags off; the chunked build differs from the same-OUTLINE G-A0b 3:1 build in every kernel); G-A0b ttsim ladder re-run on the final tree (see D-719); mock compile of every variant (B = 4 W = 4, 5, 8, B = 8 W = 4, both solves) and of all 18 bench programs (`rows_full_bench.py --compile-only`); host tests 14 (new `test_gdn_rows_chunked_no_device.py`: flag plumbing, CB ids / bytes, off path, static op fingerprint of `chunked_round`, census model, the committed ladder conclusions, the ladder code) + 39 + 12.
 - Window `rows_full_ga0bc_window.sh` (NOT run; W-B0 holds the chips until ~13:00Z): `chips.sh acquire ga0bc 45 2`, `chips.sh run ga0bc -- bash tests/perf/gdn/rows_full_ga0bc_window.sh`, `chips.sh release ga0bc`.
+
+## 12. G-A0c on silicon and the cut of the fixed chunk overhead (D-719 addendum, 2026-12-15 12:35-13:15Z, chip 2, 5 windows; worktree commits e644152cfba, 569e091a886, 8074f9fe701 + this file)
+
+**First window** (`rows_full_ga0bc_window_v2.sh`, B = 4, F1 off, OUTLINE = 1): t(4/5/8) = 103.8 / 106.1 / 115.1 us/layer vs t_base 66.3, fit 2.86 us/row + intercept 92.1 (model 84.7 / 85.8 / 87.6, slope 3.1): AMBER (t8 > 100). SFPU solve (`chunk2`) worse (116.4 / 117.9 / 126.8).
+
+**Instrument** (new, default off, host-only switches; all builds of the stub-off path stay byte-identical to the base ref): `QWEN4_GDN_CHUNK_ABL` (bitmask, garbage results, CB protocol kept: a skipped stage is a fake reserve + push) and `QWEN4_GDN_CHUNK_OPT` (real variants), bench variants `chunk@ABL`, `chunk+OPT`, `chunk~LoFi|HiFi2|HiFi3`, trailing `!` = `QWEN4_GDN_FILL_UNROLL=1`; window `rows_full_ga0c_abl_window.sh` (one lone job, <= 15 min, SMOKE=1|2 runs the chip smoke first).
+
+**Where the time was** (B = 4, W = 8, per layer, us removed from t8 = 115.07 [F1 off] / 91.86 [F1 on] when the stage group is skipped; one group at a time, so overlap hides part of each):
+
+| group (ABL bit) | F1 off | F1 on | | group (ABL bit) | F1 off | F1 on |
+|---|---|---|---|---|---|---|
+| conv shifts (1) | 5.96 | 5.97 | | reader mask build (32768) | **12.25** | 3.92 |
+| commit pass (2) | 5.87 | 5.90 | | writer record NoC writes (4096) | **7.06** | 7.04 |
+| KS / QS (4) | 1.88 | 1.90 | | writer o merge (16384) | 4.20 | 4.22 |
+| K^T + grams (8) | 0.69 | 0.69 | | writer state write (8192) | 2.27 | 2.20 |
+| gate chain (16) | 3.24 | 3.24 | | **all compute stages (4095)** | **40.13** | 32.26 |
+| E / L, QKE (32 / 64) | 1.70 / 0.42 | 1.73 / 0.45 | | **all reader + writer bits (61440)** | **24.86** | 17.49 |
+| R / solve / U (128 / 256 / 512) | 1.28 / 2.04 / 0.42 | 1.30 / 2.04 / 0.41 | | everything (65535) | 53.11 | 45.92 |
+| record pack / o (1024 / 2048) | 0.60 / 2.07 | 0.64 / 2.10 | | | | |
+
+Reading: (1) **the bench ran without the production lever F1** (`QWEN4_GDN_FILL_UNROLL=1`, ON by default at B = 4 / 8 in `ttnn/model.py`; the bench only runs `gdn_p3.configure()`): with it the stub is 91.9 (-23.2) and t_base 60.5 (-5.8): the reader's rolled fill loops (3 instructions per word; the chunk adds 14.3 k words: replay row tiles 8.2 k, decay 1 k, masks 5.1 k) were the critical path (the compute waits for `cb_cm` first). (2) The real pack count is the modelled 106 (static fingerprint test): the fixed overhead is NOT per-stage sync: fusing sections gains 2 us in total. (3) The compute chunk stages cost 32 (F1) .. 40 us on the critical path (model 29.4 + 0.6 W): the model was right about compute; (4) 25 us were reader / writer RISC work: the writer did R x (17 NoC writes + barrier) serially after o (7.1 us) and merged o row by row before the barrier (4.2).
+
+**What was cut** (QWEN4_GDN_CHUNK_OPT bits, cumulative at W = 8, F1 off -> on; all six ttsim chunk cases + the chip smoke at B = 4 R = 8, B = 4 R = 5, B = 8 R = 4 PASS with all bits):
+
+| bit | change | t8 F1 off | t8 F1 on |
+|---|---|---|---|
+| 0 | as measured | 115.14 | 91.91 |
+| 1 | writer issues the state write + the R record writes (g words staged at word 16 j of the g tile) BEFORE it waits for o, ONE barrier | 109.69 (-5.45) | 86.48 (-5.43) |
+| 2 | **the writer (idle until o) builds the chunk inputs: replay row tiles + decay + 5 masks, 16-word-unrolled fills; the reader skips them** | 86.26 (-23.4) | 83.50 (-3.0) |
+| 4, 8 | o pushed tile by tile + merged as it lands; one conv init + no redundant pack reconfig | 86.27 / 86.27 (0) | 83.50 (0) |
+| 16 | the four K^T transposes in one DST section, R and o two tiles per section instead of one | 84.30 (-2.0) | 81.54 (-2.0) |
+| 32, 64 | cu / e^cum / beta e^cum in one section; fused Neumann sections | 84.17 / 84.11 (-0.1) | 81.41 / 81.35 |
+| 127 | all | **83.85** | **81.08** |
+
+**Result** (same bench, B = 4, per layer; t_base 66.3 [F1 on: 60.5], 1 row per lane):
+
+| | t4 | t5 | t8 | fit slope / intercept | (t8 - t1)/7 | verdict |
+|---|---|---|---|---|---|---|
+| model (section 3) | 84.7 | 85.8 | 87.6 | 0.72 | 3.1 | |
+| before, F1 off | 103.76 | 106.07 | 115.06 | 2.86 / 92.1 | 6.96 | AMBER |
+| **after (`chunk+127`), F1 off** | **76.53** | **80.19** | **83.78** | 1.67 / 70.7 | 2.50 | **PASS (t8 <= 100)** |
+| before, F1 on | 80.54 | 85.94 | 91.82 | 2.62 / 71.2 | 3.64 | PASS |
+| after, F1 on | 73.77 | 77.36 | 81.03 | 1.68 / 67.9 | 2.10 | PASS |
+| B = 8 W = 4, F1 off: before -> after (t_base 69.8) | | | 113.87 -> 79.77 | (t4 - t1)/3 = 14.7 -> 3.33 | | D-716 line 6: PASS |
+| B = 8 W = 4, F1 on (t_base 64.1) | | | 90.27 -> 77.09 | 6.83 -> 2.44 | | PASS |
+
+Per extra row at W = 8: 2.5 us/layer = 0.075 ms/row over 30 layers (was 6.96 = 0.21). t4 -> t5 costs 3.7 us (the long Neumann: 2 more products), t5 -> t8 1.2 us/row.
+
+**What is left** (F1 on, +127, 81.0): all compute stages removed -> 63.8, i.e. 17.2 us of chunk compute on the critical path (conv 4.5, commit 6.0, gate chain 3.2, KS / QS 1.8, solve 1.8; the conv shifts are the stub's dummy 36 MM and the real conv replaces them); all reader + writer bits removed -> 73.5, i.e. 7.5 us of IO still exposed. Fidelity of the whole compute kernel: HiFi2 -3.8 us, LoFi -4.3 us at W = 8 (HiFi4 is not where the time goes; the ladder's tf32 verdict is a numerics decision, the time gain is small). SFPU solve + all bits (`chunk2+127`) = 95.8 / 93.0 [F1]: +12 us over the Neumann solve: stay on Neumann. Stub caveats unchanged (section 10): the conv is a dummy.
+
+**For G-A1 (the real kernel)**: keep the structure of OPT bits 1 + 2 (the idle writer RISC builds constants / pending-record tiles; state + records out before o; one barrier), a deeper `cb_cm` / `cb_rk` / `cb_ru` for items > 1 (B = 8: item 1's inputs are built after item 0's round); constants as read-once tensors rather than fills; F1 stays ON.

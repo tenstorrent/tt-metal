@@ -23,6 +23,7 @@ Run on one claimed chip:  chips.sh run <task> -- python <this file> --label ga0b
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -70,15 +71,31 @@ REPS = [int(r) for r in args.reps.split(",")]
 
 
 def parse_variant(v):
-    """-> (name, full, replay, chunked): ``stub``; ``chunk`` / ``chunk2`` (G-A0c, full 3 / replay 1 implied); ``full:replay`` (G-A0b)."""
+    """-> (name, full, replay, chunked): ``stub``; ``chunk`` / ``chunk2`` (G-A0c, full 3 / replay 1 implied), optionally ``chunk@ABL`` (perf ablation bitmask QWEN4_GDN_CHUNK_ABL, garbage results,
+    kernels/compute.cpp lists the bits) and / or ``chunk+OPT`` (QWEN4_GDN_CHUNK_OPT, real variants, e.g. ``chunk+1`` = the reordered writer) and / or ``chunk~FID`` (QWEN4_GDN_FIDELITY of the
+    compute kernel: LoFi | HiFi2 | HiFi3 | HiFi4; default = the env, HiFi4) and / or a trailing ``!`` (QWEN4_GDN_FILL_UNROLL=1, the production lever F1, ON by default at B = 4 | 8 in model.py; without it the cell
+    runs F1 = 0: the pre-registered G-A0c figures); ``full:replay`` (G-A0b).  ``chunked`` packs mode | ABL << 8 | OPT << 24 | FID << 32 | F1 << 40 (FID 1 .. 4 = LoFi .. HiFi4).
+    """
     if v == "stub":
         return v, 0, 0, 0
-    if v in ("chunk", "chunk2"):
-        return v, 3, 1, 1 if v == "chunk" else 2
+    m = re.fullmatch(r"(chunk2?)(?:@(\d+))?(?:\+(\d+))?(?:~(LoFi|HiFi[234]))?(!)?", v)
+    if m:
+        fid = ["LoFi", "HiFi2", "HiFi3", "HiFi4"].index(m[4]) + 1 if m[4] else 0
+        return (
+            v,
+            3,
+            1,
+            (1 if m[1] == "chunk" else 2)
+            | int(m[2] or 0) << 8
+            | int(m[3] or 0) << 24
+            | fid << 32
+            | (1 if m[5] else 0) << 40,
+        )
     return v, *(int(x) for x in v.split(":")), 0
 
 
 VARIANTS = [parse_variant(v) for v in args.variants.split(",")]
+F1_ENV0 = os.environ.get("QWEN4_GDN_FILL_UNROLL")
 OLD_T8, OLD_SLOPE, STOP_F, TARGET, STOP_TARGET = 200.0, 17.0, 1.5, 6.0, 13.0
 GA0C_PASS_T8, GA0C_STOP_T8 = 100.0, 150.0
 MODEL_T = {
@@ -162,12 +179,31 @@ class Layer:
 
     def call(self, full, replay, stub_rows, chunked=0):
         os.environ["QWEN4_GDN_ROWS_STUB"] = str(stub_rows)
+        if F1_ENV0 is None:  # the cells without ``!`` keep the environment's F1 value
+            os.environ.pop("QWEN4_GDN_FILL_UNROLL", None)
+        else:
+            os.environ["QWEN4_GDN_FILL_UNROLL"] = F1_ENV0
         if chunked:
-            os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked)
+            os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked & 255)
+            os.environ["QWEN4_GDN_CHUNK_ABL"] = str((chunked >> 8) & 0xFFFF)
+            os.environ["QWEN4_GDN_CHUNK_OPT"] = str((chunked >> 24) & 255)
+            fid = (chunked >> 32) & 255
+            if fid:
+                os.environ["QWEN4_GDN_FIDELITY"] = ["LoFi", "HiFi2", "HiFi3", "HiFi4"][fid - 1]
+            else:
+                os.environ.pop("QWEN4_GDN_FIDELITY", None)
+            if chunked >> 40:  # ``!``: the production lever F1
+                os.environ["QWEN4_GDN_FILL_UNROLL"] = "1"
             os.environ.pop("QWEN4_GDN_ROWS_FULL", None)  # implied by the flag (3 / 1)
             os.environ.pop("QWEN4_GDN_ROWS_REPLAY", None)
         else:
-            os.environ.pop("QWEN4_GDN_ROWS_CHUNKED_STUB", None)
+            for e in (
+                "QWEN4_GDN_ROWS_CHUNKED_STUB",
+                "QWEN4_GDN_CHUNK_ABL",
+                "QWEN4_GDN_CHUNK_OPT",
+                "QWEN4_GDN_FIDELITY",
+            ):
+                os.environ.pop(e, None)
             os.environ["QWEN4_GDN_ROWS_FULL"] = str(full)
             os.environ["QWEN4_GDN_ROWS_REPLAY"] = str(replay)
         gs.run(
@@ -235,7 +271,7 @@ def measure(B):
     med = {k: sorted(w)[len(w) // 2] for k, w in wins.items() if w}
     t_base = med[0]
     stub_slope = {}
-    for key, (name, R, _, full, replay, _, _) in enumerate(cells):
+    for key, (name, R, _, full, replay, _, chunked_) in enumerate(cells):
         if key == 0 or key not in med:
             continue
         slope = (med[key] - t_base) / (R - 1)
@@ -246,16 +282,15 @@ def measure(B):
         if med[key] > STOP_F * OLD_T8 or slope > STOP_F * OLD_SLOPE:
             verdict = "FAIL_STOP (> 1.5x: ends the multi-row GDN track)"
         rec_(
-            ev="ga0b", B=B, R=R, variant=name, full=full, replay=replay, windows=len(wins[key]), t_us=round(med[key], 2), min_us=round(min(wins[key]), 2),
+            ev="ga0b", B=B, R=R, variant=name, full=full, replay=replay, chunk_abl=(chunked_ >> 8) & 0xFFFF, chunk_opt=(chunked_ >> 24) & 255, fidelity=(chunked_ >> 32) & 255, fill_unroll=bool(chunked_ >> 40), windows=len(wins[key]), t_us=round(med[key], 2), min_us=round(min(wins[key]), 2),
             t_base_us=round(t_base, 2), slope_us_per_row=round(slope, 2), slope_ms_per_round_30_layers=round(slope * 30 / 1000, 3),
             extras_us_per_row=round(slope - stub_slope[R], 2) if R in stub_slope and name != "stub" else None,
             target_us_per_row=TARGET, stop_us_per_row=STOP_TARGET, meets_target=slope <= TARGET, beyond_stop=slope > STOP_TARGET,
             state_bound_us_455=round(st / 455e3, 1), snapshot_bytes=sn, record_bytes=rc, serial_R_us=round(R * t_base, 2), speedup_vs_serial=round(R * t_base / med[key], 2),
             old_rule=dict(t8_us_max=OLD_T8, slope_us_max=OLD_SLOPE), verdict=verdict,
         )  # fmt: skip
-    for name in (
-        "chunk",
-        "chunk2",
+    for name in dict.fromkeys(
+        n for n, *_ in cells if n.startswith("chunk")
     ):  # G-A0c summary per variant: t(W) over the measured R, the slope band from the fit, the pre-registered verdict at R = 8 (B = 4)
         ts = {R: med[k] for k, (n, R, *_) in enumerate(cells) if n == name and k in med}
         if not ts:
@@ -273,7 +308,7 @@ def measure(B):
             model_t_us={w: MODEL_T[w] for w in ws if w in MODEL_T}, model_band_us=round(MODEL_BAND, 1),
             inside_model_band={w: abs(ts[w] - MODEL_T[w]) <= MODEL_BAND for w in ws if w in MODEL_T and B == 4},
             pass_t8_us=GA0C_PASS_T8, stop_t8_us=GA0C_STOP_T8,
-            verdict=None if t8 is None or B != 4 else ("PASS" if t8 <= GA0C_PASS_T8 else "STOP" if t8 > GA0C_STOP_T8 else "AMBER"),
+            verdict=None if t8 is None or B != 4 or "@" in name else ("PASS" if t8 <= GA0C_PASS_T8 else "STOP" if t8 > GA0C_STOP_T8 else "AMBER"),
         )  # fmt: skip
 
 
