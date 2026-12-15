@@ -332,9 +332,18 @@ def test_conv2d_shape_params(
     [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768, "trace_region_size": 20000000}],
     indirect=True,
 )
-@pytest.mark.parametrize(("out_mesh_axis", "out_channel_splits"), [(1, 8), (None, 3)], ids=["sharded", "indivisible"])
+@pytest.mark.parametrize(
+    ("in_mesh_axis", "out_mesh_axis", "out_channel_splits"),
+    [(None, 1, 8), (1, None, 8), (None, None, 3)],
+    ids=["out_sharded", "in_sharded", "indivisible"],
+)
 def test_conv2d_out_channel_splits_refused(
-    *, mesh_device: ttnn.Device, out_mesh_axis: int | None, out_channel_splits: int, expect_error
+    *,
+    mesh_device: ttnn.Device,
+    in_mesh_axis: int | None,
+    out_mesh_axis: int | None,
+    out_channel_splits: int,
+    expect_error,
 ) -> None:
     """Output-channel slices need replicated weights whose output channels divide evenly; otherwise the forward
     raises before any conv runs."""
@@ -343,15 +352,22 @@ def test_conv2d_out_channel_splits_refused(
 
     torch_model = torch.nn.Conv2d(in_channels=channels, out_channels=channels, kernel_size=3, padding=1)
     tt_model = Conv2d.from_torch(
-        torch_ref=torch_model, mesh_device=mesh_device, out_mesh_axis=out_mesh_axis, ccl_manager=ccl_manager
+        torch_ref=torch_model,
+        mesh_device=mesh_device,
+        in_mesh_axis=in_mesh_axis,
+        out_mesh_axis=out_mesh_axis,
+        ccl_manager=ccl_manager,
     )
     configure_conv2d(
         tt_model,
         out_channel_split_params={tuple(mesh_device.shape): {(size, size, channels, channels): out_channel_splits}},
     )
+    in_channels = channels // mesh_device.shape[in_mesh_axis] if in_mesh_axis is not None else channels
     tt_input = ttnn.from_torch(
-        torch.randn(1, size, size, channels), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT
+        torch.randn(1, size, size, in_channels), dtype=ttnn.bfloat16, device=mesh_device, layout=ttnn.TILE_LAYOUT
     )
+    programs = mesh_device.num_program_cache_entries()
 
     with expect_error(ValueError, "output-channel slices need replicated weights"):
         tt_model(tt_input)
+    assert mesh_device.num_program_cache_entries() == programs
