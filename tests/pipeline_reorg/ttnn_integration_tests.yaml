@@ -32,9 +32,13 @@
   skus:
     wh_n150_civ2:
       timeout: 30
+    wh_n300_civ2_cephfs_canary:
+      timeout: 30
     bh_p100:
       timeout: 30
     bh_p150b_civ2_viommu:
+      timeout: 30
+    bh_p150b_civ2_cephfs_canary:
       timeout: 30
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
   team: ttnn

@@ -112,6 +112,15 @@ skus:
       - tt-ubuntu-2204-P150b-stable
     weights-cache-mode: lfc
 
+  wh_n300_civ2_cephfs_canary:
+    runs_on:
+      - tt-ubuntu-2204-n300-viommu-cephfs-canary
+
+  bh_p150b_civ2_cephfs_canary:
+    runs_on:
+      - tt-ubuntu-2204-p150b-viommu-cephfs-canary
+    weights-cache-mode: lfc
+
   wh_n300_perf:
     runs_on:
       - N300

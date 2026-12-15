@@ -217,6 +217,11 @@ on:
         type: string
         default: ""
         description: "Commit SHA to test (default: HEAD)"
+      sku-override:
+        required: false
+        type: string
+        default: ""
+        description: "Comma-separated SKUs for the ttnn sanity tests in place of the default list"
   push:
     # Every push to main runs the simulator legs only (see generate-sku-matrix), so a
     # sim-visible break goes red on the commit that caused it. Silicon stays on the cron.
@@ -419,6 +424,8 @@ jobs:
       run-sim: ${{ steps.parse.outputs.run-sim }}
     steps:
       - id: parse
+        env:
+          SKU_OVERRIDE: ${{ inputs.sku-override }}
         run: |
           run_wormhole='${{ inputs.run-wormhole }}'
           run_blackhole='${{ inputs.run-blackhole }}'
@@ -489,6 +496,9 @@ jobs:
           fi
 
           sanity_skus_str=$(IFS=,; echo "${sanity_skus[*]}")
+          if [[ -n "$SKU_OVERRIDE" ]]; then
+            sanity_skus_str="$SKU_OVERRIDE"
+          fi
           echo "sanity-skus=$sanity_skus_str" >> "$GITHUB_OUTPUT"
           # Per-arch subsets, for suites whose tests yaml also defines SKUs of another arch that this
           # pipeline does not want to schedule.

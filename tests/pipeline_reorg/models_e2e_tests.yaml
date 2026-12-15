@@ -1223,6 +1223,10 @@
       timeout: 40
       tier: 2
       release_ready: false
+    bh_p150b_civ2_cephfs_canary:
+      timeout: 40
+      tier: 2
+      release_ready: false
   owner_id: U08SXRPCTJ5 # Janko Mitrovic
   team: shield
   budget_type: e2e
@@ -1273,6 +1277,10 @@
       timeout: 40
       tier: 2
       release_ready: false
+    bh_p150b_civ2_cephfs_canary:
+      timeout: 40
+      tier: 2
+      release_ready: false
   owner_id: U08SXRPCTJ5 # Janko Mitrovic
   team: shield
   budget_type: e2e
@@ -1291,6 +1299,10 @@
       tier: 2
       release_ready: false
     bh_p150b_civ2:
+      timeout: 40
+      tier: 2
+      release_ready: false
+    bh_p150b_civ2_cephfs_canary:
       timeout: 40
       tier: 2
       release_ready: false
@@ -1436,6 +1448,10 @@
   model_family: Panoptic-DeepLab
   skus:
     bh_p150b_civ2:
+      timeout: 18
+      tier: 3
+      release_ready: false
+    bh_p150b_civ2_cephfs_canary:
       timeout: 18
       tier: 3
       release_ready: false

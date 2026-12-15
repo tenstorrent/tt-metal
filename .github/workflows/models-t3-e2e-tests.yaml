@@ -72,6 +72,7 @@ on:
           - "wh_galaxy_perf (WH Galaxy perf)"
           - "bh_p150 (P150)"
           - "bh_p150b_civ2 (P150 CIv2)"
+          - "bh_p150b_civ2_cephfs_canary (P150b CephFS canary)"
           - "bh_p300 (P300)"
           - "bh_quietbox_2 (BH QB2)"
           - "bh_galaxy (BH Galaxy)"

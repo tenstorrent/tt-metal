@@ -102,7 +102,7 @@ jobs:
       volumes:
         - ${{ github.workspace }}/docker-job:/work
         - /dev/hugepages-1G:/dev/hugepages-1G
-      options: "--device /dev/tenstorrent -e TT_GH_CI_INFRA"
+      options: ${{ format('--device /dev/tenstorrent -e TT_GH_CI_INFRA{0}', contains(matrix.test-group.sku, 'cephfs_canary') && ' -v /mnt/ci-data:/mnt/ci-data:ro -e TT_CI_DATA_DIR' || '') }}
     defaults:
       run:
         shell: bash

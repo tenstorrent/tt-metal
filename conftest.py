@@ -7,11 +7,14 @@ import contextlib
 import json
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor
+import time
 import subprocess
 from datetime import datetime
 from functools import partial
 from operator import contains, eq, getitem
 from pathlib import Path
+from urllib.parse import urlparse
 
 import numpy as np
 import pytest
@@ -137,6 +140,44 @@ class CIv2ModelDownloadUtils_:
             model_path = model_path + "/"
 
         endpoint = f"{endpoint_prefix}/{model_path}"
+
+        ci_data_dir = os.environ.get("TT_CI_DATA_DIR")
+        if ci_data_dir:
+            url_dirs = urlparse(endpoint).path.split("/")[1:-1]
+            ci_data_path = Path(ci_data_dir).joinpath(*[d for d in url_dirs if d])
+            if ci_data_path.is_dir():
+                logger.info(f"Reading {model_path} from CI data directory {ci_data_path}, not from {endpoint}")
+                url_path = urlparse(endpoint).path
+                jobs = []
+                for src in sorted(ci_data_path.rglob("*")):
+                    if not src.is_file():
+                        continue
+                    parts = (url_path + src.relative_to(ci_data_path).as_posix()).split("/")[1:]
+                    dst = download_dir.joinpath(*[d for d in parts[:-1][5:] if d], parts[-1])
+                    if not dst.exists():
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        jobs.append((src, dst))
+
+                def copy_file(job):
+                    src, dst = job
+                    tmp = dst.with_name(dst.name + ".part")
+                    with open(src, "rb", buffering=0) as fin, open(tmp, "wb", buffering=0) as fout:
+                        while chunk := fin.read(8 << 20):
+                            fout.write(chunk)
+                    tmp.rename(dst)
+                    return dst.stat().st_size
+
+                threads = int(os.environ.get("TT_CI_DATA_COPY_THREADS", "4"))
+                start = time.time()
+                with ThreadPoolExecutor(max_workers=threads) as pool:
+                    copied = sum(pool.map(copy_file, jobs))
+                seconds = max(time.time() - start, 1e-6)
+                logger.info(
+                    f"Copied {len(jobs)} files, {copied / 1e9:.2f} GB, from {ci_data_path} in {seconds:.1f} s "
+                    f"({copied / 1e6 / seconds:.0f} MB/s, {threads} threads)"
+                )
+                return download_dir / Path(model_path)
+            logger.info(f"{ci_data_path} not found, downloading from {endpoint}")
 
         try:
             # TODO: How do we add a timeout here without relying on native timeout command?
