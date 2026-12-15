@@ -503,3 +503,48 @@ Updates taken: 14:40, 14:45, 15:00, 15:10 PST (acked by `ttp note "update: ..."`
   own box and seed by RULE.txt, ROWS note at first rows; write arms.txt for yyz2-c21u08 if a follow-up arm is worth a
   job; sheet (sheet1936.sh) under /home/smarton/fasth3/private/; seconds row only for a passing arm (quiet timing job
   on yyz2-c21u08); hand-off.
+
+## Run 7705, state at 15:40 PST 12-15 (hand-off: waiting on rows; 9 compactions in this run)
+
+Orders taken in this stretch: 15:25 PST (message id 6373: upscale-plain, noise-lo, noise-hi side by side on the idle
+boxes; speed-off split into its three parts with the seconds of each; noise-held switch check) and 15:35 PST
+(yyz2-c21u08 now: its own base + the three arms, all nine clips, the one-box rule lifted for these three arms, clips
+named by box; then the three parts with the quiet option; raw file removed when the loader no longer needs it).
+
+Done:
+- noise-held: switch checked (drive1936.py:188-197 copies latent frame 1's noise over all frames of the full-size
+  pass, as written; at about 72 % noise with one forward the shared pattern stays as picture content). Not rendered
+  again. em4's README says DO NOT READ for those clips.
+- The three speed-off parts, each a job of its own (the math and accurate keys are read when the model is built):
+  so-vae64 (H3_VAE_TILE_OVERLAP=64), so-hifi4 (MINIMAX_H3_FF_UP/QKV/SDPA_MM_FIDELITY=hifi4), so-accurate
+  (MINIMAX_H3_AGMM_MODE=accurate). Key files box/t1936sov.env, t1936soh.env, t1936soa.env (staged on om-f3-gbh02 in
+  /mnt/sulphur/fasth3/tasks/; on yyz2-c21u08 as env/c21sov.env, c21soh.env, c21soa.env made from c21.env).
+  A part folder holds only base-s4x-* clips: em4_1936.py maps them to the part's name (PARTS, part(), so_keys(envfile)).
+- om-f3-gbh02: chain t1936-f302i (run 7694) still owes the last 4 clips of noise-lo / noise-hi / upscale-plain (waits
+  for 600 s without a generation; one ended 15:29:45 PST). chain302j.sh (detached as t1936-f302j, rc file
+  state/runs/7705/t1936-f302j.rc) waits for chain i, then runs steps v, h, x (folders f302/out/t1936sov, t1936soh,
+  t1936soa). chain302.sh got the claim cases v, h, x.
+- yyz2-c21u08: chain1936d.sh (detached as t1936-c21d, log state/runs/7705/t1936-c21d.log, rc file
+  state/runs/7705/t1936-c21d.rc), quiet option on. Job 207 (tag c21d1; label c21a; base + noise-lo, noise-hi,
+  upscale-plain) ended RC 0 after 178 s at 15:37 PST: 12 clips done on the box (done-*.json for all), pull to
+  /home/smarton/fasth3/data/t1936/c21/out/c21a running at 15:38 PST. Next in that chain: c21v (c21sov), c21h (c21soh),
+  c21x (c21soa), plan base each; when every step ended rc 0 it removes /mnt/raid/smarton/fasth3-t1936/v1t.safetensors
+  (needed at every load until then; 195 G free at 15:33 PST, about 235 G after) and logs RAW_REMOVED with the free space.
+- Serving project answered on thread aee782fc7e77b933: note 1421b247ab73a74a. Its note 598fb40e56050b6a: om-f3-gbh02
+  stays ours for guest jobs, f301 always serves, blx04 / f201 / f202 have a stream.
+- ROWS note of 15:37 PST sent (867 characters) with the times: nine c21 clips in em4 by 16:10 PST, rows by 16:25 PST;
+  parts 16:30 / 16:50 / 17:10 PST, rows and seconds 15 min after each.
+
+Next steps (next run):
+1. Rows of the nine c21 clips: f302/out/c21-c21a/shim.txt and table.txt (watcher t1936-meas2), beside that box's own
+   base; ROWS note (under 900 characters, rows name their box, the owner's agent's figures beside mine).
+2. om-f3-gbh02 rows the same way when its last 4 clips are in (folders t1936*, base folder t1936).
+3. Parts: figures from each part folder's shim.txt (its base-s4x lines are the part) beside the box's base folder
+   (c21-c21a on c21, t1936 on om); seconds per clip from rows.jsonl (steady clips, drop the first of each process;
+   wall_s, the stage lines, before.load1, aiclk); quiet records under the lane's quiet folder (tag t1936-<tag>).
+   lane1936.sh has no link step yet that lets table1936.py read a part as an arm: add it or read shim.txt by hand.
+4. ROWS note when the raw file is removed (with free space); one if arms are still open at 21:30 PST (no c21 job is
+   sent after that: broker upgrade at 22:00 PST).
+5. Sheet (sheet1936.sh, under /home/smarton/fasth3/private/): promised 17:00-17:30 PST.
+6. If chain d fails with the quiet option, start it again with QUIET=0 and say so. At the task's end remove my staged
+   files on om-f3-gbh02. A landing follow-up only if an arm passes RULE.txt.

@@ -75,7 +75,22 @@ def kit_id(tag):  # the broker's id of a kit job, where its state file is at han
     return None
 
 
-def so_keys():  # what the speed-off env file changes against the served one (key=value lines, no paths)
+# A load-time arm has a job, an env file and a folder of its own, and its clips there are named base-*: the folder's
+# label (after t1936 on om-f3-gbh02, after c21 on yyz2-c21u08) names the arm. so-vae64, so-hifi4 and so-accurate are
+# the three parts of speed-off, each alone (order of 15:22 PST 12-15).
+PARTS = {"so": ("speed-off", "t1936so.env"), "sov": ("so-vae64", "t1936sov.env"), "soh": ("so-hifi4", "t1936soh.env"),
+         "soa": ("so-accurate", "t1936soa.env")}
+PART_ENV = dict(PARTS.values())
+
+
+def part(label):
+    for pre in ("t1936", "c21"):
+        if label.startswith(pre):
+            return PARTS.get(label[len(pre):])
+    return None
+
+
+def so_keys(envfile="t1936so.env"):  # what a load-time arm's env file changes against the served one (key=value lines, no paths)
     def kv(p):
         d = {}
         for l in open(p):
@@ -84,9 +99,9 @@ def so_keys():  # what the speed-off env file changes against the served one (ke
                 d[l.split("=", 1)[0]] = l.split("=", 1)[1]
         return d
     try:
-        a, b = kv(K + "/box/t1936.env"), kv(K + "/box/t1936so.env")
+        a, b = kv(K + "/box/t1936.env"), kv(K + "/box/" + envfile)
     except OSError:
-        return "the fidelity keys of box/t1936so.env"
+        return "the keys of box/" + envfile
     ch = ["%s=%s (base: %s)" % (k, v, a.get(k, "unset")) for k, v in sorted(b.items()) if a.get(k) != v]
     ch += ["%s unset (base: %s)" % (k, v) for k, v in sorted(a.items()) if k not in b]
     return ", ".join(ch) or "none found"
@@ -96,10 +111,10 @@ def sources():
     src = []
     for d in sorted(glob.glob(D + "/f302/out/t1936*")):
         if not os.path.islink(d):
-            src.append(("om-f3-gbh02", d, d + "/rows.jsonl", os.path.basename(d).endswith("so")))
+            src.append(("om-f3-gbh02", d, d + "/rows.jsonl", part(os.path.basename(d))))
     for d in sorted(glob.glob(D + "/c21/out/c21*")):
-        src.append(("yyz2-c21u08", d, d + "/rows.jsonl", os.path.basename(d).endswith("so")))
-    src.append(("blx04", D + "/clips", D + "/out/arms/rows.jsonl", False))
+        src.append(("yyz2-c21u08", d, d + "/rows.jsonl", part(os.path.basename(d))))
+    src.append(("blx04", D + "/clips", D + "/out/arms/rows.jsonl", None))
     return src
 
 
@@ -120,14 +135,16 @@ def main():
             if arm == "speedoff":
                 pool, rarm, arm = so_rows, "base", "speed-off"
             elif so and arm == "base":
-                arm = "speed-off"
+                arm = so[0]
+            elif so:
+                continue  # a load-time arm's folder holds only its own clips
             r = next((x for x in reversed(pool) if x.get("arm") == rarm and x.get("seed") == seed), None)
             if r is None:
                 continue  # no record of the render yet: next time
             if arm == "base":
                 keys = "the base: ErosMax fast as served (" + ", ".join("%s=%s" % kv for kv in sorted(r.get("env", {}).items())) + ")"
-            elif arm == "speed-off":
-                keys = so_keys()
+            elif arm in PART_ENV:
+                keys = so_keys(PART_ENV[arm])
             else:
                 e = r.get("env", {})
                 ch = ["%s=%s (base: %s)" % (k, v, base_env.get(k, "unset")) for k, v in sorted(e.items()) if base_env.get(k) != v]
@@ -169,7 +186,15 @@ def main():
     L.append("with it. Keys that start with T1936_X_ are switches of the task's own test patch, not of the tree.")
     L.append("Start noise: each clip starts from its seed's own noise, so the base and every arm of one seed on one box start")
     L.append("from the same noise. Compare an arm only with the base of the same box and seed (the base clips are named")
-    L.append("em4_base_s<seed>_<box>.mp4; the same arm was never rendered on two boxes).")
+    L.append("em4_base_s<seed>_<box>.mp4).")
+    L.append("so-vae64, so-hifi4 and so-accurate are the three parts of speed-off, each alone with everything else as served")
+    L.append("(order of 15:22 PST). Their keys are read when the model is built, so each part has a job of its own; compare")
+    L.append("it with the base clips of its box (same tree, same noise). They run on om-f3-gbh02 and on yyz2-c21u08.")
+    L.append("noise-held: DO NOT READ the present noise-held clips. The switch (T1936_X_NOISE_HELD=1) does what it was")
+    L.append("written to do: it copies the noise of one latent frame over all frames of the full-size pass. That pass starts")
+    L.append("at about 72 % noise with one forward, and a noise pattern that is the same in every frame is kept as picture")
+    L.append("content: the frame fills with noise. This is the result of the switch's design, not a reading of an arm; the")
+    L.append("arm is not rendered again.")
     L.append("Files are the exported clips, as the through-the-export column of the task measures them: one encode from the")
     L.append("first-generation frames (hqdn3d, then the rounding 5x5 kernel at 0.25 as served today, libx264 veryfast crf 17")
     L.append("with the serving worker's x264-params, yuv420p). Copied here byte for byte (sha256 below).")

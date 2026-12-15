@@ -74,7 +74,7 @@ for name, v in shim_rows(os.path.join(D, "shim.txt")).items():
     stem, var = name[: -len(".mp4")].rsplit("-", 1)
     arm, seed = stem.rsplit("-s", 1)
     shim[(arm, int(seed), var)] = v
-served = shim_rows(os.path.join(D, "..", "shim", "served.txt"))
+served = shim_rows(os.path.join(D, "..", "shim", "served.txt")) or shim_rows("/home/smarton/fasth3/data/t1936/shim/served.txt")  # a lane folder has no shim/ beside it: the served clips' figures are the host's
 for s in SEEDS:
     for arm, f in ((LX, f"momo_h3-lightx2v_s{s}.mp4"), ("emfast-srv", f"erosmax_fast_s{s}.mp4")):
         if f in served:

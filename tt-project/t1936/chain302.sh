@@ -56,6 +56,9 @@ claim_now() {   # one box per arm (claim1936.sh), taken when a job is about to g
   case $step in   # the box that opens first takes the arm; an arm another box holds by then is left out here
     w) ;;
     s) [ "$($P/t1936/claim1936.sh $BOX speed-off)" = speed-off ] || return 1 ;;
+    v) [ "$($P/t1936/claim1936.sh $BOX so-vae64)" = so-vae64 ] || return 1 ;;      # the three parts of speed-off, each alone
+    h) [ "$($P/t1936/claim1936.sh $BOX so-hifi4)" = so-hifi4 ] || return 1 ;;      # (order of 15:22 PST 12-15): load-time keys,
+    x) [ "$($P/t1936/claim1936.sh $BOX so-accurate)" = so-accurate ] || return 1 ;;   # so each is a job of plan base with its own key file
     *) plan=$($P/t1936/claim1936.sh $BOX $plan); case $plan in ''|base) return 1 ;; esac ;;
   esac
   export SEND1599_PLAN=$plan
