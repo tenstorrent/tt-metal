@@ -675,7 +675,7 @@ def pcc_rmse(got, want):
         "frontss",
         "frontkeep",
         "back_opt",
-        "back",
+        "backpairs",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
