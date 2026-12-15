@@ -33,13 +33,17 @@ column 0 (``STAGGER_CYCLES``) makes column 0's legitimate signal land next to ro
 column 1 consumes both as one and zeroes the semaphore, and the column collective then hangs. This
 is the same place the CI hang stopped (``minimal_default_writer.cpp``, barrier ``wait_min``).
 
-The delays are timing-based: they must outlast host dispatch, so a slow host can make this test
-pass without the fix. Run it with the operation timeout armed so a hang fails instead of blocking::
+The delays are timing-based: they must outlast host dispatch, so a slow host could make this test
+pass without the fix. The test times the host enqueue of each iteration and skips rather than pass
+when any of them comes close to the lag (``MAX_ENQUEUE_FRACTION``). Run it with the operation
+timeout armed so a hang fails instead of blocking::
 
     TT_METAL_OPERATION_TIMEOUT_SECONDS=5 pytest tt-train/tests/python/test_ccl_cross_axis_skew.py -v
 """
 
 from __future__ import annotations
+
+import time
 
 import numpy as np
 import pytest
@@ -59,6 +63,13 @@ NUM_ITERS = 4
 # Row 1's delay. Must outlast host dispatch of one sequence plus row 0 running its row collectives.
 # About 0.2 s at Blackhole's AI clock.
 LAG_CYCLES = 300_000_000
+# Upper bound value with headroom chosen relative to the AI clock of Blackhole, which measures 1.35 GHz.
+# Dividing by the highest clock gives the shortest possible lag, so the check below errs towards skipping.
+MAX_AICLK_HZ = 1.5e9
+LAG_SECONDS = LAG_CYCLES / MAX_AICLK_HZ
+# Skip if enqueuing one iteration takes more than this fraction of the lag, to leave row 0 time to run
+# its row collectives and get the stray signal to row 1. Chosen arbitrarily with a wide margin.
+MAX_ENQUEUE_FRACTION = 0.5
 # Extra delay for row 1, column 1, so column 0's barrier signal is already waiting there (see the
 # module docstring). Only has to cover a fabric hop; ~20 ms leaves room for dispatch jitter.
 STAGGER_CYCLES = 30_000_000
@@ -153,9 +164,12 @@ def test_cross_axis_collectives_with_lagging_row(dp_tp_mesh, sequence):
 
     # The real run: no syncs between ops, so row 0 races ahead of the delayed row.
     outputs = []
+    enqueue_seconds = []
     for _ in range(NUM_ITERS):
+        start = time.perf_counter()
         ttnn.apply_device_delay(device(), DELAYS)
         outputs.append([_run(op, tensor, axis) for (op, axis), tensor in zip(sequence, inputs)])
+        enqueue_seconds.append(time.perf_counter() - start)
     ttnn.synchronize_device(device())  # hangs here without the fix
 
     for it, iteration_outputs in enumerate(outputs):
@@ -163,6 +177,17 @@ def test_cross_axis_collectives_with_lagging_row(dp_tp_mesh, sequence):
             np.testing.assert_array_equal(
                 _to_numpy(out), _expected(op, b, axis), err_msg=f"iteration {it}, op {i} ({op} on axis {axis})"
             )
+
+    # Wrong results above are real failures however slow the host was. A pass only means something
+    # if every iteration was enqueued well inside the lag; otherwise row 1 may have woken before
+    # row 0's column collective reached it, and the collision never happened.
+    slowest = max(enqueue_seconds)
+    if slowest > MAX_ENQUEUE_FRACTION * LAG_SECONDS:
+        pytest.skip(
+            f"host too slow to reproduce the skew: enqueuing an iteration took up to {slowest * 1e3:.0f} ms, "
+            f"limit {MAX_ENQUEUE_FRACTION * LAG_SECONDS * 1e3:.0f} ms (lag {LAG_SECONDS * 1e3:.0f} ms at "
+            f"{MAX_AICLK_HZ / 1e9:g} GHz); enqueue times in ms: {[round(t * 1e3) for t in enqueue_seconds]}"
+        )
 
 
 if __name__ == "__main__":
