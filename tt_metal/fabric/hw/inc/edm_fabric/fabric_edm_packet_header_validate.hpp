@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_a2a_packet_header.hpp"
 #include "api/debug/assert.h"
 
 namespace tt::tt_fabric {
