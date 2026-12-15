@@ -438,16 +438,18 @@ TEST(InterDomainProtocol, RejectReplayedPayload) {
     sender.begin_attempt();
     DomainProtocol receiver{.domain = 1, .epoch = 1, .peer_epoch = 2};
     receiver.begin_attempt();
-    auto payload = [](const DomainProtocol& protocol, uint32_t round) {
+    auto payload = [](const DomainProtocol& protocol, uint32_t round, uint64_t from = 123, uint64_t to = 456) {
         std::array<uint32_t, 256> words{};
         for (uint32_t i = 0; i < words.size(); ++i) {
-            words[i] = pattern(protocol, 0, 123, 456, round, i);
+            words[i] = pattern(protocol, 0, from, to, round, i);
         }
         return words;
     };
     const auto first = payload(sender, 0);
     EXPECT_EQ(first, payload(receiver, 0));
     EXPECT_NE(first, payload(receiver, 4096));
+    EXPECT_NE(first, payload(receiver, 0, 123 + (1ULL << 32)));
+    EXPECT_NE(first, payload(receiver, 0, 123, 456 + (1ULL << 32)));
     ++receiver.epoch;
     EXPECT_NE(first, payload(receiver, 0));
     --receiver.epoch;
@@ -528,7 +530,7 @@ TEST(InterDomainProtocol, RejectShortEvents) {
     auto protocol = split_domains(world, 1);
     protocol.begin_attempt();
     std::array<uint32_t, 2> event{1, 1};
-    auto bytes = ttsl::as_writable_bytes(ttsl::Span(event));
+    auto bytes = ttsl::as_writable_bytes(ttsl::make_span(event));
     for (size_t n = 0; n < bytes.size(); ++n) {
         if (protocol.domain == 0) {
             world->send(bytes.first(n), protocol.peer_leader, Tag{static_cast<int>(Lifecycle::Up)});

@@ -36,14 +36,19 @@ inline void check_idle_cables(std::optional<CableFlowSnapshot>& baseline, CableF
     }
 }
 
-// Every four consecutive words encode the full attempt, epochs in domain order and round.
+// Each aligned 16-word block encodes both endpoints and the session. The unused fields expose the XOR mask.
 inline uint32_t pattern(
     const DomainProtocol& protocol, uint32_t domain, uint64_t from, uint64_t to, uint32_t round, uint32_t i) {
-    const std::array identity{
+    const std::array<uint32_t, 16> identity{
         protocol.sequence,
         protocol.domain == 0 ? protocol.epoch : protocol.peer_epoch,
         protocol.domain == 1 ? protocol.epoch : protocol.peer_epoch,
-        round};
+        round,
+        domain,
+        static_cast<uint32_t>(from),
+        static_cast<uint32_t>(from >> 32),
+        static_cast<uint32_t>(to),
+        static_cast<uint32_t>(to >> 32)};
     return (domain << 24) ^ identity[i % identity.size()] ^ static_cast<uint32_t>(from * 2654435761u) ^
            static_cast<uint32_t>(to * 0x85EBCA77u) ^ (i * 0x9E3779B9u);
 }

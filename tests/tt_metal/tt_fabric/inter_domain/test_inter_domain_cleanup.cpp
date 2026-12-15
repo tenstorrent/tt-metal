@@ -320,12 +320,17 @@ protected:
     }
 
     // Count fully matching packets for a batch on the first local chip. Only observed payloads receive credit.
-    uint32_t landed_packets(const DomainProtocol& session, uint32_t batch) const {
+    uint32_t landed_packets(const DomainProtocol& session, uint32_t batch, bool from_exit_chip) const {
         const auto& [to, rx] = *local_rx_.begin();
         uint32_t n = 0;
+        const auto exit = cables_.at(cable_keys_.at(selected_.front())).peer.asic;
         uint32_t slot = 0;
         for (const auto& [from, _] : peer_rx_) {
-            const auto got = read_worker_l1(chips_.at(to).id, kCore, rx.addr + slot * kSenderBytes, kSenderBytes);
+            const uint32_t addr = rx.addr + slot++ * kSenderBytes;
+            if ((from == exit) != from_exit_chip) {
+                continue;
+            }
+            const auto got = read_worker_l1(chips_.at(to).id, kCore, addr, kSenderBytes);
             for (uint32_t p = 0; p < kPacketsPerSender; ++p) {
                 bool whole = true;
                 for (uint32_t w = p * kWordsPerPacket; w < (p + 1) * kWordsPerPacket; ++w) {
@@ -333,7 +338,6 @@ protected:
                 }
                 n += whole;
             }
-            ++slot;
         }
         return n;
     }
@@ -346,14 +350,14 @@ protected:
     }
 
     // Sample delivery every 50 ms until five consecutive counts agree or the check times out.
-    uint32_t landed_when_still(const DomainProtocol& session, uint32_t batch) const {
+    uint32_t landed_when_still(const DomainProtocol& session, uint32_t batch, bool from_exit_chip = false) const {
         const auto deadline = Clock::now() + kFinishDeadline;
-        uint32_t n = landed_packets(session, batch);
+        uint32_t n = landed_packets(session, batch, from_exit_chip);
         for (int still = 0; still < 5;) {
             TT_FATAL(
                 Clock::now() < deadline, "Domain {} batch {} delivery did not settle at {} packets", domain_, batch, n);
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            const uint32_t m = landed_packets(session, batch);
+            const uint32_t m = landed_packets(session, batch, from_exit_chip);
             still = m == n ? still + 1 : 0;
             n = m;
         }
@@ -379,14 +383,17 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverHang) {
     protocol_.announce(Lifecycle::Hung);
 
     uint32_t sent = 0;
+    uint32_t drops_before = 0;
     if (!is_failed()) {
+        const auto before = get_inter_domain_control(ports_[cable]);
+        ASSERT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
+        drops_before = before.sender_drained_packets;
         sent = start_senders(cable, 0);
         const uint32_t peer_slots = peer_metadata(cable).vc2_receiver_channel_slots;
         log_info(tt::LogTest, "domain {}: {} packets started, peer VC2 channel {} slots", domain_, sent, peer_slots);
-        ASSERT_GT(sent, 2 * peer_slots) << "too few packets to fill both ends of the cable";
+        ASSERT_GT(sent, 2ULL * peer_slots) << "too few packets to fill both ends of the cable";
         EXPECT_FALSE(finished_within(kSettle)) << "nothing stalled: the peer still consumes";
-        const auto before = get_inter_domain_control(ports_[cable]);
-        EXPECT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
+        EXPECT_EQ(get_inter_domain_control(ports_[cable]).state, InterDomainState::SERVICE_TRAFFIC);
 
         cleanup_all();
         ASSERT_TRUE(finished_within(kFinishDeadline)) << "the senders' work never finished after the cleanup";
@@ -395,7 +402,7 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverHang) {
         const uint32_t dropped =
             get_inter_domain_control(ports_[cable]).sender_drained_packets - before.sender_drained_packets;
         EXPECT_LE(dropped, sent);
-        EXPECT_GE(dropped + peer_slots, sent) << "more packets lost than the peer's VC2 channel can hold";
+        EXPECT_GE(uint64_t{dropped} + peer_slots, sent) << "more packets lost than the peer's VC2 channel can hold";
         verify_survivor_traffic(0);
     }
     protocol_.announce(Lifecycle::Cleaned);
@@ -412,8 +419,8 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverHang) {
     if (!is_failed()) {
         landed = peer_landed;
         const auto c = get_inter_domain_control(ports_[cable]);
-        EXPECT_EQ(landed + c.sender_drained_packets, sent)
-            << "landed " << landed << ", dropped " << c.sender_drained_packets;
+        const uint32_t dropped = c.sender_drained_packets - drops_before;
+        EXPECT_EQ(uint64_t{landed} + dropped, sent) << "landed " << landed << ", dropped " << dropped;
 
         std::vector<InterDomainRouterControl> was;
         for (const auto& port : ports_) {
@@ -427,7 +434,7 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverHang) {
         const uint32_t late = start_senders(cable, 1);
         ASSERT_TRUE(finished_within(kFinishDeadline)) << "senders into a router in DRAIN never finished";
         const auto moved = get_inter_domain_control(ports_[cable]);
-        EXPECT_EQ(moved.sender_drained_packets, was[cable].sender_drained_packets + late);
+        EXPECT_EQ(moved.sender_drained_packets - was[cable].sender_drained_packets, late);
         EXPECT_THAT(
             error_of(
                 [&] { connect_inter_domain(ports_[cable], domain_, peer_metadata(cable), std::chrono::seconds(5)); }),
@@ -548,7 +555,7 @@ void InterDomainCleanup::sender_ignores_credit_count(bool from_exit_chip, uint32
     protocol_.announce(Lifecycle::Sent);
     uint32_t landed = 0;
     if (is_failed()) {
-        landed = landed_when_still(protocol_, 0);
+        landed = landed_when_still(protocol_, 0, from_exit_chip);
         clear_rx();
         set_routers(selected_, RouterCommand::PAUSE);
     }
@@ -573,7 +580,7 @@ void InterDomainCleanup::sender_ignores_credit_count(bool from_exit_chip, uint32
     }
     protocol_.announce(Lifecycle::Finished);
     if (is_failed()) {
-        landed = landed_when_still(protocol_, 1);
+        landed = landed_when_still(protocol_, 1, from_exit_chip);
     }
     const uint32_t peer_landed = exchange_count(landed);
     if (!is_failed()) {
@@ -867,8 +874,10 @@ TEST_F(InterDomainCleanup, CleanupCountsPacketsFromTheFailedDomain) {
     protocol_.announce(Lifecycle::Cleaned);
 
     uint32_t sent = 0;
+    uint32_t drops_before = 0;
     if (is_failed()) {
         set_routers(selected_, RouterCommand::RUN);
+        drops_before = get_inter_domain_control(ports_[cable]).sender_drained_packets;
         sent = start_senders(cable, 0);
         ASSERT_GT(sent, peer_metadata(cable).vc2_receiver_channel_slots) << "too few packets to fill the peer's VC2";
         EXPECT_FALSE(finished_within(kSettle)) << "nothing stalled: the healthy domain returned credits from DRAIN";
@@ -892,13 +901,11 @@ TEST_F(InterDomainCleanup, CleanupCountsPacketsFromTheFailedDomain) {
     const uint32_t peer_received = exchange_count(received);
 
     if (is_failed()) {
-        const auto before = get_inter_domain_control(ports_[cable]);
         cleanup_all();
         ASSERT_TRUE(finished_within(kFinishDeadline)) << "the senders' work never finished after the cleanup";
         received = peer_received;
-        const uint32_t dropped =
-            get_inter_domain_control(ports_[cable]).sender_drained_packets - before.sender_drained_packets;
-        EXPECT_EQ(received + dropped, sent) << "received " << received << ", dropped " << dropped;
+        const uint32_t dropped = get_inter_domain_control(ports_[cable]).sender_drained_packets - drops_before;
+        EXPECT_EQ(uint64_t{received} + dropped, sent) << "received " << received << ", dropped " << dropped;
     }
     protocol_.announce(Lifecycle::Done);
 }
@@ -939,7 +946,7 @@ TEST_F(InterDomainCleanup, DisconnectInDrainLeavesThePortConnectable) {
     protocol_.announce(Lifecycle::Sent);
     uint32_t landed = 0;
     if (is_failed()) {
-        landed = landed_when_still(protocol_, 0);
+        landed = landed_when_still(protocol_, 0, true);
     }
     const uint32_t peer_landed = exchange_count(landed);
     if (!is_failed()) {
@@ -1132,8 +1139,10 @@ TEST_F(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
     ASSERT_TRUE(connect_peer_domain(protocol_.sequence - 1));
 
     uint32_t old_sent = 0;
+    uint32_t drops_before = 0;
     if (is_failed()) {
         set_routers(selected_, RouterCommand::PAUSE);
+        drops_before = get_inter_domain_control(port).sender_drained_packets;
         old_sent = start_senders(cable, 0);
     }
     protocol_.announce(Lifecycle::Hung);
@@ -1175,14 +1184,13 @@ TEST_F(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
 
     uint32_t dropped = 0;
     if (is_failed()) {
-        const auto before = get_inter_domain_control(port);
         EXPECT_EQ(keys(cleanup(*mesh_, ports_, peer_domain_)), selected_keys(selected_));
         ASSERT_TRUE(finished_within(kFinishDeadline)) << "the old batch never finished after the cleanup";
         // Drain confirmation covers only the drops recorded at confirmation time.
         const auto affected = keys(cleanup(*mesh_, ports_, peer_domain_));
         EXPECT_TRUE(std::ranges::includes(selected_keys(selected_), affected)) << "cleanup touched another peer";
         expect_confirmed();
-        dropped = get_inter_domain_control(port).sender_drained_packets - before.sender_drained_packets;
+        dropped = get_inter_domain_control(port).sender_drained_packets - drops_before;
         clear_rx();
         connect_all();
     } else {
@@ -1196,11 +1204,12 @@ TEST_F(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
     const uint32_t peer_received = exchange_count(received);
     if (is_failed()) {
         received = peer_received;
-        EXPECT_EQ(received + dropped, old_sent) << "received " << received << ", dropped " << dropped;
+        EXPECT_EQ(uint64_t{received} + dropped, old_sent) << "received " << received << ", dropped " << dropped;
     } else {
         EXPECT_EQ(landed_when_still(old_session, 0), 0u) << "a packet of the old session was delivered in the new one";
     }
 
+    protocol_.announce(Lifecycle::Checked);
     const uint32_t sent = start_senders(cable, 1);
     ASSERT_TRUE(finished_within(kFinishDeadline)) << "the new batch never finished";
     protocol_.announce(Lifecycle::Sent);

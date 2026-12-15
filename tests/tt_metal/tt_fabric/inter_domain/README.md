@@ -155,7 +155,9 @@ The MPI hosts stay alive. A host can park routers with `PAUSE` while the peer ex
 wave tests supply marker counts from the host unless the case explicitly delays or withholds them.
 Backpressure uses 64 packets per sender. `CleanupAfterReceiverHang` checks that the healthy senders stall,
 finish after cleanup, and that a transfer inside the healthy domain completes before the peer resumes.
-Packet counts describe observed worker payloads and router drops. A confirmed wave alone cannot establish worker delivery.
+Packet counts cover matching sender slots and per-batch router counter deltas. The sums assume fewer than
+2³² increments without a reset, unrelated traffic or double counting. Sampling cannot detect a packet overwritten
+between reads. A confirmed wave alone cannot establish worker delivery.
 
 ### Environment
 
@@ -225,7 +227,7 @@ Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the fi
 
 Each connection in `Sanity`, `AllPairs`, `AllAtOnce` and the lifecycle cases exchanges planned
 transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
-the sequence, both epochs and the round. The first idle flow counts for each local ASIC and channel apply
+the sequence, both epochs, round, sending domain and full 64-bit endpoint IDs. The first idle flow counts for each local ASIC and channel apply
 until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
 A graceful disconnect throws on a missing marker. Only explicit peer cleanup may force a disconnect.
 

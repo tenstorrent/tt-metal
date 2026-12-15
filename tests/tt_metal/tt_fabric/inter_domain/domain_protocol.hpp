@@ -158,7 +158,9 @@ struct DomainProtocol {
                 std::array<uint32_t, 2> ack{sequence, static_cast<uint32_t>(event)};
                 std::array<uint32_t, 2> peer_ack{};
                 exchange_bytes(
-                    ttsl::as_writable_bytes(ttsl::Span(ack)), ttsl::as_writable_bytes(ttsl::Span(peer_ack)), Tag{201});
+                    ttsl::as_writable_bytes(ttsl::make_span(ack)),
+                    ttsl::as_writable_bytes(ttsl::make_span(peer_ack)),
+                    Tag{201});
                 TT_FATAL(
                     peer_ack == ack,
                     "Domain {} expected acknowledgement ({}, {}), received ({}, {})",
