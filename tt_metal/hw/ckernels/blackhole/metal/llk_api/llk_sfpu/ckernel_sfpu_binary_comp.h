@@ -22,13 +22,15 @@ template <SfpuType Op>
 inline constexpr bool is_fp32_weak_ordered_compare_v = Op == SfpuType::le || Op == SfpuType::ge;
 
 template <SfpuType Op>
-inline constexpr bool is_fp32_compare_v = is_fp32_equal_compare_v<Op> || is_fp32_strict_ordered_compare_v<Op> || is_fp32_weak_ordered_compare_v<Op>;
+inline constexpr bool is_fp32_compare_v =
+    is_fp32_equal_compare_v<Op> || is_fp32_strict_ordered_compare_v<Op> || is_fp32_weak_ordered_compare_v<Op>;
 
 template <SfpuType>
 inline constexpr bool unsupported_fp32_compare_v = false;
 
 template <int ITERATIONS, SfpuType RELATIONAL_OP>
-inline void calculate_binary_comp_fp32_equal(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+inline void calculate_binary_comp_fp32_equal(
+    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     static_assert(is_fp32_equal_compare_v<RELATIONAL_OP>, "Supported operation types: eq, ne");
 
     constexpr uint a = p_sfpu::LREG0;
@@ -49,20 +51,17 @@ inline void calculate_binary_comp_fp32_equal(const uint dst_index_in0, const uin
         TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_in1 * dst_tile_size);
         TT_SFPSTORE(default_result, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_out * dst_tile_size);
 
-        TTI_SFPSETSGN(0, b, abs_b, 1); // SFPSETSGN_MOD1_ARG_IMM
-        TTI_SFPSETSGN(0, a, abs_a, 1); // SFPSETSGN_MOD1_ARG_IMM
-        // Canonicalise: a = 1*a + 0, b = 1*b + 0. SFPMAD treats a denormal input as zero and
-        // -0 + 0 rounds to +0, and the product is exact otherwise, so the total-order compare
-        // below holds iff the values are bitwise identical or both are in {±0, ±denormal} (the
-        // pair the old abs(a) + abs(b) == 0 test accepted). One predicated region instead of two;
-        // the NaN rejection still runs on the un-canonicalised |a| + |b|.
+        TTI_SFPSETSGN(0, b, abs_b, 1);  // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(0, a, abs_a, 1);  // SFPSETSGN_MOD1_ARG_IMM
+        // Canonicalise: SFPMAD flushes denormals and -0 to +0, so total-order LE both ways means
+        // equal. NaN is rejected below on raw |a|+|b|.
         TTI_SFPMAD(p_sfpu::LCONST_1, a, p_sfpu::LCONST_0, a, 0);
         TTI_SFPMAD(p_sfpu::LCONST_1, b, p_sfpu::LCONST_0, b, 0);
         TTI_SFPMAD(p_sfpu::LCONST_1, abs_a, abs_b, sum, 0);
 
-        TTI_SFPLE(0, b, a, 1); // SFPLE_MOD1_SET_CC
+        TTI_SFPLE(0, b, a, 1);  // SFPLE_MOD1_SET_CC
         // if total-order a == b
-        TTI_SFPLE(0, a, b, 1); // SFPLE_MOD1_SET_CC
+        TTI_SFPLE(0, a, b, 1);  // SFPLE_MOD1_SET_CC
         // if abs(a) + abs(b) <= inf; rejects NaN
         TTI_SFPIADD(0, inf, sum, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_GTE0);
         TT_SFPSTORE(equal_result, InstrModLoadStore::DEFAULT, ADDR_MOD_6, dst_index_out * dst_tile_size);
@@ -96,12 +95,12 @@ inline void calculate_binary_comp_fp32_strict_ordered(
         TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_b * dst_tile_size);
         TT_SFPSTORE(p_sfpu::LCONST_0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_out * dst_tile_size);
 
-        TTI_SFPSETSGN(0, a, abs_a, 1); // SFPSETSGN_MOD1_ARG_IMM
-        TTI_SFPSETSGN(0, b, abs_b, 1); // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(0, a, abs_a, 1);  // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(0, b, abs_b, 1);  // SFPSETSGN_MOD1_ARG_IMM
 
         TTI_SFPMAD(p_sfpu::LCONST_1, abs_a, abs_b, sum, 0);
         // if total-order a < b
-        TTI_SFPGT(0, a, b, 1); // SFPGT_MOD1_SET_CC
+        TTI_SFPGT(0, a, b, 1);  // SFPGT_MOD1_SET_CC
 
         // if abs(a) + abs(b) != 0; rejects if both are ±subnormal
         TTI_SFPSETCC(0, sum, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
@@ -138,18 +137,19 @@ inline void calculate_binary_comp_fp32_weak_ordered(
         TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_b * dst_tile_size);
         TT_SFPSTORE(p_sfpu::LCONST_0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, dst_index_out * dst_tile_size);
 
-        TTI_SFPSETSGN(0, a, abs_a, 1); // SFPSETSGN_MOD1_ARG_IMM
-        TTI_SFPSETSGN(0, b, abs_b, 1); // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(0, a, abs_a, 1);  // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(0, b, abs_b, 1);  // SFPSETSGN_MOD1_ARG_IMM
 
         TTI_SFPMAD(p_sfpu::LCONST_1, abs_a, abs_b, sum, 0);
         // lanes where the strict comparison a > b holds (total order)
-        TTI_SFPGT(0, b, a, 1); // SFPGT_MOD1_SET_CC
+        TTI_SFPGT(0, b, a, 1);  // SFPGT_MOD1_SET_CC
 
         // and abs(a) + abs(b) != 0; rejects if both are ±subnormal
         TTI_SFPSETCC(0, sum, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
 
-        // complement: lanes where the strict comparison is false (flag stack is empty here,
-        // so SFPCOMPC inverts every lane, including those the SETCCs disabled)
+        // complement: lanes where the strict comparison is false. Flag stack is empty on entry
+        // (SFPU kernels run outside any v_if), so SFPCOMPC inverts every lane, including those the
+        // SETCCs disabled.
         TTI_SFPCOMPC(0 /*imm12_math*/, 0 /*lreg_c*/, 0 /*lreg_dest*/, 0 /*instr_mod1*/);
         // and abs(a) + abs(b) <= inf; rejects NaN
         TTI_SFPIADD(0, inf, sum, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_GTE0);
@@ -175,8 +175,7 @@ inline void calculate_binary_comp_fp32(const uint dst_index_in0, const uint dst_
         calculate_binary_comp_fp32_strict_ordered<ITERATIONS, RELATIONAL_OP>(
             dst_index_in0, dst_index_in1, dst_index_out);
     } else if constexpr (is_fp32_weak_ordered_compare_v<RELATIONAL_OP>) {
-        calculate_binary_comp_fp32_weak_ordered<ITERATIONS, RELATIONAL_OP>(
-            dst_index_in0, dst_index_in1, dst_index_out);
+        calculate_binary_comp_fp32_weak_ordered<ITERATIONS, RELATIONAL_OP>(dst_index_in0, dst_index_in1, dst_index_out);
     } else {
         static_assert(unsupported_fp32_compare_v<RELATIONAL_OP>, "Unsupported fp32 comparison operation");
     }
@@ -213,12 +212,12 @@ inline void calculate_binary_comp_int32(const uint dst_index_in0, const uint dst
         TT_SFPLOAD(a, InstrModLoadStore::INT32, ADDR_MOD_7, dst_index_a * dst_tile_size);
         TT_SFPLOAD(b, InstrModLoadStore::INT32, ADDR_MOD_7, dst_index_b * dst_tile_size);
 
-        TTI_SFPSETSGN(sign, b, scratch, 1); // SFPSETSGN_MOD1_ARG_IMM
+        TTI_SFPSETSGN(sign, b, scratch, 1);  // SFPSETSGN_MOD1_ARG_IMM
         TTI_SFPIADD(0, a, scratch, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
         TTI_SFPXOR(0, xor_src, tmp, 0);
         TTI_SFPOR(0, scratch, tmp, 0);
         TTI_SFPXOR(0, b, a, 0);
-        TTI_SFPSHFT((-31) & 0xfff, a, a, 1); // SFPSHFT_MOD1_ARG_IMM
+        TTI_SFPSHFT((-31) & 0xfff, a, a, 1);  // SFPSHFT_MOD1_ARG_IMM
         TT_SFPSTORE(a, InstrModLoadStore::INT32, ADDR_MOD_6, dst_index_out * dst_tile_size);
     }
 }
@@ -226,7 +225,7 @@ inline void calculate_binary_comp_int32(const uint dst_index_in0, const uint dst
 // UInt32/UInt16 relational comparisons. Normalize to LT(a, b) or GE(a, b):
 //   lt(a,b) = LT(a,b)           gt(a,b) = LT(b,a)
 //   ge(a,b) = GE(a,b)           le(a,b) = GE(b,a)
-// UInt32 uses the same subtract/fold structure as Int32. On Blackhole, LO16
+// UInt32 uses the same subtract/fold structure as Int32. On Blackhole, UINT16
 // zero-extends UInt16 values, so sign-magnitude compare matches uint16 order.
 template <bool APPROXIMATION_MODE, int ITERATIONS, SfpuType RELATIONAL_OP, DataFormat DATA_FORMAT>
 inline void calculate_binary_comp_uint(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
@@ -241,7 +240,7 @@ inline void calculate_binary_comp_uint(const uint dst_index_in0, const uint dst_
     constexpr bool use_ge = (RELATIONAL_OP == SfpuType::le || RELATIONAL_OP == SfpuType::ge);
     constexpr bool swap_operands = (RELATIONAL_OP == SfpuType::gt || RELATIONAL_OP == SfpuType::le);
     constexpr bool needs_msb_handling = (DATA_FORMAT == DataFormat::UInt32);
-    constexpr InstrModLoadStore ld_st_mod = needs_msb_handling ? InstrModLoadStore::INT32 : InstrModLoadStore::LO16;
+    constexpr InstrModLoadStore ld_st_mod = needs_msb_handling ? InstrModLoadStore::INT32 : InstrModLoadStore::UINT16;
     constexpr uint a = p_sfpu::LREG0;
     constexpr uint b = p_sfpu::LREG1;
     constexpr uint scratch = p_sfpu::LREG2;
@@ -259,20 +258,20 @@ inline void calculate_binary_comp_uint(const uint dst_index_in0, const uint dst_
         TT_SFPLOAD(b, ld_st_mod, ADDR_MOD_7, dst_index_b * dst_tile_size);
 
         if constexpr (needs_msb_handling) {
-            TTI_SFPSETSGN(sign, b, scratch, 1); // SFPSETSGN_MOD1_ARG_IMM
+            TTI_SFPSETSGN(sign, b, scratch, 1);  // SFPSETSGN_MOD1_ARG_IMM
             TTI_SFPIADD(0, a, scratch, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
             TTI_SFPXOR(0, xor_src, result, 0);
             TTI_SFPOR(0, scratch, result, 0);
             TTI_SFPXOR(0, xor_src, result, 0);
-            TTI_SFPSHFT((-31) & 0xfff, result, result, 1); // SFPSHFT_MOD1_ARG_IMM
+            TTI_SFPSHFT((-31) & 0xfff, result, result, 1);  // SFPSHFT_MOD1_ARG_IMM
             TT_SFPSTORE(result, ld_st_mod, ADDR_MOD_6, dst_index_out * dst_tile_size);
         } else {
             if constexpr (use_ge) {
-                TTI_SFPLE(0, a, b, 8); // SFPLE_MOD1_SET_VD: b = (a >= b) ? -1 : 0
+                TTI_SFPLE(0, a, b, 8);  // SFPLE_MOD1_SET_VD: b = (a >= b) ? -1 : 0
             } else {
-                TTI_SFPGT(0, a, b, 8); // SFPGT_MOD1_SET_VD: b = (a < b) ? -1 : 0
+                TTI_SFPGT(0, a, b, 8);  // SFPGT_MOD1_SET_VD: b = (a < b) ? -1 : 0
             }
-            TTI_SFPSHFT((-31) & 0xfff, b, b, 1); // SFPSHFT_MOD1_ARG_IMM
+            TTI_SFPSHFT((-31) & 0xfff, b, b, 1);  // SFPSHFT_MOD1_ARG_IMM
             TT_SFPSTORE(b, ld_st_mod, ADDR_MOD_6, dst_index_out * dst_tile_size);
         }
     }
@@ -289,7 +288,7 @@ inline void calculate_binary_eq_int(const uint dst_index_in0, const uint dst_ind
     static_assert(RELATIONAL_OP == SfpuType::eq || RELATIONAL_OP == SfpuType::ne, "Supported operation types: eq, ne");
 
     constexpr InstrModLoadStore ld_st_mod =
-        (DATA_FORMAT == DataFormat::UInt16) ? InstrModLoadStore::LO16 : InstrModLoadStore::INT32;
+        (DATA_FORMAT == DataFormat::UInt16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
     constexpr uint a = p_sfpu::LREG0;
     constexpr uint b = p_sfpu::LREG1;
     constexpr uint one = p_sfpu::LREG2;

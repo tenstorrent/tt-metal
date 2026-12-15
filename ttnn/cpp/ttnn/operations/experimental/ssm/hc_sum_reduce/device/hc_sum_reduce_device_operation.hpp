@@ -7,8 +7,8 @@
 #include <optional>
 #include <variant>
 
-#include <tt-metalium/program_descriptors.hpp>
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 #include "hc_sum_reduce_device_operation_types.hpp"
@@ -16,7 +16,7 @@
 namespace ttnn::experimental::prim {
 
 struct HCSumReduceProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const HcSumReduceParams& operation_attributes, const HcSumReduceInputs& tensor_args, Tensor& output);
 };
 

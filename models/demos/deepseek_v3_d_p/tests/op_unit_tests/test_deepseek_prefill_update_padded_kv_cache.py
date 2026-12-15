@@ -25,12 +25,16 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
+from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK,
     MlaKvCacheFormat,
     create_sequence_cache_mesh_composer,
     init_kvpe_cache,
     init_mla_kv_cache,
+    is_tp_deduped_kv_cache,
+    striped_cache_to_host,
 )
 
 # MLA KVPE head dim (kv_lora_rank=512 + qk_rope_head_dim=64). The op is a pure page copy, so a
@@ -424,25 +428,43 @@ def test_update_padded_kv_cache_full_mesh_rejects_axis_topology(mesh_device, exp
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params",
+    "mesh_device, device_params, sp_axis",
     [
         pytest.param(
             (1, 4),
             torus_x_device_params(),
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 4), topology="ring"),
             id="torus-x-1x4",
         ),
         pytest.param(
             (2, 4),
             fabric2d_device_params(),
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-2x4",
         ),
         pytest.param(
             (8, 4),
             torus_xy_device_params(),
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -460,6 +482,7 @@ def test_update_padded_kv_cache_full_mesh_rejects_axis_topology(mesh_device, exp
 def test_update_padded_kv_cache_single_iteration_prefill(
     mesh_device,
     device_params,
+    sp_axis,
     config_name,
     num_users,
     num_layers,
@@ -480,7 +503,7 @@ def test_update_padded_kv_cache_single_iteration_prefill(
         pytest.skip("FP8_E4M3 is Blackhole-only")
     if is_ci_env or is_ci_v2_env:
         pytest.skip("CI runs only the small padded_partial case (multi-iteration); this is a subset of it")
-    sp_axis, tp_axis = 0, 1
+    tp_axis = 1 - sp_axis
     sp = mesh_device.shape[sp_axis]
     tile = ttnn.TILE_SIZE
 
@@ -584,6 +607,116 @@ def test_update_padded_kv_cache_single_iteration_prefill(
     logger.info(f"program cache entries: {mesh_device.num_program_cache_entries()}")
 
 
+@pytest.mark.parametrize(
+    "mesh_device, device_params, sp_axis",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half), SP on mesh axis 0: chip (s, t) holds stripe s*tp + t,
+        # the cache's row-major order.
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(),
+            0,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("cores", ["all", "sub_core_grids"])
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_tp_deduped_round_trip(mesh_device, device_params, sp_axis, cores):
+    """KV dedup round trip: write consecutive chunks of known tokens into a TP-deduped cache with
+    update_padded_kv_cache(tp_axis=...), read it back through striped_cache_to_host, undo the block-cyclic
+    layout, and require every written row at its natural position, bit-exact. Writer and host reader then
+    agree on the stripe order; test_mla_chunked_prefill's tp_sharded rows check
+    ring_mla's split-KV reads against the same writer. Also on a given set of cores (sub_core_grids: an offset
+    set of two ranges)."""
+    tp_axis = 1 - sp_axis
+    sub_core_grids = (
+        ttnn.CoreRangeSet([ttnn.CoreRange((1, 0), (3, 1)), ttnn.CoreRange((5, 5), (6, 5))])
+        if cores == "sub_core_grids"
+        else None
+    )
+    sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[tp_axis]
+    num_users, num_layers, num_chunks = 2, 2, 3
+    # Each SP chip takes chunk_local tokens of a chunk and keeps 1/tp of them, so a stripe's run is
+    # chunk_local / tp rows: two tiles here.
+    chunk_local = 2 * ttnn.TILE_SIZE * tp
+    chunk_global = chunk_local * sp
+    seq_len_cache = chunk_global * (num_chunks + 1)
+
+    kv_cache = init_kvpe_cache(
+        kvpe_cache_head_dim=KVPE_HEAD_DIM,
+        mesh_device=mesh_device,
+        seq_len=seq_len_cache,
+        mesh_shape=list(mesh_device.shape),
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=num_users * num_layers,
+        dtype=ttnn.bfloat8_b,
+        layout=ttnn.TILE_LAYOUT,
+        tp_axis=tp_axis,
+    )
+    assert is_tp_deduped_kv_cache(kv_cache, tuple(mesh_device.shape))
+
+    shard_dims = [None, None]
+    shard_dims[sp_axis] = 2  # the chunk split over SP, replicated over TP, as MLA's kvpe output is
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
+    concat_dims = [None, None]
+    concat_dims[sp_axis], concat_dims[tp_axis] = 2, 1
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=tuple(concat_dims), mesh_shape=mesh_device.shape)
+
+    torch.manual_seed(0)
+    expected = {}
+    for u in range(num_users):
+        for l in range(num_layers):
+            written = []
+            for c in range(num_chunks):
+                chunk = torch.randn(1, 1, chunk_global, KVPE_HEAD_DIM, dtype=torch.bfloat16)
+                tt_input = _make_input(chunk, ttnn.bfloat8_b, ttnn.TILE_LAYOUT, mesh_device, mapper)
+                # The reference is the input read back, through the same bfp8 encode the cache applies.
+                written.append(ttnn.to_torch(tt_input, mesh_composer=composer).to(torch.bfloat16)[0, 0])
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    kv_cache,
+                    tt_input,
+                    slot_idx=u,
+                    layer_idx=l,
+                    num_layers=num_layers,
+                    kv_actual_global=c * chunk_global,
+                    cluster_axis=sp_axis,
+                    tp_axis=tp_axis,
+                    sub_core_grids=sub_core_grids,
+                )
+                ttnn.deallocate(tt_input)
+            expected[(u, l)] = torch.cat(written, dim=0)
+    ttnn.synchronize_device(mesh_device)
+
+    # Stripe order (chip (s, t) -> stripe s*tp + t), then block-cyclic over sp*tp stripes to natural order.
+    stripes = striped_cache_to_host(kv_cache, mesh_device, sp_axis).to(torch.bfloat16)
+    natural = torch.empty_like(stripes)
+    natural[:, blockcyclic_positions(sp * tp, chunk_global, seq_len_cache)] = stripes
+    for u in range(num_users):
+        for l in range(num_layers):
+            got = natural[u * num_layers + l, : num_chunks * chunk_global]
+            assert torch.equal(got, expected[(u, l)]), (
+                f"sp_axis={sp_axis} user {u} layer {l}: {torch.count_nonzero(got != expected[(u, l)]).item()} "
+                f"elements differ from the tokens written"
+            )
+
+
 def _rotated_chip_positions(kv_actual, sp, chunk_local):
     """Global token position carried by each chip-local input row after the op's KV-pad-aware
     rotation, mirroring the writer kernel's update_idxt math. positions[c][r] is the global
@@ -609,19 +742,23 @@ def _rotated_chip_positions(kv_actual, sp, chunk_local):
 
 
 @pytest.mark.parametrize(
-    "mesh_device",
+    "mesh_device, sp_axis",
     [
         pytest.param(
-            (2, 2), marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 2), topology="mesh-2x2"), id="2x2"
+            (2, 2), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 2), topology="mesh-2x2"), id="2x2"
         ),
         pytest.param(
-            (2, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"), id="2x4"
+            (2, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"), id="2x4"
         ),
         pytest.param(
-            (8, 4), marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), id="8x4"
+            (8, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), id="8x4"
+        ),
+        # One 4x4 prefill stage (a Galaxy tray half): the cache's sequence is split over mesh axis 0.
+        pytest.param(
+            (4, 4), 0, marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), id="4x4"
         ),
     ],
-    indirect=True,
+    indirect=["mesh_device"],
 )
 @pytest.mark.parametrize("dtype, layout", DTYPE_LAYOUT_CASES, ids=DTYPE_LAYOUT_IDS)
 @pytest.mark.parametrize(
@@ -636,6 +773,7 @@ def _rotated_chip_positions(kv_actual, sp, chunk_local):
 @pytest.mark.timeout(0)
 def test_update_padded_kv_cache_multi_iteration_prefill(
     mesh_device,
+    sp_axis,
     config_name,
     num_users,
     num_layers,
@@ -664,7 +802,7 @@ def test_update_padded_kv_cache_multi_iteration_prefill(
         pytest.skip("FP8_E4M3 is Blackhole-only")
     if (is_ci_env or is_ci_v2_env) and not (config_name == "small" and scenario == "padded_partial"):
         pytest.skip("CI runs only the small padded_partial case; the others are subsets of it")
-    sp_axis, tp_axis = 0, 1
+    tp_axis = 1 - sp_axis
     sp = mesh_device.shape[sp_axis]
     tile = ttnn.TILE_SIZE
     C = new_isl_tiles_per_dev * tile  # per-device chunk (physical, fixed every iter)
@@ -1453,7 +1591,28 @@ def test_update_padded_kv_cache_input_row_window_rejects(mesh_device, expect_err
 
 # KV dedup: the op gets a TP-REPLICATED input and each chip persists only its own 1/tp window, so the two
 # mesh axes linearize into one block-cyclic axis of sp*tp with per-chip chunk Cl = chunk_local/tp.
-@pytest.mark.parametrize("mesh_device", [(1, 4), (2, 2), (2, 4)], ids=["1x4", "2x2", "2x4"], indirect=True)
+# With fabric up the op runs one program for the mesh, else one per chip; both must match the reference.
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param((1, 4), {}, id="1x4"),
+        pytest.param((2, 2), {}, id="2x2"),
+        pytest.param((2, 4), {}, id="2x4"),
+        pytest.param(
+            (2, 4),
+            fabric2d_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="fabric2d-2x4",
+        ),
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        ),
+    ],
+    indirect=True,
+)
 @pytest.mark.parametrize("dtype, layout", DTYPE_LAYOUT_CASES, ids=DTYPE_LAYOUT_IDS)
 @pytest.mark.parametrize(
     "config_name, num_users, num_layers, cl_tiles_per_dev, cache_tokens_per_dev",
@@ -1639,28 +1798,57 @@ def test_update_padded_kv_cache_tp_sharded(
     logger.info(f"program cache entries: {mesh_device.num_program_cache_entries()}")
 
 
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (2, 4),
+            fabric2d_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="fabric2d-2x4",
+        ),
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        ),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("dtype, layout", DTYPE_LAYOUT_CASES, ids=DTYPE_LAYOUT_IDS)
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_on_offset_submesh(mesh_device, dtype, layout):
+    """Bottom half of the box: fabric chip ids are not the submesh's row-major order. Bit-exact."""
+    rows, cols = mesh_device.shape
+    submesh = mesh_device.create_submesh(ttnn.MeshShape(rows // 2, cols), offset=ttnn.MeshCoordinate(rows // 2, 0))
+    test_update_padded_kv_cache_tp_sharded(
+        submesh, "small", 2, 3, 2, 512, "padded_partial", dtype, layout, False, False
+    )
+
+
 @pytest.mark.parametrize("mesh_device", _full_mesh_update_cases(), indirect=True)
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 1048576}], indirect=True)
 @pytest.mark.parametrize("use_metadata", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("tp_dedup", [False, True], ids=["sp", "sp_tp"])
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("cache_format", ["bf16", "fp8_rm", "fp8_tile"])
+@pytest.mark.parametrize("cache_format", ["bf16", "scaled_fp8"])
 @pytest.mark.parametrize("use_valid", [False, True], ids=["full", "clamped"])
 def test_update_padded_kv_cache_split_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid):
     _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid)
 
 
 def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid, chunk_local=None):
-    """Fused tiled-input writes match the packed path across slots, rotated starts and partial chunks.
+    """Fused tiled-input writes match the packed path across slots, rotated starts and partial chunks. A scaled-FP8
+    cache is written by the quantizing path, against per_token_cast_to_fp8 + pack_scaled_fp8_kv_cache.
 
     Two calls use different buffers and scalar/metadata bindings with the same cached program.
     The metadata variant additionally replays a trace after replacing its start/slot/end values.
     """
-    scaled_fp8 = cache_format != "bf16"
+    scaled_fp8 = cache_format == "scaled_fp8"
     if scaled_fp8 and not is_blackhole():
         pytest.skip("scaled FP8 cache requires Blackhole")
     sp, tp = mesh_device.shape
-    # FP8 copies assign several rows per core, exercising CB wraparound.
     chunk_local = chunk_local or (256 if scaled_fp8 else 64) * tp
     stripe = chunk_local // tp if tp_dedup else chunk_local
     cache_local = stripe * 4
@@ -1690,25 +1878,8 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
             source = torch.randn(1, 1, sp * chunk_local, 576, dtype=torch.bfloat16)
             latent = _make_input(source[..., :512].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
             rope = _make_input(source[..., 512:].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
-            scales = None
             if scaled_fp8:
-                latent_tile, rope_tile = latent, rope
-                latent_rm = ttnn.to_layout(latent, ttnn.ROW_MAJOR_LAYOUT)
-                latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-                    latent_rm, round_scale_to_power_of_two=True
-                )
-                rope = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
-                packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent, scales, rope)
-                if cache_format == "fp8_tile":
-                    direct_latent, direct_scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-                        latent_tile, round_scale_to_power_of_two=True
-                    )
-                    for direct, baseline in [(direct_latent, latent), (direct_scales, scales)]:
-                        assert torch.equal(
-                            ttnn.to_torch(direct, mesh_composer=composer).view(torch.uint8),
-                            ttnn.to_torch(baseline, mesh_composer=composer).view(torch.uint8),
-                        )
-                    latent, scales, rope = direct_latent, direct_scales, rope_tile
+                packed = _packed_scaled_fp8(latent, rope)
             else:
                 packed = _make_input(source, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh_device, mapper)
             kwargs = dict(layer_idx=1, num_layers=num_layers, cluster_axis=0, tp_axis=1 if tp_dedup else None)
@@ -1731,7 +1902,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     start_t,
                     valid_global=valid_t if use_valid else None,
                     rope=rope,
-                    scales=scales,
                     **kwargs,
                 )
             else:
@@ -1742,7 +1912,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     kv_actual_global=start,
                     valid_global=valid if use_valid else None,
                     rope=rope,
-                    scales=scales,
                     **kwargs,
                 )
             assert torch.equal(
@@ -1758,7 +1927,6 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                 start_t,
                 valid_global=valid_t if use_valid else None,
                 rope=rope,
-                scales=scales,
                 **kwargs,
             )
             ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
@@ -1789,12 +1957,12 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 1048576}], indirect=True)
 @pytest.mark.timeout(0)
 def test_update_padded_kv_cache_tiled_fp8_wraparound(mesh_device):
-    """Assign three 32-token blocks per core so both staging and untilize CBs wrap."""
+    """Assign three 32-token tile rows (twelve quantize units) per core so the staging CBs wrap."""
     if not is_blackhole():
         pytest.skip("scaled FP8 cache requires Blackhole")
     grid = mesh_device.compute_with_storage_grid_size()
     chunk_local = 32 * 3 * grid.x * grid.y * mesh_device.shape[1]
-    _check_split_cache_inputs(mesh_device, True, True, "fp8_tile", True, chunk_local)
+    _check_split_cache_inputs(mesh_device, True, True, "scaled_fp8", True, chunk_local)
 
 
 @pytest.mark.parametrize("mesh_device", [pytest.param((2, 2), id="2x2")], indirect=True)
@@ -1818,11 +1986,6 @@ def test_update_padded_kv_cache_split_rejects_transposed_tiles(mesh_device, scal
         return ttnn.to_device(tensor, mesh_device)
 
     latent, rope = upload(512), upload(64)
-    scales = None
-    if scaled_fp8:
-        latent, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-            latent, round_scale_to_power_of_two=True
-        )
     cache = init_kvpe_cache(
         kvpe_cache_head_dim=656 if scaled_fp8 else 576,
         mesh_device=mesh_device,
@@ -1833,11 +1996,161 @@ def test_update_padded_kv_cache_split_rejects_transposed_tiles(mesh_device, scal
         dtype=ttnn.fp8_e4m3 if scaled_fp8 else ttnn.bfloat16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
     )
-    kwargs = dict(slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=0, scales=scales)
+    kwargs = dict(slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, cluster_axis=0)
     # Warm the normal tile program first: a transpose must be rejected on cache hits too.
     ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, latent, rope=rope, **kwargs)
     with expect_error(RuntimeError, "ordinary face order"):
         ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, latent, rope=upload(64, True), **kwargs)
-    if not scaled_fp8:
-        with expect_error(RuntimeError, "ordinary face order"):
-            ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, upload(512, True), rope=rope, **kwargs)
+    with expect_error(RuntimeError, "ordinary face order"):
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(cache, upload(512, True), rope=rope, **kwargs)
+
+
+def _packed_scaled_fp8(latent, rope):
+    """Scaled-FP8 cache rows for TILE BF16 latent and RoPE, the unfused way: per_token_cast_to_fp8 with power-of-two
+    scales, then pack_scaled_fp8_kv_cache (DRAM, ROW_MAJOR), for a plain page copy into the cache."""
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+        ttnn.to_layout(latent, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram),
+        memory_config=dram,
+        round_scale_to_power_of_two=True,
+    )
+    rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+    packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent_fp8, scales, rope_rm)
+    for t in (latent_fp8, scales, rope_rm):
+        ttnn.deallocate(t)
+    return packed
+
+
+def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
+    """Raw cache bytes in stripe order (a TP-deduped cache) or concatenated over SP (TP-replicated)."""
+    if tp_axis is not None:
+        host = striped_cache_to_host(cache, mesh_device, sp_axis)
+    else:
+        host = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
+    return host.contiguous().view(torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, sp_axis, tp_axis",
+    [
+        pytest.param(
+            (1, 1),
+            0,
+            None,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="mesh-1x1"),
+            id="1x1",
+        ),
+        pytest.param(
+            (2, 4),
+            0,
+            1,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            id="2x4-tp1",
+        ),
+    ],
+    indirect=["mesh_device"],
+)
+# c10240 puts several units on a core, some starting a tile row (RoPE) mid-core; its inputs live in DRAM.
+@pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
+@pytest.mark.parametrize("path", ["scalar", "metadata"])
+@pytest.mark.parametrize("clamp", [False, True], ids=["full", "clamped"])
+# dispatch: MLA's dispatch sub-device (the top rows), where cores that split a row each write 4-byte fields into its
+# shared scale field.
+@pytest.mark.parametrize("cores", ["all", "dispatch"])
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_quantizing_write_matches_cast(
+    mesh_device, sp_axis, tp_axis, chunk_local, path, clamp, cores
+):
+    """A BF16 latent written into a scaled-FP8 cache is quantized by the op itself. Its cache rows must equal,
+    byte for byte, per_token_cast_to_fp8(round_scale_to_power_of_two=True) + pack_scaled_fp8_kv_cache written
+    by a plain page copy, over consecutive chunks at aligned and unaligned starts, on the scalar and metadata
+    paths, with and without a valid_global clamp, on every worker core or on MLA's dispatch cores."""
+    if not is_blackhole():
+        pytest.skip("FP8_E4M3 is Blackhole-only")
+    sub_core_grids = (
+        dispatch_grids(mesh_device.compute_with_storage_grid_size(), chunk_local)[1] if cores == "dispatch" else None
+    )
+    input_memory_config = ttnn.DRAM_MEMORY_CONFIG if chunk_local > 640 else ttnn.L1_MEMORY_CONFIG
+    sp = mesh_device.shape[sp_axis]
+    tp = 1 if tp_axis is None else mesh_device.shape[tp_axis]
+    num_users, num_layers = 2, 2
+    chunk_global = sp * chunk_local
+    starts = [0, chunk_global, chunk_global + 3 * ttnn.TILE_SIZE]
+    cache_tokens_per_chip = 4 * chunk_global // (sp * tp)
+
+    def make_cache():
+        return init_mla_kv_cache(
+            cache_format=MlaKvCacheFormat.SCALED_FP8,
+            hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+            mesh_device=mesh_device,
+            seq_len=cache_tokens_per_chip * sp * tp,
+            mesh_shape=list(mesh_device.shape),
+            sp_axis=sp_axis,
+            num_kvpe_cache_layers=num_users * num_layers,
+            tp_axis=tp_axis,
+        ).storage
+
+    reference_cache, fused_cache = make_cache(), make_cache()
+    shard_dims = [None, None]
+    shard_dims[sp_axis] = 2  # the chunk split over SP, replicated over TP, as MLA's KV stem output is
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
+
+    def to_device(t):
+        return ttnn.from_torch(
+            t,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=input_memory_config,
+            mesh_mapper=mapper,
+        )
+
+    def scalar_tensor(value):
+        return ttnn.from_torch(
+            torch.tensor([value], dtype=torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    torch.manual_seed(23)
+    for user in range(num_users):
+        for layer in range(num_layers):
+            for start in starts:
+                # Per-token magnitudes spanning several binades exercise the power-of-two scales.
+                magnitude = torch.exp2(torch.randint(-12, 8, (1, 1, chunk_global, 1)).float())
+                latent = (torch.randn(1, 1, chunk_global, 512) * magnitude).to(torch.bfloat16)
+                latent[..., :7, :128] = 0  # all-zero blocks take the clamped scale
+                rope = torch.randn(1, 1, chunk_global, 64, dtype=torch.bfloat16)
+                tt_latent, tt_rope = to_device(latent), to_device(rope)
+                valid = start + chunk_global * 3 // 4 - 3 if clamp else None
+                if path == "metadata":
+                    meta = [scalar_tensor(user), scalar_tensor(start)]
+                    position = dict(valid_global=scalar_tensor(valid) if clamp else None)
+                else:
+                    meta = []
+                    position = dict(slot_idx=user, kv_actual_global=start, valid_global=valid)
+                common = dict(layer_idx=layer, num_layers=num_layers, cluster_axis=sp_axis, tp_axis=tp_axis)
+
+                packed = _packed_scaled_fp8(tt_latent, tt_rope)
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    reference_cache, packed, *meta, **position, **common
+                )
+                ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+                    fused_cache, tt_latent, *meta, **position, **common, rope=tt_rope, sub_core_grids=sub_core_grids
+                )
+                for t in (packed, tt_latent, tt_rope):
+                    ttnn.deallocate(t)
+    ttnn.synchronize_device(mesh_device)
+
+    expected = _cache_bytes(reference_cache, mesh_device, sp_axis, tp_axis)
+    got = _cache_bytes(fused_cache, mesh_device, sp_axis, tp_axis)
+    assert torch.count_nonzero(expected) > 0
+    mismatched_rows = (got != expected).any(dim=-1).nonzero()
+    assert mismatched_rows.numel() == 0, (
+        f"{mismatched_rows.shape[0]} cache rows differ from the cast + pack write; first at "
+        f"(slot, row) {mismatched_rows[0].tolist()}, byte columns "
+        f"{(got != expected)[tuple(mismatched_rows[0].tolist())].nonzero().flatten()[:16].tolist()}"
+    )

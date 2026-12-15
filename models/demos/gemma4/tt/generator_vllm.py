@@ -18,6 +18,7 @@ from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
+from models.common.hf_layer_type_attention import layer_type_attention
 from models.common.utility_functions import is_blackhole
 from models.demos.gemma4.config import gemma4_kv_bfp8_enabled
 from models.demos.gemma4.tt.attention import _RING_HEADROOM_BLOCK, SPEC_RING_HEADROOM_ENV
@@ -53,6 +54,9 @@ from models.demos.gemma4.tt.generator_trace import (
     trace_short_prefill_opt_in,
     warmup_gemma4_model_prefill,
 )
+from models.demos.gemma4.tt.kv_pair_shard import KV_PAIR_SHARD_ENV
+from models.demos.gemma4.tt.kv_pair_shard import PAIR as KV_PAIR
+from models.demos.gemma4.tt.kv_pair_shard import half_block_head_size, kv_pair_shard_enabled
 from models.demos.gemma4.tt.lane_prefill import (
     lane_kv_pool_blocks,
     lane_prefill_batched_enabled,
@@ -675,6 +679,27 @@ def lane_prefill_frame_tables(per_layer_tables, rounds, lane_slots, scratch_bloc
     return out
 
 
+def log_dram_headroom(mesh_device, when):
+    """``GEMMA4_LOG_DRAM=1``: one line per chip of ``mesh_device`` with its DRAM allocator state (``ttnn.get_memory_view``:
+    per-bank totals x banks), so the KV pool can be sized to what a served engine actually leaves free."""
+    if os.environ.get("GEMMA4_LOG_DRAM", "0") != "1":
+        return
+    try:
+        views = [("mesh (lockstep, per chip)", ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM))]
+    except Exception:  # noqa: BLE001 - diagnostics only: fall back to the chips one by one
+        views = [
+            (f"chip {i}", ttnn.get_memory_view(d, ttnn.BufferType.DRAM))
+            for i, d in enumerate(mesh_device.get_devices())
+        ]
+    for name, v in views:
+        gib = float(v.num_banks) / (1 << 30)
+        logger.info(
+            f"Gemma4 DRAM {when}: {name} total {v.total_bytes_per_bank * gib:.2f} GiB, allocated "
+            f"{v.total_bytes_allocated_per_bank * gib:.2f} GiB, free {v.total_bytes_free_per_bank * gib:.2f} GiB, "
+            f"largest contiguous free {v.largest_contiguous_bytes_free_per_bank * gib:.2f} GiB"
+        )
+
+
 class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCausalLM):
     """Gemma4 — hybrid attention (sliding-window + full).
 
@@ -715,6 +740,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         # align_num_cached_tokens_to_sdpa applies locally.
         "resumed_prefill_token_alignment": SDPA_CHUNK_ALIGN,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         # prefill_forward_text routes a nonzero start_pos to the chunked SDPA and
         # floors the offset to resumed_prefill_token_alignment, so a prompt split
         # across engine steps needs no new prefill code.
@@ -835,6 +861,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             self.model_capabilities = {
                 **self.model_capabilities,
                 "supports_sample_on_device": False,
+                "supports_device_grammar": False,
             }
             _tp = getattr(getattr(model0, "mesh_config", None), "tp", "?")
             logger.info(
@@ -907,9 +934,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             for batch in sorted(sizes):
                 # Drop sampling traces from the previous batch — they bind logits
                 # tensor identity/batch and will ValueError on the next size.
-                for m in self.model:
+                for i, m in enumerate(self.model):
                     sampling = getattr(m, "sampling", None)
-                    if sampling is not None and hasattr(sampling, "reset_trace"):
+                    # bucket-keyed sampling traces (GEMMA4_SAMPLING_TRACE) outlive the sweep: each bucket replays its own
+                    if sampling is not None and hasattr(sampling, "reset_trace") and not self._g4_sampling_trace_on(i):
                         sampling.reset_trace()
                 logger.info("Gemma4 vLLM: decode warmup batch_size={}", batch)
                 super().warmup_model_decode(
@@ -923,6 +951,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         finally:
             self._g4_decode_warmup_active = False
         self._decode_warmup_complete = True
+        if any(self._g4_sampling_trace_on(i) for i in range(len(self.model))):
+            # the sweep's lazily captured sampling traces (one per bucket and plain key) are this generator's, not
+            # strays: the baseline starts over at the level after them (retaken below for every captured key)
+            self._g4_trace_alloc_baseline = {}
         # Baseline for the decode-trace allocation guard: the level right after the captures, before
         # any request can leave a persistent allocation in the traces' scratch range.
         if enable_trace:
@@ -1801,11 +1833,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         The base ``HybridAttentionForCausalLM.get_kv_cache_spec`` assumes
         all layers share one ``head_size`` / ``num_kv_heads`` (only the
         sliding-vs-full *spec class* changes). That's true for Gemma3 but
-        not Gemma4: sliding layers use ``head_dim`` (256 on E2B/E4B),
-        full layers use ``global_head_dim`` (512). Sliding and full also
-        each have their own ``num_key_value_heads`` (with the full count
-        falling back to the sliding count when ``num_global_key_value_heads``
-        is unset). Emitting one uniform spec made the K tensor produced
+        not Gemma4: sliding layers use head dim 256, full layers 512, and
+        the two types have their own KV head counts (``layer_type_attention``
+        reads them; the full count falls back to the sliding count when the
+        config does not set it). Emitting one uniform spec made the K tensor produced
         by full-attention layers mismatch the cache shape and trip
         ``Last dim of input tensor must match last dim of cache tensor``
         in ``paged_update_cache``.
@@ -1832,11 +1863,8 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                 "'sliding_attention' per layer); none found on this model"
             )
 
-        sliding_kv_heads = text_config.num_key_value_heads
-        sliding_head_dim = text_config.head_dim
+        sliding_kv_heads, sliding_head_dim, full_kv_heads, full_head_dim = layer_type_attention(text_config)
         sliding_window = getattr(text_config, "sliding_window", None)
-        full_kv_heads = getattr(text_config, "num_global_key_value_heads", None) or sliding_kv_heads
-        full_head_dim = getattr(text_config, "global_head_dim", None) or sliding_head_dim
 
         tp = parallel_config.tensor_parallel_size
         sliding_kv_heads_per_dev = sliding_kv_heads // tp
@@ -1856,6 +1884,19 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                     f"sliding {sliding_kv_heads}x{sliding_head_dim}, mesh {mesh})"
                 )
             full_kv_heads_per_dev = (num // den) // tp
+        full_spec_head_size = full_head_dim
+        if kv_pair_shard_enabled():
+            # Pair-sharded global KV (tt/kv_pair_shard.py): each global KV head sits on exactly one chip pair, and
+            # each chip keeps half of every block's tokens; half the per-token bytes make vLLM's page-size
+            # unification give the global group 2x-token blocks over the same page bytes and the same shared pool.
+            mesh = max(1, (ttnn.get_num_devices() or 1) // max(1, parallel_config.data_parallel_size))
+            if not cls._HYBRID_KV_CACHE_GROUPS_ENABLED or mesh != KV_PAIR * full_kv_heads:
+                raise ValueError(
+                    f"{KV_PAIR_SHARD_ENV}=1 needs hybrid KV-cache groups and each global KV head on one chip pair "
+                    f"(hybrid groups {cls._HYBRID_KV_CACHE_GROUPS_ENABLED}, {full_kv_heads} global KV heads on "
+                    f"{mesh} devices per engine)"
+                )
+            full_spec_head_size = half_block_head_size(full_head_dim)
 
         dtype = (
             model_config.dtype
@@ -1903,7 +1944,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                 spec_per_layer[name] = FullAttentionSpec(
                     block_size=block_size,
                     num_kv_heads=full_kv_heads_per_dev,
-                    head_size=full_head_dim,
+                    head_size=full_spec_head_size,
                     dtype=dtype,
                 )
             else:
@@ -2168,6 +2209,10 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         else:
             nkv_local = max(1, int(cfg.num_key_value_heads) // tp)
         full_block_size = int(effective_block_size(cache, int(cfg.head_dim), nkv_local))
+        if kv_pair_shard_enabled() and full_idx in model._kv_pair_shard_layers:
+            # GEMMA4_KV_PAIR_SHARD: a column of the group's table is a logical block, PAIR device pages (the
+            # layer fills through its per-chip write table, never this one)
+            full_block_size *= KV_PAIR
         return full_pt, full_block_size
 
     def _prefill_user_chunk_plan(self, tokens, kwargs):
@@ -2583,6 +2628,8 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                 except (AttributeError, TypeError):  # a cache object without a shape: keep the declared size
                     bs = default
                 # a ValueError (a view the paged ops cannot address) propagates, as on the demo path
+            if kv_pair_shard_enabled() and i in self.model[0]._kv_pair_shard_layers:
+                bs *= KV_PAIR  # GEMMA4_KV_PAIR_SHARD: a column is a logical block (PAIR device pages)
             sizes.append(bs)
         return sizes
 
@@ -5689,6 +5736,8 @@ class Gemma4DFlashContractForCausalLM(Gemma4SpecContractBase, Gemma4DFlashBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # The TT sampler represents at most 32 candidates. Use host sampling
         # for sampled contract requests that ask for a wider top_k.
         "max_device_top_k": 32,
@@ -7004,6 +7053,8 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # Sampling routes exactly as on the plain class: no ``max_device_top_k``
         # and no ``supports_device_penalties`` pin, so the runner device-samples
         # a penalised or wide-top_k request here as the plain entry does (the
@@ -7239,7 +7290,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         self._mtp_row_needs_logits = {}
         self._mtp_step_tables = None  # (page_table, page_tables_per_layer, kv_cache) of the latest decode step
         self._mtp_installed_tables = None  # the per-layer record tables last handed to the decoder
-        self._mtp_installed_keys = None  # (storage, version, shape, dtype) of the tables they were cloned from
         self._mtp_decline_logged = None
         # Proposals the runner committed past before verifying them (contract s.4d: an ordinary decode
         # submitted before the proposal was published drops it rather than verifying it).
@@ -7319,6 +7369,7 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
             self._mtp_prepare(kwargs.get("kv_cache"), kwargs.get("num_blocks"))
         self._mtp_capture()
         self._mtp_measure_costs(kwargs)
+        log_dram_headroom(self.mesh_device, "after the traced decode warmup")
         return out
 
     def _mtp_prepare(self, kv_cache, num_blocks):
@@ -7541,7 +7592,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         self._mtp_last_replay = None
         self._mtp_step_tables = None
         self._mtp_installed_tables = None
-        self._mtp_installed_keys = None
         self._mtp_plain_epoch = 0
         self._mtp_slot_epoch = {}
         self._spec_costs = None
@@ -8031,18 +8081,10 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
             flat[i] = full[r].to(torch.int32)
         return flat
 
-    @staticmethod
-    def _mtp_table_key(table):
-        """What identifies a host table's content without reading it: its storage, in-place version, shape and
-        dtype (a view shares its base's version counter, so a block appended in place changes the key)."""
-        if table is None:
-            return None
-        return (table.data_ptr(), int(table._version), tuple(table.shape), str(table.dtype))
-
     def _mtp_remember_tables(self, layers):
         """Keep what the decoder was handed: one clone per distinct table object (the layers of a KV group share
-        one host table) and each layer's key, so the next step's check is a key compare per layer and at most one
-        content compare per distinct object. Cloning every layer cost 48 x 512 KB a refresh at 32 rows."""
+        one host table), so the next check compares each distinct pair once. Cloning every layer cost 48 x 512 KB
+        a refresh at 32 rows."""
         clones = {}
         kept = []
         for table in layers:
@@ -8054,28 +8096,21 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
                 clone = clones[id(table)] = table.clone()
             kept.append(clone)
         self._mtp_installed_tables = kept
-        self._mtp_installed_keys = [self._mtp_table_key(table) for table in layers]
 
     def _mtp_tables_changed(self, layers):
-        """Whether the step's per-layer tables differ from the ones last handed to the decoder: a layer whose
-        table is the same storage at the same version is unchanged without a read; a new object is compared
-        once per distinct (old, new) pair (every layer of a KV group shares one table, so 48 layers cost two or
-        three compares, not 48); when nothing changed the new objects' keys are kept for the next step."""
+        """Whether the step's per-layer tables differ from the ones last handed to the decoder, by content: each
+        distinct (installed, new) table pair is compared once (every layer of a KV group shares one table, so 48
+        layers cost two or three compares, not 48). Nothing short of the content says a table is unchanged: a
+        step's tables are released with the step, so a later table can sit in the same storage at the same
+        version, and vLLM writes its block tables through numpy, which moves no tensor version."""
         previous = self._mtp_installed_tables
         if previous is None or len(previous) != len(layers):
             return True
-        keys = self._mtp_installed_keys or []
-        new_keys = []
         compared = {}
-        for i, (a, b) in enumerate(zip(previous, layers)):
+        for a, b in zip(previous, layers):
             if a is None or b is None:
                 if (a is None) != (b is None):
                     return True
-                new_keys.append(None)
-                continue
-            key = self._mtp_table_key(b)
-            new_keys.append(key)
-            if i < len(keys) and keys[i] == key:
                 continue
             pair = (id(a), id(b))
             same = compared.get(pair)
@@ -8084,7 +8119,6 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
                 compared[pair] = same
             if not same:
                 return True
-        self._mtp_installed_keys = new_keys
         return False
 
     def _mtp_decline_step(self, rows, k, live, reason, log=True, sessions=None):
