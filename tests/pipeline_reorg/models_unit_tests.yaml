@@ -1162,7 +1162,7 @@
   model_family: Qwen3-TTS
   skus:
     wh_n150:
-      timeout: 10
+      timeout: 13
       tier: 2
     bh_p150:
       timeout: 10
