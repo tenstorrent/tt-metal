@@ -160,8 +160,9 @@ struct MoePackRowsDeviceOperation {
     struct operation_attributes_t {
         uint32_t split_heads = 0;
         bool first_only = false;  // with split_heads: only the first part (heads [0, split_heads))
-        static constexpr auto attribute_names = std::forward_as_tuple("split_heads", "first_only");
-        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only); }
+        bool noc_copy = false;    // the tile -> row reorder as 32-byte NoC writes within the core (MOE_PACK_NOC=1)
+        static constexpr auto attribute_names = std::forward_as_tuple("split_heads", "first_only", "noc_copy");
+        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only, noc_copy); }
     };
     struct tensor_args_t {
         Tensor x;

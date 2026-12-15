@@ -120,9 +120,14 @@ class Layer:
         self.w_gate = weight([g, HIDDEN // BLOCK, D, BLOCK], D, 1)
         self.w_up = weight([g, HIDDEN // BLOCK, D, BLOCK], D, 2)
         self.w_down = weight([g, HIDDEN, D], HIDDEN, 3)
+        lp = os.environ.get("MOE_LAYER_LP") == "1"  # the low-precision path: bf8 expert weights, LoFi
+        if lp:
+            self.w_gate, self.w_up, self.w_down = (
+                ttnn.typecast(w, ttnn.bfloat8_b) for w in (self.w_gate, self.w_up, self.w_down)
+            )
         self.compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=ttnn.MathFidelity.LoFi if lp else ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
@@ -222,7 +227,10 @@ class Layer:
         )
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
-    def index_gather_rows(self, ids_all, x):
+    def index_gather_rows(self, ids_all, x, num_workers_per_link=None):
+        hyper = self.ccl.get_ag_hyperparams(x.shape)
+        if num_workers_per_link is not None:
+            hyper["num_workers_per_link"] = num_workers_per_link
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
             self.table,
@@ -236,7 +244,7 @@ class Layer:
             topology=self.ccl.topology,
             ring_size=self.ring,
             experts_per_device=EXPERTS // self.ring,
-            **self.ccl.get_ag_hyperparams(x.shape),
+            **hyper,
         )
         return index, x_all
 
@@ -266,7 +274,14 @@ class Layer:
         return self.reduce_scatter(self.combine(y, index, w_all))
 
     def layer_split_front(
-        self, x, split=1, num_workers_per_link=2, fuse_back=False, gather_routing=False, pack_rest=False
+        self,
+        x,
+        split=1,
+        num_workers_per_link=2,
+        fuse_back=False,
+        gather_routing=False,
+        pack_rest=False,
+        index_workers=None,
     ):
         """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index.
         gather_routing: the routing's all-gather in the router's program (fused top-k); pack_rest (with it): the
@@ -283,7 +298,7 @@ class Layer:
             x_first, x_rest = ops.moe_pack_rows_split(x, split)
             routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
             routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
-        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest, index_workers)
         y = self.experts(x_first_all, index, x_tail=x_rest_all)
         if fuse_back:
             return self.combine_reduce_scatter(y, index, routing_all)
@@ -443,6 +458,23 @@ VARIANTS = {
     "split_fuse_pr": lambda layer, x: layer.layer_split_front(
         x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True
     ),
+    # split_fuse with 6 all-gather workers a link for x[1:] (with the index)
+    "split_fuse_w6": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, index_workers=6
+    ),
+    # split_fuse with moe_pack_rows' reorder as NoC writes (MOE_PACK_NOC=1)
+    "split_fuse_pn": with_env(
+        {"MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    # all of the front's switches: fused top-k, routing and x[1:]'s packing in the router's program, NoC packing,
+    # 6 workers a link for x[1:]
+    "split_fuse_best": with_env(
+        {"MOE_PACK_NOC": "1"},
+        lambda layer, x: layer.layer_split_front(
+            x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True, index_workers=6
+        ),
+    ),
 }
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
@@ -471,8 +503,9 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_ft",
         "split_fuse,split_fuse_ft,split_fuse_rg",
         "split_fuse,split_fuse_ft,split_fuse_rg,split_fuse_pr",
+        "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_w6,split_fuse_pn,split_fuse_best",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg", "front_pr"],
+    ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg", "front_pr", "frontab"],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -510,6 +543,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     if variants == "base":
         stages = layer.stage_times()
+    elif "split_fuse_best" in names:  # an A/B of layer times only (rounds interleaved by the job)
+        stages = {}
     elif "split_fuse_ft" in names:
         stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)
     else:

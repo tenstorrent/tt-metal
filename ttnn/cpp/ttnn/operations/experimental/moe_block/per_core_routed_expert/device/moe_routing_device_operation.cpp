@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <optional>
 #include <string>
 #include <utility>
@@ -1155,6 +1157,7 @@ ProgramDescriptor MoePackRowsDeviceOperation::create_descriptor(
             {"grid_y", grid.grid_y},
             {"risc", risc},
             {"split_units", split_units},
+            {"noc_copy", op.noc_copy ? 1u : 0u},
         };
         auto k = risc == 0 ? kernel("moe_pack_rows.cpp", grid, named, ReaderConfigDescriptor{})
                            : kernel("moe_pack_rows.cpp", grid, named, WriterConfigDescriptor{});
@@ -1239,8 +1242,13 @@ ttnn::Tensor moe_routed_combine(
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads, bool first_only) {
     using Op = pc::MoePackRowsDeviceOperation;
+    const char* noc = std::getenv("MOE_PACK_NOC");  // read per call; an op attribute (in the program hash)
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.split_heads = split_heads, .first_only = first_only}, Op::tensor_args_t{.x = x});
+        Op::operation_attributes_t{
+            .split_heads = split_heads,
+            .first_only = first_only,
+            .noc_copy = noc != nullptr && std::string_view(noc) == "1"},
+        Op::tensor_args_t{.x = x});
 }
 
 }  // namespace ttnn::prim
