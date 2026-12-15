@@ -2017,6 +2017,55 @@
   },
   "waiting": null
  },
+ "LD.1": {
+  "attempts": 1,
+  "duration_s": 523.6,
+  "history": [
+   {
+    "reused": [
+     "LD.1#test_determinism"
+    ],
+    "s": 1556.8,
+    "status": "FAIL",
+    "t": "2026-12-15T20:25:21"
+   },
+   {
+    "status": "STOPPED",
+    "t": "2026-12-15T20:25:21"
+   },
+   {
+    "reused": [
+     "LD.1#test_determinism",
+     "LD.1#test_packed_walls"
+    ],
+    "s": 523.6,
+    "status": "PASS",
+    "t": "2026-12-15T20:35:13"
+   }
+  ],
+  "last_run": "2026-12-15T20:35:10",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/LD.1.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "LD.1#test_determinism",
+    "LD.1#test_packed_walls"
+   ],
+   "units": {
+    "LD.1#test_determinism": "64d468a5e14d22ed",
+    "LD.1#test_packed_walls": "89d3df09847386d8",
+    "LD.1#test_skip_positions": "cdfa73a06a864bd3"
+   }
+  },
+  "started": "2026-12-15T20:26:25",
+  "status": "PASS",
+  "units": {
+   "LD.1#test_determinism": "PASS",
+   "LD.1#test_packed_walls": "PASS",
+   "LD.1#test_skip_positions": "PASS"
+  }
+ },
  "LF.1": {
   "agent": {
    "defs": {
