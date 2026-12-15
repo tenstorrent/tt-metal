@@ -523,3 +523,46 @@ Exact next step (the wake):
 5. E_D = RMS(v_D - A), E_R = RMS(v_R - A) in float64; the two inequalities of the contract; `ROWS voice matched ref:`
    note and the same to ltx-rt-mac (`ttp note --reply e507442db34a726d`, at most 1000 characters, the box, tree
    commit, device set, AICLK, `[Authored by AI]`).
+
+## 16:55 PST 12-14 (run 7556, after the 3rd compaction)
+
+Done in this run (steps 2 and 3 of the list above):
+- Job 383 on yyz2-d30u08 (through its broker): ran 16:31:44-16:33:25 PST 12-14, 102 s, rc 0, AICLK 800 MHz on 32
+  chips at start and end, host load 6.78 -> 4.89, QUIET clean: yes. TIME note posted (twice by mistake; not again).
+  Box hours booked.
+- Dump pulled to `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/p1/dump/` (71 of 71 sha256 OK;
+  `meta.json` `complete: true`; tree 0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8, build `build-a29b7b89691c`).
+  The flag `"loaded modules at the end equal the bound sources": false`: 0 of 56 identity fields differ and all 206
+  bound source files re-hash equal on the box, so no bound file changed; the whole-dictionary comparison most likely
+  flipped because modules were imported after the bind (not proven which).
+- Cross-check against job 259 (`xcheck1870p.py`, result `job-dump/p1/xcheck-259.json`): no mismatch among the shared
+  items (6 arrays and 8 index files bit-equal; 8 velocity hashes, 8 prefix hashes, both request hashes). Job 259's
+  sham / Z-only hashes have no partner (none run: cap 2). Regression cross-check only, never proof of job 259's
+  prompt bytes.
+- Relations of the dump, verified on blx04 (fp32 files):
+  `D-in-v == R-in-v == bf16(request-video-rows[2016:])`, `D-in-a == R-in-a == bf16(request-audio-rows[510:])`,
+  `cond-video-short[:2016] == bf16(request-video-rows[:2016])` (rest zero), `{D,R}-voice-consumed == bf16(voice-fed)`,
+  `D-voice-fed == request-audio-rows[:510]`; R-voice-fed against the request's head: rel RMS 0.02834, cos 0.999608.
+  Old CPU forward (`ref-flv-s42/forward00.pt`): `x` head (endpoint rows) against the request: rel RMS 0.01305
+  (CPU picture encode against the device's), tail equal (same noise); `xa` tail equal; R-voice-consumed against old
+  `xa` head: rel RMS 0.001656 (the bf16 cast).
+- Row order of the authors' forward: `hidden_states` [1, 74592, 96] = endpoint rows (2016) then target video rows
+  (72576); `audio_hidden_states` [1, 1320, 32] = voice rows (510) then target audio rows (810). Time levels of the
+  dump (`meta.arms.<arm>.levels[0]`) equal the pipeline's own `timestep` / `r` to float32.
+
+Design of the matched forward 0 (step 4; being written now):
+- `ref1870.py --match-dump DIR --match-arm R`: at the first call of the transformer the kwargs are replaced by the
+  dump's state (`hidden_states` = cat(cond-video-short[:2016], R-in-v), `audio_hidden_states` =
+  cat(R-voice-consumed, R-in-a), `encoder_hidden_states` = prompt-embeds-v0[:, :2293], the five layout arrays, the
+  device's time levels), with guards (cos against the pipeline's own tensors; the bf16 relations) and
+  `matched-start.json` before the forward; then one forward, `matched-forward00.pt` + `matched.json`, exit. No
+  forward 2-6, no decode.
+- Job script mode `MATCH=R` (`OUT=$T/ref-match-R-s42`, dump staged to `$T/dump-p1`).
+- Box read at 17:00 PST: yyz2-d26u08 load 61, 301 GB available, tasks 1841 (CPUs 8-31) and 1917 (0,3-7 + siblings)
+  render there, another project's pytest on 0-63; free thread ids 40-63 (siblings of task 1841's cores). It alone has
+  the rig. yyz2-c31u02: tasks 1895 / 1917 hold the cores, "nothing new there before Quad's free note".
+  yyz2-c21u08: no room. Pick: yyz2-d26u08 CPUs 40-63, 24 threads, nice 19 (shares physical cores with task 1841's
+  render; say so in the note).
+
+Next, in order: write the option and the job mode; stage; start detached; confirm the guards passed; note with box
+and CPUs; obligation progress; commit; hand off `waiting` on the detach check. After the forward: step 5.
