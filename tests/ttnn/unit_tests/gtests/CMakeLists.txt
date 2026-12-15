@@ -225,5 +225,23 @@ add_executable(unit_tests_ttnn_mock_allocator)
 target_sources(unit_tests_ttnn_mock_allocator PRIVATE ${UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES})
 setup_ttnn_test_target(unit_tests_ttnn_mock_allocator)
 
+# unit_tests_ttnn_command_list_symptoms
+#
+# What goes wrong today when a command list is replayed by someone who has only the command list. Half of its tests
+# fail by design, so it is not a CI target.
+
+add_executable(unit_tests_ttnn_command_list_symptoms)
+target_sources(unit_tests_ttnn_command_list_symptoms PRIVATE ${UNIT_TESTS_TTNN_COMMAND_LIST_SYMPTOMS_SOURCES})
+setup_ttnn_test_target(unit_tests_ttnn_command_list_symptoms)
+# These use Metalium only: keep the TTNN headers of the precompiled header out of them.
+set_source_files_properties(
+    command_list_symptoms/metal_programs.cpp
+    command_list_symptoms/record_metal.cpp
+    command_list_symptoms/replay_side.cpp
+    PROPERTIES
+        SKIP_PRECOMPILE_HEADERS
+            ON
+)
+
 add_subdirectory(multiprocess)
 add_subdirectory(udm)

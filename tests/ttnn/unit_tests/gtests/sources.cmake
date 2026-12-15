@@ -144,6 +144,15 @@ set(TEST_CCL_MULTI_CQ_MULTI_DEVICE_SOURCES multi_thread/test_ccl_multi_cq_multi_
 
 set(UNIT_TESTS_TTNN_EMITC_SOURCES emitc/test_sanity.cpp)
 
+# Failing by design: see command_list_symptoms/test_symptoms.cpp.
+set(UNIT_TESTS_TTNN_COMMAND_LIST_SYMPTOMS_SOURCES
+    command_list_symptoms/metal_programs.cpp
+    command_list_symptoms/record_metal.cpp
+    command_list_symptoms/record_ttnn.cpp
+    command_list_symptoms/replay_side.cpp
+    command_list_symptoms/test_symptoms.cpp
+)
+
 set(UNIT_TESTS_TTNN_MOCK_ALLOCATOR_SOURCES
     test_query_op_constraints_mock_device.cpp
     test_matmul_model_mock_device.cpp
