@@ -923,8 +923,9 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
         const uint32_t value = (*address + word.offset) >> word.shift;
         stage(target, ttsl::Span<const uint32_t>(&value, 1));
     }
-    // Moving one side of a pipe without the other hangs the replay, so a sender or receiver that has its other side in
-    // this list before the call must have it after. A recorded Tensor prefetcher request is a sender.
+    // A pipe with one side only hangs the replay. So if a sender's pipe has a receiver in this list before the call,
+    // its pipe after the call must have one too, and likewise for a receiver and a sender. Any one will do, not only
+    // the one it was recorded with. A recorded Tensor prefetcher request is a sender.
     if (!staged_pipes.empty()) {
         struct Side {
             std::string name;

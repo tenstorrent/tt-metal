@@ -52,12 +52,20 @@ struct CmdListAdvancedParameters {
  * 1. The new pipe has the recorded pipe's sender, receivers, ring size, entry size and credit lanes.
  * 2. Pipes that share an address in a recorded program (one space or relay DFB) are all command-list parameters and
  *    move in the same call, to pipes that share that address too.
- * 3. The call takes no pipe's other side away. A recorded sender (a program or a Tensor prefetcher request) or
- *    receiver that shares its pipe with the other side in this list before the call must share one after it, or the
- *    replay would hang. This covers every recorded program, command-list parameter or not.
+ * 3. No pipe is left with one side only. For each recorded sender (a program or a Tensor prefetcher request): if the
+ *    pipe it was on before the call had a receiver in this list, the pipe it is on after the call must have a
+ *    receiver in this list. The same holds for each recorded receiver and a sender. Any sender or receiver in this
+ *    list satisfies this, not only the one it was recorded with. Without this check the replay would hang. It covers
+ *    every recorded program, command-list parameter or not.
+ *
+ * Check 3 does NOT require a sender and a receiver to stay together. Example: a list records sender A and receiver B
+ * on pipe P, and sender C and receiver D on pipe Q.
+ * - Rejected: move only A to P2. B stays on P with no sender, and A is on P2 with no receiver.
+ * - Accepted: move A and B to P2.
+ * - Accepted: move A and D to P2, and C and B to Q2. The pairs changed, and every pipe still has both sides.
  *
  * Allowed:
- * - Rerouting: senders and receivers may be paired differently than recorded, if check 3 holds after the call.
+ * - Rerouting, as in the last example. Check 1 still applies to each new pipe.
  * - A list that holds one side of a pipe, with the other side run outside it. Check 3 does not apply to that side:
  *   the list cannot see the other one, so the caller keeps the two on the same pipe.
  */
