@@ -889,6 +889,32 @@ TEST(InterDomain, CleanupUnknownPeer) {
     d.close();
 }
 
+TEST(InterDomain, CleanupRefusesASubmesh) {
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    d.connect_all(cables);
+    d.step("connected");
+    std::vector<InterDomainRouterControl> was;
+    for (const auto& port : d.ports) {
+        was.push_back(get_inter_domain_control(port));
+    }
+    const auto submesh =
+        d.mesh->create_submesh(distributed::MeshShape(ttsl::SmallVector<uint32_t>(d.mesh->shape().dims(), 1)));
+    EXPECT_THAT(
+        error_of([&] { force_disconnect_inter_domain_peer(*submesh, d.peer); }),
+        HasSubstr("needs a root mesh device, not a submesh"));
+    for (size_t i = 0; i < d.ports.size(); ++i) {
+        EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
+    }
+    d.step("checked");
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
 TEST(InterDomain, CleanupAfterHealthyDisconnect) {
     START_OR_SKIP(d);
     const auto cables = d.cables();

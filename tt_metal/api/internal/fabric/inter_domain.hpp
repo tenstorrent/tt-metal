@@ -92,6 +92,7 @@ void connect_inter_domain(
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // Use the full mesh because port discovery covers the fabric context and the marker target counts mesh devices.
+// A submesh (a mesh device with a parent, unit meshes included) throws std::runtime_error before any port changes.
 // Serialize commands on the affected ports. Cleanup returns the ports that required a forced disconnect or drain
 // confirmation for `peer_domain_id`. It disables splitting onto affected auxiliary routers. The drain excludes
 // packets already in the owner's receive relay.
