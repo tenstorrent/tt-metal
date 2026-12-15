@@ -26,7 +26,13 @@ from models.demos.common.prefill.runners.runner_utils import d2d_activation_widt
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import load_drafter_state_dict
-from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, _llama4_scale_geometry, write_chunk_metadata
+from models.demos.deepseek_v3_d_p.tt.mla.rope import (
+    ChunkMetadata,
+    SSMaxPositionTable,
+    _llama4_scale_geometry,
+    has_ssmax,
+    write_chunk_metadata,
+)
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, real_row_mask_host
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
@@ -271,7 +277,8 @@ class TtPrefillRuntime:
         self._trace_indices_out = None
         self._trace_captured = False
         self._kv_cache = None
-        #   _llama4_scale_by_offset — Mistral only: one pre-built query-scale buffer per chunk offset,
+        self._ssmax_table: Optional[SSMaxPositionTable] = None
+        #   _llama4_scale_by_offset — Mistral Small 4 only: one pre-built query-scale buffer per chunk offset,
         #                       device-to-device copied into _trace_metadata's buffer each chunk
         self._llama4_scale_by_offset: dict[int, ttnn.Tensor] = {}
         self._trace_slot_id = 0
@@ -1896,6 +1903,10 @@ class TtPrefillRuntime:
             )
             if self.config.is_first_rank:
                 model_input = union.trunk
+        metadata = self._trace_metadata
+        if self._ssmax_table is not None:
+            # Gather once inside the capture, using the same start as RoPE and the KV writer.
+            metadata = metadata._replace(llama4_scale=self._ssmax_table.for_chunk(metadata.actual_start))
         out = self.model.forward(
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
@@ -1912,7 +1923,7 @@ class TtPrefillRuntime:
             actual_start=None,
             actual_end=None,
             cache_user_id=0,
-            metadata=self._trace_metadata,
+            metadata=metadata,
             **self._seed_kwargs(self._trace_indices_in),
             on_layer_hidden=self._on_layer_hidden,
             mtp_union=union if self.mtp_predictor is not None else None,
@@ -1940,7 +1951,7 @@ class TtPrefillRuntime:
         return self._pack_activation(out, self.drafter.export_partial())
 
     def _prepare_llama4_scale_offsets(self, chunk: int) -> None:
-        """Pre-build one query-scale device buffer per chunk offset (#55126). Mistral only.
+        """Pre-build one query-scale device buffer per chunk offset (#55126). Mistral Small 4 only.
 
         A capture cannot build the scale per chunk: refresh_llama4_scale makes a ~50 MB host tensor
         and the offset advances every chunk, so the memo never hits. Offsets are deterministic
@@ -2012,18 +2023,17 @@ class TtPrefillRuntime:
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         # Per-element metadata: (slot_id, actual_start, actual_end), seeded for chunk 0.
-        # ChunkMetadata, not a bare tuple: Mistral needs a 4th field (the llama4 query-scale buffer)
-        # whose lifetime matches these scalars. None elsewhere, and fields 0-2 are unchanged.
-        # `make_llama4_scale_buffer` returns None for every variant without llama_4_scaling_beta, and
-        # a NoPE model (Kimi-K3) builds no RotarySetup at all, so there is nothing to ask -- reaching
-        # through an absent attribute would be the only difference between them.
+        # Small 4 stages a precomputed query-scale buffer before each replay. Large 4 reads its
+        # position table inside the capture, so the persistent inputs are just the three scalars.
         rope_setup = getattr(self.model, "rope_setup", None)
-        self._trace_metadata = ChunkMetadata(
-            self._meta1_dev(0),
-            self._meta1_dev(0),
-            self._meta1_dev(chunk),
-            rope_setup.make_llama4_scale_buffer(chunk) if rope_setup is not None else None,
-        )
+        scale = None
+        if has_ssmax(self.hf_config):
+            self._ssmax_table = SSMaxPositionTable(
+                self.mesh_device, self.config.sp_axis, chunk, self.config.max_seq_len
+            )
+        elif rope_setup is not None:
+            scale = rope_setup.make_llama4_scale_buffer(chunk)
+        self._trace_metadata = ChunkMetadata(self._meta1_dev(0), self._meta1_dev(0), self._meta1_dev(chunk), scale)
         self._prepare_llama4_scale_offsets(chunk)
         # Same three words packed, for the D2H ack record. Allocated whether or not the ack is wired:
         # set_d2h_ack_service() runs after compile(), and the capture needs an address that predates it.
@@ -2537,7 +2547,7 @@ class TtPrefillRuntime:
         # rather than from wherever the last reference happens to drop.
         self._trace_d2h_service = None
         self._send_warmup_activation = None
-        # Sized by max_seq_len, so this is the largest thing the traced path holds.
+        self._ssmax_table = None
         self._llama4_scale_by_offset.clear()
 
     def warmup_ack_count(self) -> int:

@@ -2194,12 +2194,11 @@ class ttMLA:
 
         For an SSMax model the tensor holds that chunk's position terms instead, [1, 1, S/sp, 2] =
         [ln(pos + 1), 1] (rope.ssmax_position_terms_host; _ssmax_scale combines them with the layer's weight).
-        They are layer-invariant too, so everything below about the two paths and the shared cache holds for
-        them, with 2 columns in place of q_lora_rank.
+        TtPrefillRuntime gathers these terms once inside the capture from the device start. The
+        prebuilt per-offset buffers and their alignment constraint below apply only to Mistral Small 4.
 
-        Metadata/traced path reads ChunkMetadata.llama4_scale -- a captured graph can only read device
-        memory, and write_chunk_metadata refreshes it alongside the scalars. Building a host tensor
-        there would bake one chunk's offset into the capture. The host-scalar path builds it fresh and
+        The metadata path reads ChunkMetadata.llama4_scale. Building a host tensor here would
+        bake one chunk's offset into the capture. The host-scalar path builds it fresh and
         caches on (start, seq_len_local) in a dict shared by all layers, since the same offsets recur
         on every layer.
 
