@@ -176,12 +176,12 @@ sfpi_inline sfpi::vFloat calculate_gelu_piecewise(sfpi::vFloat x) {
 }
 
 // =============================================================================
-// FP32 accurate GELU - rational erf, coefficients kept out of the per-pass SFPLOADIs
+// FP32 accurate GELU - rational erf, two Dest rows per pass share each coefficient load
 // =============================================================================
 // GELU(x) = x * (0.5 + x * P(t) / Q(t)), t = x^2; erf rational of Blackhole's ERF_LUT [2..35] with coefficient j
 // scaled by 2^-j (and 0.5/sqrt(2) for P).
 // A coefficient costs two SFPLOADIs per pass, so the first 3 stay in Prgm1..3 (gelu_init; Prgm0 holds Newton's 2.0)
-// and the next 4 in LRegs for the unrolled call.
+// and the others are loaded once per pass for two Dest rows.
 constexpr int GELU_FP32_NUM_TERMS = 8;
 constexpr int GELU_FP32_DEN_TERMS = 8;
 constexpr double GELU_FP32_NUM_SCALE = 0.35355339059327376;  // 0.5 / sqrt(2)
@@ -228,45 +228,45 @@ constexpr float gelu_fp32_slot_value(int slot) {
 template <int SLOT>
 inline constexpr float gelu_fp32_slot_v = gelu_fp32_slot_value(SLOT);
 
-struct GeluFp32LRegs {
-    sfpi::vFloat h0, h1, h2, h3;
-};
-
 template <int SLOT>
-sfpi_inline sfpi::vFloat gelu_fp32_coeff(const GeluFp32LRegs& r) {
+sfpi_inline sfpi::vFloat gelu_fp32_coeff() {
     if constexpr (SLOT == 0) {
         return sfpi::vConstFloatPrgm1;
     } else if constexpr (SLOT == 1) {
         return sfpi::vConstFloatPrgm2;
     } else if constexpr (SLOT == 2) {
         return sfpi::vConstFloatPrgm3;
-    } else if constexpr (SLOT == 3) {
-        return r.h0;
-    } else if constexpr (SLOT == 4) {
-        return r.h1;
-    } else if constexpr (SLOT == 5) {
-        return r.h2;
-    } else if constexpr (SLOT == 6) {
-        return r.h3;
     } else {
         return gelu_fp32_slot_v<SLOT>;
     }
 }
 
-// Horner step I adds the next coefficient to both chains; Q has one more step, its constant 1. The two chains
-// alternate so no SFPMAD waits on the one right before it.
+// Horner step I adds the next coefficient to both chains of both rows; Q has one more step, its constant 1. Each
+// coefficient is loaded once for the two rows, and the four chains alternate so no SFPMAD waits on the one right
+// before it.
 template <int I>
-sfpi_inline void gelu_fp32_horner(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi::vFloat t, const GeluFp32LRegs& r) {
+sfpi_inline void gelu_fp32_horner(
+    sfpi::vFloat& numer0,
+    sfpi::vFloat& denom0,
+    sfpi::vFloat& numer1,
+    sfpi::vFloat& denom1,
+    sfpi::vFloat t0,
+    sfpi::vFloat t1) {
     if constexpr (I < GELU_FP32_DEN_TERMS) {
-        denom = denom * t + gelu_fp32_coeff<2 * I + 1>(r);
+        const sfpi::vFloat c = gelu_fp32_coeff<2 * I + 1>();
+        denom0 = denom0 * t0 + c;
+        denom1 = denom1 * t1 + c;
     } else if constexpr (I == GELU_FP32_DEN_TERMS) {
-        denom = denom * t + 1.0f;  // 1.0 is a constant register, no load
+        denom0 = denom0 * t0 + 1.0f;  // 1.0 is a constant register, no load
+        denom1 = denom1 * t1 + 1.0f;
     }
     if constexpr (I < GELU_FP32_NUM_TERMS) {
-        numer = numer * t + gelu_fp32_coeff<2 * I>(r);
+        const sfpi::vFloat c = gelu_fp32_coeff<2 * I>();
+        numer0 = numer0 * t0 + c;
+        numer1 = numer1 * t1 + c;
     }
     if constexpr (I < GELU_FP32_DEN_TERMS || I + 1 < GELU_FP32_NUM_TERMS) {
-        gelu_fp32_horner<I + 1>(numer, denom, t, r);
+        gelu_fp32_horner<I + 1>(numer0, denom0, numer1, denom1, t0, t1);
     }
 }
 
@@ -327,27 +327,41 @@ inline void calculate_gelu() {
         // FP32 accurate mode: GELU(x) = x * (0.5 + 0.5 * erf(x/√2)) with an 8/8 rational in t = x^2 from
         // Blackhole's ERF_LUT (see above gelu_init); test_gelu_accurate_fp32_bounds holds it to FP64.
         // First float above -5.54259443 (0xc0b15cef), the first x where libm erff=-1.0; x below it gives 0.
-        constexpr float GELU_SAT_NEXT = -5.54259396f;  // 0xc0b15cee
-        const GeluFp32LRegs r = {
-            gelu_fp32_slot_v<3>, gelu_fp32_slot_v<4>, gelu_fp32_slot_v<5>, gelu_fp32_slot_v<6>};
-        // Unrolled so the coefficients above stay in LRegs; the compiler replays one pass.
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat x = sfpi::dst_reg[0];
+        constexpr float GELU_SAT_NEXT = -5.54259396f;             // 0xc0b15cee
+        constexpr float HALF_ULP_AT_1 = 2.9802322387695313e-08f;  // 2^-25
+        static_assert(ITERATIONS % 2 == 0, "the fp32 path processes two Dest rows per pass");
+        // Two rows per pass: the coefficients and the other constants are loaded once for both rows. Not unrolled:
+        // the replayed unrolled body measured slower.
+#pragma GCC unroll 0
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            sfpi::vFloat x0 = sfpi::dst_reg[0];
+            sfpi::vFloat x1 = sfpi::dst_reg[1];
             // Clamping x^2 at 200 clamps |x/√2| at 10, where erf is already +-1, and keeps the chains finite for inf.
-            sfpi::vFloat t = sfpi::min(x * x, 200.0f);
+            sfpi::vFloat t0 = sfpi::min(x0 * x0, 200.0f);
+            sfpi::vFloat t1 = sfpi::min(x1 * x1, 200.0f);
 
-            sfpi::vFloat denom = gelu_fp32_coeff<1>(r) * t + gelu_fp32_coeff<3>(r);
-            sfpi::vFloat numer = gelu_fp32_coeff<0>(r) * t + gelu_fp32_coeff<2>(r);
-            gelu_fp32_horner<2>(numer, denom, t, r);
+            const sfpi::vFloat c3 = gelu_fp32_coeff<3>();
+            sfpi::vFloat denom0 = gelu_fp32_coeff<1>() * t0 + c3;
+            sfpi::vFloat denom1 = gelu_fp32_coeff<1>() * t1 + c3;
+            sfpi::vFloat numer0 = gelu_fp32_coeff<0>() * t0 + gelu_fp32_coeff<2>();
+            sfpi::vFloat numer1 = gelu_fp32_coeff<0>() * t1 + gelu_fp32_coeff<2>();
+            gelu_fp32_horner<2>(numer0, denom0, numer1, denom1, t0, t1);
 
-            // x is read again from Dest instead of kept in an LReg, which frees one for a coefficient.
-            numer = numer * sfpi::vFloat(sfpi::dst_reg[0]);
+            // x is read again from Dest instead of kept in an LReg.
+            numer0 = numer0 * sfpi::vFloat(sfpi::dst_reg[0]);
+            numer1 = numer1 * sfpi::vFloat(sfpi::dst_reg[1]);
 
-            // Q >= 1, so 1/Q needs no 0 / inf / NaN guard. Two Newton steps on the LUT seed.
-            sfpi::vFloat y = sfpi::approx_recip(denom);
-            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
-            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
+            // Q >= 1, so 1/Q needs no 0 / inf / NaN guard. Two Newton steps on the LUT seed, the two rows' steps
+            // interleaved so no SFPMAD waits on the one right before it.
+            sfpi::vFloat y0 = sfpi::approx_recip(denom0);
+            sfpi::vFloat y1 = sfpi::approx_recip(denom1);
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) {
+                sfpi::vFloat e0 = sfpi::vConstFloatPrgm0 - denom0 * y0;
+                sfpi::vFloat e1 = sfpi::vConstFloatPrgm0 - denom1 * y1;
+                y0 = y0 * e0;
+                y1 = y1 * e1;
+            }
 
             // numer * y = 0.5 * erf(x/√2), so phi = 0.5 + numer * y is the CDF, from one SFPMAD. Blackhole
             // rounds erf_val to fp32 first, which puts phi on a 2^-25 grid, and guards the level where it
@@ -356,17 +370,26 @@ inline void calculate_gelu() {
             // Without the rounded erf_val, the negative tail here is not bit-identical to Blackhole or
             // torch fp32. The 2^-25 floor still gives Blackhole's x * 2^-25 where phi falls below it, and
             // min(phi, 1) stands in for Blackhole's clamp of erf_val at 1.
-            constexpr float HALF_ULP_AT_1 = 2.9802322387695313e-08f;  // 2^-25
-            sfpi::vFloat phi = numer * y + 0.5f;
-            phi = sfpi::max(phi, HALF_ULP_AT_1);  // phi < 2^-25: Blackhole's erf_val == -1 level
-            phi = sfpi::min(phi, 1.0f);           // erf_val >= 1, and x > 10*sqrt(2), where t is clamped but x is not
+            const sfpi::vFloat half = 0.5f;
+            sfpi::vFloat phi0 = numer0 * y0 + half;
+            sfpi::vFloat phi1 = numer1 * y1 + half;
+            phi0 = sfpi::max(phi0, HALF_ULP_AT_1);  // phi < 2^-25: Blackhole's erf_val == -1 level
+            phi1 = sfpi::max(phi1, HALF_ULP_AT_1);
+            phi0 = sfpi::min(phi0, 1.0f);  // erf_val >= 1, and x > 10*sqrt(2), where t is clamped but x is not
+            phi1 = sfpi::min(phi1, 1.0f);
 
-            sfpi::vFloat xr = sfpi::dst_reg[0];
-            sfpi::vFloat result = xr * phi;
-            v_if(xr < GELU_SAT_NEXT) { result = 0.0f; }  // x <= -5.54259443: torch saturation
+            sfpi::vFloat xr0 = sfpi::dst_reg[0];
+            sfpi::vFloat xr1 = sfpi::dst_reg[1];
+            sfpi::vFloat result0 = xr0 * phi0;
+            sfpi::vFloat result1 = xr1 * phi1;
+            const sfpi::vFloat sat = GELU_SAT_NEXT;
+            v_if(xr0 < sat) { result0 = 0.0f; }  // x <= -5.54259443: torch saturation
             v_endif;
-            sfpi::dst_reg[0] = result;
-            sfpi::dst_reg++;
+            v_if(xr1 < sat) { result1 = 0.0f; }
+            v_endif;
+            sfpi::dst_reg[0] = result0;
+            sfpi::dst_reg[1] = result1;
+            sfpi::dst_reg += 2;
         }
     } else {
         // BF16 accurate mode: piecewise CDF with Max ULP=1 vs true GELU.
