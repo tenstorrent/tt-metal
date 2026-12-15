@@ -1,0 +1,26 @@
+KEEP: /mnt/raid/smarton/fasth3-t1936/KEEP.txt 2026-12-15 22:02:15Z lines=24
+/mnt/raid/smarton/fasth3-t1936
+/mnt/raid/smarton/fasth3-c21u08/tree-ba296b215de6
+/mnt/raid/smarton/fasth3-c21u08/build-f1d42f712847
+/mnt/raid/smarton/fasth3-c21u08/venv
+/mnt/raid/smarton/fasth3-c21u08/bin
+/mnt/raid/smarton/fasth3-c21u08/in
+/mnt/raid/smarton/fasth3-c21u08/READY
+/mnt/raid/smarton/fasth3-c21u08/cache/jit
+/mnt/raid/smarton/fasth3-c21u08/models/upscaler/upscaler.safetensors
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/text_encoder
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/vae
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_vae
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/tokenizer
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/processor
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/scheduler
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/audio_scheduler
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/model_index.json
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/modular_model_index.json
+/mnt/raid/smarton/fasth3-c21u08/models/minimax-h3/transformer/config.json
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/text_encoder
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
+/mnt/raid/smarton/fasth3-c21u08/cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+  83G

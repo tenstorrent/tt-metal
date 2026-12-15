@@ -1,0 +1,16 @@
+1	/mnt/raid/smarton/fasth3-t1895/bin
+1	/mnt/raid/smarton/fasth3-t1895/tree-bd5ff4ccf50e/h3tree
+1	/mnt/raid/smarton/fasth3-t1895/tree-bd5ff4ccf50e
+28	/mnt/raid/smarton/fasth3-t1895/noise-s46
+54	/mnt/raid/smarton/fasth3-t1895/seed/ex4
+54	/mnt/raid/smarton/fasth3-t1895/seed
+1	/mnt/raid/smarton/fasth3-t1895/run
+1	/mnt/raid/smarton/fasth3-t1895/model
+264	/mnt/raid/smarton/fasth3-t1895/ref-ex4-s45/frames
+702	/mnt/raid/smarton/fasth3-t1895/ref-ex4-s45
+1	/mnt/raid/smarton/fasth3-t1895/detach
+1	/mnt/raid/smarton/fasth3-t1895/home
+28	/mnt/raid/smarton/fasth3-t1895/noise-s45
+5	/mnt/raid/smarton/fasth3-t1895/in
+301	/mnt/raid/smarton/fasth3-t1895/ref-ex4-s46
+1116	/mnt/raid/smarton/fasth3-t1895

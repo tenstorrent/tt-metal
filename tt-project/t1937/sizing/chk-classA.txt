@@ -1,0 +1,7 @@
+CHK ok /mnt/raid/smarton/fasth3-c21u08/build-ee42344e8464 mib=2065 files=28182 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1686/cache/jit-ee42344e8464 mib=2463 files=14485 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-c21u08/cache/jit_prof1637 mib=3026 files=15753 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1758/cache mib=3012 files=29742 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK ok /mnt/raid/smarton/fasth3-c21u08/t1758/build mib=1380 files=28471 notours=0 outlinks=0 mounts=0 open=0 linked=25996
+CHK ok /mnt/raid/smarton/fasth3-c21u08/tmp/stagebuild-ee42344e8464 mib=1 files=1 notours=0 outlinks=0 mounts=0 open=0 linked=0
+CHK_DONE

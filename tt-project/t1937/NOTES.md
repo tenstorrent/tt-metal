@@ -1,0 +1,38 @@
+# task 1937: yyz2-c21u08 data disk, FastH3's stale data out until /mnt/raid has 200 G free
+
+Order: message id 6345 (owner's agent, 13:31 PST 12-15). Run 7696 started 13:50 PST. no_push.
+Box paths: T=/mnt/raid/smarton/fasth3-c21u08 (FastH3's lane folder). Times here are PST.
+
+## State at 14:10 PST
+- Free on /mnt/raid: 33 G at 13:31, 62 G at 13:51, 83 G at 13:54-14:05 (others freed that, not this task). Need 117 G more.
+- Sizing done 13:52 PST: `sizing/du-*.txt` (MiB, depth 3), `du-box.sh` made them.
+- Keep list on the box: only /mnt/raid/smarton/fasth3-t1936/KEEP.txt (copy `sizing/keep-lists-1405.txt`): it keeps
+  build-f1d42f712847 and tree-ba296b215de6, so those are NOT class A. Read KEEP.txt again before each class (rm1937.sh does it per path).
+- /mnt/raid is noatime: atime proves nothing; proofs come from records (ledger, task state, job scripts).
+- Nothing removed yet.
+
+## Scripts (run from the project root)
+- `chk1937.sh`: read-only check of message id 5106: `ssh yyz2-c21u08 bash -s -- <path>... < tt-project/t1937/chk1937.sh`
+- `rm1937.sh`: the removal with its guards (keep list, KEEP.txt, foreign files, mount points, open files), nice 19 idle io.
+- `run-rm.sh <tag> <path>...`: wrapper: refuses when a process command line names a path, logs to `removed-<tag>.log`.
+
+## Class A (checked `CHK ok`, sizing/chk-classA.txt), about 12 G
+T/build-ee42344e8464 2,065 MiB (task 1686 done, ledger 8828) | T/t1686/cache/jit-ee42344e8464 2,463 | T/cache/jit_prof1637 3,026 (task 1637 done)
+| T/t1758/cache 3,012 | T/t1758/build 1,380 (hard links: frees less) (task 1758 done) | T/tmp/stagebuild-ee42344e8464 1.
+
+## Class B candidates (need size + sha256 equal on blx04, from hash lists on record)
+T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1700/out 4.4 G, T/cpu1917 ref output 3.8 G, T/t1712/out 3 G, T/t1693/out 2.8 G.
+
+## Class C candidates
+- T/models/minimax-h3/transformer_ref 62 G: the ref2va transformer (not a duplicate of transformer: other sha256). No open task loads it
+  (1936's KEEP names transformer/config.json only; 1895's ref1517.py skips it; 1841 done). T/t1707/fetch-ref.log: SHA_OK against blx04's list,
+  fetched from public Hugging Face MiniMaxAI/MiniMax-H3 in 65 s + 3 min check. Remake about 5 min, no device job. Ledger 9660.
+- turbo v1.2 adapter 1.38 G, T/t924/weights 6.2 G, T/cpu1917/dl-lx 1.3 G, fasth3-t1735/dl-whisper 1.5 G, T/t1712/pack 7.5 G, T/uv-cache 3.3 G, fasth3-t1792/uv-cache 1.1 G: each needs its proof.
+
+## Arithmetic
+83 + A 12 + C about 80 = about 175 G: B must add 25 G proven, else class D / a ROWS note with the table for the coordinator.
+
+## Exact next step
+1. `tt-project/t1937/run-rm.sh A <the six class A paths>`; read df; ROWS note; ledger 8828 closed without its undo (8827: edit text if part gone).
+2. Class C transformer_ref (largest, proof on record), then B by hash lists, then the small C items; stop at 200 G.
+3. TABLE.md, final ROWS note, tp-commit, result.json in the run folder (cells: sizing, class-a, class-b, class-c, class-d, free-200).

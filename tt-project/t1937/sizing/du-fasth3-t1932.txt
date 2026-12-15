@@ -1,0 +1,12 @@
+1	/mnt/raid/smarton/fasth3-t1932/bin
+5	/mnt/raid/smarton/fasth3-t1932/clips/t1932/wav16
+5	/mnt/raid/smarton/fasth3-t1932/clips/t1932
+5	/mnt/raid/smarton/fasth3-t1932/clips
+1	/mnt/raid/smarton/fasth3-t1932/work/w-clips/ecapa-run
+1	/mnt/raid/smarton/fasth3-t1932/work/w-clips
+1	/mnt/raid/smarton/fasth3-t1932/work/w-own/ecapa-run
+1	/mnt/raid/smarton/fasth3-t1932/work/w-own
+1	/mnt/raid/smarton/fasth3-t1932/work/w-span/ecapa-run
+1	/mnt/raid/smarton/fasth3-t1932/work/w-span
+1	/mnt/raid/smarton/fasth3-t1932/work
+5	/mnt/raid/smarton/fasth3-t1932

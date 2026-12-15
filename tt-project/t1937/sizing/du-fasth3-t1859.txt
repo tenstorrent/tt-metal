@@ -1,0 +1,17 @@
+1	/mnt/raid/smarton/fasth3-t1859/bin
+4	/mnt/raid/smarton/fasth3-t1859/out/t
+4	/mnt/raid/smarton/fasth3-t1859/out/f
+3	/mnt/raid/smarton/fasth3-t1859/out/ref
+4	/mnt/raid/smarton/fasth3-t1859/out/n
+4	/mnt/raid/smarton/fasth3-t1859/out/c
+4	/mnt/raid/smarton/fasth3-t1859/out/i
+4	/mnt/raid/smarton/fasth3-t1859/out/ctl
+4	/mnt/raid/smarton/fasth3-t1859/out/r
+4	/mnt/raid/smarton/fasth3-t1859/out/a
+3	/mnt/raid/smarton/fasth3-t1859/out/none
+4	/mnt/raid/smarton/fasth3-t1859/out/p
+34	/mnt/raid/smarton/fasth3-t1859/out
+1	/mnt/raid/smarton/fasth3-t1859/noise
+1	/mnt/raid/smarton/fasth3-t1859/detach
+1	/mnt/raid/smarton/fasth3-t1859/home
+35	/mnt/raid/smarton/fasth3-t1859

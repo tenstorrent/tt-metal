@@ -1,0 +1,110 @@
+218743	12-13T17:19	cache/dit/minimax-h3
+534	12-09T06:20	cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3
+534	12-09T06:20	cache/dit/minimax-h3/audio_decoder_split-full_pack5x2-6x4_pp_act-fused_wp3/TP1_0_mesh4x8_fp32
+48018	12-09T06:18	cache/dit/minimax-h3/text_encoder
+48018	12-09T06:18	cache/dit/minimax-h3/text_encoder/TP4_0_SP8_1_mesh4x8_bf16_FSDP
+36706	12-09T06:15	cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9
+36706	12-09T06:15	cache/dit/minimax-h3/transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9/TP4_0_SP8_1_mesh4x8_bf16
+63578	12-13T06:45	cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0
+63578	12-13T06:45	cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16_97b775707bb5_x1.0/TP4_0_SP8_1_mesh4x8_bf16
+63578	12-09T08:51	cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0
+63578	12-09T08:51	cache/dit/minimax-h3/transformer_resident_adaln_minimax_h3_hyperflow_8step_v1.0_9297f4505bfd_x1.0/TP4_0_SP8_1_mesh4x8_bf16
+4691	12-09T06:22	cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm
+4691	12-09T06:22	cache/dit/minimax-h3/vae_decoder_t7_h16_w16_pxdenorm/TP1_0_mesh4x8_fp32_cdf37e39efc14
+121	12-09T16:50	cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44
+121	12-09T16:50	cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_bfloat16_cin40278e44/TP1_0_mesh4x8_fp32_c6e360942a6d8
+237	12-09T06:24	cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc
+237	12-09T06:24	cache/dit/minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc/TP1_0_mesh4x8_fp32_c477bd5cb1a55
+1284	12-09T06:22	cache/dit/minimax-h3/vision_tower
+1284	12-09T06:22	cache/dit/minimax-h3/vision_tower/TP4_0_SP8_1_mesh4x8_bf16_ca83b56ad1eaa
+
+== models/minimax-h3/transformer
+total 64727212
+drwxrwxr-x  2 smarton smarton       4096 12-09T06:07 .
+drwxrwxr-x 12 smarton smarton       4096 12-12T20:37 ..
+-rw-rw-r--  1 smarton smarton        546 12-09T06:06 config.json
+-rw-rw-r--  1 smarton smarton 4825958704 12-09T06:06 diffusion_pytorch_model-00001-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158032 12-09T06:06 diffusion_pytorch_model-00002-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368192 12-09T06:06 diffusion_pytorch_model-00003-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-09T06:06 diffusion_pytorch_model-00004-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-09T06:06 diffusion_pytorch_model-00005-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-09T06:06 diffusion_pytorch_model-00006-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-09T06:06 diffusion_pytorch_model-00007-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-09T06:06 diffusion_pytorch_model-00008-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-09T06:06 diffusion_pytorch_model-00009-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-09T06:07 diffusion_pytorch_model-00010-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-09T06:07 diffusion_pytorch_model-00011-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-09T06:07 diffusion_pytorch_model-00012-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-09T06:07 diffusion_pytorch_model-00013-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4644161920 12-09T06:07 diffusion_pytorch_model-00014-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton      64488 12-09T06:07 diffusion_pytorch_model.safetensors.index.json
+== models/minimax-h3/transformer_ref
+total 64727216
+drwxrwxr-x  2 smarton smarton       4096 12-12T20:37 .
+drwxrwxr-x 12 smarton smarton       4096 12-12T20:37 ..
+-rw-rw-r--  1 smarton smarton        546 12-12T20:36 config.json
+-rw-rw-r--  1 smarton smarton 4825958704 12-12T20:36 diffusion_pytorch_model-00001-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158032 12-12T20:37 diffusion_pytorch_model-00002-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368192 12-12T20:36 diffusion_pytorch_model-00003-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-12T20:37 diffusion_pytorch_model-00004-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-12T20:37 diffusion_pytorch_model-00005-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-12T20:37 diffusion_pytorch_model-00006-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-12T20:37 diffusion_pytorch_model-00007-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-12T20:37 diffusion_pytorch_model-00008-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-12T20:37 diffusion_pytorch_model-00009-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-12T20:37 diffusion_pytorch_model-00010-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4702158080 12-12T20:37 diffusion_pytorch_model-00011-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4933368232 12-12T20:37 diffusion_pytorch_model-00012-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4567069608 12-12T20:37 diffusion_pytorch_model-00013-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton 4644161920 12-12T20:37 diffusion_pytorch_model-00014-of-00014.safetensors
+-rw-rw-r--  1 smarton smarton      64488 12-12T20:37 diffusion_pytorch_model.safetensors.index.json
+== models/flash/fl2va_bf16
+total 26791060
+drwxrwxr-x 2 smarton smarton       4096 12-09T05:50 .
+drwxrwxr-x 4 smarton smarton       4096 12-09T05:50 ..
+-rw-rw-r-- 1 smarton smarton       5350 12-09T05:50 config.json
+-rw-rw-r-- 1 smarton smarton 5365163944 12-09T05:50 diffusion_pytorch_model-00001-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton 5068974528 12-09T05:50 diffusion_pytorch_model-00002-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton 5341047744 12-09T05:50 diffusion_pytorch_model-00003-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton 5344351120 12-09T05:50 diffusion_pytorch_model-00004-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton 5302498352 12-09T05:50 diffusion_pytorch_model-00005-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton 1011854376 12-09T05:50 diffusion_pytorch_model-00006-of-00006.safetensors
+-rw-rw-r-- 1 smarton smarton      72345 12-09T05:50 diffusion_pytorch_model.safetensors.index.json
+-rw-rw-r-- 1 smarton smarton      19169 12-09T05:50 hyperflow_h3_flash_transformer.py
+== models/lightx2v-h3-turbo
+total 5432332
+drwxrwxr-x 2 smarton smarton       4096 12-13T14:29 .
+drwxrwxr-x 6 smarton smarton       4096 12-13T04:34 ..
+-r--r-xr-- 1 smarton smarton 1383677808 10-21T00:02 minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors
+-r--r--r-- 1 smarton smarton 1383677808 11-07T00:22 minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+-r--r--r-- 1 smarton smarton 2795328008 11-10T23:55 minimax_h3_hyperflow_8step_v1.0.safetensors
+== models/upscaler
+total 355784
+drwxrwxr-x 2 smarton smarton      4096 12-13T04:36 .
+drwxrwxr-x 6 smarton smarton      4096 12-13T04:34 ..
+-rw------- 1 smarton smarton 364309088 12-01T17:48 upscaler.safetensors
+models:
+total 24
+drwxrwxr-x  6 smarton smarton 4096 Dec 13 04:34 .
+drwxrwxr-x 42 smarton smarton 4096 Dec 15 18:54 ..
+drwxrwxr-x  4 smarton smarton 4096 Dec  9 05:50 flash
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 14:29 lightx2v-h3-turbo
+drwxrwxr-x 12 smarton smarton 4096 Dec 12 20:37 minimax-h3
+drwxrwxr-x  2 smarton smarton 4096 Dec 13 04:36 upscaler
+
+models/minimax-h3:
+total 56
+drwxrwxr-x 12 smarton smarton 4096 Dec 12 20:37 .
+drwxrwxr-x  6 smarton smarton 4096 Dec 13 04:34 ..
+drwxrwxr-x  3 smarton smarton 4096 Dec  9 05:53 .cache
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 audio_scheduler
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 audio_vae
+-rwxr-sr-x  1 smarton smarton 2936 Sep 24 15:59 model_index.json
+-rwxr-sr-x  1 smarton smarton 2935 Sep 24 15:59 modular_model_index.json
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 processor
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:53 scheduler
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 text_encoder
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 tokenizer
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 06:07 transformer
+drwxrwxr-x  2 smarton smarton 4096 Dec 12 20:37 transformer_ref
+drwxrwxr-x  2 smarton smarton 4096 Dec  9 05:55 vae
