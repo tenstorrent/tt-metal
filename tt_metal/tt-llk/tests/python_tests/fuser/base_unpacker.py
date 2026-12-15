@@ -120,6 +120,18 @@ class Unpacker:
         """
         return ""
 
+    def perf_prime(self, operation, config, compute_unit) -> str:
+        """Return C++ code that loads real data the math needs before a MATH_ISOLATE run's zones.
+
+        MATH_ISOLATE math reads whatever the source registers hold; an operation whose math has a
+        contract on that data (a max reduce needs a SrcB of ones) loads it here, outside the zones.
+        """
+        return ""
+
+    def perf_prime_consume(self, operation, config, compute_unit) -> str:
+        """Return the math side of perf_prime: consume what it unpacked, outside the zones."""
+        return ""
+
     def get_headers(self) -> List[str]:
         """Return the LLK header filenames that declare this unpacker's generated calls."""
         return []
