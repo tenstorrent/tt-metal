@@ -182,6 +182,43 @@ CB_RK, CB_RU, CB_REC = (
     37,
 )  # G-A0b: replay k / u row tiles (reader -> compute, fp32 x 4 each), record out (compute -> writer, fp32 x 9)
 REC_TILES = 9
+ROWS_CHUNKED_ENV = "QWEN4_GDN_ROWS_CHUNKED_STUB"
+# G-A0c census stub CBs (all fp32 tiles; the lifetimes are not pooled here, the real kernel pools them, see KA_DESIGN.md): index -> pages
+CHUNK_CBS = (
+    (38, 5),  # cm: the lane's masks (strict, incl, one-hot select, identity, ones), reader-built
+    (39, 4),  # qs: Q S_0
+    (40, 2),  # gq: G = K K^T, QK = Q K^T
+    (41, 1),  # ln: ln g of every row / head
+    (42, 2),  # vc: the head's ln g / beta columns
+    (43, 1),  # cu: cum
+    (44, 1),  # cut: cum^T
+    (45, 1),  # ec: e^cum
+    (46, 1),  # bec: beta e^cum
+    (47, 1),  # es: E strict
+    (48, 1),  # ei: E inclusive
+    (49, 1),  # ml: L
+    (50, 1),  # qke: QK x E
+    (51, 1),  # n1: I - L
+    (52, 1),  # n2: L^2
+    (53, 1),  # n3: I + L^2
+    (54, 1),  # n4: (I - L)(I + L^2)
+    (55, 1),  # n5: I + L^4
+    (56, 1),  # iv: (I + L)^-1 (R > 4)
+    (57, 4),  # r: beta V - beta e^cum K S_0
+    (58, 4),  # u: U
+    (59, 3),  # sh: the conv-shift matmul results
+)
+
+
+def rows_chunked() -> int:
+    """G-A0c census stub of the chunked / WY form (default 0 = off, the kernels are compiled exactly as before): ``QWEN4_GDN_ROWS_CHUNKED_STUB=1`` runs the R = ``QWEN4_GDN_ROWS_STUB`` rows of every lane as ONE
+    round (V2 replay of one record, K S_0 / Q S_0, the grams, the R x R lower-triangular solve as Neumann matmul products, U, o, the V2 record write, one state write) instead of R repetitions; ``2`` = the
+    solve on the SFPU (``triangle_solve_tile``).  It implies ``QWEN4_GDN_ROWS_FULL=3`` and ``QWEN4_GDN_ROWS_REPLAY=1`` (the V2 shape: per-row o + records, one replay) and refuses other values.
+    """
+    n = int(os.environ.get(ROWS_CHUNKED_ENV, "0"))
+    if n not in (0, 1, 2):
+        raise ValueError(f"{ROWS_CHUNKED_ENV} is 0 (off), 1 (Neumann solve) or 2 (SFPU solve), got {n}")
+    return n
 
 
 def rows_full() -> tuple[int, int]:
@@ -191,6 +228,12 @@ def rows_full() -> tuple[int, int]:
     state-shaped tensor (``snaps``).  ``QWEN4_GDN_ROWS_REPLAY=P`` (0..7, needs bit 1 and the ``rec`` tensor): P V2 replay passes (k^T + the state update pass from a record) before the rows.
     Still timing: every row and every replay pass starts from the same S_0 (not chained)."""
     full, replay = int(os.environ.get(ROWS_FULL_ENV, "0")), int(os.environ.get(ROWS_REPLAY_ENV, "0"))
+    if rows_chunked():
+        if (full, replay) not in ((0, 0), (3, 1)):
+            raise ValueError(
+                f"{ROWS_CHUNKED_ENV} implies {ROWS_FULL_ENV}=3 and {ROWS_REPLAY_ENV}=1, got {full}, {replay}"
+            )
+        return 3, 1
     if not 0 <= full <= 7 or (full & (FULL_REC | FULL_SNAP) and not full & FULL_PER_ROW):
         raise ValueError(
             f"{ROWS_FULL_ENV} is a bitmask 0..7 (1 per-row, 2 records, 4 snapshots; 2 and 4 need 1), got {full}"
@@ -693,6 +736,8 @@ def run(
     check_rows_full(stub, full, replay, rows, projection_rows, max(w.count for w in work), rec, snaps, recurrent)
     if stub > 1:  # G-A0 timing stub: the compute kernel only reads it (G-A0b: the reader and writer too)
         head_defines.append(("GDN_ROWS_STUB", str(stub)))
+    if rows_chunked():
+        head_defines.append(("GDN_ROWS_CHUNKED", str(rows_chunked())))
     if full:
         head_defines.append(("GDN_ROWS_FULL", str(full)))
     if replay:
@@ -714,6 +759,8 @@ def run(
         ]
     if full & FULL_REC:  # G-A0b V2 record out: k rows, u rows, g tile
         cbs.append(fp.cb_descriptor(CB_REC, FP32, fp.TILE_BYTES[FP32], REC_TILES, cores))
+    if rows_chunked():  # G-A0c: the chunked round's tiles
+        cbs += [fp.cb_descriptor(index, FP32, fp.TILE_BYTES[FP32], pages, cores) for index, pages in CHUNK_CBS]
     early_sig = early_sig_tiles()
     if early_sig:  # L-C: kernels read GDN_EARLY_SIG (reader: z first; compute: sigmoid at start into CB_SIGE)
         head_defines.append(("GDN_EARLY_SIG", str(early_sig)))

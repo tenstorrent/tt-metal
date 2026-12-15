@@ -65,6 +65,11 @@ namespace {
 constexpr bool pr = GDN_ROWS_STUB > 1 && (GDN_ROWS_FULL & 1), rec_on = pr && (GDN_ROWS_FULL & 2),
                snap_on = pr && (GDN_ROWS_FULL & 4);
 constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, cb_rec = 37, rec_tiles = 9;
+// G-A0c (compute.cpp): ONE o / record set per item with all R rows, not one per repetition
+#ifndef GDN_ROWS_CHUNKED
+#define GDN_ROWS_CHUNKED 0
+#endif
+constexpr bool chunked = GDN_ROWS_CHUNKED != 0;
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
 constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
@@ -199,7 +204,9 @@ void kernel_main() {
             const uint32_t head = get_arg_val<uint32_t>(arg++);
             for (uint32_t j = 0; j < pr_rows; ++j) {
                 const uint32_t row = lane * pr_rows + j;
-                CircularBuffer(cb_osend).wait_front(head_tiles);
+                if (!chunked || j == 0) {
+                    CircularBuffer(cb_osend).wait_front(head_tiles);
+                }
                 {
                     const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
                     const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
@@ -213,7 +220,9 @@ void kernel_main() {
                         }
                     }
                 }
-                CircularBuffer(cb_osend).pop_front(head_tiles);
+                if (!chunked || j + 1 == pr_rows) {
+                    CircularBuffer(cb_osend).pop_front(head_tiles);
+                }
                 if (item + 1 == items && j + 1 == pr_rows) {
                     om.push_back(head_tiles);
                 }
@@ -222,7 +231,15 @@ void kernel_main() {
                     // 1,088 B record: k rows (tiles 0-3) | u rows (tiles 4-7) | g (tile 8), one 64 B segment per (tile,
                     // face half): row r of an fp32 tile is at face (r >> 4) * 2 + half, (r & 15) * 64 B in it
                     CircularBuffer rc(cb_rec);
-                    rc.wait_front(rec_tiles);
+                    if (!chunked || j == 0) {
+                        rc.wait_front(rec_tiles);
+                    }
+                    if constexpr (chunked) {
+                        // the g tile is the compute's gate tile (element (row, head) = this row's decay): word 0 of the
+                        // 64 B segment that goes out becomes it
+                        CoreLocalMem<volatile uint32_t> g(rc.get_read_ptr() + 8 * fp32_tile_bytes);
+                        g[0] = g[((row >> 4) * 2 + (head >> 4)) * 256 + (row & 15) * 16 + (head & 15)];
+                    }
                     const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
                     const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
                     for (uint32_t t = 0; t < 8; ++t) {
@@ -238,7 +255,9 @@ void kernel_main() {
                     noc.async_write(
                         rc, rec, 64, {.offset_bytes = 8 * fp32_tile_bytes}, {.page_id = page, .offset_bytes = 1024});
                     noc.async_write_barrier();
-                    rc.pop_front(rec_tiles);
+                    if (!chunked || j + 1 == pr_rows) {
+                        rc.pop_front(rec_tiles);
+                    }
                 }
 #endif
                 if (j + 1 == pr_rows) {

@@ -15,6 +15,9 @@ Decision rules, pre-registered:
   * c-minimization TARGET (D-716, informational for this SEQUENTIAL proxy, binding for the real kernel's G-A1): slope <= 6 us/row/layer (0.18 ms/row over 30 layers); > 13 is a stop.  The proxy repeats the
     recurrence R times, so its slope is expected near the G-A0 13 us plus the per-row extras: the number that matters here is how much the extras add (the report prints ``extras_us_per_row`` = slope(variant) - slope(stub)).
 ``--compile-only`` (mock device, no trace, no timing) builds every variant once: syntax / CB / argument check for the window script.
+G-A0c (the census stub of the chunked / WY form, ``QWEN4_GDN_ROWS_CHUNKED_STUB``; needs ``QWEN4_GDN_OUTLINE=1``): variants ``chunk`` (Neumann solve) and ``chunk2`` (SFPU ``triangle_solve_tile``), B lanes x R rows (R = W).
+  Pre-registered (coordinator, D-719): PASS t_8 <= 100 us per layer at B = 4 (``ga0c.verdict`` = PASS); STOP t_8 > 150 us; in between AMBER.  The slope band is READ FROM t_4 / t_5 / t_8 (the ``ga0c`` record: least-squares us per row and the
+  intercept of t(W), the model's t(W) = 84.7 / 85.8 / 87.6 us with its +-40 % band on the 29.4 .. 30 us chunk-side terms, KA_DESIGN.md section 3); each cell also prints ``meets_target`` (slope vs base <= 6, the D-716 G-A1 line).
 Run on one claimed chip:  chips.sh run <task> -- python <this file> --label ga0b [--rows 4,8]   (QWEN4_GDN_DEPTH_OUT=1 for every variant but V1; ``--depth-out 2`` run separately for the V1 variant)."""
 
 import argparse
@@ -64,8 +67,26 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp  # noq
 
 BS = [int(b) for b in args.rows.split(",")]
 REPS = [int(r) for r in args.reps.split(",")]
-VARIANTS = [(v, 0, 0) if v == "stub" else (v, *(int(x) for x in v.split(":"))) for v in args.variants.split(",")]
+
+
+def parse_variant(v):
+    """-> (name, full, replay, chunked): ``stub``; ``chunk`` / ``chunk2`` (G-A0c, full 3 / replay 1 implied); ``full:replay`` (G-A0b)."""
+    if v == "stub":
+        return v, 0, 0, 0
+    if v in ("chunk", "chunk2"):
+        return v, 3, 1, 1 if v == "chunk" else 2
+    return v, *(int(x) for x in v.split(":")), 0
+
+
+VARIANTS = [parse_variant(v) for v in args.variants.split(",")]
 OLD_T8, OLD_SLOPE, STOP_F, TARGET, STOP_TARGET = 200.0, 17.0, 1.5, 6.0, 13.0
+GA0C_PASS_T8, GA0C_STOP_T8 = 100.0, 150.0
+MODEL_T = {
+    4: 84.7,
+    5: 85.8,
+    8: 87.6,
+}  # KA_DESIGN.md section 3 (B = 4, per layer, the census-based model); band +-40 % on the chunk-side terms (29.4 .. 30 us)
+MODEL_BAND = 0.4 * 29.7
 OUT = args.out or f"/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn/logs/{args.label}.jsonl"
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 fo = open(OUT, "a")
@@ -139,10 +160,16 @@ class Layer:
         self.rec = up(torch.zeros(B * D.HEADS * R, 1, 1, gs.REC_PAGE_ELEMS), ttnn.float32, DRAM, ttnn.ROW_MAJOR_LAYOUT)
         self.snaps = [gdn_p3.alloc_state(mesh, B) for _ in range(R - 1)]
 
-    def call(self, full, replay, stub_rows):
+    def call(self, full, replay, stub_rows, chunked=0):
         os.environ["QWEN4_GDN_ROWS_STUB"] = str(stub_rows)
-        os.environ["QWEN4_GDN_ROWS_FULL"] = str(full)
-        os.environ["QWEN4_GDN_ROWS_REPLAY"] = str(replay)
+        if chunked:
+            os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked)
+            os.environ.pop("QWEN4_GDN_ROWS_FULL", None)  # implied by the flag (3 / 1)
+            os.environ.pop("QWEN4_GDN_ROWS_REPLAY", None)
+        else:
+            os.environ.pop("QWEN4_GDN_ROWS_CHUNKED_STUB", None)
+            os.environ["QWEN4_GDN_ROWS_FULL"] = str(full)
+            os.environ["QWEN4_GDN_ROWS_REPLAY"] = str(replay)
         gs.run(
             self.proj, self.ring, self.newest, taps_dev, constants, norm_dev, self.state, self.out,
             rec=self.rec if (full & 2 or replay) else None, snaps=self.snaps if full & 4 else None,
@@ -159,23 +186,31 @@ def traffic_bytes(B, R, full, replay):
 def measure(B):
     layers = {R: Layer(B, R) for R in [1, *[r for r in REPS if B * r <= 32]]}
     # cells: (name, R, layer key, full, replay, stub rows): the G-A0 stub repeats the recurrence R times on the plain B-row layer; the G-A0b variants take the B * R-row layer
-    cells = [("base", 1, 1, 0, 0, 1)] + [
-        (name, R, 1 if name == "stub" else R, full, replay, R if (name == "stub" or full) else 1)
-        for name, full, replay in VARIANTS
+    cells = [("base", 1, 1, 0, 0, 1, 0)] + [
+        (name, R, 1 if name == "stub" else R, full, replay, R if (name == "stub" or full) else 1, chunked)
+        for name, full, replay, chunked in VARIANTS
         for R in layers
         if R > 1 and replay < R  # (the replay reads P < R records of the previous round)
     ]
-    for _, R, lk, full, replay, stub_rows in cells:  # compile + warm every program eagerly (one program per cell)
-        layers[lk].call(full, replay, stub_rows)
+    for (
+        _,
+        R,
+        lk,
+        full,
+        replay,
+        stub_rows,
+        chunked,
+    ) in cells:  # compile + warm every program eagerly (one program per cell)
+        layers[lk].call(full, replay, stub_rows, chunked)
         if not args.compile_only:
             ttnn.synchronize_device(mesh)
         rec_(ev="built", B=B, R=R, full=full, replay=replay, stub_rows=stub_rows)
     if args.compile_only:
         return
     traces = {}
-    for key, (_, R, lk, full, replay, stub_rows) in enumerate(cells):
+    for key, (_, R, lk, full, replay, stub_rows, chunked) in enumerate(cells):
         tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-        keep = [layers[lk].call(full, replay, stub_rows) for _ in range(args.calls)]
+        keep = [layers[lk].call(full, replay, stub_rows, chunked) for _ in range(args.calls)]
         ttnn.end_trace_capture(mesh, tid, cq_id=0)
         ttnn.synchronize_device(mesh)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
@@ -200,7 +235,7 @@ def measure(B):
     med = {k: sorted(w)[len(w) // 2] for k, w in wins.items() if w}
     t_base = med[0]
     stub_slope = {}
-    for key, (name, R, _, full, replay, _) in enumerate(cells):
+    for key, (name, R, _, full, replay, _, _) in enumerate(cells):
         if key == 0 or key not in med:
             continue
         slope = (med[key] - t_base) / (R - 1)
@@ -217,6 +252,28 @@ def measure(B):
             target_us_per_row=TARGET, stop_us_per_row=STOP_TARGET, meets_target=slope <= TARGET, beyond_stop=slope > STOP_TARGET,
             state_bound_us_455=round(st / 455e3, 1), snapshot_bytes=sn, record_bytes=rc, serial_R_us=round(R * t_base, 2), speedup_vs_serial=round(R * t_base / med[key], 2),
             old_rule=dict(t8_us_max=OLD_T8, slope_us_max=OLD_SLOPE), verdict=verdict,
+        )  # fmt: skip
+    for name in (
+        "chunk",
+        "chunk2",
+    ):  # G-A0c summary per variant: t(W) over the measured R, the slope band from the fit, the pre-registered verdict at R = 8 (B = 4)
+        ts = {R: med[k] for k, (n, R, *_) in enumerate(cells) if n == name and k in med}
+        if not ts:
+            continue
+        ws = sorted(ts)
+        fit = None
+        if len(ws) >= 2:  # least squares t = a + b W
+            mw, mt = sum(ws) / len(ws), sum(ts[w] for w in ws) / len(ws)
+            b = sum((w - mw) * (ts[w] - mt) for w in ws) / sum((w - mw) ** 2 for w in ws)
+            fit = dict(slope_us_per_row=round(b, 3), intercept_us=round(mt - b * mw, 2))
+        t8 = ts.get(8)
+        rec_(
+            ev="ga0c", B=B, variant=name, t_us={w: round(ts[w], 2) for w in ws}, t_base_us=round(t_base, 2), fit=fit,
+            slope_vs_base={w: round((ts[w] - t_base) / (w - 1), 2) for w in ws},
+            model_t_us={w: MODEL_T[w] for w in ws if w in MODEL_T}, model_band_us=round(MODEL_BAND, 1),
+            inside_model_band={w: abs(ts[w] - MODEL_T[w]) <= MODEL_BAND for w in ws if w in MODEL_T and B == 4},
+            pass_t8_us=GA0C_PASS_T8, stop_t8_us=GA0C_STOP_T8,
+            verdict=None if t8 is None or B != 4 else ("PASS" if t8 <= GA0C_PASS_T8 else "STOP" if t8 > GA0C_STOP_T8 else "AMBER"),
         )  # fmt: skip
 
 

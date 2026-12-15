@@ -11,7 +11,7 @@ export PYTHONPATH=$TREE
 rc=0
 run() {  # tag rows reps modes [env...]
   tag=$1; rows=$2; reps=$3; modes=$4; shift 4
-  out=$(cd /home/ttuser/ssinghal/qwen4_program && env "$@" nice -n 19 taskset -c 4-7 "$SIM" run $tag -t 900 -- "$PY" "$TREE/$S" --label ${L}_$tag --rows $rows --reps $reps --modes $modes 2>&1 | grep -E "ROWS_FULL|\"ev\": \"mode\"|Traceback|Error" | cut -c1-330)
+  out=$(cd /home/ttuser/ssinghal/qwen4_program && env "$@" nice -n 19 taskset -c ${SIM_CORES:-4-7} "$SIM" run $tag -t 900 -- "$PY" "$TREE/$S" --label ${L}_$tag --rows $rows --reps $reps --modes $modes 2>&1 | grep -E "ROWS_FULL|\"ev\": \"mode\"|Traceback|Error" | cut -c1-330)
   echo "$out" | grep -q "ROWS_FULL PASS" && echo "PASS $tag rows=$rows R=$reps modes=$modes $*" || { echo "FAIL $tag rows=$rows R=$reps modes=$modes $*"; echo "$out"; rc=1; }
 }
 run b4r4 4 4 1,3,5,7,3:3 A=1

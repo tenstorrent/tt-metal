@@ -30,6 +30,9 @@
 #include "../../kernels/source_reciprocal.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "trace.h"
+#if GDN_ROWS_CHUNKED == 2
+#include "api/compute/triangle_solve.h"
+#endif
 
 #ifndef GDN_SILU_ROWS
 #define GDN_SILU_ROWS 0
@@ -116,6 +119,13 @@ constexpr bool pr = stub && (GDN_ROWS_FULL & 1), rec_on = pr && (GDN_ROWS_FULL &
 constexpr uint32_t replay_n = pr ? GDN_ROWS_REPLAY : 0;
 constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_rec = 37,
                    rec_tiles = 9;  // replay k / u row tiles (reader), record out (k 4, u 4, g 1 tiles)
+// G-A0c (QWEN4_GDN_ROWS_CHUNKED_STUB = 1 or 2; default off, compiled out; the host also sets GDN_ROWS_FULL = 3,
+// GDN_ROWS_REPLAY = 1): the chunked / WY form of the R rows of a lane as ONE round (see `chunked_round`) instead of R
+// repetitions of the recurrence.  2 = the (I + L) solve on the SFPU (`triangle_solve_tile`, exact fp32) instead of the
+// Neumann matmul products.
+#ifndef GDN_ROWS_CHUNKED
+#define GDN_ROWS_CHUNKED 0
+#endif
 #ifndef GDN_OUTLINE
 #define GDN_OUTLINE 0
 #endif
@@ -596,11 +606,11 @@ GDN_OL void mm_readout() {
 
 // G-A0b V2 record write: this repetition's k rows (cb_krow), u rows (cb_deltab) and decay tile (cb_decay) copied into
 // cb_rec for the writer, which sends the item's row of each (k_j, u_j, g_j: 1,088 B) to the record buffer.
-ALWI void record_pack() {
+ALWI void record_pack(uint32_t cb_ksrc = cb_krow, uint32_t cb_usrc = cb_deltab, uint32_t cb_gsrc = cb_decay) {
     cb_reserve(cb_rec, rec_tiles);
     pack_reconfig_data_format(cb_rec);
     for (uint32_t part = 0; part < 3; ++part) {
-        const uint32_t src = part == 0 ? cb_krow : part == 1 ? cb_deltab : cb_decay;
+        const uint32_t src = part == 0 ? cb_ksrc : part == 1 ? cb_usrc : cb_gsrc;
         const uint32_t n = part == 2 ? 1 : head_tiles;
         cb_wait(src, n);
         tile_regs_acquire();
@@ -617,7 +627,7 @@ ALWI void record_pack() {
 // G-A0b V2 read side: one pending record (k row tiles cb_rk and u row tiles cb_ru, row 0 only, built by the reader; g
 // as a full tile in cb_decay) replayed onto the L1-resident state: k^T, then the state update pass of the recurrence
 // (copy S, S * g, += k^T u on the matmul unit, pack), the result dropped (timing: every pass reads S_0).
-ALWI void replay_pass() {
+ALWI void replay_pass(bool keep = false) {
     cb_wait(cb_rk, head_tiles);
     cb_wait(cb_ru, head_tiles);
     cb_wait(cb_decay, 1);
@@ -665,15 +675,376 @@ ALWI void replay_pass() {
     cb_pop(cb_kcol, head_tiles);
     cb_pop(cb_ru, head_tiles);
     cb_pop(cb_decay, 1);
-    snew_wait();
-    snew_drop();
+    if (!keep) {
+        snew_wait();
+        snew_drop();
+    }
 }
+
+#if GDN_ROWS_CHUNKED
+// G-A0c CENSUS of the chunked / WY form (KA_DESIGN.md sections 2 and 3): the R rows of a lane (tile rows lane * R + j,
+// the other rows of the 32-row tile are other lanes') as ONE round instead of R repetitions. Every stage is a real tile
+// op on real data with the real dependencies; the masks (reader-built, cb_cm) cut every product to the lane's R x R
+// block.  Stages, with their op census (MM = matmul tile, SF = SFPU / copy tile, FP = FPU bcast tile op, TR =
+// transpose, PK = pack tile):
+//   conv   12 x 3 shift matmuls on dummy operands (the real conv replaces the reader's tap gathers)      MM 36 PK 36
+//   commit the V2 replay of ONE pending record on the state, written to snew -> outs (the round's one state write)  MM
+//   16 SF 32 TR 4   PK 16 KS, QS K S_0 and Q S_0 read from snew MM 32                    PK 8 gram   K^T, G = K K^T, QK
+//   = Q K^T                                                                           MM 8       TR 4          PK 6 vec
+//   ln g, the head's ln g / beta columns (x one-hot), cum = M_incl ln g, cum^T, e^cum, beta e^cum         MM 3  SF 6 TR
+//   1         PK 6 E      E = exp(min(cum_j - cum_i, 0)) as exp(D x M_incl), strict / inclusive masks FP 2  SF 8 PK 2
+//   L, QKE L = beta_j E_ji (k_j . k_i) strict lower, QKE = QK x E                                              FP 1  SF
+//   6               PK 2 solve  (I + L)^-1 = (I - L)(I + L^2)(I + L^4) (2 products for R <= 4, 4 for R > 4) or SFPU
+//   forward subst.  MM 2/4 SF 4..7             PK 3..6 R, U   R = beta V - beta e^cum KS (4 tiles), U = (I + L)^-1 R MM
+//   4  FP 8 SF 4          PK 8 o      o = e^cum QS + QKE U, x 128^-0.5 (4 tiles) MM 4  FP 4 SF 8          PK 4 rec k,
+//   U, g records to the writer (the stub's record_pack)                                                       SF 9 PK 9
+constexpr uint32_t cb_cm = 38, cb_qs = 39, cb_gq = 40, cb_ln = 41, cb_vc = 42, cb_cu = 43, cb_cut = 44, cb_ec = 45,
+                   cb_bec = 46, cb_es = 47, cb_ei = 48, cb_ml = 49, cb_qke = 50, cb_n1 = 51, cb_n2 = 52, cb_n3 = 53,
+                   cb_n4 = 54, cb_n5 = 55, cb_iv = 56, cb_r = 57, cb_u = 58, cb_sh = 59;
+constexpr uint32_t m_strict = 0, m_incl = 1, m_sel = 2, m_eye = 3, m_ones = 4;  // tiles of cb_cm (reader-built, fp32)
+constexpr bool long_neumann = GDN_ROWS_STUB > 4;                                // L^4 = 0 for R <= 4
+
+// one DST section whose result tiles 0 .. n - 1 are packed to `out`
+template <typename F>
+ALWI void cr_stage(uint32_t out, uint32_t n, F body) {
+    cb_reserve(out, n);
+    tile_regs_acquire();
+    body();
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(out);
+    pack_n(out, n);
+    tile_regs_release();
+    cb_push(out, n);
+}
+// the 4 x 4 matmuls of a row tile set `a` (k or q) against the state tiles of cb_snew
+GDN_OL void mm_snew(uint32_t a) {
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        for (uint32_t i = 0; i < head_tiles; ++i) {
+            matmul_tiles(a, snew_cb(i * head_tiles + j), i, snew_idx(i * head_tiles + j), j);
+        }
+    }
+}
+
+ALWI void chunked_round(bool last) {
+    state_wait();
+    cb_wait(cb_cm, 5);
+    cb_wait(cb_krow, head_tiles);
+    cb_wait(cb_qrow, head_tiles);
+    cb_wait(cb_qkv, head_tiles);  // v
+    // conv: the 36 selection matmuls (dummy operands, results dropped)
+    for (uint32_t t = 0; t < qkv_tiles; ++t) {
+        cr_stage(cb_sh, 3, [&] {
+            cfg_mm(cb_cm, cb_cm);
+            for (uint32_t s = 0; s < 3; ++s) {
+                matmul_tiles(cb_cm, cb_cm, m_eye, m_ones, s);
+            }
+        });
+        cb_wait(cb_sh, 3);
+        cb_pop(cb_sh, 3);
+    }
+    // commit: the pending record replayed on S_stored -> S_0 in snew
+    replay_pass(true);
+    state_pop();
+    // K S_0 and Q S_0 straight from snew, which then goes out (the one state write of the round)
+    snew_wait();
+    cr_stage(cb_deltab, head_tiles, [&] {
+        cfg_mm(cb_krow, cb_snew);
+        mm_snew(cb_krow);
+    });
+    cr_stage(cb_qs, head_tiles, [&] {
+        cfg_mm(cb_qrow, cb_snew);
+        mm_snew(cb_qrow);
+    });
+    snew_to_outs();
+    // K^T, the grams G = K K^T and QK = Q K^T
+    reconfig_data_format_srca(cb_krow);
+    transpose_init(cb_krow);
+    pack_reconfig_data_format(cb_kcol);
+    cb_reserve(cb_kcol, head_tiles);
+    for (uint32_t i = 0; i < head_tiles; ++i) {
+        tile_regs_acquire();
+        transpose_tile(cb_krow, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_kcol);
+        tile_regs_release();
+    }
+    cb_push(cb_kcol, head_tiles);
+    cb_wait(cb_kcol, head_tiles);
+    cr_stage(cb_gq, 2, [&] {
+        cfg_mm(cb_krow, cb_kcol);
+        for (uint32_t i = 0; i < head_tiles; ++i) {
+            matmul_tiles(cb_krow, cb_kcol, i, i, 0);
+        }
+        cfg_mm(cb_qrow, cb_kcol);
+        for (uint32_t i = 0; i < head_tiles; ++i) {
+            matmul_tiles(cb_qrow, cb_kcol, i, i, 1);
+        }
+    });
+    cb_pop(cb_kcol, head_tiles);
+    // the lane's gate columns: ln g of every row, the head's ln g / beta column (x the one-hot), cum, cum^T, e^cum,
+    // beta e^cum
+    cb_wait(cb_gall, 2);
+    cr_stage(cb_ln, 1, [&] {
+        cfg_copy(cb_gall);
+        copy_tile(cb_gall, 0, 0);
+        binop_with_scalar_tile_init();  // g + 1e-30: the log of a padding entry (g = 0) stays finite (the real kernel
+                                        // takes the pre-exp gate)
+        add_unary_tile(0, 0x0DA24260);
+        log_tile_init();
+        log_tile(0);
+    });
+    cb_wait(cb_ln, 1);
+    cr_stage(cb_vc, 2, [&] {
+        cfg_mm(cb_ln, cb_cm);
+        matmul_tiles(cb_ln, cb_cm, 0, m_sel, 0);
+        cfg_mm(cb_gall, cb_cm);
+        matmul_tiles(cb_gall, cb_cm, 1, m_sel, 1);
+    });
+    cb_pop(cb_ln, 1);
+    cb_wait(cb_vc, 2);
+    cr_stage(cb_cu, 1, [&] {
+        cfg_mm(cb_cm, cb_vc);
+        matmul_tiles(cb_cm, cb_vc, m_incl, 0, 0);
+    });
+    cb_wait(cb_cu, 1);
+    cr_stage(cb_cut, 1, [&] {
+        reconfig_data_format_srca(cb_cu);
+        transpose_init(cb_cu);
+        transpose_tile(cb_cu, 0, 0);
+    });
+    cr_stage(cb_ec, 1, [&] {
+        cfg_copy(cb_cu);
+        copy_tile(cb_cu, 0, 0);
+        exp_tile_init<false>();
+        exp_tile<false>(0);
+    });
+    cb_wait(cb_ec, 1);
+    cr_stage(cb_bec, 1, [&] {
+        cfg_copy(cb_vc);
+        copy_tile(cb_vc, 1, 0);
+        cfg_copy(cb_ec);
+        copy_tile(cb_ec, 0, 1);
+        mulb_init();
+        mulb(0, 1, 0);
+    });
+    // E_ji = exp(cum_j - cum_i) on the lane's block: the exponent is masked to <= 0 BEFORE the exp (the masked upper
+    // triangle would overflow), then the strict / inclusive masks
+    cb_wait(cb_cut, 1);
+    cb_reserve(cb_es, 1);
+    cb_reserve(cb_ei, 1);
+    tile_regs_acquire();
+    cfg_mulc(cb_cm, cb_cu);
+    mul_tiles_bcast_cols(cb_cm, cb_cu, m_ones, 0, 0);
+    cfg_mulr(cb_cm, cb_cut);
+    mul_tiles_bcast_rows(cb_cm, cb_cut, m_ones, 0, 1);
+    sub_binary_tile_init();
+    sub_binary_tile(0, 1, 0);
+    cfg_copy(cb_cm);
+    copy_tile(cb_cm, m_incl, 2);
+    copy_tile(cb_cm, m_strict, 3);
+    mulb_init();
+    mulb(0, 2, 0);
+    exp_tile_init<false>();
+    exp_tile<false>(0);
+    mulb_init();
+    mulb(0, 3, 3);
+    mulb(0, 2, 2);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_es);
+    pack_tile(3, cb_es);
+    pack_reconfig_data_format(cb_ei);
+    pack_tile(2, cb_ei);
+    tile_regs_release();
+    cb_push(cb_es, 1);
+    cb_push(cb_ei, 1);
+    cb_pop(cb_cut, 1);
+    // L = beta_j E_ji G_ji (strictly lower), QKE = QK x E (inclusive)
+    cb_wait(cb_gq, 2);
+    cb_wait(cb_es, 1);
+    cr_stage(cb_ml, 1, [&] {
+        cfg_mulc(cb_gq, cb_vc);
+        mul_tiles_bcast_cols(cb_gq, cb_vc, 0, 1, 0);
+        cfg_copy(cb_es);
+        copy_tile(cb_es, 0, 1);
+        mulb_init();
+        mulb(0, 1, 0);
+    });
+    cb_wait(cb_ei, 1);
+    cr_stage(cb_qke, 1, [&] {
+        cfg_copy(cb_gq);
+        copy_tile(cb_gq, 1, 0);
+        cfg_copy(cb_ei);
+        copy_tile(cb_ei, 0, 1);
+        mulb_init();
+        mulb(0, 1, 0);
+    });
+    cb_pop(cb_gq, 2);
+    cb_pop(cb_es, 1);
+    cb_pop(cb_ei, 1);
+    // R = beta V - (beta e^cum) KS
+    cb_wait(cb_bec, 1);
+    cb_wait(cb_deltab, head_tiles);
+    cb_reserve(cb_r, head_tiles);
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        tile_regs_acquire();
+        cfg_mulc(cb_qkv, cb_vc);
+        mul_tiles_bcast_cols(cb_qkv, cb_vc, j, 1, 0);
+        cfg_mulc(cb_deltab, cb_bec);
+        mul_tiles_bcast_cols(cb_deltab, cb_bec, j, 0, 1);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_r);
+        pack_tile(0, cb_r);
+        tile_regs_release();
+    }
+    cb_push(cb_r, head_tiles);
+    cb_pop(cb_deltab, head_tiles);
+    cb_pop(cb_bec, 1);
+    // U = (I + L)^-1 R
+    cb_wait(cb_ml, 1);
+    cb_wait(cb_r, head_tiles);
+#if GDN_ROWS_CHUNKED == 2
+    {
+        cb_reserve(cb_u, head_tiles);
+        for (uint32_t j = 0; j < head_tiles; ++j) {
+            tile_regs_acquire();
+            cfg_copy(cb_r);
+            copy_tile(cb_r, j, 0);
+            triangle_solve_tile_init();
+            triangle_solve_tile(cb_ml, 0, 0, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_u);
+            pack_tile(1, cb_u);
+            tile_regs_release();
+        }
+        cb_push(cb_u, head_tiles);
+    }
+#else
+    {
+        cr_stage(cb_n1, 1, [&] {  // I - L
+            cfg_copy(cb_cm);
+            copy_tile(cb_cm, m_eye, 0);
+            cfg_copy(cb_ml);
+            copy_tile(cb_ml, 0, 1);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
+        });
+        cb_reserve(cb_n2, 1);
+        cb_reserve(cb_n3, 1);
+        tile_regs_acquire();  // L^2 and I + L^2
+        cfg_mm(cb_ml, cb_ml);
+        matmul_tiles(cb_ml, cb_ml, 0, 0, 0);
+        cfg_copy(cb_cm);
+        copy_tile(cb_cm, m_eye, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_n2);
+        pack_tile(0, cb_n2);
+        pack_reconfig_data_format(cb_n3);
+        pack_tile(2, cb_n3);
+        tile_regs_release();
+        cb_push(cb_n2, 1);
+        cb_push(cb_n3, 1);
+        cb_wait(cb_n1, 1);
+        cb_wait(cb_n3, 1);
+        cr_stage(cb_n4, 1, [&] {  // (I - L)(I + L^2)
+            cfg_mm(cb_n1, cb_n3);
+            matmul_tiles(cb_n1, cb_n3, 0, 0, 0);
+        });
+        cb_pop(cb_n1, 1);
+        cb_pop(cb_n3, 1);
+        cb_wait(cb_n2, 1);
+        uint32_t inv = cb_n4;
+        if constexpr (long_neumann) {
+            cr_stage(cb_n5, 1, [&] {  // I + L^4
+                cfg_mm(cb_n2, cb_n2);
+                matmul_tiles(cb_n2, cb_n2, 0, 0, 0);
+                cfg_copy(cb_cm);
+                copy_tile(cb_cm, m_eye, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+            });
+            cb_wait(cb_n5, 1);
+            cb_wait(cb_n4, 1);
+            cr_stage(cb_iv, 1, [&] {  // (I - L)(I + L^2)(I + L^4)
+                cfg_mm(cb_n4, cb_n5);
+                matmul_tiles(cb_n4, cb_n5, 0, 0, 0);
+            });
+            cb_pop(cb_n4, 1);
+            cb_pop(cb_n5, 1);
+            inv = cb_iv;
+        }
+        cb_pop(cb_n2, 1);
+        cb_wait(inv, 1);
+        cr_stage(cb_u, head_tiles, [&] {
+            cfg_mm(inv, cb_r);
+            for (uint32_t j = 0; j < head_tiles; ++j) {
+                matmul_tiles(inv, cb_r, 0, j, j);
+            }
+        });
+        cb_pop(inv, 1);
+    }
+#endif
+    cb_pop(cb_r, head_tiles);
+    cb_pop(cb_ml, 1);
+    // the pending records of this round: k, U, g
+    cb_wait(cb_u, head_tiles);
+    record_pack(cb_krow, cb_u, cb_gall);
+    // o = e^cum QS + QKE U, x 128^-0.5
+    cb_wait(cb_qke, 1);
+    cb_wait(cb_qs, head_tiles);
+    cb_wait(cb_ec, 1);
+    cb_reserve(cb_osend, head_tiles);
+    for (uint32_t j = 0; j < head_tiles; ++j) {
+        tile_regs_acquire();
+        cfg_mm(cb_qke, cb_u);
+        matmul_tiles(cb_qke, cb_u, 0, j, 0);
+        cfg_mulc(cb_qs, cb_ec);
+        mul_tiles_bcast_cols(cb_qs, cb_ec, j, 0, 1);
+        add_binary_tile_init();
+        add_binary_tile(0, 1, 0);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, qk_scale_bits);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_osend);
+        pack_tile(0, cb_osend);
+        tile_regs_release();
+    }
+    cb_push(cb_osend, head_tiles);
+    cb_pop(cb_u, head_tiles);
+    cb_pop(cb_qke, 1);
+    cb_pop(cb_qs, head_tiles);
+    cb_pop(cb_ec, 1);
+    cb_pop(cb_cu, 1);
+    cb_pop(cb_vc, 2);
+    cb_pop(cb_cm, 5);
+    if (last) {  // the items of a core share the head's tiles and the gate tiles
+        cb_pop(cb_gall, 2);
+        cb_pop(cb_krow, head_tiles);
+        cb_pop(cb_qrow, head_tiles);
+        cb_pop(cb_qkv, head_tiles);
+    }
+}
+#endif
 
 // The items of one core share a head: the head's v, q and k^T tiles (cb_qkv v part, cb_qrow, cb_kcol) are built by the
 // first item and kept until the last (`first` / `last`).
 // With g = decay: v_read = g (k S); delta_b = ((v - v_read) * mask) * beta; S_new = g S + k^T delta_b (one pass: copy,
 // SFPU multiply, matmul-accumulate, pack); o = (q S_new) * 128^-0.5.
 ALWI void recurrence(bool first, bool last) {
+#if GDN_ROWS_CHUNKED
+    chunked_round(last);
+    return;
+#endif
     if constexpr (abl_rec) {  // perf ablation: the whole recurrence replaced by CB bookkeeping
         state_wait();
         cb_wait(cb_decay, 1);

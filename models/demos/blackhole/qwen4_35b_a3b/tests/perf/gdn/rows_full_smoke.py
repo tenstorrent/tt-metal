@@ -9,7 +9,10 @@ host (``gdn_step.reference_step`` run on B * R independent lanes, each with its 
   * every other mode is BIT-identical to the per-row mode (records, snapshots and replay passes leave no trace in the outputs);
   * ``rec`` (bit 2): for every item (lane, head) and row j: k_j (l2-normalised), u_j = (v_j - g_j (k_j S_0)) beta_j and g_j equal the host values (PCC >= 0.999 over all items);
   * ``snaps`` (bit 4): snapshot j of every lane = the state after row j: PCC >= 0.9999.
-Run each ``--modes`` entry ``full[:replay]`` (default ``1,3,5,7,3:3``) and print ``ROWS_FULL PASS`` / ``ROWS_FULL FAIL``.  ``QWEN4_GDN_DEPTH_OUT=2`` (env) double-buffers the output CBs, legal for V1-only modes."""
+G-A0c (``--modes`` entry ``0:0:C`` with C = ``QWEN4_GDN_ROWS_CHUNKED_STUB`` 1 or 2, implies full 3 / replay 1): the R rows of a lane are ONE chained chunk (WY form), not independent rows.  ``rec`` is pre-filled with
+one random pending record (k_r, u_r, g_r) per item; the contract: the state written = the replayed state S_0' = g_r S_0 + k_r u_r^T (PCC >= 0.9999), the gated rows = the serial chain from S_0' over the lane's R
+rows (``gs.reference_step`` row by row, PCC >= 0.999), the new records (k_j, u_j, g_j) with u_j of that chain (PCC >= 0.999; g to 2e-3: the stub copies g through the FPU, tf32), the ring slot exact.
+Run each ``--modes`` entry ``full[:replay[:chunked]]`` (default ``1,3,5,7,3:3``) and print ``ROWS_FULL PASS`` / ``ROWS_FULL FAIL``.  ``QWEN4_GDN_DEPTH_OUT=2`` (env) double-buffers the output CBs, legal for V1-only modes."""
 
 import argparse
 import copy
@@ -45,11 +48,12 @@ ap.add_argument("--seed", type=int, default=5)
 args = ap.parse_args()
 B, R = args.rows, args.reps
 PR = B * R
-MODES = [tuple(int(x) for x in (m.split(":") + ["0"])[:2]) for m in args.modes.split(",")]
-assert PR <= 32 and MODES[0] in (
+MODES = [tuple(int(x) for x in (m.split(":") + ["0", "0"])[:3]) for m in args.modes.split(",")]
+assert PR <= 32 and MODES[0][:2] in (
     (1, 0),
     (5, 0),
-), "the first mode is the baseline the others must equal bit for bit: per-row (1), or snapshots-only (5) with QWEN4_GDN_DEPTH_OUT=2"
+    (0, 0),
+), "the first mode is the baseline the others must equal bit for bit: per-row (1), or snapshots-only (5) with QWEN4_GDN_DEPTH_OUT=2 (or a chunked-only run)"
 
 OUT = f"/home/ttuser/ssinghal/qwen4_program/b2/b2-gdn/logs/{args.label}.jsonl"
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
@@ -112,14 +116,20 @@ rec_(
 )
 
 ref_ring = copy.deepcopy(ring_host)
+older = ref_ring.push(x_row)
 ref_state, ref_gated, ref_conv, _, ref_beta, ref_decay = gs.reference_step(
-    x_row, ref_ring.push(x_row), list(taps), dt_bias, neg_exp_a, norm, s0_rows.clone()
+    x_row, older, list(taps), dt_bias, neg_exp_a, norm, s0_rows.clone()
 )
 
 
 def host_records():
     """k_j (l2-normalised), u_j, g_j of every (row, head) from the host reference: [PR, 8, 128], [PR, 8, 128], [PR, 8]."""
-    conv = ref_conv.float()
+    return host_records_of(ref_conv, ref_decay, ref_beta, s0_rows)
+
+
+def host_records_of(conv, decay, beta, state):
+    """The same for the rows given (conv outputs, decay, beta) against the state each row starts from ([rows, 8, 128, 128])."""
+    conv = conv.float()
     gq = D.HEADS // D.QK_HEADS
     k = torch.stack(
         [
@@ -133,24 +143,67 @@ def host_records():
         [conv[:, 2 * D.QK_WIDTH + h * D.HEAD_DIM : 2 * D.QK_WIDTH + (h + 1) * D.HEAD_DIM] for h in range(D.HEADS)],
         dim=1,
     )
-    g = ref_decay.float()  # [PR, 8]
-    kS = torch.einsum("rhk,rhkv->rhv", k, s0_rows)  # k S_0 of the row's lane
-    u = (v - g.unsqueeze(-1) * kS) * ref_beta.float().unsqueeze(-1)
+    g = decay.float()  # [rows, 8]
+    kS = torch.einsum("rhk,rhkv->rhv", k, state)  # k S of the row's state
+    u = (v - g.unsqueeze(-1) * kS) * beta.float().unsqueeze(-1)
     return k, u, g
+
+
+def chunked_oracle(seed=77):
+    """G-A0c: the pending record the round starts from, the replayed state S_0', then the serial chain of the lane's R rows from it.  Returns the rec pre-fill [B * 8 * R, 272] (row (head * B + lane) * R of
+    every item holds (k_r, u_r, g_r)), S_0' [B, 8, 128, 128], the chained gated rows [PR, 1024], the chained final state, and the records (k, u, g) of every row [PR, 8, 128] / [PR, 8, 128] / [PR, 8].
+    """
+    gen = torch.Generator().manual_seed(seed)
+    k_r = torch.randn(B, D.HEADS, D.HEAD_DIM, generator=gen)
+    k_r = k_r * torch.rsqrt(k_r.square().sum(-1, keepdim=True))
+    u_r = 0.1 * torch.randn(B, D.HEADS, D.HEAD_DIM, generator=gen)
+    g_r = 0.7 + 0.25 * torch.rand(B, D.HEADS, generator=gen)
+    prefill = torch.zeros(B * D.HEADS * R, gs.REC_PAGE_ELEMS)
+    for lane in range(B):
+        for head in range(D.HEADS):
+            page = prefill[(head * B + lane) * R]
+            page[:128], page[128:256], page[256] = k_r[lane, head], u_r[lane, head], g_r[lane, head]
+    s0p = g_r[..., None, None] * s0 + torch.einsum("lhk,lhv->lhkv", k_r, u_r)
+    state_j, gated = s0p.clone(), torch.zeros(PR, D.VALUE_WIDTH, dtype=torch.bfloat16)
+    ck, cu, cg = (torch.zeros(PR, D.HEADS, D.HEAD_DIM), torch.zeros(PR, D.HEADS, D.HEAD_DIM), torch.zeros(PR, D.HEADS))
+    for j in range(R):
+        rows_j = slice(j, PR, R)
+        new_state, gated_j, _, _, beta_j, decay_j = gs.reference_step(
+            x_row[rows_j], [o[rows_j] for o in older], list(taps), dt_bias, neg_exp_a, norm, state_j
+        )
+        k, u, g = host_records_of(ref_conv[rows_j], ref_decay[rows_j], ref_beta[rows_j], state_j)
+        gated[rows_j], ck[rows_j], cu[rows_j], cg[rows_j] = gated_j, k, u, g
+        state_j = new_state
+    return prefill, s0p, gated, state_j, ck, cu, cg
 
 
 results, passed, base = {}, True, None
 host_k, host_u, host_g = host_records()
-for full, replay in MODES:
+chunk = chunked_oracle() if any(m[2] for m in MODES) else None
+for full, replay, chunked in MODES:
+    if chunked:
+        os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked)
+        os.environ.pop("QWEN4_GDN_ROWS_FULL", None)
+        os.environ.pop("QWEN4_GDN_ROWS_REPLAY", None)
+        full, replay = 3, 1
+    else:
+        os.environ.pop("QWEN4_GDN_ROWS_CHUNKED_STUB", None)
+        os.environ["QWEN4_GDN_ROWS_FULL"] = str(full)
+        os.environ["QWEN4_GDN_ROWS_REPLAY"] = str(replay)
     os.environ["QWEN4_GDN_ROWS_STUB"] = str(R)
-    os.environ["QWEN4_GDN_ROWS_FULL"] = str(full)
-    os.environ["QWEN4_GDN_ROWS_REPLAY"] = str(replay)
     state = gdn_p3.alloc_state(mesh, B, s0)
     w1 = up(torch.zeros(1, 1, PR, D.QKV_WIDTH), ttnn.bfloat16, L1)
     out = fp.allocate((1, 1, PR, D.VALUE_WIDTH), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, L1)
     rec = None
     if full & 2 or replay:
-        rec = up(torch.zeros(B * D.HEADS * R, 1, 1, gs.REC_PAGE_ELEMS), ttnn.float32, DRAM, ttnn.ROW_MAJOR_LAYOUT)
+        rec = up(
+            (chunk[0] if chunked else torch.zeros(B * D.HEADS * R, gs.REC_PAGE_ELEMS)).reshape(
+                B * D.HEADS * R, 1, 1, gs.REC_PAGE_ELEMS
+            ),
+            ttnn.float32,
+            DRAM,
+            ttnn.ROW_MAJOR_LAYOUT,
+        )
     snaps = [gdn_p3.alloc_state(mesh, B) for _ in range(R - 1)] if full & 4 else None
     rec_(ev="launch", full=full, replay=replay)
     gs.run(proj, r_dev, w1, taps_dev, constants, norm_dev, state, out, rec=rec, snaps=snaps)
@@ -160,9 +213,14 @@ for full, replay in MODES:
     )
     ok = all(bool(torch.isfinite(v).all()) for v in got.values())
     final_ref = ref_state[R - 1 :: R]  # the state after row R - 1 of every lane
+    if chunked:  # the state written is the replayed S_0' (the round's own records are pending), the rows are the chain
+        _, s0p, gated_c, _, host_k, host_u, host_g = chunk
+        final_ref, ref_gated_m = s0p, gated_c
+    else:
+        ref_gated_m = ref_gated
     checks = dict(
         state_pcc=H.pcc(got["state"], final_ref),
-        gated_pcc=H.pcc(got["out"], ref_gated),
+        gated_pcc=H.pcc(got["out"], ref_gated_m),
         ring_exact=bool(torch.equal(got["w1"].to(torch.bfloat16), x_row[:, : D.QKV_WIDTH])),
     )
     ok = ok and checks["state_pcc"] >= 0.9999 and checks["gated_pcc"] >= 0.999 and checks["ring_exact"]
@@ -183,18 +241,25 @@ for full, replay in MODES:
         checks.update(
             rec_k_pcc=pc(kk), rec_u_pcc=pc(uu), rec_g_maxrel=float(max(abs(a - b) / max(abs(b), 1e-6) for a, b in gg))
         )
-        ok = ok and checks["rec_k_pcc"] >= 0.999 and checks["rec_u_pcc"] >= 0.999 and checks["rec_g_maxrel"] < 1e-3
+        ok = (
+            ok
+            and checks["rec_k_pcc"] >= 0.999
+            and checks["rec_u_pcc"] >= 0.999
+            and checks["rec_g_maxrel"] < (2e-3 if chunked else 1e-3)
+        )
     if snaps is not None:
         sp = [H.pcc(gdn_p3.read_state(snaps[j]), ref_state[j::R]) for j in range(R - 1)]
         checks.update(snap_pcc_min=min(sp))
         ok = ok and min(sp) >= 0.9999
-    if base is None:
+    if chunked:  # not comparable bit for bit: another algorithm
+        pass
+    elif base is None:
         base = got
     else:
         eq = {k: bool(torch.equal(v, base[k])) for k, v in got.items()}
         checks.update(bit_equal_to_per_row=eq)
         ok = ok and all(eq.values())
-    rec_(ev="mode", full=full, replay=replay, passed=ok, **checks)
+    rec_(ev="mode", full=full, replay=replay, chunked=chunked, passed=ok, **checks)
     passed = passed and ok
 rec_(ev="done", rows=B, reps=R, modes=MODES, passed=passed)
 print("ROWS_FULL PASS" if passed else "ROWS_FULL FAIL", flush=True)
