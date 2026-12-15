@@ -122,3 +122,73 @@ def test_terms_split_c_and_combine_reads_the_cell_files(tmp_path):
     c = g1.combine(g1.read_slopes(files))
     assert c["gdn"] == pytest.approx(0.10) and c["ple"] == pytest.approx(0.04) and c["commit"] == 0.03
     assert g1.main(["--combine", *files]) == 0  # the host-only entry (no ttnn import)
+
+
+# ---- v2 (g1_run_v2.py): the in-process reference gate, the cold-artifact checks, the stub label -----------------------------------------------------------------
+V2 = importlib.util.spec_from_file_location("g1_run_v2_pure", Path(__file__).parent / "perf" / "wide" / "g1_run_v2.py")
+g2 = importlib.util.module_from_spec(V2)
+V2.loader.exec_module(g2)
+
+# the first G1 window (v1, base.jsonl): W = 8 ran first and was cold; replay-only totals and host_ms are the measured ones
+FIRST_WINDOW = {
+    4: dict(loop_ms=27.05, replay_total_ms=26.341, host_ms=0.709),
+    5: dict(loop_ms=31.519, replay_total_ms=30.517, host_ms=1.002),
+    6: dict(loop_ms=36.006, replay_total_ms=34.64, host_ms=1.366),
+    8: dict(loop_ms=61.98, replay_total_ms=42.825, host_ms=19.155),
+}
+
+
+def test_the_cold_width_is_flagged_alone_and_its_steady_wall_is_modelled():
+    cold = g2.cold_check(FIRST_WINDOW)
+    assert {w for w, c in cold.items() if c["suspect"]} == {8}  # one outlier never flags its neighbours
+    assert cold[8]["dev"] > 0.3
+    exp = g2.expected_loop_ms(
+        FIRST_WINDOW, 8
+    )  # 42.825 replay-only + the host time of W = 4 .. 6 extrapolated (~2.0 ms)
+    assert exp == pytest.approx(44.84, abs=0.05)
+    steady = {**FIRST_WINDOW, 8: dict(loop_ms=44.9, replay_total_ms=42.825, host_ms=2.075)}
+    assert not any(c["suspect"] for c in g2.cold_check(steady).values())
+    assert g2.cold_check({4: dict(loop_ms=1.0), 8: dict(loop_ms=9.0)}) == {}  # < 3 other widths: no verdict
+    assert g2.expected_loop_ms({4: FIRST_WINDOW[4], 8: FIRST_WINDOW[8]}, 8) is None
+
+
+def test_info_compare_is_first_token_agreement_not_a_gate():
+    ref = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [1, 1, 1]]
+    prod = [[1, 2, 3], [9, 5, 6], [7, 8, 0], [1, 1, 1]]
+    (i,) = g2.info_compare(ref, {"ref_tokens.json": prod}, 3)
+    assert i["first_token_equal"] == 3 and not i["ok"] and i["first_mismatch"] == [None, 0, 2, None] and i["users"] == 4
+    assert g2.info_compare(ref, {}, 3) == []
+
+
+def test_v2_verdict_the_tokens_gate_and_the_stub_label():
+    cells = {
+        8: dict(loop_ms=44.9, tokens_zero_ok=True, tokens_mixed_ok=True),
+        4: dict(loop_ms=27.0, tokens_zero_ok=True, tokens_mixed_ok=True),
+    }
+    info = [dict(label="ref_tokens.json", users=4, first_token_equal=2, ok=False, first_mismatch=[0, 0, 1, 4])]
+    stub = g2.verdict_lines_v2(cells, 4, "serial", dict(total=4.5), info)
+    assert stub[0].startswith("GDN path: serial") and "STUB-STOP" in stub[1] and "the W=4 reference" in stub[1]
+    assert any(line.startswith("info (not a gate) vs ref_tokens.json: first token equal for 2/4") for line in stub)
+    assert stub[-1].startswith("G1 STUB: tokens PASS")  # timing is not a gate with the stand-in
+    assert g2.verdict_lines_v2({**cells, 8: dict(cells[8], tokens_mixed_ok=False)}, 4, "serial")[-1].startswith(
+        "G1 STUB: tokens FAIL"
+    )
+    chunk = g2.verdict_lines_v2(cells, 4, "chunk")  # the bands are the gate with the chunked kernel
+    assert chunk[-1].startswith("G1 NOT PASS") and "STUB" not in " ".join(chunk)
+    fast = {
+        8: dict(loop_ms=26.0, tokens_zero_ok=True, tokens_mixed_ok=True),
+        6: dict(loop_ms=22.0, tokens_zero_ok=True, tokens_mixed_ok=True),
+        5: dict(loop_ms=21.0, tokens_zero_ok=True, tokens_mixed_ok=True),
+    }
+    assert g2.verdict_lines_v2(fast, 4, "chunk")[-1] == "G1 PASS"
+    assert g2.verdict_lines_v2({**fast, 5: dict(fast[5], tokens_zero_ok=False)}, 4, "chunk")[-1].startswith(
+        "G1 NOT PASS"
+    )
+
+
+def test_v2_combine_entry_is_the_v1_one(tmp_path):
+    f = tmp_path / "b.jsonl"
+    f.write_text(
+        json.dumps(dict(ev="slope", ablate=None, ms_per_extra_row=dict(total=0.9, commit=0.03, host=0.04))) + "\n"
+    )
+    assert g2.main(["--combine", str(f)]) == 0
