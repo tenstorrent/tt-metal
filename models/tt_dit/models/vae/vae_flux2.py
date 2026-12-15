@@ -65,24 +65,13 @@ class Flux2VaeDecoder(Module):
     ) -> None:
         super().__init__()
 
-        ctx = VaeContext(
-            tp_axis=parallel_config.tp_parallel.mesh_axis if parallel_config.tp_parallel is not None else None,
+        ctx = _vae_context(
+            parallel_config,
             device=device,
             ccl_manager=ccl_manager,
-            h_mesh_axis=parallel_config.h_parallel.mesh_axis if parallel_config.h_parallel is not None else None,
-            h_factor=parallel_config.h_parallel.factor if parallel_config.h_parallel is not None else 1,
-            w_mesh_axis=parallel_config.w_parallel.mesh_axis if parallel_config.w_parallel is not None else None,
-            w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
             use_conv3d=use_conv3d,
             local_query_attention=local_query_attention,
-            # Layout conversions and row-major upsamples serve every image size
-            # after warming one.
-            runtime_shapes=True,
         )
-
-        if ctx.tp_axis is not None and ctx.ccl_manager is None:
-            msg = "ccl_manager must be provided if tensor parallelism is used"
-            raise ValueError(msg)
 
         channel_counts = [block_out_channels[-1], *block_out_channels[::-1]]
         eps = 1e-6
@@ -145,11 +134,7 @@ class Flux2VaeDecoder(Module):
         # output size per level at every image size, and adds no program-cache
         # entries at a new size. Their flatten's entries are built here, one per
         # channel count, as the warm size never runs it.
-        if self.fixed_slice_hw_per_level is not None:
-            for level, modules in enumerate(self._conv_levels()):
-                for module in modules:
-                    configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, out_channels])
+        _configure_fixed_slices(self, [*channel_counts, out_channels])
         # Warm the mid block's token gather where the token rows per chip are
         # not whole tiles, which the warm size (1024x1024) does not have.
         warm_token_gather(ctx, channel_counts[0])
@@ -342,23 +327,9 @@ class Flux2VaeEncoder(Module):
     ) -> None:
         super().__init__()
 
-        ctx = VaeContext(
-            tp_axis=parallel_config.tp_parallel.mesh_axis if parallel_config.tp_parallel is not None else None,
-            device=device,
-            ccl_manager=ccl_manager,
-            h_mesh_axis=parallel_config.h_parallel.mesh_axis if parallel_config.h_parallel is not None else None,
-            h_factor=parallel_config.h_parallel.factor if parallel_config.h_parallel is not None else 1,
-            w_mesh_axis=parallel_config.w_parallel.mesh_axis if parallel_config.w_parallel is not None else None,
-            w_factor=parallel_config.w_parallel.factor if parallel_config.w_parallel is not None else 1,
-            group_norm_max_block_rows=group_norm_max_block_rows,
-            # As in the decoder, the layout conversions and halo exchanges serve
-            # every image size after warming one.
-            runtime_shapes=True,
+        ctx = _vae_context(
+            parallel_config, device=device, ccl_manager=ccl_manager, group_norm_max_block_rows=group_norm_max_block_rows
         )
-
-        if ctx.tp_axis is not None and ctx.ccl_manager is None:
-            msg = "ccl_manager must be provided if tensor parallelism is used"
-            raise ValueError(msg)
 
         channel_counts = [block_out_channels[0], *block_out_channels]
         norm = VaeNormDescGroup(num_groups=32, eps=1e-6)
@@ -398,11 +369,7 @@ class Flux2VaeEncoder(Module):
         # no program-cache entries at a new image size. This also warms what the
         # warm size does not run, namely the slices' flatten and the mid block's
         # token gather where the token rows per chip are not whole tiles.
-        if self.fixed_slice_hw_per_level is not None:
-            for level, modules in enumerate(self._conv_levels()):
-                for module in modules:
-                    configure_conv2d(module, fixed_slice_hw=self.fixed_slice_hw_per_level[level])
-            warm_fixed_slice_flatten(ctx.device, [*channel_counts, z_channels])
+        _configure_fixed_slices(self, [*channel_counts, z_channels])
         warm_token_gather(ctx, channel_counts[-1])
 
     def warm_sdpa(self, image_sizes: Iterable[tuple[int, int]]) -> None:
@@ -526,6 +493,43 @@ class Flux2VaeEncoder(Module):
         if self._ctx.w_factor > 1 and self._ctx.w_mesh_axis is not None:
             dims[self._ctx.w_mesh_axis] = 2
         return dims
+
+
+def _vae_context(
+    parallel_config: Flux2VaeParallelConfig,
+    *,
+    device: ttnn.MeshDevice,
+    ccl_manager: CCLManager | None,
+    **kwargs: object,
+) -> VaeContext:
+    tp, hp, wp = parallel_config.tp_parallel, parallel_config.h_parallel, parallel_config.w_parallel
+    if tp is not None and ccl_manager is None:
+        msg = "ccl_manager must be provided if tensor parallelism is used"
+        raise ValueError(msg)
+    # Layout conversions, row-major upsamples and halo exchanges serve every
+    # image size after warming one.
+    return VaeContext(
+        tp_axis=tp.mesh_axis if tp is not None else None,
+        device=device,
+        ccl_manager=ccl_manager,
+        h_mesh_axis=hp.mesh_axis if hp is not None else None,
+        h_factor=hp.factor if hp is not None else 1,
+        w_mesh_axis=wp.mesh_axis if wp is not None else None,
+        w_factor=wp.factor if wp is not None else 1,
+        runtime_shapes=True,
+        **kwargs,
+    )
+
+
+def _configure_fixed_slices(vae: Flux2VaeDecoder | Flux2VaeEncoder, channel_counts: list[int]) -> None:
+    """Give each level's convs its fixed slice size and warm the slices' flatten
+    at each of the channel counts."""
+    if vae.fixed_slice_hw_per_level is None:
+        return
+    for level, modules in enumerate(vae._conv_levels()):
+        for module in modules:
+            configure_conv2d(module, fixed_slice_hw=vae.fixed_slice_hw_per_level[level])
+    warm_fixed_slice_flatten(vae._ctx.device, channel_counts)
 
 
 def _padding_masks(ctx: VaeContext, *, height: int, width: int, levels: int) -> tuple[ttnn.Tensor, ...] | None:
