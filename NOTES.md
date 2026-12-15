@@ -198,3 +198,25 @@ libraries on the box first, `fasth3-build --key`). If the serve line cannot be m
 5. After the landing: `landed:` note, serve line (line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) only if lxvs91 passed,
    `ROWS serve line:` note, the per-kind note to serving (`--reply 2b6c5549fcdfea25`), `ROWS set-up fix:` notes, receipts o939 and o942,
    final result.json with `no_push` naming the landed commit.
+
+## Run 7549, state at 16:14 PST 12-14
+
+- Cells on head 03e000630779 (build a29b7b89691c unless said): lxvs PASS (job 355, serving's set), lxvt PASS (360, tree's set),
+  lxvs91 PASS (363, host libraries of build 91b739f8f40b, kernels and firmware under build a29b's root, JIT 4976/4976 hits),
+  lxfl PASS (365) 7af952b15179b38c / f57fadb103cc8f24, lxtext PASS (375) 4f22a1784540ba04 / 4fc783f6b12a6f5a,
+  eros PASS (364) 5481000b72838e54 / b00199da8fb065cb, fltext PASS (374) 004e7d66061566a2 / 3a4914c03fc0b7ce,
+  flfl job 379 (arm lazy 436e15def240e56d / 32797334e39ce385 as wanted; arm first running at 16:13 PST).
+- Seconds, job 369 (quiet, serving's set, LightX2V plain first + last, 243 frames, capture-first, steady clips, 4 a side):
+  after (32 rows a call) 12.377 s median, prepare 0.154 s; before (one 256-row call) 12.264 s, prepare 0.022 s: +0.11 s a clip.
+  Over 0.05 s, so job sec2 (broker job 381, `time.sh sec2 first,tabfirst 3`, detached in run 7549) times task 1908's arm
+  tabfirst (arm T) in one job with N and O. Rows: tt-project/t1916/rows/sec2.jsonl once time.sh ends.
+- Decision 16:12 PST: land 03e000630779 as reviewed once flfl passes and ltx-rt's tip is still 866e64f2e43c. The 32-row
+  prepare is needed in either design (a schedule that does not fit the resident tables always takes the prepare path);
+  tables allocated before the captures (tabfirst) would be a second, byte-equal change with its own memory proof, named
+  as a follow-up if sec2 shows it cheaper.
+- Box seconds recorded for jobs 360, 363, 364, 365, 369, 374, 375. Open: 379 (flfl), 381 (sec2).
+
+### Next step at the wake
+1. `cat $RUN/t1916-sec2.rc; cat tt-project/t1916/rows/sec2.jsonl` (RUN = state/runs/7549): arms N, O, T timed rows.
+2. Push state: the `retry_when` of `ttp push --detach` (in result.json of run 7549). After the landing: `landed:` note, serve
+   line, `ROWS serve line:` note, note to serving (`--reply 2b6c5549fcdfea25`), `ROWS set-up fix:` notes, receipts o939 and o942.
