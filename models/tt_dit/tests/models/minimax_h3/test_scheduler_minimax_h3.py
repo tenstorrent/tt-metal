@@ -16,7 +16,12 @@ from ....pipelines.minimax_h3.packing import MINIMAX_H3_KEYFRAME_NOISE_AUG
 from ....pipelines.minimax_h3.pipeline_minimax_h3_fast import FASTH3_VSA_SPARSITY, MiniMaxH3FastPipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_turbo import MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
-from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV, resolve_vsa_config
+from ....pipelines.minimax_h3.weights_minimax_h3 import (
+    VSA_REF_KEEP_RATE_ENV,
+    VSA_SPARSITY_ENV,
+    VSA_TILE_SIZE_ENV,
+    resolve_vsa_config,
+)
 
 # shift -> (num sigmas, model evaluations, sha256[:16] of sigmas) at 50 grid points
 GOLDEN = {
@@ -192,6 +197,35 @@ def test_vsa_config_takes_the_trained_sparsity_unless_overridden(monkeypatch, en
         monkeypatch.setenv(VSA_SPARSITY_ENV, env)
     vsa_config = resolve_vsa_config(0.85)
     assert (vsa_config and vsa_config.sparsity) == sparsity
+
+
+@pytest.mark.parametrize(
+    ("tile_env", "keep_env", "tile_size", "ref_keep_rate"),
+    [
+        (None, None, 128, 0.1),
+        ("64", None, 64, 0.1),
+        (None, "0", 128, None),
+        (None, "", 128, None),
+        (None, "0.5", 128, 0.5),
+    ],
+)
+def test_vsa_config_takes_the_trained_tiles_unless_overridden(
+    monkeypatch, tile_env, keep_env, tile_size, ref_keep_rate
+):
+    monkeypatch.delenv(VSA_SPARSITY_ENV, raising=False)
+    for name, value in ((VSA_TILE_SIZE_ENV, tile_env), (VSA_REF_KEEP_RATE_ENV, keep_env)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    vsa_config = resolve_vsa_config(0.9, 128, 0.1)
+    assert (vsa_config.sparsity, vsa_config.tile_size, vsa_config.ref_keep_rate) == (0.9, tile_size, ref_keep_rate)
+
+
+def test_vsa_config_rejects_an_unknown_tile_size(monkeypatch, expect_error):
+    monkeypatch.setenv(VSA_TILE_SIZE_ENV, "96")
+    with expect_error(ValueError, "VSA tile size must be one of"):
+        resolve_vsa_config(0.9)
 
 
 def test_fasth3_defaults_to_its_trained_sparsity(monkeypatch):
