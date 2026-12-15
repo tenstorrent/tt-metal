@@ -2171,7 +2171,7 @@ def _serve_request(
             if n_warm:
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
             layer_ack_service.start()
-        monitor.start(45,chips=16//layout.hosts_per_stage[stage],parallel=1,period_ns=200000)
+        monitor.start(105,chips=16//layout.hosts_per_stage[stage],parallel=1,period_ns=200000)
 
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)

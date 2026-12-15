@@ -1616,12 +1616,18 @@
     export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
-    echo "===== [1/2] (Kimi-K3.1) [RING,RING] prefill KV accuracy 8k@2.5k + perf 1M@2.5k, one chunk per forward ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr || exit $?
-    echo "===== [2/2] (Kimi-K3.1) [RING,RING] packed prefill KV accuracy 8k@2.5k + perf 1M@2.5k, four chunks per forward ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant packed || exit $?
-    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
-    echo "===== both runs passed ====="
+    failed=0
+    for variant in packed single;do
+      args=()
+      if [[ "$variant" == packed ]];then args=(--variant packed);fi
+      for leg in pr2 stack;do
+        echo "BEGIN_K31PAIR $leg $variant"
+        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr "${args[@]}" || failed=1
+        echo "END_K31PAIR $leg $variant"
+      done
+    done
+    if [ -s "${PREFILL_PERF_MISSES}" ];then cat "${PREFILL_PERF_MISSES}";failed=1;fi
+    exit "$failed"
   test_type: k31_prefill_runner_93l
   test_tags:
   - kimi_k3_1
@@ -1684,12 +1690,18 @@
     export TABLE_WAIT_SECS=2400
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 70 * 60 ))  # the bh_sc1_high_power timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
-    echo "===== [1/2] (Kimi-K3.1) L24 2x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 || exit $?
-    echo "===== [2/2] (Kimi-K3.1) L24 2x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 --variant packed || exit $?
-    if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
-    echo "===== both runs passed ====="
+    failed=0
+    for variant in packed single;do
+      args=()
+      if [[ "$variant" == packed ]];then args=(--variant packed);fi
+      for leg in pr2 stack;do
+        echo "BEGIN_K31PAIR $leg $variant"
+        SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc1 "${args[@]}" || failed=1
+        echo "END_K31PAIR $leg $variant"
+      done
+    done
+    if [ -s "${PREFILL_PERF_MISSES}" ];then cat "${PREFILL_PERF_MISSES}";failed=1;fi
+    exit "$failed"
   test_type: k31_prefill_runner_24l
   test_tags:
   - kimi_k3_1

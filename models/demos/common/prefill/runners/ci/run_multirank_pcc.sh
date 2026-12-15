@@ -583,7 +583,8 @@ cleanup() {
     grep -h -E "drafter KV PCC|min over all|kv_cache_pcc_complete" "${PRODUCER_LOG}" 2>/dev/null | tail -20 \
       || echo "no drafter PCC lines -- were the dflash_* configs in the table?"
   fi
-  mkdir -p "${EVIDENCE_DIR}"
+  mkdir -p "${EVIDENCE_DIR}/clocks"
+  cp "${PRODUCER_LOG}" "${EVIDENCE_DIR}/clocks/${SC4_LEG}.log" || true
   for path in "${MR_DIR}/clocks" "${PCC_DIR}" "${RANKLOGS}" "${PRODUCER_LOG}" "${BINDING:-}" "${CRASH_FLAG}" "${STALL_FLAG}"; do
     [ -n "${path}" ] && [ -e "${path}" ] && cp -r "${path}" "${EVIDENCE_DIR}/" || true
   done
