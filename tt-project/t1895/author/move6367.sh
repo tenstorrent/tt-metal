@@ -15,13 +15,16 @@ ROOT=/home/smarton/fasth3/tt-metal; X=$ROOT/tt-project/t1895/author; TTP=$ROOT/t
 T=/mnt/raid/smarton/fasth3-t1895; S=/home/smarton/fasth3/data/t1895-author/state/ex2-s45
 A=yyz2-d26u08; B=yyz2-c31u02; D=$T/ref-ex2-s45; F=forward00.pt; NAME=${NAME:-ref-ex2-s45y}
 CPUS_B=${CPUS_B:-0,3,20-31,32,35,52-63}; LOOP_B=${LOOP_B:-28}
-RSH="ssh -o BatchMode=yes -o ConnectTimeout=12"
+RSH="ssh -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=30"
 say() { echo "[move6367 $(date -u +%FT%TZ)] $*"; }
 pst() { TZ=America/Los_Angeles date '+%H:%M:%S PST %m-%d'; }
 lockB() { timeout 290 $TTP lock --cpu $B -- "$@"; }
 back() {  # the render goes on on the source box with its old settings
   say "the render goes on on $A (CPUS 0,3-16, 15 threads throughout) from its newest block state"
   $TTP detach --remote $A --dir $T/detach ref-ex2-s45z -- env CPUS=0,3-16 THREADS=15 LOOP_THREADS=0 bash $T/bin/chain1895a.sh ex2 45 2>&1 | head -3
+}
+alive() {  # alive HOST: 1 when the render the folder's pid file names still runs, 0 when not, empty when the box gave no answer
+  timeout 40 $RSH $1 "p=\$(cat $D/pid 2>/dev/null); [ -n \"\$p\" ] && tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null | grep -q 'ref1517.py flash .*--out $D ' && echo 1 || echo 0" < /dev/null
 }
 mkdir -p $S
 h=""
@@ -48,12 +51,9 @@ lockB $RSH $B "cd $T && sha256sum -c --quiet MANIFEST.sha256 SEED-ex2.sha256 && 
   { say "STOP: the rig's lists do not check on $B (or a stop file lies there); nothing changed"; exit 4; }
 out=$(timeout 1500 $RSH $A "bash $T/bin/stopatsave.sh ref-ex2-s45" < /dev/null); rc=$?
 say "source: $out (rc $rc)"
-[ $rc = 0 ] || { say "STOP: the source was not ended (rc $rc); it runs on, nothing started on $B"; exit 4; }
-alive() {  # alive HOST: 1 when the render the folder's pid file names still runs, 0 when not, empty when the box gave no answer
-  timeout 40 $RSH $1 "p=\$(cat $D/pid 2>/dev/null); [ -n \"\$p\" ] && tr '\\0' ' ' < /proc/\$p/cmdline 2>/dev/null | grep -q 'ref1517.py flash .*--out $D ' && echo 1 || echo 0" < /dev/null
-}
-left=$(alive $A)
-[ "$left" = 0 ] || { say "STOP: $left render process(es) of ex2 s45 still on $A; nothing started on $B"; exit 4; }
+left=""; for i in 1 2 3 4 5 6; do left=$(alive $A); [ -n "$left" ] && break; sleep 20; done
+[ "$left" = 0 ] || { say "STOP: the source still runs on $A or gave no answer (alive: ${left:-no answer}, rc $rc); nothing started on $B"; exit 4; }
+[ $rc = 0 ] || say "the stop script's session ended with rc $rc, but the render is gone from $A: going on"
 stopped=$(pst); ok=0
 for i in 1 2 3; do
   lockB $TTP detach --remote $B --dir $T/detach $NAME -- env CPUS=$CPUS_B THREADS=15 LOOP_THREADS=$LOOP_B bash $T/bin/chain1895a.sh ex2 45 < /dev/null 2>&1 | head -4

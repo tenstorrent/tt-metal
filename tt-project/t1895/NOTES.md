@@ -859,3 +859,48 @@ Next steps, in order:
    process group (the saved forwards do not bind there) and wait for yyz2-c31u02 instead. Never two copies of the decode:
    if Quad's end note comes first, the decode runs on yyz2-c31u02 and nothing starts on yyz2-c21u08.
 3. As in the 12:45 PST section: GONE wakes, calibration per case, finalwait, rows notes, o937 receipt, hold entries.
+
+## State at 15:55 PST 12-15 (run 7711; order 6367: a box per render; this section wins over the earlier ones where they differ)
+
+Done this run (times PST):
+- ex5 s45 decode started 15:17:52 on yyz2-c31u02 (job `ref-ex5-s45d`, run 7711, CPUs 6-19, 14 threads; expected end about
+  16:40, conservative 16:55). Its calibration watch: local job `calwatch-ex5s45` (run 7711). Box list entry of FastH3 on
+  yyz2-c31u02 made (until 17:17; extend it for the ex2 s45 render).
+- `ref1517.py --loop-threads` and `job1895a.sh LOOP_THREADS` (commit 76db824ee05d; installed on yyz2-d26u08 and
+  yyz2-c31u02 with `author/install6367.sh`, MANIFEST lines rewritten; not on yyz2-c21u08): the thread count changes at
+  the loop's first input, so saved forwards made with 15 threads are still read back. Proven on ex2 s46: ended by its
+  own process group after the save of block 45 of forward 1 (15:35:53), on again 82 s later with 30 loop threads on
+  CPUs 17-31,49-63 (job `ref-ex2-s46x`, run 7711, python pid 3019785): run.log lines 137-138. Block 46 took 251 s
+  (325 s before, with 15 threads). LOOP_THREADS is chosen once per render; later CPU changes only by `taskset -a -cp`.
+- `author/stopatsave.sh FOLDER [now]` (on both boxes in `$T/bin`, sha256 d5cbae909c90...): ends a render of ours by its
+  own process group right after its next save.
+- `author/move6367.sh` (local job `move6367`, run 7711, started 15:46; log `state/runs/7711/move6367.log`): waits for
+  ex2 s45's `forward00.pt` on yyz2-d26u08 (about 16:08), copies it here and to yyz2-c31u02 (sha256 equal), ends the
+  source after its next save, starts `ref-ex2-s45y` on yyz2-c31u02 (CPUS 0,3,20-31,32,35,52-63; 15 threads, then 28),
+  checks `forward 1: read back from forward00.pt`, re-pins ex2 s46 to 0,3-31, puts `author/blockcopy1895.list` on the
+  new box and writes `state/ex2-s45/MOVED`. Its STOP lines say what to do when a step fails (rc 3/4: nothing changed;
+  5: back on yyz2-d26u08 as `ref-ex2-s45z`; 6: runs nowhere, start by hand on one box only).
+- `author/rewatch6367.sh HOST SCENE SEED CPUS_ALONE CPUS_SHARED LOOP` (not started yet): starts a render again after a
+  host restart. Start it only after MOVED exists:
+  `ttp detach rewatch-ex2s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/rewatch6367.sh yyz2-c31u02 ex2 45 0,3,6-31 0,3,20-31,32,35,52-63 28`
+  and for ex2 s46: `... rewatch6367.sh yyz2-d26u08 ex2 46 0,3-31 0,3-31 30`.
+- The 7 processes of ours seen on yyz2-d26u08 are pytest workers of push checks spilled to that host (nice 19), not
+  scoring; not this task's, not touched. Owed to the coordinator in the next ROWS note.
+
+Next steps, in this order:
+1. Read `move6367.log` until `MOVED written` (about 16:17).
+2. Within 40 min of the source's end: `ttp detach --stop` calwatch2 (run 7684) and start `calwatch3`:
+   `ttp detach calwatch3 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/calib1895c.sh watch "ex4-s46:yyz2-c21u08 ex2-s45:yyz2-c31u02 ex2-s46:yyz2-d26u08"`;
+   put the new job's rc in `probe1895.sh` in place of `7684/calwatch2.rc`. calwatch2 would write `rows/ex2-s45/FAILED`
+   after 8 looks without the render on yyz2-d26u08.
+3. Start the two rewatch jobs; name them in the probe (a dead waiter wakes) and here.
+4. After the ex5 s45 decode ends: check its copy here and its calibration rows; re-pin ex2 s45 on yyz2-c31u02 to
+   0,3,6-31 (`taskset -a -cp`, our own pid); ROWS note (decode end; the moves with block times before and after; the
+   7 processes); one line to tt-buddy (`ttp note --reply 3970f5017938a2c3`); if the decode will not be done by 17:15,
+   a ROWS note with its real end before 16:45.
+5. Probe list lines for the new jobs, `author/copy1895a.list`, `author/MANIFEST-ADDITIONS.json` (s46 restart at block
+   45, state tensor sha256 c0a79d9d6452..., threads 15 -> 30; the s45 move with forward00.pt's sha256, 15 -> 28).
+6. Box list: extend FastH3's entry on yyz2-c31u02 to the ex2 s45 render's end + 30 min.
+7. o937 progress line; hand-off `waiting` on `tt-project/t1895/probe1895.sh <epoch>`.
+Times promised (notes of 15:25): ex5 s45 about 16:40; ex4 s46 about 18:30; both ex2 clips 04:00-05:30 12-16; the freeze
+and the A-R rows about 1 h after the last clip.
