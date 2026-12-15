@@ -12,7 +12,7 @@ import ttnn
 
 from ...layers.linear import RowParallelLinear
 from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
-from ...parallel.manager import CCLManager, CCLOp
+from ...parallel.manager import _2D_FABRICS, CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.check import assert_quality
 
@@ -84,6 +84,12 @@ def test_fabric_is_2d(monkeypatch, fabric, is_2d) -> None:
     for name in ("_init_subdevice", "_init_semaphores"):
         monkeypatch.setattr(CCLManager, name, lambda self: None)
     assert CCLManager(SimpleNamespace()).fabric_is_2d == is_2d
+
+
+def test_2d_fabrics_match_the_fabric_layer() -> None:
+    """The manager's 2-D set is is_2d_fabric_config's (fabric.cpp): every FABRIC_2D* config and MGD_DEFAULT."""
+    configs = ttnn.FabricConfig.__members__
+    assert _2D_FABRICS == {f for name, f in configs.items() if name.startswith("FABRIC_2D") or name == "MGD_DEFAULT"}
 
 
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
