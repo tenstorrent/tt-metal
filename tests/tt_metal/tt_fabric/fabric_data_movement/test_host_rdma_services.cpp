@@ -1,0 +1,268 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// HostRdmaServices, the host RDMA service on every chip of a mesh as a model runner starts it: what it publishes, and
+// a write posted by a client that attaches from that alone, counted in the service-owned completion counters.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fmt/format.h>
+#include <internal/host_rdma_services.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-umd-workload/cluster.hpp>
+
+#include "fabric_fixture.hpp"
+#include "impl/context/metal_context.hpp"
+#include "llrt/hal.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
+#include "tt_metal/llrt/tt_cluster.hpp"
+
+namespace tt::tt_fabric::fabric_router_tests::host_rdma_services_test {
+
+namespace {
+
+using tt::tt_fabric::host_rdma::FLOWS_PER_DOMAIN;
+using tt::tt_fabric::host_rdma::OWN_DOMAIN_SLOT;
+using tt::tt_fabric::host_rdma::ServiceInfo;
+using tt::tt_fabric::host_rdma::WriteRequest;
+using tt::tt_metal::internal::HostRdmaChipService;
+using tt::tt_metal::internal::HostRdmaServices;
+
+constexpr uint32_t kDomain = 3;
+constexpr uint32_t kDataOffset = 64;
+constexpr uint32_t kSrcOffset = 768 * 1024;
+constexpr size_t kWords = 4096;
+
+// What a client attaching from a published HostRdmaChipService (or its map) rebuilds.
+ServiceInfo service_info(const HostRdmaChipService& chip) {
+    ServiceInfo info{
+        .node = FabricNodeId(MeshId{chip.mesh_id}, chip.chip_id),
+        .domain = chip.domain,
+        .virtual_core = {chip.service_x, chip.service_y},
+        .on_dram = chip.service_on_dram,
+        .l1_noc_offset = chip.service_l1_noc_offset,
+        .layout_addr = chip.layout_addr};
+    for (const auto& [name, entries] : chip.entries) {
+        const auto colon = name.find(':');
+        const FabricNodeId node(
+            MeshId{static_cast<uint32_t>(std::stoul(name.substr(0, colon)))},
+            static_cast<uint32_t>(std::stoul(name.substr(colon + 1))));
+        info.channels_toward[node] = entries;
+    }
+    for (const auto& [domain, entry] : chip.domains) {
+        info.domains[domain] = entry;
+    }
+    for (const auto& [domain, slot] : chip.sources) {
+        info.sources[domain] = slot;
+    }
+    return info;
+}
+
+std::vector<uint32_t> pattern(size_t words, uint32_t seed) {
+    std::vector<uint32_t> data(words);
+    for (size_t i = 0; i < words; ++i) {
+        data[i] = (seed << 24) ^ static_cast<uint32_t>(i * 2654435761u);
+    }
+    return data;
+}
+
+class HostRdmaServicesFixture : public BaseFabricFixture {
+public:
+    static void SetUpTestSuite() {
+        tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(true);
+        BaseFabricFixture::DoSetUpTestSuite(tt_fabric::FabricConfig::FABRIC_2D);
+    }
+    static void TearDownTestSuite() {
+        services_.reset();
+        BaseFabricFixture::DoTearDownTestSuite();
+        tt::tt_metal::MetalContext::instance().rtoptions().set_enable_fabric_host_rdma(false);
+    }
+
+    void SetUp() override {
+        BaseFabricFixture::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+        if (arch_ != tt::ARCH::BLACKHOLE) {
+            GTEST_SKIP() << "Host-initiated RDMA is Blackhole only";
+        }
+        auto& context = tt::tt_metal::MetalContext::instance();
+        if (!context.hal().has_programmable_core_type(tt::tt_metal::HalProgrammableCoreType::DRAM)) {
+            GTEST_SKIP() << "The host_rdma service runs on a DRAM programmable core";
+        }
+        l1_base_ = static_cast<uint32_t>(context.hal().get_dev_addr(
+            tt::tt_metal::HalProgrammableCoreType::TENSIX, tt::tt_metal::HalL1MemAddrType::DEFAULT_UNRESERVED));
+        // The fixture's unit meshes share one parent, the mesh of every chip, as a runner holds it.
+        // A runner starts its services once, after the mesh opens; so does this suite (StopIsIdempotent runs last).
+        if (!services_) {
+            mesh_ = devices_map_.begin()->second->get_parent_mesh();
+            ASSERT_NE(mesh_, nullptr);
+            services_ = HostRdmaServices::start(mesh_, kDomain);
+        }
+    }
+
+protected:
+    // The index in services_->chips() of `chip_id`.
+    size_t index_of(ChipId chip_id) const {
+        const uint64_t asic = tt::tt_metal::MetalContext::instance().get_cluster().get_unique_chip_ids().at(chip_id);
+        const auto& chips = services_->chips();
+        const auto it = std::find_if(chips.begin(), chips.end(), [&](const auto& c) { return c.asic_id == asic; });
+        TT_FATAL(it != chips.end(), "chip {} has no host_rdma service", chip_id);
+        return static_cast<size_t>(it - chips.begin());
+    }
+
+    uint32_t counter(ChipId chip_id, uint32_t flow) const {
+        return services_->read_completions(kDomain).at(index_of(chip_id)).at(flow);
+    }
+
+    void wait_for_counter(ChipId chip_id, uint32_t flow, uint32_t expected) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        uint32_t value = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            value = counter(chip_id, flow);
+            if (value == expected) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        FAIL() << "Completion counter of flow " << flow << " on chip " << chip_id << " is " << value << ", expected "
+               << expected << "\n  " << services_->describe();
+    }
+
+    inline static std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
+    inline static std::unique_ptr<HostRdmaServices> services_;
+    uint32_t l1_base_ = 0;
+};
+
+}  // namespace
+
+TEST_F(HostRdmaServicesFixture, PublishesEveryChip) {
+    auto& context = tt::tt_metal::MetalContext::instance();
+    const auto& control_plane = context.get_control_plane();
+    const auto& chips = services_->chips();
+    ASSERT_EQ(chips.size(), devices_map_.size());
+
+    std::set<std::string> nodes;
+    for (const auto& [chip_id, mesh] : devices_map_) {
+        const FabricNodeId node = control_plane.get_fabric_node_id_from_physical_chip_id(chip_id);
+        nodes.insert(fmt::format("{}:{}", *node.mesh_id, node.chip_id));
+    }
+    const HostRdmaChipService& first = chips.front();
+    for (const HostRdmaChipService& chip : chips) {
+        const std::string self = fmt::format("{}:{}", chip.mesh_id, chip.chip_id);
+        EXPECT_EQ(chip.domain, kDomain);
+        EXPECT_TRUE(chip.service_on_dram);
+        // Only the chip's own domain, at the table's first entry.
+        EXPECT_EQ(chip.domains, (std::map<uint32_t, uint32_t>{{kDomain, 0}})) << self;
+        EXPECT_EQ(chip.sources, (std::map<uint32_t, uint32_t>{{kDomain, OWN_DOMAIN_SLOT}})) << self;
+        // A channel toward every other chip, none toward itself.
+        EXPECT_FALSE(chip.entries.contains(self));
+        for (const std::string& node : nodes) {
+            if (node != self) {
+                ASSERT_TRUE(chip.entries.contains(node)) << self << " has no channel toward " << node;
+                EXPECT_FALSE(chip.entries.at(node).empty());
+            }
+        }
+        // The service owns its completion counters: on its own core, at the same address on every chip.
+        EXPECT_EQ(chip.completions_x, chip.service_x);
+        EXPECT_EQ(chip.completions_y, chip.service_y);
+        EXPECT_EQ(chip.completions_addr, first.completions_addr);
+        EXPECT_GT(chip.completions_addr, chip.layout_addr);
+        EXPECT_EQ(chip.completion_slots, tt::tt_fabric::host_rdma::MAX_DOMAINS);
+        EXPECT_EQ(chip.flows_per_slot, FLOWS_PER_DOMAIN);
+        EXPECT_EQ(chip.own_domain_slot, OWN_DOMAIN_SLOT);
+    }
+    // Zeroed as the services start.
+    for (const auto& row : services_->read_completions(kDomain)) {
+        EXPECT_TRUE(std::all_of(row.begin(), row.end(), [](uint32_t v) { return v == 0; }));
+    }
+}
+
+// A client that attaches from what the services publish, as a KV manager does from the map, writes from the first
+// chip to every other on its own flow; each write lands and counts once in the destination's own-domain row.
+TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
+    auto& context = tt::tt_metal::MetalContext::instance();
+    auto& cluster = context.get_cluster();
+    const auto& control_plane = context.get_control_plane();
+    const ChipId src = devices_map_.begin()->first;
+    const auto src_core = devices_map_.at(src)->worker_core_from_logical_core({0, 0});
+    const HostRdmaChipService& published = services_->chips().at(index_of(src));
+
+    tt::umd::Cluster umd(tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0});
+    const auto& ids = umd.get_cluster_description()->get_chip_unique_ids();
+    const auto umd_chip =
+        std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return id.second == published.asic_id; });
+    ASSERT_NE(umd_chip, ids.end()) << "chip " << src << " is not in the client's cluster";
+    const ServiceInfo info = service_info(published);
+    tt::tt_fabric::host_rdma::HostRdmaClient client(
+        std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(umd, umd_chip->first, info), info);
+
+    uint32_t flow = 0;
+    std::vector<std::pair<ChipId, uint32_t>> written;
+    for (const auto& [dst, mesh] : devices_map_) {
+        if (dst == src) {
+            continue;
+        }
+        const auto dst_core = mesh->worker_core_from_logical_core({0, 0});
+        const std::vector<uint32_t> zeros(kWords, 0);
+        cluster.write_core(zeros.data(), kWords * sizeof(uint32_t), tt_cxy_pair(dst, dst_core), l1_base_ + kDataOffset);
+        cluster.l1_barrier(dst, {dst_core});
+        const auto data = pattern(kWords, flow + 1);
+        cluster.write_core(data.data(), kWords * sizeof(uint32_t), tt_cxy_pair(src, src_core), l1_base_ + kSrcOffset);
+        cluster.l1_barrier(src, {src_core});
+
+        const WriteRequest request{
+            .src = {src_core, l1_base_ + kSrcOffset},
+            .dst = control_plane.get_fabric_node_id_from_physical_chip_id(dst),
+            .dst_at = {dst_core, l1_base_ + kDataOffset},
+            .size = static_cast<uint32_t>(kWords * sizeof(uint32_t)),
+            .flow = flow};
+        client.write_batch(std::span<const WriteRequest>(&request, 1));
+        wait_for_counter(dst, flow, 1);
+        if (HasFatalFailure() || HasFailure()) {
+            return;
+        }
+        std::vector<uint32_t> got(kWords);
+        cluster.read_core(got.data(), kWords * sizeof(uint32_t), tt_cxy_pair(dst, dst_core), l1_base_ + kDataOffset);
+        EXPECT_EQ(got, data) << "chip " << src << " -> chip " << dst << " on flow " << flow;
+        written.emplace_back(dst, flow);
+        flow = (flow + 1) % FLOWS_PER_DOMAIN;
+    }
+    client.drain();
+    ASSERT_FALSE(written.empty());
+
+    // Each write counted once, on its own flow, and nowhere else.
+    const auto rows = services_->read_completions(kDomain);
+    for (const auto& [dst, mesh] : devices_map_) {
+        std::array<uint32_t, FLOWS_PER_DOMAIN> want{};
+        for (const auto& [chip, f] : written) {
+            if (chip == dst) {
+                want[f]++;
+            }
+        }
+        EXPECT_EQ(rows.at(index_of(dst)), want) << "chip " << dst;
+    }
+}
+
+TEST_F(HostRdmaServicesFixture, StopIsIdempotent) {
+    EXPECT_FALSE(services_->chips().empty());
+    services_->stop();
+    EXPECT_TRUE(services_->chips().empty());
+    services_->stop();
+}
+
+}  // namespace tt::tt_fabric::fabric_router_tests::host_rdma_services_test

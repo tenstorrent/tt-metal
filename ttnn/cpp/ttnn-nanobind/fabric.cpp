@@ -6,6 +6,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/pair.h>
@@ -17,6 +18,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <internal/fabric.hpp>
+#include <internal/host_rdma_services.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 
 namespace ttnn::fabric {
@@ -574,6 +576,53 @@ void bind_fabric_api(nb::module_& mod) {
             Returns the FabricType each compute mesh's dim_types imply, one entry per mesh in
             the active mesh graph descriptor. Callers can map these to a FabricConfig to match
             the wired topology (RING/LINE) instead of inferring it from process count.
+        )");
+
+    using tt::tt_metal::internal::HostRdmaChipService;
+    using tt::tt_metal::internal::HostRdmaServices;
+    nb::class_<HostRdmaChipService>(mod, "HostRdmaChipService", R"(
+        One chip's host RDMA service and its completion counters, as a client attaches to them. Addresses are plain
+        L1 addresses on the named (virtual) core; add the l1_noc_offset to reach them over the NoC.
+    )")
+        .def_ro("asic_id", &HostRdmaChipService::asic_id)
+        .def_ro("domain", &HostRdmaChipService::domain)
+        .def_ro("mesh_id", &HostRdmaChipService::mesh_id)
+        .def_ro("chip_id", &HostRdmaChipService::chip_id)
+        .def_ro("service_x", &HostRdmaChipService::service_x)
+        .def_ro("service_y", &HostRdmaChipService::service_y)
+        .def_ro("service_on_dram", &HostRdmaChipService::service_on_dram)
+        .def_ro("service_l1_noc_offset", &HostRdmaChipService::service_l1_noc_offset)
+        .def_ro("layout_addr", &HostRdmaChipService::layout_addr)
+        .def_ro("entries", &HostRdmaChipService::entries)
+        .def_ro("domains", &HostRdmaChipService::domains)
+        .def_ro("sources", &HostRdmaChipService::sources)
+        .def_ro("completions_x", &HostRdmaChipService::completions_x)
+        .def_ro("completions_y", &HostRdmaChipService::completions_y)
+        .def_ro("completions_addr", &HostRdmaChipService::completions_addr)
+        .def_ro("completion_slots", &HostRdmaChipService::completion_slots)
+        .def_ro("flows_per_slot", &HostRdmaChipService::flows_per_slot)
+        .def_ro("own_domain_slot", &HostRdmaChipService::own_domain_slot);
+
+    nb::class_<HostRdmaServices>(mod, "HostRdmaServices", R"(
+        The host RDMA service running on every local chip of a mesh. Wrapped by ttnn.host_rdma_services.
+    )")
+        .def("chips", &HostRdmaServices::chips, nb::rv_policy::copy)
+        .def("read_completions", &HostRdmaServices::read_completions, nb::arg("source"))
+        .def("stop", &HostRdmaServices::stop)
+        .def("describe", &HostRdmaServices::describe);
+
+    mod.def(
+        "start_host_rdma_services",
+        [](tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t domain) {
+            return HostRdmaServices::start(mesh_device.shared_from_this(), domain);
+        },
+        nb::arg("mesh_device"),
+        nb::arg("domain") = 0,
+        R"(
+            Launches the host RDMA service on every local chip of mesh_device, in fabric domain `domain`, on a DRAM
+            core, with a channel open toward every fabric node. Each service keeps its completion counters in its own
+            core's L1 and zeroes them as it starts. Needs TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 before the fabric is
+            configured. Start it after the mesh opens and before the model allocates; stop it before the mesh closes.
         )");
 }
 

@@ -14,6 +14,7 @@ from typing import Optional
 
 import torch
 from loguru import logger
+from ttnn.host_rdma_services import HostRdmaServices
 from ttnn.stream_hang_detection import StreamHangDetector
 
 import ttnn
@@ -1749,6 +1750,7 @@ def main() -> None:
         l1_small_size=_L1_SMALL_SIZE,
         trace_region_size=_TRACE_REGION_SIZE,
     )
+    host_rdma = HostRdmaServices(mesh_device, rank=rank if num_ranks > 1 else None)  # off unless configured
 
     hf_config = ADAPTER.load_hf_config()
     hf_config.max_seq_len = MAX_SEQ_LEN
@@ -1811,6 +1813,7 @@ def main() -> None:
 
     _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank, is_first_rank)
 
+    host_rdma.stop()
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
     ttnn.close_mesh_device(mesh_device)
     logger.info(f"[pp rank {rank}] shutdown complete")
