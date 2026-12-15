@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +513,40 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 16
+        run: |
+          set -o pipefail
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
+          python3 - <<'PY'
+          import json, os, re, requests, hashlib
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import random
+          log=Path(os.environ["FILE_SERVER_LOG"])
+          def draw(i, seeded=False):
+              rng=random.Random(421 if seeded else 421+i)
+              params=dict(temperature=1, top_k=32, seed=421) if seeded else dict(temperature=0)
+              body=dict(model="${{ matrix.test-group.model }}", prompt=[rng.randrange(1000,30000) for _ in range(128)], max_tokens=8 if seeded else 64, ignore_eos=True, return_token_ids=True, add_special_tokens=False, **params)
+              res=requests.post("http://localhost:8000/v1/completions",json=body,timeout=240)
+              res.raise_for_status()
+              ids=res.json()['choices'][0]['token_ids']
+              assert len(ids)==body['max_tokens']
+              return ids
+          pos=log.stat().st_size
+          with ThreadPoolExecutor(max_workers=32) as pool:
+              rows=list(pool.map(draw, range(32)))
+              peak=max(map(int,re.findall(rb'PATHB_DECODE 1 (\d+)',log.read_bytes()[pos:])))
+              print('GREEDY32',peak,hashlib.sha256(json.dumps(rows).encode()).hexdigest(),flush=True)
+              assert peak == 32
+              seeds=list(pool.map(lambda i:draw(i, True), range(4)))
+              print('DUPLICATE_SEEDS_EQUAL',all(x==seeds[0] for x in seeds), flush=True)
+          PY
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
