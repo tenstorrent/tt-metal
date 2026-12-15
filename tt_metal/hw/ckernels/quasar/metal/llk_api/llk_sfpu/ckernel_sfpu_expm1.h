@@ -56,8 +56,9 @@ namespace ckernel::sfpu {
  * This approach avoids underflow for tiny values, and overflow for huge
  * values.
  *
- * The rounding bias (Prgm3) is 1.5 * 2**23 + 126: the low bits of j + bias are i + 126, so shifting them
- * left by 23 gives the bits of t = 0.5 * 2**i.
+ * The rounding bias (Prgm2) is 1.5 * 2**23 + 126: the low bits of j + bias are i + 126, so shifting them
+ * left by 23 gives the bits of t = 0.5 * 2**i. No init writes vConstFloatPrgm3: that is LREG11, the -1
+ * constant, reset per launch and not per op.
  */
 constexpr float EXPM1_ROUNDING_BIAS = 12582912.f + 126.f;  // 1.5 * 2**23 + 126
 
@@ -67,7 +68,7 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_finish_(sfpi::vFloat r, sfpi::vFloat f, sfp
     if constexpr (!is_fp32_dest_acc_en) {
         // Keep reconstruction half-scaled: scale is 0.5 * 2**i. Avoids
         // materialising 2**i directly near overflow boundary.
-        sfpi::vFloat scale = j + sfpi::vConstFloatPrgm3;
+        sfpi::vFloat scale = j + sfpi::vConstFloatPrgm2;
         sfpi::vFloat s = f * f;
         scale = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(scale) << 23);
         r = r * s + f;
@@ -100,7 +101,7 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_finish_(sfpi::vFloat r, sfpi::vFloat f, sfp
         v_if(jm1 == 0.0f) { f += 0.5f; }
         v_endif;
         r = r * s + f;
-        sfpi::vFloat t = j + sfpi::vConstFloatPrgm3;
+        sfpi::vFloat t = j + sfpi::vConstFloatPrgm2;
 
         v_if(j != 0.0f) {
             v_if(jm1 != 0.0f) {
@@ -148,14 +149,14 @@ sfpi_inline void _sfpu_expm1_rows_() {
     }
     sfpi::vFloat log2e = sfpi::vConstFloatPrgm0;
     sfpi::vFloat j0 = __builtin_rvtt_sfpmad(
-        log2e.get(), a0.get(), sfpi::vFloat(sfpi::vConstFloatPrgm3).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        log2e.get(), a0.get(), sfpi::vFloat(sfpi::vConstFloatPrgm2).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
     if constexpr (TWO) {
         j1 = __builtin_rvtt_sfpmad(
-            log2e.get(), a1.get(), sfpi::vFloat(sfpi::vConstFloatPrgm3).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+            log2e.get(), a1.get(), sfpi::vFloat(sfpi::vConstFloatPrgm2).get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
     }
-    j0 = j0 - sfpi::vConstFloatPrgm3;
+    j0 = j0 - sfpi::vConstFloatPrgm2;
     if constexpr (TWO) {
-        j1 = j1 - sfpi::vConstFloatPrgm3;
+        j1 = j1 - sfpi::vConstFloatPrgm2;
     }
     sfpi::vFloat f0 = j0 * sfpi::vConstFloatPrgm1 + a0;  // -ln(2)(_hi)
     if constexpr (TWO) {
@@ -184,9 +185,10 @@ sfpi_inline void _sfpu_expm1_rows_() {
         if constexpr (TWO) {
             r1 = r1 * f1 + c2;
         }
-        r0 = r0 * f0 + sfpi::vConstFloatPrgm2;  // c1
+        const sfpi::vFloat c1 = 1.666667163e-1f;
+        r0 = r0 * f0 + c1;
         if constexpr (TWO) {
-            r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
+            r1 = r1 * f1 + c1;
         }
         const sfpi::vFloat c0 = 0.4999999701976776f;  // 0.5 - 2**-25
         r0 = r0 * f0 + c0;
@@ -200,9 +202,10 @@ sfpi_inline void _sfpu_expm1_rows_() {
         if constexpr (TWO) {
             r1 = c3 * f1 + c2;
         }
-        r0 = r0 * f0 + sfpi::vConstFloatPrgm2;  // c1
+        const sfpi::vFloat c1 = 1.666259766e-01f;
+        r0 = r0 * f0 + c1;
         if constexpr (TWO) {
-            r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
+            r1 = r1 * f1 + c1;
         }
         const sfpi::vFloat w = 0.5f;
         r0 = r0 * f0 + w;
@@ -234,13 +237,11 @@ void expm1_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
     if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
-        sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
+        sfpi::vConstFloatPrgm1 = -0.693145752f;  // -ln(2)_hi
     } else {
         sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
-        sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
     }
-    sfpi::vConstFloatPrgm3 = EXPM1_ROUNDING_BIAS;
+    sfpi::vConstFloatPrgm2 = EXPM1_ROUNDING_BIAS;
 }
 
 }  // namespace ckernel::sfpu
