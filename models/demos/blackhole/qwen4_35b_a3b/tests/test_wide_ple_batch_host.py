@@ -307,10 +307,28 @@ def test_commit_masks_refuse_more_than_32_rows(expect_error):
 
 
 def test_commit_batch_flag(expect_error):
-    assert WF.commit_batch({}) is False and WF.commit_batch({WF.ENV_COMMIT_BATCH: "0"}) is False
+    # D-737: ON by default (the G1 v6 window, D-736); =0 / off is the escape hatch
+    assert WF.COMMIT_BATCH_DEFAULT is True
+    assert WF.commit_batch({}) is True and WF.commit_batch({WF.ENV_COMMIT_BATCH: ""}) is True
+    assert (
+        WF.commit_batch({WF.ENV_COMMIT_BATCH: "0"}) is False and WF.commit_batch({WF.ENV_COMMIT_BATCH: "off"}) is False
+    )
     assert WF.commit_batch({WF.ENV_COMMIT_BATCH: "1"}) is True and WF.commit_batch({WF.ENV_COMMIT_BATCH: "on"}) is True
     with expect_error(ValueError, match="0 or 1"):
         WF.commit_batch({WF.ENV_COMMIT_BATCH: "yes"})
+
+
+def test_only_an_explicit_commit_batch_request_is_refused_without_the_ple_batch():
+    # MtpWideModel.__init__ raises on commit_batch_explicit() with the PLE batch off: unset must NOT (QWEN4_WIDE_PLE_BATCH=0 alone is the old per-call path)
+    assert WF.commit_batch_explicit({}) is False and WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: ""}) is False
+    assert WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "0"}) is False
+    assert (
+        WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "1"}) is True
+        and WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "on"}) is True
+    )
+    assert (
+        WF.ple_batch({WF.ENV_PLE_BATCH: "0"}) is False
+    )  # the escape hatch of the PLE batch alone leaves the commit flag unset
 
 
 class FakeCommit:

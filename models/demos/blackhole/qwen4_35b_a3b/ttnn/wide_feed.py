@@ -240,13 +240,23 @@ def batched_stash(xn: torch.Tensor, c: int, n: int) -> torch.Tensor:
 ENV_COMMIT_BATCH = "QWEN4_WIDE_COMMIT_BATCH"
 
 
+COMMIT_BATCH_DEFAULT = (
+    True  # D-737: ON since the G1 v6 window (D-736: ids bit-identical, commit trace 629 -> 350 us at W = 8)
+)
+
+
 def commit_batch(env=None) -> bool:
-    """``QWEN4_WIDE_COMMIT_BATCH`` 0 | 1 (default 0; needs ``QWEN4_WIDE_PLE_BATCH=1``): the commit trace's W ``where(write_mask[c], stash_buf[c], ring)`` as ``ring = where(any, G @ xn, ring)`` (``wide_ple_batch.CommitBatch``)."""
+    """``QWEN4_WIDE_COMMIT_BATCH`` 0 | 1 (default 1 since D-737; ``0`` / ``off`` = the per-call where chain, the escape hatch): the commit trace's W ``where(write_mask[c], stash_buf[c], ring)`` as ``ring = where(any, G @ xn, ring)`` (``wide_ple_batch.CommitBatch``).  It gathers from the batched PLE pass's xn, so it only applies when ``QWEN4_WIDE_PLE_BATCH`` is on (the unset default follows it; an explicit ``=1`` with the PLE batch off is refused by ``MtpWideModel``, see ``commit_batch_explicit``)."""
     raw = str((os.environ if env is None else env).get(ENV_COMMIT_BATCH, "")).strip().lower()
-    mode = {"": False, "0": False, "off": False, "1": True, "on": True}.get(raw)
+    mode = {"": COMMIT_BATCH_DEFAULT, "0": False, "off": False, "1": True, "on": True}.get(raw)
     if mode is None:
         raise ValueError(f"{ENV_COMMIT_BATCH} must be 0 or 1, got {raw!r}")
     return mode
+
+
+def commit_batch_explicit(env=None) -> bool:
+    """True when the flag is SET to 1 / on (a request, not the default): ``=1`` with ``QWEN4_WIDE_PLE_BATCH=0`` is a contradiction and is refused; unset with the PLE batch off just means no commit batch."""
+    return commit_batch(env) and str((os.environ if env is None else env).get(ENV_COMMIT_BATCH, "")).strip() != ""
 
 
 def bcast_t_matrix(n: int) -> torch.Tensor:

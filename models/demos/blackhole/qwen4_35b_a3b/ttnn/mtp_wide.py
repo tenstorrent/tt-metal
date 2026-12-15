@@ -438,7 +438,7 @@ class MtpWideModel(MtpVkModel):
 
                 cbatch = (
                     WF.commit_batch()
-                )  # D-734: the commit's ring write as one gather matmul + one where (default off)
+                )  # D-734: the commit's ring write as one gather matmul + one where (default on since D-737)
                 if cbatch:
                     from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatch
 
@@ -452,7 +452,7 @@ class MtpWideModel(MtpVkModel):
                     xn_keep=None if self.commit_batch is None else self.commit_batch.xn,
                 )
                 self.parts.ple.lane_hook = self.ple_batch  # the commit keeps the ring object (write masks, where chain)
-            elif WF.commit_batch():
+            elif WF.commit_batch_explicit():  # unset (the default) with the PLE batch off = no commit batch, no error
                 raise ValueError(
                     f"{WF.ENV_COMMIT_BATCH}=1 needs {WF.ENV_PLE_BATCH}=1 (the commit gathers from the compact xn of the batched PLE pass)"
                 )
