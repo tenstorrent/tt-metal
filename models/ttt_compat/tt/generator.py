@@ -2686,6 +2686,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         tokens = torch.chunk(tokens, self.data_parallel, 0)
         start_pos = torch.chunk(start_pos, self.data_parallel, 0)
         page_table = torch.chunk(page_table, self.data_parallel, 0)
+        return self._record_decode_variants(variants, tokens, start_pos, page_table, kv_cache)
+
+    def _record_decode_variants(self, variants, tokens, start_pos, page_table, kv_cache):
+        """Prepare all missing inputs before recording any trace, using inputs split by data-parallel lane."""
         variants = [(v, self._decode_trace_key(v, tokens)) for v in variants]
         variants = [(v, key) for v, key in variants if not self.trace_ids_decode[key]]
         if not variants:
@@ -2761,7 +2765,12 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         ``reload_page_table`` refreshes only the page table while preserving
         device-produced token and position state.
         """
-        # The trace is different depending on whether we are doing device sampling or not
+        # With warmup disabled the first request can use either route. Prepare both
+        # input sets before recording the first trace, as the normal warmup does.
+        if not self.trace_ids_decode[on_device_sampling] and not skip_precompile:
+            sampling = getattr(self.model[0], "sampling", None)
+            if getattr(getattr(sampling, "tt_sampling", None), "ttnn_sampler", None) is not None:
+                self._record_decode_variants((True, False), tokens, current_pos, page_table, kv_cache)
         if not self.trace_ids_decode[on_device_sampling]:
             trace_ids, tt_out_trace, *device_inputs = self._capture_decode_trace_text(
                 tokens,

@@ -248,3 +248,36 @@ def test_shared_sampler_uses_the_captured_logits_and_feedback(monkeypatch):
 
     model._record_decode_trace_text(prepared)
     sampler.capture_trace.assert_called_once_with(logits=captured, tt_out_tok=feedback, skip_precompile=True)
+
+
+@pytest.mark.parametrize("device_first", [False, True])
+def test_cold_decode_stages_both_routes_before_recording(monkeypatch, device_first):
+    mesh = object()
+    sampler = Mock(tt_sampling=SimpleNamespace(ttnn_sampler=object()))
+    generator = Generator([Mock(sampling=sampler)], [SimpleNamespace(mesh_device=mesh)], mesh)
+    calls = []
+
+    def prepare(*args, on_device_sampling, **kwargs):
+        calls.append(("prepare", on_device_sampling))
+        return on_device_sampling
+
+    def record(device):
+        calls.append(("record", device))
+        return {0: int(device)}, f"output-{device}", f"input-{device}"
+
+    generator._prepare_decode_trace_text = prepare
+    generator._record_decode_trace_text = record
+    replay = Mock()
+    monkeypatch.setattr(ttnn, "execute_trace", replay)
+    for device in (device_first, not device_first, device_first):
+        result = generator._decode_forward_trace_text(
+            [None], [None], page_table=[None], on_device_sampling=device, reload_inputs=False, reload_page_table=False
+        )
+        assert result == f"output-{device}"
+        assert generator.trace_inputs_decode[device] == [f"input-{device}"]
+    assert calls == [("prepare", True), ("prepare", False), ("record", True), ("record", False)]
+    assert [call.args[1] for call in replay.call_args_list] == [
+        int(device_first),
+        int(not device_first),
+        int(device_first),
+    ]
