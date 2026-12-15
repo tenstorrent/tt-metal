@@ -37,10 +37,8 @@ def a2amm_ring_mesh():
         fabric_config,
         ttnn.FabricReliabilityMode.STRICT_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fabric_router_config,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+        router_config=fabric_router_config,
     )
     mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), **params)
     try:

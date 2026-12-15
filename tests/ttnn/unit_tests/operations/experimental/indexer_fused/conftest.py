@@ -137,10 +137,8 @@ class _FabricMeshCache:
             fabric,
             ttnn.FabricReliabilityMode.STRICT_INIT,
             None,
-            ttnn.FabricTensixConfig.DISABLED,
-            ttnn.FabricUDMMode.DISABLED,
-            ttnn.FabricManagerMode.DEFAULT,
-            router_config(payload),
+            fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+            router_config=router_config(payload),
         )
         self.fabric_open = True
         # get_updated_device_params only reads fabric_config (Blackhole dispatch-axis choice); open_mesh_device
