@@ -30,8 +30,18 @@ template <bool zero_output = false>
 inline void llk_pack_block_contiguous_mop_config(const std::uint32_t output) {
     SAN_HOOK(unsupported());
     const std::uint32_t output_id = get_output_id(output);
-    _llk_pack_block_contiguous_mop_config_<zero_output>(
-        get_output_face_r_dim(output_id), get_output_num_faces(output_id));
+    // BFP output closes every tile with Last=1 and advances the L1 destination
+    // in the MOP, so the MOP differs from the other formats;
+    // llk_pack_block_contiguous selects its path with the same format check.
+    if (IS_BFP_FORMAT(get_output_dst_format(output_id))) {
+      _llk_pack_block_contiguous_mop_config_<zero_output,
+                                             true /* bfp_output */>(
+          get_output_face_r_dim(output_id), get_output_num_faces(output_id));
+    } else {
+      _llk_pack_block_contiguous_mop_config_<zero_output,
+                                             false /* bfp_output */>(
+          get_output_face_r_dim(output_id), get_output_num_faces(output_id));
+    }
 }
 
 // Pack num_tiles tiles from sparse DEST to dense L1 in a single call.

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestAccumulation,
     L1Accumulation,
@@ -26,9 +25,8 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_constants import calculate_tile_size_bytes, get_tile_params
 
-FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
-
 TILE_DIMS = [
+    (1, 16),
     (1, 32),
     (2, 32),
     (4, 32),
@@ -52,12 +50,13 @@ def run_pack_tiny_tile(
     loop_factor=1,
     pack_block_method=PackBlockMethod.BlockContiguous,
     unpack_to_dest=False,
+    dest_index=0,
 ):
     """Execute a pack tiny-tile kernel for one tile shape and tile count.
 
     The reconfig kernel always packs with _llk_pack_block_contiguous_ and ignores
     ``pack_block_method``; the block kernel also has the per-tile baseline.
-    Only the block kernel honours ``unpack_to_dest``.
+    Only the block kernel honours ``unpack_to_dest`` and ``dest_index`` (the DEST tile the block starts at).
     """
     tile_r, tile_c = tile_dims
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(tile_dims)
@@ -75,13 +74,22 @@ def run_pack_tiny_tile(
     torch_format = format_dict[formats.output_format]
     golden_tensor = src_A.to(torch_format)
 
-    max_tiles_in_dest = max_dest_tiles(
-        dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
-    )
+    dest_32bit = dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
+    max_tiles_in_dest = max_dest_tiles(dest_32bit)
     if num_faces < 4:
         max_tiles_in_dest *= 4 // num_faces
+    if dest_32bit:
+        # Measured: in a 32-bit DEST a block ending past tile slot 7 fails (PerTile and BlockContiguous
+        # alike), which the 4 // num_faces widening above would allow for single-face tiles.
+        max_tiles_in_dest = min(max_tiles_in_dest, 8)
+    max_tiles_in_dest -= dest_index
 
-    num_tiles_in_block = min(tile_cnt_A, max_tiles_in_dest)
+    # Largest block that fits the DEST section after dest_index and splits the tiles evenly.
+    num_tiles_in_block = max(
+        n
+        for n in range(1, min(tile_cnt_A, max_tiles_in_dest) + 1)
+        if tile_cnt_A % n == 0
+    )
     num_blocks = tile_cnt_A // num_tiles_in_block
     assert num_blocks * num_tiles_in_block == tile_cnt_A, (
         f"Tile count {tile_cnt_A} not evenly divisible into "
@@ -98,7 +106,7 @@ def run_pack_tiny_tile(
             formats=formats,
             templates=[PACK_BLOCK_METHOD(pack_block_method)],
             runtimes=[
-                DEST_INDEX(0),
+                DEST_INDEX(dest_index),
                 TILE_COUNT(tile_cnt_A),
                 NUM_FACES(num_faces),
                 TEST_FACE_DIMS(face_r_dim),

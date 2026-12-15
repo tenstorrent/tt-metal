@@ -121,12 +121,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
-inline void math_block(const FormatConfig& formats, const ckernel::TensorShape& tensor_shape, std::uint32_t num_tiles_in_block)
+inline void math_block(const FormatConfig& formats, const ckernel::TensorShape& tensor_shape, std::uint32_t dst_index, std::uint32_t num_tiles_in_block)
 {
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
         _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-            tile, formats.math, formats.math, tensor_shape);
+            dst_index + tile, formats.math, formats.math, tensor_shape);
     }
 }
 
@@ -141,11 +141,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
+    const std::uint32_t dst_index          = params.DST_INDEX;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
     constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
     constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
     constexpr std::uint32_t loop_factor        = LOOP_FACTOR;
+    constexpr std::uint32_t dst_index          = DST_INDEX;
 #endif
     const std::uint32_t total_tiles         = num_tiles_in_block * num_blocks;
     const std::uint32_t src_handshake_iters = loop_factor * _perf_src_handshake_iters_(false /* tilize_en */, total_tiles, num_faces);
@@ -177,7 +179,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t block = 0; block < num_blocks; ++block)
                     {
-                        math_block(formats, tensor_shape, num_tiles_in_block);
+                        math_block(formats, tensor_shape, dst_index, num_tiles_in_block);
                     }
                 }
             }
@@ -196,7 +198,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
                     }
-                    math_block(formats, tensor_shape, num_tiles_in_block);
+                    math_block(formats, tensor_shape, dst_index, num_tiles_in_block);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
@@ -224,26 +226,44 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "params.h"
 
 template <bool bfp_output>
-inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block, [[maybe_unused]] std::uint32_t tile_size)
+inline void pack_block(
+    const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block, [[maybe_unused]] std::uint32_t tile_size, std::uint32_t dst_index)
 {
 #ifdef ARCH_BLACKHOLE
     if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
     {
         _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
-            0 /* tile_index */, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, tile_size);
+            dst_index, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, tile_size);
+        return;
+    }
+    if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguousSplit)
+    {
+        // The first tile, then the other n - 1 in a second call: different counts back to back, no re-init.
+        _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
+            dst_index, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), 1, tile_size);
+        if (num_tiles_in_block > 1)
+        {
+            _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
+                dst_index + 1, L1_ADDRESS(buffer_Res[block * num_tiles_in_block + 1]), num_tiles_in_block - 1, tile_size);
+        }
         return;
     }
 #endif
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
         const std::uint32_t res_idx = block * num_tiles_in_block + tile;
-        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_idx]));
+        _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index + tile, L1_ADDRESS(buffer_Res[res_idx]));
     }
 }
 
 template <bool bfp_output>
 inline void pack_blocks(
-    const Operand& buffer_Res, std::uint32_t loop_factor, std::uint32_t num_blocks, std::uint32_t num_tiles_in_block, std::uint32_t tile_size)
+    const Operand& buffer_Res,
+    std::uint32_t loop_factor,
+    std::uint32_t num_blocks,
+    std::uint32_t num_tiles_in_block,
+    std::uint32_t tile_size,
+    std::uint32_t dst_index)
 {
     if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
     {
@@ -258,7 +278,7 @@ inline void pack_blocks(
                 {
                     _llk_packer_wait_for_math_done_();
                 }
-                pack_block<bfp_output>(buffer_Res, block, num_tiles_in_block, tile_size);
+                pack_block<bfp_output>(buffer_Res, block, num_tiles_in_block, tile_size, dst_index);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
@@ -280,6 +300,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
+    const std::uint32_t dst_index          = params.DST_INDEX;
     const int l1_acc                       = params.L1_ACC;
     const Operand& buffer_Res              = params.buffer_Res;
 #else
@@ -288,6 +309,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
     constexpr std::uint32_t num_blocks         = NUM_BLOCKS;
     constexpr std::uint32_t loop_factor        = LOOP_FACTOR;
+    constexpr std::uint32_t dst_index          = DST_INDEX;
     constexpr int l1_acc                       = L1_ACC;
 #endif
 
@@ -303,10 +325,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef ARCH_BLACKHOLE
         reconfigure_packer_l1_acc(l1_acc);
 
-        if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
+        if constexpr (PACK_BLOCK_METHOD != PackBlockMethod::PerTile)
         {
             // Replaces the per-tile MOP; the execute call supplies the tile count at runtime.
-            _llk_pack_block_contiguous_mop_config_<>(face_r_dim, num_faces);
+            if (IS_BFP_FORMAT(formats.pack_dst))
+            {
+                _llk_pack_block_contiguous_mop_config_<false, true>(face_r_dim, num_faces);
+            }
+            else
+            {
+                _llk_pack_block_contiguous_mop_config_<false, false>(face_r_dim, num_faces);
+            }
         }
 #endif
         PROFILER_SYNC();
@@ -316,13 +345,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     if (IS_BFP_FORMAT(formats.pack_dst))
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<true /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
+        pack_blocks<true /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size, dst_index);
         PROFILER_SYNC();
     }
     else
     {
         START_PERF_MEASURE("TILE_LOOP")
-        pack_blocks<false /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size);
+        pack_blocks<false /* bfp_output */>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block, res_tile_size, dst_index);
         PROFILER_SYNC();
     }
 }
