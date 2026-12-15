@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <tuple>
 
@@ -219,20 +220,27 @@ tt::tt_fabric::Topology get_axis_topology(
         if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
             axis_can_wrap = is_axis_straight(mesh_device, axis);
         } else {
-            // TORUS_X wraps the east/west links and TORUS_Y the north/south ones. Which direction a mesh axis runs
-            // depends on how the mesh is laid out on the chips, so check the link between this axis's first two chips.
+            // TORUS_X rings fabric dim 1 and TORUS_Y fabric dim 0. A mesh axis can lie along either fabric dim (a 4x8
+            // mesh on the 8x4 Galaxy swaps them), so read it from the axis's first two chips: fabric chip ids are
+            // row-major, so a step of one row is dim 0 and a step of one within a row is dim 1. Any other step is
+            // not a fabric link, and the axis runs Linear.
             const auto nodes =
                 axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
-            const auto directions = nodes.size() < 2
-                                        ? std::vector<tt::tt_fabric::eth_chan_directions>{}
-                                        : tt::tt_fabric::get_neighbor_eth_directions(mesh_device, nodes[0], nodes[1]);
-            const bool axis_runs_east_west =
-                !directions.empty() && (directions.front() == tt::tt_fabric::eth_chan_directions::EAST ||
-                                        directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
+            std::optional<uint32_t> fabric_dim;
+            if (nodes.size() >= 2 && nodes[0].mesh_id == nodes[1].mesh_id) {
+                const uint32_t fabric_cols = tt::tt_fabric::get_physical_mesh_shapes().at(nodes[0].mesh_id)[1];
+                const uint32_t step = nodes[1].chip_id > nodes[0].chip_id ? nodes[1].chip_id - nodes[0].chip_id
+                                                                          : nodes[0].chip_id - nodes[1].chip_id;
+                if (step == fabric_cols) {
+                    fabric_dim = 0;
+                } else if (step == 1 && nodes[0].chip_id / fabric_cols == nodes[1].chip_id / fabric_cols) {
+                    fabric_dim = 1;  // the last chip of one row and the first of the next differ by one too
+                }
+            }
             const auto torus_config_for_axis =
-                axis_runs_east_west ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
+                fabric_dim == 1u ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
             axis_can_wrap =
-                !directions.empty() && fabric_config == torus_config_for_axis && is_axis_straight(mesh_device, axis);
+                fabric_dim.has_value() && fabric_config == torus_config_for_axis && is_axis_straight(mesh_device, axis);
         }
     }
 

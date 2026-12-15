@@ -200,7 +200,7 @@ def test_get_topology_matches_the_ops(
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
 
-# The fabric axes each config wraps: axis 0 runs north/south (TORUS_Y), axis 1 east/west (TORUS_X).
+# The fabric dims each config wraps: TORUS_Y rings dim 0, TORUS_X dim 1.
 _WRAPS = {
     ttnn.FabricConfig.FABRIC_1D: (),
     ttnn.FabricConfig.FABRIC_1D_RING: (0, 1),

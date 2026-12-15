@@ -94,8 +94,8 @@ void bind_common(nb::module_& mod) {
 
             Returns ``Ring`` when both hold, else ``Linear``:
 
-            - ``fabric_config`` wraps the axis: ``FABRIC_1D_RING``, or a torus config for the axis' direction
-              (``TORUS_X`` east/west, ``TORUS_Y`` north/south, ``TORUS_XY`` both);
+            - ``fabric_config`` wraps the axis: ``FABRIC_1D_RING``, or a torus config for the fabric dim the axis lies
+              along (``TORUS_X`` fabric dim 1, ``TORUS_Y`` fabric dim 0, ``TORUS_XY`` both);
             - the link that closes the ring along the axis is wired on this mesh.
 
             Every other config, ``MGD_DEFAULT`` included, gives ``Linear``. A torus config, or a ring check on an axis
