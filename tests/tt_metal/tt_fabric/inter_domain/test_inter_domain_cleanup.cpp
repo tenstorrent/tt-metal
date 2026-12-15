@@ -56,6 +56,7 @@ constexpr uint32_t kPacketSize = 1024;
 constexpr uint32_t kPacketsPerSender = 64;
 constexpr uint32_t kSenderBytes = kPacketsPerSender * kPacketSize;
 constexpr uint32_t kHeaderOffset = 0;
+constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable, past its packet header
 constexpr uint32_t kSrcOffset = 4096;
 constexpr uint32_t kDstOffset = 4096;
 const CoreCoord kRxCore{0, 0};
@@ -83,6 +84,14 @@ struct RxRecord {
     uint32_t x = 0, y = 0, addr = 0, mesh = 0, chip = 0;
 };
 
+// What a run of the sender kernel does beyond Domain::start_senders' defaults.
+struct Requests {
+    std::optional<uint32_t> to_mesh;  // replaces the destination's mesh id in every packet header
+    uint32_t count = 1;         // destinations per sender: regions first_region onward
+    uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
+    bool open_exit = true;      // open the cable's exit (Domain::open_exit) before the run
+};
+
 class Domain {
 public:
     uint32_t id = 0, peer = 0, failed = 0;
@@ -95,6 +104,7 @@ public:
     std::vector<InterDomainPort> ports;
     std::vector<PortRecord> mine, theirs;
     std::vector<RxRecord> my_rx, peer_rx;
+    std::map<uint64_t, InterDomainRequestHandler> handler_of;  // kTxCore's exit table on each chip
 
     bool single_process = true;
     std::shared_future<void> finish;
@@ -152,6 +162,13 @@ public:
                     port.peer_chan,
                     get_inter_domain_metadata(port, id)});
             }
+        }
+        for (const auto& [asic, dev] : device_of) {
+            const uint32_t table = dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kTableOffset;
+            std::vector<uint32_t> zeros(sizeof(InterDomainExitTable) / sizeof(uint32_t), 0);
+            tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, table, zeros);
+            handler_of.emplace(
+                asic, InterDomainRequestHandler{node_of.at(asic), dev->worker_core_from_logical_core(kTxCore), table});
         }
         for (const auto& [asic, dev] : device_of) {
             const auto core = dev->worker_core_from_logical_core(kRxCore);
@@ -379,15 +396,42 @@ public:
         return out;
     }
 
-    // The exit chip uses the worker channel. Other chips exercise the forwarding channels that cleanup drains.
-    // `to_mesh` replaces the destination's mesh id in every packet header.
-    uint32_t start_senders(
-        size_t cable, uint32_t batch, bool from_exit_chip = false, std::optional<uint32_t> to_mesh = std::nullopt) {
-        const auto& control_plane = MetalContext::instance().get_control_plane();
+    std::vector<InterDomainRequestHandler> handlers() const {
+        std::vector<InterDomainRequestHandler> out;
+        for (const auto& [_, handler] : handler_of) {
+            out.push_back(handler);
+        }
+        return out;
+    }
+
+    // Opens `cable`'s port as the exit toward the peer in every chip's exit table: through set_inter_domain_exit while
+    // its router is in service with no unfinished request, otherwise by storing the entry directly, as a sender into a
+    // router that is not in service needs.
+    void open_exit(size_t cable) const {
+        const auto& port = ports[cable];
+        const auto c = get_inter_domain_control(port);
+        if (c.state == InterDomainState::SERVICE_TRAFFIC && !inter_domain_request_pending(c.command, c.command_ack)) {
+            set_inter_domain_exit(port, handlers());
+            return;
+        }
+        const uint32_t action =
+            1u << MetalContext::instance().get_control_plane().routing_direction_to_eth_direction(port.direction);
+        const uint32_t exit = inter_domain_exit_word(*port.node.mesh_id, port.node.chip_id, action);
+        std::vector<uint32_t> entry{peer, exit};
+        for (const auto& [asic, handler] : handler_of) {
+            tt::tt_metal::detail::WriteToDeviceL1(
+                device_of.at(asic), kTxCore, static_cast<uint32_t>(handler.table_addr), entry);
+        }
+    }
+
+    // The exit chip uses the worker channel. Other chips exercise the forwarding channels. The cleanup drains both.
+    uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false, Requests requests = {}) {
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
-        const uint32_t action = 1u << control_plane.routing_direction_to_eth_direction(port.direction);
         const RxRecord& to = peer_rx.front();
+        if (requests.open_exit) {
+            open_exit(cable);
+        }
         distributed::MeshWorkload workload;
         uint32_t started = 0;
         uint32_t slot = 0;
@@ -397,9 +441,9 @@ public:
                 continue;
             }
             const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-            std::vector<uint32_t> data(kSenderBytes / 4);
+            std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
             for (uint32_t w = 0; w < data.size(); ++w) {
-                data[w] = pattern(id, asic, batch, w);
+                data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
             }
             tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             Program program = CreateProgram();
@@ -417,15 +461,19 @@ public:
                 kPacketsPerSender,
                 kPacketSize,
                 from_exit_chip ? 0u : 1u,
-                port.node.chip_id,
-                *port.node.mesh_id,
-                action,
-                1,
-                to.x,
-                to.y,
-                to.addr + slot * kSenderBytes,
-                to_mesh.value_or(to.mesh),
-                to.chip};
+                static_cast<uint32_t>(handler_of.at(asic).table_addr),
+                peer,
+                requests.count};
+            for (uint32_t r = 0; r < requests.count; ++r) {
+                const uint32_t region = requests.first_region + r;
+                args.insert(
+                    args.end(),
+                    {to.x,
+                     to.y,
+                     to.addr + (region * static_cast<uint32_t>(device_of.size()) + slot) * kSenderBytes,
+                     requests.to_mesh.value_or(to.mesh),
+                     to.chip});
+            }
             if (from_exit_chip) {
                 append_inter_domain_connection_rt_args(port, program, kTxCore, args);
             } else {
@@ -434,7 +482,7 @@ public:
             }
             SetRuntimeArgs(program, kernel, kTxCore, args);
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            started += kPacketsPerSender;
+            started += requests.count * kPacketsPerSender;
             ++slot;
         }
         distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, false);
@@ -451,13 +499,18 @@ public:
         return finish.wait_for(within) == std::future_status::ready;
     }
 
-    uint32_t landed(const std::vector<uint64_t>& from, uint32_t batch) const {
+    // Whole packets of `batch` from each of `from` in its slot of `region` (Requests).
+    uint32_t landed(const std::vector<uint64_t>& from, uint32_t batch, uint32_t region = 0) const {
         const RxRecord& rx = my_rx.front();
         uint32_t n = 0;
         for (size_t slot = 0; slot < from.size(); ++slot) {
             std::vector<uint32_t> got;
             tt::tt_metal::detail::ReadFromDeviceL1(
-                device_of.at(rx.asic), kRxCore, rx.addr + slot * kSenderBytes, kSenderBytes, got);
+                device_of.at(rx.asic),
+                kRxCore,
+                rx.addr + (region * from.size() + slot) * kSenderBytes,
+                kSenderBytes,
+                got);
             for (uint32_t p = 0; p < kPacketsPerSender; ++p) {
                 bool whole = true;
                 for (uint32_t w = p * kPacketSize / 4; w < (p + 1) * kPacketSize / 4; ++w) {
@@ -469,17 +522,17 @@ public:
         return n;
     }
 
-    void clear_rx() const {
+    void clear_rx(uint32_t regions = 1) const {
         const RxRecord& rx = my_rx.front();
-        std::vector<uint32_t> zeros(kSenderBytes / 4 * peer_rx.size(), 0);
+        std::vector<uint32_t> zeros(kSenderBytes / 4 * peer_rx.size() * regions, 0);
         tt::tt_metal::detail::WriteToDeviceL1(device_of.at(rx.asic), kRxCore, rx.addr, zeros);
     }
 
-    uint32_t landed_when_still(const std::vector<uint64_t>& from, uint32_t batch) const {
-        uint32_t n = landed(from, batch);
+    uint32_t landed_when_still(const std::vector<uint64_t>& from, uint32_t batch, uint32_t region = 0) const {
+        uint32_t n = landed(from, batch, region);
         for (int still = 0; still < 5;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            const uint32_t m = landed(from, batch);
+            const uint32_t m = landed(from, batch, region);
             still = m == n ? still + 1 : 0;
             n = m;
         }
@@ -1409,7 +1462,7 @@ TEST(InterDomain, PeerDropsALandingOutsideTheDomain) {
     d.step("connected");
     uint32_t sent = 0;
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 0, true, kNoMesh);
+        sent = d.start_senders(cable, 0, true, {.to_mesh = kNoMesh});
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the dropped packets' slots were never credited";
     }
     d.step("sent");
@@ -1432,6 +1485,125 @@ TEST(InterDomain, PeerDropsALandingOutsideTheDomain) {
     if (!d.is_failed()) {
         EXPECT_EQ(std::stoul(d.peer_text("relanded")), sent);
     }
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
+// Every request of the sender kernel is looked up in its exit table as it starts: while the exit is open each is
+// accepted and lands; once the exit is stopped the next is rejected and counted, sends nothing, and ends the run.
+TEST(InterDomain, SubmitsUntilRejected) {
+    constexpr uint32_t kAccepted = 3;
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    const auto& handler = d.handler_of.at(d.mine[cable].asic);
+    const auto peer_chips = d.peer_chips();
+    d.connect_all(cables);
+    d.clear_rx(kAccepted + 1);
+    d.step("connected");
+    if (!d.is_failed()) {
+        const auto was = get_inter_domain_control(d.ports[cable]);
+        d.open_exit(cable);
+        const auto start = get_inter_domain_exit_table(*d.mesh, handler);
+        for (uint32_t r = 0; r < kAccepted; ++r) {
+            d.start_senders(cable, r, true, {.first_region = r, .open_exit = false});
+            ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "request " << r << " never finished";
+            const auto t = get_inter_domain_exit_table(*d.mesh, handler);
+            EXPECT_EQ(t.accepted, start.accepted + r + 1) << "request " << r;
+            EXPECT_EQ(t.rejected, start.rejected) << "request " << r;
+        }
+        stop_inter_domain_requests(*d.mesh, d.peer, d.handlers());
+        d.start_senders(cable, kAccepted, true, {.first_region = kAccepted, .open_exit = false});
+        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "a rejected request did not end the run";
+        const auto t = get_inter_domain_exit_table(*d.mesh, handler);
+        EXPECT_EQ(t.accepted, start.accepted + kAccepted);
+        EXPECT_EQ(t.rejected, start.rejected + 1) << "the stopped exit was not consulted";
+        const auto c = get_inter_domain_control(d.ports[cable]);
+        EXPECT_EQ(c.state, InterDomainState::SERVICE_TRAFFIC);
+        EXPECT_EQ(c.sender_drained_packets, was.sender_drained_packets);
+        EXPECT_EQ(c.drained_packets, was.drained_packets);
+    }
+    d.step("submitted");
+    if (d.is_failed()) {
+        for (uint32_t r = 0; r < kAccepted; ++r) {
+            EXPECT_EQ(d.landed_when_still(peer_chips, r, r), kPacketsPerSender) << "request " << r;
+        }
+        EXPECT_EQ(d.landed(peer_chips, kAccepted, kAccepted), 0u) << "the rejected request landed";
+    }
+    d.step("checked");
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("disconnected");
+    d.connect_all(cables);
+    d.step("reconnected");
+    if (!d.is_failed()) {
+        d.open_exit(cable);
+        const auto start = get_inter_domain_exit_table(*d.mesh, handler);
+        d.start_senders(cable, 0, true, {.open_exit = false});
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a request after the exit reopened never finished";
+        EXPECT_EQ(get_inter_domain_exit_table(*d.mesh, handler).accepted, start.accepted + 1);
+    }
+    d.step("resent");
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
+// A request already past its lookup when the exit is stopped is sent whole; the run's next request is rejected.
+TEST(InterDomain, StopRejectsTheNextRequest) {
+    constexpr uint32_t kRequests = 2;
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    const auto& handler = d.handler_of.at(d.mine[cable].asic);
+    const auto peer_chips = d.peer_chips();
+    d.connect_all(cables);
+    d.clear_rx(kRequests);
+    d.step("connected");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::PAUSE);
+    }
+    d.step("hung");
+    InterDomainExitTable start{};
+    uint32_t in_progress = 0;
+    if (!d.is_failed()) {
+        d.open_exit(cable);
+        start = get_inter_domain_exit_table(*d.mesh, handler);
+        d.start_senders(cable, 0, true, {.count = kRequests, .open_exit = false});
+        EXPECT_FALSE(d.finished_within(kSettle)) << "the paused peer took every request";
+        in_progress = get_inter_domain_exit_table(*d.mesh, handler).accepted - start.accepted;
+        EXPECT_GT(in_progress, 0u) << "no request was looked up";
+        EXPECT_LT(in_progress, kRequests) << "every request was looked up before the stop";
+        stop_inter_domain_requests(*d.mesh, d.peer, d.handlers());
+    }
+    d.step("stopped");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+    }
+    d.step("resumed");
+    if (!d.is_failed()) {
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the run never ended after the stop";
+        const auto t = get_inter_domain_exit_table(*d.mesh, handler);
+        EXPECT_EQ(t.accepted - start.accepted, in_progress) << "a request after the stop was accepted";
+        EXPECT_EQ(t.rejected - start.rejected, 1u) << "the request after the stop was not rejected";
+    }
+    d.step("finished", std::to_string(in_progress));
+    if (d.is_failed()) {
+        in_progress = std::stoul(d.peer_text("finished"));
+        for (uint32_t r = 0; r < kRequests; ++r) {
+            EXPECT_EQ(d.landed_when_still(peer_chips, 0, r), r < in_progress ? kPacketsPerSender : 0u)
+                << "request " << r << " of " << in_progress << " looked up before the stop";
+        }
+    }
+    d.step("checked");
     for (size_t i : cables) {
         disconnect_inter_domain(d.ports[i]);
     }

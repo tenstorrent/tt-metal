@@ -48,10 +48,15 @@ tt_cxy_pair router_core(const InterDomainPort& port) {
     return tt_cxy_pair(chip, fabric_context(port).get_cluster().get_virtual_eth_core_from_channel(chip, port.eth_chan));
 }
 
+void require_inter_domain(const FabricContext& fabric) {
+    TT_FATAL(
+        fabric.get_builder_context().get_fabric_router_config().inter_domain_ctrl_address != 0,
+        "inter-domain fabric is off (TT_METAL_FABRIC_INTER_DOMAIN=1)");
+}
+
 uint64_t ctrl_addr(const InterDomainPort& port) {
-    const auto addr = router_config(port).inter_domain_ctrl_address;
-    TT_FATAL(addr != 0, "inter-domain fabric is off (TT_METAL_FABRIC_INTER_DOMAIN=1)");
-    return addr;
+    require_inter_domain(fabric_context(port));
+    return router_config(port).inter_domain_ctrl_address;
 }
 
 // The router control block's layout, from the HAL (codegen schema: fabric_telemetry_msgs.h)
@@ -211,6 +216,42 @@ void write_wave(const InterDomainPort& port, uint32_t count, uint32_t target) {
 }
 
 bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
+
+const FabricContext& inter_domain_fabric(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    const auto& fabric = tt::tt_metal::MetalContext::instance(mesh_device.impl().get_context_id())
+                             .get_control_plane()
+                             .get_fabric_context();
+    require_inter_domain(fabric);
+    return fabric;
+}
+
+tt_cxy_pair handler_core(const FabricContext& fabric, const InterDomainRequestHandler& handler) {
+    TT_FATAL(
+        handler.table_addr % 16 == 0,
+        "inter-domain: request handler on {} core {}: exit table address {:#x} is not 16-byte aligned",
+        handler.node,
+        handler.virtual_core.str(),
+        handler.table_addr);
+    return tt_cxy_pair(
+        fabric.get_control_plane().get_physical_chip_id_from_fabric_node_id(handler.node), handler.virtual_core);
+}
+
+InterDomainExitTable read_exit_table(const FabricContext& fabric, const InterDomainRequestHandler& handler) {
+    InterDomainExitTable table{};
+    fabric.get_cluster().read_core(&table, sizeof(table), handler_core(fabric, handler), handler.table_addr);
+    return table;
+}
+
+// The table word at byte `offset`, written and flushed.
+void write_exit_table_word(
+    const FabricContext& fabric, const InterDomainRequestHandler& handler, size_t offset, uint32_t value) {
+    write_and_flush(
+        fabric.get_cluster(), &value, sizeof(value), handler_core(fabric, handler), handler.table_addr + offset);
+}
+
+size_t exit_entry_offset(size_t entry, size_t field) {
+    return offsetof(InterDomainExitTable, entries) + entry * sizeof(InterDomainExitEntry) + field;
+}
 
 }  // namespace
 
@@ -493,6 +534,93 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
             missing);
     }
     return wave;
+}
+
+InterDomainExitTable get_inter_domain_exit_table(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device, const InterDomainRequestHandler& handler) {
+    return read_exit_table(inter_domain_fabric(mesh_device), handler);
+}
+
+void set_inter_domain_exit(const InterDomainPort& port, std::span<const InterDomainRequestHandler> handlers) {
+    TT_FATAL(
+        port.has_router && port.link_trained,
+        "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
+        port.node,
+        port.eth_chan);
+    const auto c = get_inter_domain_control(port);
+    TT_FATAL(
+        c.state == InterDomainState::SERVICE_TRAFFIC && !request_pending(c),
+        "inter-domain: {} eth channel {} is {} with request {:#x} (finished {:#x}), not in service with no request "
+        "unfinished",
+        port.node,
+        port.eth_chan,
+        enchantum::to_string(c.state),
+        c.command,
+        c.command_ack);
+    const auto& fabric = fabric_context(port);
+    TT_FATAL(
+        port.node.chip_id <= 0xFF && *port.node.mesh_id <= 0xFFFF,
+        "inter-domain: {} eth channel {}: chip {} or mesh {} does not fit an exit word",
+        port.node,
+        port.eth_chan,
+        port.node.chip_id,
+        *port.node.mesh_id);
+    const uint32_t action = 1u << fabric.get_control_plane().routing_direction_to_eth_direction(port.direction);
+    const uint32_t exit = inter_domain_exit_word(*port.node.mesh_id, port.node.chip_id, action);
+    const uint32_t domain = c.peer_domain_id;
+
+    // Every table is read and given an entry before any is written.
+    std::vector<size_t> picks;  // each handler's entry: the one holding the domain, else the first free one
+    for (const auto& handler : handlers) {
+        const auto table = read_exit_table(fabric, handler);
+        std::optional<size_t> pick;
+        for (size_t i = 0; i < INTER_DOMAIN_EXIT_ENTRIES && !pick; ++i) {
+            if (table.entries[i].domain_id == domain) {
+                pick = i;
+            }
+        }
+        for (size_t i = 0; i < INTER_DOMAIN_EXIT_ENTRIES && !pick; ++i) {
+            if (!inter_domain_exit_open(table.entries[i].exit)) {
+                pick = i;
+            }
+        }
+        TT_FATAL(
+            pick.has_value(),
+            "inter-domain: request handler on {} core {}: no free exit entry for domain {} ({} entries)",
+            handler.node,
+            handler.virtual_core.str(),
+            domain,
+            INTER_DOMAIN_EXIT_ENTRIES);
+        picks.push_back(*pick);
+    }
+    for (size_t k = 0; k < handlers.size(); ++k) {
+        write_exit_table_word(
+            fabric, handlers[k], exit_entry_offset(picks[k], offsetof(InterDomainExitEntry, domain_id)), domain);
+        write_exit_table_word(
+            fabric, handlers[k], exit_entry_offset(picks[k], offsetof(InterDomainExitEntry, exit)), exit);
+    }
+    log_info(
+        tt::LogFabric,
+        "inter-domain: {} eth channel {} opened as the exit toward domain {} on {} request handlers",
+        port.node,
+        port.eth_chan,
+        domain,
+        handlers.size());
+}
+
+void stop_inter_domain_requests(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t peer_domain_id,
+    std::span<const InterDomainRequestHandler> handlers) {
+    const auto& fabric = inter_domain_fabric(mesh_device);
+    for (const auto& handler : handlers) {
+        const auto table = read_exit_table(fabric, handler);
+        for (size_t i = 0; i < INTER_DOMAIN_EXIT_ENTRIES; ++i) {
+            if (table.entries[i].domain_id == peer_domain_id && inter_domain_exit_open(table.entries[i].exit)) {
+                write_exit_table_word(fabric, handler, exit_entry_offset(i, offsetof(InterDomainExitEntry, exit)), 0);
+            }
+        }
+    }
 }
 
 void append_inter_domain_connection_rt_args(
