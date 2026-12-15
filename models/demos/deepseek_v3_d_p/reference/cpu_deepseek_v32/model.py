@@ -163,6 +163,25 @@ class RMSNorm(nn.Module):
 # ===== Indexer =====
 
 
+def _bfp_index_keys(keys: torch.Tensor, bits: int) -> torch.Tensor:
+    """Return natural-basis keys after native BFP storage in the Hadamard basis.
+
+    A row of each 16-column face shares an exponent. Native packing drops the low BF16
+    fraction bit, aligns magnitudes to the block exponent with half-up rounding, then
+    discards four more magnitude bits for BFP4. Quantizing in the natural basis instead
+    would group different values. H is its own inverse, so queries can stay unrotated.
+    """
+    groups = rotate_activation_cpu(keys).bfloat16().float().unflatten(-1, (-1, 16))
+    fraction, exponent = torch.frexp(groups.abs())
+    # torch.frexp(0) returns exponent 0, which must not dominate a sub-unit block.
+    shared = exponent.masked_fill(groups == 0, -126).amax(dim=-1, keepdim=True)
+    magnitude = torch.floor(torch.ldexp((fraction * 128).floor(), exponent - shared) + 0.5)
+    if bits == 4:
+        magnitude = (magnitude / 16).floor() * 16
+    restored = torch.ldexp(magnitude * groups.sign(), shared - 7)
+    return rotate_activation_cpu(restored.flatten(-2))
+
+
 class IndexerCPU(nn.Module):
     """
     CPU-compatible version of the Indexer layer (the "lightning indexer").
@@ -187,6 +206,7 @@ class IndexerCPU(nn.Module):
         # both are precision-only (Hadamard is orthogonal, so it does not change
         # q·k), so this is the functional path the ttnn port matches.
         self.use_fp8_path = use_fp8_path
+        self.cache_bits = None
 
         # Projections (bias-free, matching the reference indexer)
         self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim)
@@ -234,6 +254,10 @@ class IndexerCPU(nn.Module):
         end_pos = start_pos + seqlen
 
         logger.info(f"Indexer forward: bsz={bsz}, seqlen={seqlen}, start_pos={start_pos}")
+
+        if self.cache_bits is not None:
+            # Hold computation fixed across FP32, BFP8 and BFP4 storage experiments.
+            x, qr = x.float(), qr.float()
 
         # Query projection
         q = self.wq_b(qr)  # [B, L, n_heads * head_dim]
@@ -283,7 +307,9 @@ class IndexerCPU(nn.Module):
                 self.k_scale_cache[:bsz, :end_pos].squeeze(-1),  # [B, C]
             )
         else:
-            # Clean functional path (no Hadamard, no fp8): the dequant scales are
+            if self.cache_bits in (4, 8):
+                k = _bfp_index_keys(k, self.cache_bits)
+            # In the natural basis the dequant scales are
             # identity, so fold only weights_proj * Hi**-0.5 * softmax_scale into
             # the per-head weights and pass unit key scales.
             self.k_cache[:bsz, start_pos:end_pos] = k

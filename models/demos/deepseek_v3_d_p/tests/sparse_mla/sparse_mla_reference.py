@@ -10,6 +10,7 @@ and PCC is meaningful. This module only adds what's specific to the test harness
 generation, the per-variant disk cache for reference outputs, and a small weight-source helper.
 """
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -136,27 +137,54 @@ def run_cpu_reference_ragged(config, weights, hidden_states, seq_len, bounds, ca
     return ref_output, ref_kvpe, ref_index
 
 
-def run_cpu_reference_chunked(config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag):
+def run_cpu_reference_chunked(
+    config, weights, hidden_states, seq_len, chunk, cache_dir, cache_tag, *, indexer_cache_bits=None
+):
     """Chunk-loop sparse-MLA CPU truth (decode branch via actual_start). Disk-cached.
 
     Returns (ref_output [1, seq, dim], ref_kvpe [1, seq, kv_lora_rank + rope],
-    ref_index [1, seq, index_head_dim]).
+    ref_index [1, seq, index_head_dim], optional ref_topk [seq, k] with -1 for absent keys).
     """
+    if indexer_cache_bits is not None:
+        # v1 identifies the CPU indexer packing and causal selection convention. Include
+        # input/weight content so a custom checkpoint cannot borrow the synthetic oracle.
+        h = hashlib.sha256()
+        for name, t in sorted({**weights, "hidden": hidden_states}.items()):
+            h.update(str((name, t.dtype, t.shape)).encode())
+            h.update(memoryview(t.contiguous().view(torch.uint8).numpy()))
+        h.update(
+            str((config.index_topk, config.rope_theta, config.rope_scaling, config.index_rope_interleave)).encode()
+        )
+        cache_tag = f"idx_v1_{indexer_cache_bits}_{h.hexdigest()}"
     cache_path = Path(cache_dir) / f"chunked_{cache_tag}{_semantics_tag(config)}_seq{seq_len}_c{chunk}.pt"
     if cache_path.exists():
         logger.info(f"Loading cached chunked CPU reference from {cache_path}")
         cached = torch.load(cache_path, weights_only=True)
-        if "ref_index" in cached:  # pre-index caches lack it — fall through and recompute
-            return cached["ref_output"], cached["ref_kvpe"], cached["ref_index"]
+        if "ref_index" in cached:
+            return (
+                cached["ref_output"],
+                cached["ref_kvpe"],
+                cached["ref_index"],
+                cached["ref_topk"] if indexer_cache_bits else None,
+            )
         logger.info(f"Cached chunked reference at {cache_path} predates the index cache; recomputing")
 
-    ref = SparseMLAReference(config, weights, seq_len=seq_len)
-    outs = [ref.forward(hidden_states[:, s : s + chunk], actual_start=s) for s in range(0, seq_len, chunk)]
+    ref = SparseMLAReference(config, weights, seq_len=seq_len, indexer_cache_bits=indexer_cache_bits)
+    outs, selections = [], []
+    for s in range(0, seq_len, chunk):
+        outs.append(ref.forward(hidden_states[:, s : s + chunk], actual_start=s))
+        if indexer_cache_bits is not None:
+            # topk can return masked future positions until k valid keys exist.
+            ids = ref.indexer_topk[0]
+            positions = torch.arange(s, s + len(ids))[:, None]
+            ids = ids.masked_fill(ids > positions, -1)
+            selections.append(torch.nn.functional.pad(ids.int(), (0, config.index_topk - ids.shape[-1]), value=-1))
     ref_output = torch.cat(outs, dim=1)
-    ref_kvpe = ref.kvpe_cache.squeeze(1)  # [1, seq, kv_lora_rank + rope] (chunked KVPE comparison layout)
-    ref_index = ref.index_cache  # [1, seq, index_head_dim]
+    ref_kvpe = ref.kvpe_cache.squeeze(1)
+    ref_index = ref.index_cache
+    ref_topk = torch.cat(selections) if selections else None
 
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
-    torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe, "ref_index": ref_index}, cache_path)
+    torch.save(dict(ref_output=ref_output, ref_kvpe=ref_kvpe, ref_index=ref_index, ref_topk=ref_topk), cache_path)
     logger.info(f"Saved chunked CPU reference to {cache_path}")
-    return ref_output, ref_kvpe, ref_index
+    return ref_output, ref_kvpe, ref_index, ref_topk

@@ -184,12 +184,23 @@ class SparseMLAReference:
         *,
         seq_len: int,
         simulate_fp8: bool = False,
+        indexer_cache_bits: int | None = None,
     ) -> None:
+        """With indexer_cache_bits=32, 8 or 4, run the indexer in FP32 on the same
+        MLA inputs, storing FP32 or native BFP keys. None preserves the original BF16 path."""
+        if indexer_cache_bits is not None:
+            if indexer_cache_bits not in (32, 8, 4) or simulate_fp8:
+                raise ValueError("Expected 32, 8 or 4 indexer cache bits with simulate_fp8 disabled")
+            if not getattr(config, "index_hadamard", True):
+                raise ValueError("Indexer cache precision studies require a Hadamard indexer")
         self._seq_len = int(seq_len)
         self._args = _model_args_from_hf(config, seq_len)
         # simulate_fp8=False (default) is the bf16 functional-parity path the ttnn port matches.
         self._mla = MLACPU(self._args, simulate_fp8=simulate_fp8).eval()
         self._mla.indexer.use_fp8_path = simulate_fp8
+        if indexer_cache_bits is not None:
+            self._mla.indexer.float()
+            self._mla.indexer.cache_bits = indexer_cache_bits
 
         # The required key set follows the config: a gated (Kimi-K3) layer additionally needs g_proj.
         name_map = canonical_to_cpu(gated=_is_gated(config))
