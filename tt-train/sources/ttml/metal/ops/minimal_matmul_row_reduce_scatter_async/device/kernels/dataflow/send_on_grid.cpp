@@ -315,9 +315,9 @@ void kernel_main() {
 
     using Cursor = UnitCursor<ring_size, stripe_tiles, m_piece_tiles, M_blocks, N_blocks, num_dirs, dir>;
     Cursor cursor(producers, num_producers, ring_index);
-    // Per slot: the producer whose unit ends in it (L1 staging). The mask flags the slots that have one.
-    std::array<uint32_t, stage_in_l1 ? slot_packets : 1> slot_producer{};
-    uint32_t taken_slots = 0;
+    // Only units ending in this batch need a producer acknowledgement after the read barrier.
+    std::array<uint32_t, stage_in_l1 ? packets_per_batch : 1> completed_producers;
+    uint32_t num_completed = 0;
     uint32_t odd_slots = 0;  // slots whose header is not the standing one
     uint32_t read_slot = 0;
     uint32_t send_slot = 0;
@@ -370,20 +370,32 @@ void kernel_main() {
             if constexpr (stage_in_l1) {
                 // A row of the region is contiguous in the producer's CB, so it is read in runs; the CB's rows are a
                 // full block wide.
-                for (uint32_t i = 0; i < count;) {
-                    const uint32_t run = row_left < count - i ? row_left : count - i;
-                    noc_async_read(get_noc_addr(source_x, source_y, source), l1, run * tile_size);
-                    for (uint32_t t = 0; t < run; ++t, ++i, ++page) {
-                        scatter.noc_address[i] = neighbour_pages(page);
+                static_assert(tiles_per_packet == 2);
+                scatter.noc_address[0] = neighbour_pages(page);
+                if (count == 2 && row_left >= 2) {
+                    noc_async_read(get_noc_addr(source_x, source_y, source), l1, 2 * tile_size);
+                    scatter.noc_address[1] = neighbour_pages(page + 1);
+                    page += 2;
+                    source += 2 * tile_size;
+                    row_left -= 2;
+                } else {
+                    // A single tile ends the unit. A second tile, if present, starts a new row.
+                    noc_async_read(get_noc_addr(source_x, source_y, source), l1, tile_size);
+                    page += row_step;
+                    source += (N_block_tiles + 1 - cols) * tile_size;
+                    row_left = cols;
+                    if (count == 2) {
+                        noc_async_read(get_noc_addr(source_x, source_y, source), l1 + tile_size, tile_size);
+                        scatter.noc_address[1] = neighbour_pages(page);
+                        ++page;
+                        source += tile_size;
+                        --row_left;
                     }
-                    l1 += run * tile_size;
-                    source += run * tile_size;
-                    row_left -= run;
-                    if (row_left == 0) {
-                        row_left = cols;
-                        page += row_step - 1;
-                        source += (N_block_tiles - cols) * tile_size;
-                    }
+                }
+                if (row_left == 0) {
+                    row_left = cols;
+                    page += row_step - 1;
+                    source += (N_block_tiles - cols) * tile_size;
                 }
             } else {  // tile by tile from our persistent buffer
                 for (uint32_t i = 0; i < count; ++i, l1 += tile_size) {
@@ -405,8 +417,7 @@ void kernel_main() {
                 const auto& producer = cursor.producer_args();
                 landed_inc = safe_get_noc_addr(producer.noc_x, producer.noc_y, landed_sem_addr, edm_to_local_chip_noc);
                 if constexpr (stage_in_l1) {  // and the producer is told once the block is out of its CB
-                    slot_producer[read_slot] = cursor.producer();
-                    taken_slots |= slot_bit;
+                    completed_producers[num_completed++] = cursor.producer();
                 }
                 cursor.next_unit();
             }
@@ -444,15 +455,8 @@ void kernel_main() {
         if constexpr (stage_in_l1) {
             // This round's reads are in, so a block whose last packet was among them is out of its producer's CB: the
             // producer is told by copying its taken count into its `taken` semaphore.
-            uint32_t slot = read_slot;
-            for (uint32_t n = in_flight; n > 0; --n) {
-                slot = slot == 0 ? slot_packets - 1 : slot - 1;
-                const uint32_t slot_bit = 1U << slot;
-                if ((taken_slots & slot_bit) == 0) {
-                    continue;
-                }
-                taken_slots &= ~slot_bit;
-                const uint32_t p = slot_producer[slot];
+            for (uint32_t i = 0; i < num_completed; ++i) {
+                const uint32_t p = completed_producers[i];
                 volatile tt_l1_ptr uint32_t* taken = taken_count(ready_base, p);
                 *taken = *taken + 1;
                 noc_async_write(
@@ -460,6 +464,7 @@ void kernel_main() {
                     get_noc_addr(producers[p].noc_x, producers[p].noc_y, taken_sem_addr),
                     sizeof(uint32_t));
             }
+            num_completed = 0;
         }
         landed = in_flight;
     }
