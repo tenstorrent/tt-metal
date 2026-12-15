@@ -5,6 +5,7 @@
   python km_model.py table            # stock vs row-group kernel per (B, W) at the proxy A (corr / indep, x1.12), saving per round
   python km_model.py design           # per-expert compute vs DRAM time of every (group, blocks-per-core) layout at 32 / 64 rows, cores used
   python km_model.py sens             # saving at 32 rows vs the two unmeasured kernel parameters (fixed us, slope us)
+  python km_model.py readout --jsonl F [--stock-jsonl G]   # the KM chip window: fit RG us = F + s A, saving vs the stock curve, verdict (exit 0 PASS / 10 CONDITIONAL / 12 STOP / 3 no data)
 
 Everything is [E] until the KM chip cell runs.  Anchors [M]: stock moe_compute LoFi 32 rows (G-M0, D-702) = 48.8 + 4.161 A us / layer; K2a rows 8 (D-222 / D-227) = 17 + 3.8..3.99 A; K2a rows 16 = 5.74 us /
 expert + ~7 us fixed (D-255); custom_mm = 2.87 us per 8-row block per expert per core (192 weight tiles x 14.9 ns, RUNGB_DIAGNOSIS); DRAM floor 3.889 us / expert at 455 GB/s (KC_MOE_FLOOR.md).
@@ -156,7 +157,55 @@ def sens():
         )
 
 
+def readout(path: str, stock_path: str | None = None):
+    """KM window records (``bench_cmm_pcc.py --rows 32 --time 1`` lines: rows, active, gate_up_us / down_us {median}) -> linear fit of the row-group block time (gate|up + down) over A, and its saving
+    against the stock curve (G-M0 anchors, or the same-chip ``bench_wide_experts.py`` synthetic records of ``stock_path``).  PASS: saving at A = 25 >= 20 us / layer (0.78 ms / round) and slope <= 4.4 us / expert;
+    STOP: saving < 8 us or slope > 5.0 (the compute-bound regime); else CONDITIONAL."""
+    import json
+
+    pts = []
+    for l in open(path):
+        d = json.loads(l)
+        if d.get("rows") == 32 and d.get("ev") == "cmm_pcc" and "gate_up_us" in d and "down_us" in d:
+            pts.append((d["active"], d["gate_up_us"]["median"] + d["down_us"]["median"]))
+    if len({a for a, _ in pts}) < 3:
+        print(json.dumps(dict(verdict="NO_DATA", points=pts)))
+        raise SystemExit(3)
+    a = np.array([p[0] for p in pts], float)
+    t = np.array([p[1] for p in pts], float)
+    sl, fx = np.polyfit(a, t, 1)
+    stock = STOCK
+    if stock_path:
+        sp = []
+        for l in open(stock_path):
+            d = json.loads(l)
+            if d.get("ev") == "synthetic_op":
+                sp.append((d["A"], d["us"]))
+        if len(sp) >= 2:
+            ss, sf = np.polyfit([p[0] for p in sp], [p[1] for p in sp], 1)
+            stock = lambda x, ss=ss, sf=sf: sf + ss * x  # noqa: E731
+    save25 = stock(25.0) - (fx + sl * 25.0)
+    verdict = "PASS" if save25 >= 20 and sl <= 4.4 else "STOP" if save25 < 8 or sl > 5.0 else "CONDITIONAL"
+    out = dict(
+        verdict=verdict,
+        fixed_us=round(float(fx), 2),
+        slope_us_per_expert=round(float(sl), 3),
+        saving_us_per_layer_at_A25=round(float(save25), 2),
+        saving_ms_per_round_at_A25=round(float(save25) * LAYERS_MOE / 1000, 3),
+        model=dict(fixed_us=K2A_FIXED + RG_FIXED_EXTRA, slope=K2A_SLOPE_DRAM + RG_SLOPE_EXTRA),
+        points=[(int(x), round(float(y), 2)) for x, y in zip(a, t)],
+    )
+    print(json.dumps(out))
+    raise SystemExit({"PASS": 0, "CONDITIONAL": 10, "STOP": 12}[verdict])
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["table", "design", "sens"])
-    {"table": table, "design": design, "sens": sens}[ap.parse_args().cmd]()
+    ap.add_argument("cmd", choices=["table", "design", "sens", "readout"])
+    ap.add_argument("--jsonl")
+    ap.add_argument("--stock-jsonl")
+    a = ap.parse_args()
+    if a.cmd == "readout":
+        readout(a.jsonl, a.stock_jsonl)
+    else:
+        {"table": table, "design": design, "sens": sens}[a.cmd]()

@@ -360,3 +360,60 @@ def test_wide_path_forces_the_stream_off_unless_moe32(monkeypatch):
     env = {"QWEN4_WIDE": "8"}
     assert wide_plan.moe_stream_forced_off(env)
     assert not wide_plan.moe_stream_forced_off({**env, "QWEN4_MOE32": "1"})
+
+
+# ---------------------------------------------------------------- the model + the window readout
+def _km_model():
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).parent / "perf" / "moeblock" / "km_model.py"
+    spec = importlib.util.spec_from_file_location("km_model", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_km_model_anchors_and_the_headline_saving():
+    km = _km_model()
+    assert abs(km.STOCK(14) - 107.0) < 0.1 and abs(km.STOCK(45) - 236.0) < 0.5  # G-M0 anchors
+    lay = km.best_group(32)
+    assert (lay["group"], lay["nb"], lay["cores"]) == (4, 1, 64) and lay[
+        "per_expert"
+    ] == km.K2A_SLOPE_DRAM  # DRAM-bound
+    assert km.rg_layout(32, 2)["comp"] > km.K2A_SLOPE_DRAM  # 2 blocks per core = K2a rows 16: compute-bound (5.74)
+    a = km.a_cfg(32, "corr")
+    assert abs(a - 25.3) < 0.3
+    save = (km.STOCK(a) - km.rg_us(a, 32, 4)) * km.LAYERS_MOE / 1000
+    assert 1.0 < save < 1.3  # D-745's -1.1 .. -1.5 ms at 32 rows
+    assert not km.rg_layout(64, 8)["fits"]  # 64 rows: 8 blocks per reader group would need 128 cores
+
+
+def test_km_readout_verdicts(tmp_path):
+    import json
+
+    km = _km_model()
+
+    def write(fx, sl):
+        p = tmp_path / f"w{fx}_{sl}.jsonl"
+        p.write_text(
+            "\n".join(
+                json.dumps(
+                    dict(
+                        rows=32,
+                        ev="cmm_pcc",
+                        active=a,
+                        gate_up_us=dict(median=(fx + sl * a) * 0.7),
+                        down_us=dict(median=(fx + sl * a) * 0.3),
+                    )
+                )
+                for a in (1, 8, 14, 22, 32, 45)
+            )
+        )
+        return str(p)
+
+    for fx, sl, rc in ((21.0, 4.1, 0), (30.0, 4.3, 10), (60.0, 5.5, 12)):
+        try:
+            km.readout(write(fx, sl))
+        except SystemExit as e:
+            assert e.code == rc, (fx, sl, e.code)
