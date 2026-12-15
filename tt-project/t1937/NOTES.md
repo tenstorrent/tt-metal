@@ -36,3 +36,18 @@ T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1
 1. `tt-project/t1937/run-rm.sh A <the six class A paths>`; read df; ROWS note; ledger 8828 closed without its undo (8827: edit text if part gone).
 2. Class C transformer_ref (largest, proof on record), then B by hash lists, then the small C items; stop at 200 G.
 3. TABLE.md, final ROWS note, tp-commit, result.json in the run folder (cells: sizing, class-a, class-b, class-c, class-d, free-200).
+
+## State of 14:21 PST (after the 4th compaction)
+
+- Class A done 14:10 PST: 11.4 G freed (removed-A.log), free 96,448 MiB (94.2 G). Ledger 8828 closed, undo not run. ROWS note sent.
+- Class B: 756 name+size pairs box/blx04 = 27.9 G (sizing/B/pairs.tsv, match1937.py). sha256 of both sides done
+  (sizing/B/sha-box.txt 756 lines, sha-host.txt 755 lines). Next: join through pairs.tsv, remove only box files whose
+  sha256 equals the blx04 copy (run-rm.sh B <paths>), ROWS note.
+- Class C: models/minimax-h3/transformer_ref (61.7 G, the ref2va transformer, not a duplicate of transformer):
+  14 LFS files equal in sha256 (box list in/SHA256SUMS.minimax-h3) and size (files on disk) to public
+  MiniMaxAI/MiniMax-H3 at 12253298adb8 (sizing/C/ref-hf.txt, ref-box.txt), 2 json files equal in size;
+  blx04 also has /home/smarton/models/minimax-h3/transformer_ref. No open task loads it on the box, no KEEP.txt names it.
+  Next: chk1937.sh on it, run-rm.sh C, edit ledger 9660 (t1707 folder stays), ROWS note.
+- Then, until df shows 204,800 MiB: uv-caches, fasth3-t1735 (venv, dl-whisper), t1758/vbcache, turbo v1.2 adapter,
+  t924/weights, cpu1917/dl-lx, each with its proof; else class D list with remake cost.
+- Then TABLE.md, final ROWS note, obligation o950 receipt, result.json (no_push).

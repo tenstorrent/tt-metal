@@ -1,0 +1,22 @@
+== 2026-12-15 14:10:24 PST batch A: /mnt/raid/smarton/fasth3-c21u08/build-ee42344e8464 /mnt/raid/smarton/fasth3-c21u08/t1686/cache/jit-ee42344e8464 /mnt/raid/smarton/fasth3-c21u08/cache/jit_prof1637 /mnt/raid/smarton/fasth3-c21u08/t1758/cache /mnt/raid/smarton/fasth3-c21u08/t1758/build /mnt/raid/smarton/fasth3-c21u08/tmp/stagebuild-ee42344e8464
+PSNAMES 0
+RM GO /mnt/raid/smarton/fasth3-c21u08/build-ee42344e8464 (2026-12-15T22:10:27Z, free before 84823 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/build-ee42344e8464 rc=0 still-there=no free-after=86887MiB freed=2064MiB at 22:10:28Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/t1686/cache/jit-ee42344e8464 (2026-12-15T22:10:28Z, free before 86887 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/t1686/cache/jit-ee42344e8464 rc=0 still-there=no free-after=89349MiB freed=2462MiB at 22:10:29Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/cache/jit_prof1637 (2026-12-15T22:10:29Z, free before 89349 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/cache/jit_prof1637 rc=0 still-there=no free-after=92375MiB freed=3026MiB at 22:10:29Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/t1758/cache (2026-12-15T22:10:30Z, free before 92375 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/t1758/cache rc=0 still-there=no free-after=95386MiB freed=3011MiB at 22:10:30Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/t1758/build (2026-12-15T22:10:31Z, free before 95386 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/t1758/build rc=0 still-there=no free-after=96447MiB freed=1061MiB at 22:10:31Z
+RM GO /mnt/raid/smarton/fasth3-c21u08/tmp/stagebuild-ee42344e8464 (2026-12-15T22:10:31Z, free before 96447 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/tmp/stagebuild-ee42344e8464 rc=0 still-there=no free-after=96448MiB freed=1MiB at 22:10:31Z
+RM_END free=96448MiB
+== rc=0 14:10:32 PST
+== 2026-12-15 14:11:43 PST batch A: /mnt/raid/smarton/fasth3-c21u08/DONE-build-ee42344e8464
+PSNAMES 0
+RM GO /mnt/raid/smarton/fasth3-c21u08/DONE-build-ee42344e8464 (2026-12-15T22:11:46Z, free before 96448 MiB)
+RM DONE /mnt/raid/smarton/fasth3-c21u08/DONE-build-ee42344e8464 rc=0 still-there=no free-after=96448MiB freed=0MiB at 22:11:46Z
+RM_END free=96448MiB
+== rc=0 14:11:46 PST
