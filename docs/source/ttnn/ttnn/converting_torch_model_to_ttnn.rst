@@ -2,10 +2,10 @@ Converting PyTorch Model to TT-NN
 #################################
 
 .. note::
-   This particular example only works on Grayskull.
+   This example runs on a single Wormhole N150 or Blackhole P150.
 
-   Not all converted models may be functional on all Tenstorrent hardware
-   (Grayskull, Wormhole, or others). Functionality is on a case-by-case basis.
+   Not all converted models may be functional on all Tenstorrent hardware.
+   Functionality is on a case-by-case basis.
 
 There are many ways to convert a torch model to ttnn.
 
