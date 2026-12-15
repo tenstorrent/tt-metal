@@ -84,34 +84,47 @@ def grid_stats(stamps_s: list, period_s: float = 1e-3, tol_ms: float = 0.1) -> d
 
 
 def sched_snapshot(root: str = "/proc/self/task") -> dict:
-    """tid -> (comm, run_ns, run_delay_ns, timeslices, involuntary switches) of every thread of this process (``schedstat``: on-cpu time, time runnable on a run queue, slices)."""
+    """tid -> (comm, run_ns, run_delay_ns, timeslices, involuntary switches, allowed cpus) of every thread of this process (``schedstat``: on-cpu time, time runnable on a run queue, slices).  The tt-metal threads are all
+    called ``python``; their allowed-cpu list tells the pool workers (pinned to ONE cpu) from the floating ones (main, completion reader, torch / OMP).
+    """
     out = {}
     for tid in os.listdir(root):
         try:
             run, delay, slices = (int(x) for x in Path(f"{root}/{tid}/schedstat").read_text().split()[:3])
             comm = Path(f"{root}/{tid}/comm").read_text().strip()
-            nonvol = next(
-                (int(ln.split()[1]) for ln in Path(f"{root}/{tid}/status").read_text().splitlines() if ln.startswith("nonvoluntary_ctxt_switches")),
-                0,
-            )  # fmt: skip
+            st = {
+                ln.split(":")[0]: ln.split(":", 1)[1].split()
+                for ln in Path(f"{root}/{tid}/status").read_text().splitlines()
+                if ":" in ln
+            }
+            nonvol = int(st.get("nonvoluntary_ctxt_switches", ["0"])[0])
+            cpus = (st.get("Cpus_allowed_list") or ["?"])[0]
         except (OSError, ValueError):  # a thread that exited between the listing and the read
             continue
-        out[tid] = (comm, run, delay, slices, nonvol)
+        out[tid] = (comm, run, delay, slices, nonvol, cpus)
     return out
 
 
-def sched_delta(a: dict, b: dict, top: int = 3) -> dict:
-    """Threads of ``b`` against ``a``: totals + the ``top`` threads by run-queue delay (ms)."""
+def sched_delta(a: dict, b: dict, top: int = 5) -> dict:
+    """Threads of ``b`` against ``a``: totals, per allowed-cpu list (``by_cpus``: one cpu = a pinned pool worker) and the ``top`` threads by run-queue delay (ms)."""
     rows = []
-    for tid, (comm, run, delay, slices, nonvol) in b.items():
-        _, run0, delay0, slices0, nonvol0 = a.get(tid, (comm, 0, 0, 0, 0))
-        rows.append(dict(comm=comm, tid=tid, run_ms=(run - run0) / 1e6, delay_ms=(delay - delay0) / 1e6, slices=slices - slices0, nonvol=nonvol - nonvol0))  # fmt: skip
+    for tid, (comm, run, delay, slices, nonvol, cpus) in b.items():
+        _, run0, delay0, slices0, nonvol0, _ = a.get(tid, (comm, 0, 0, 0, 0, cpus))
+        rows.append(dict(comm=comm, tid=tid, cpus=cpus, run_ms=(run - run0) / 1e6, delay_ms=(delay - delay0) / 1e6, slices=slices - slices0, nonvol=nonvol - nonvol0))  # fmt: skip
     rows.sort(key=lambda r: -r["delay_ms"])
+    by = {}
+    for r in rows:
+        g = by.setdefault(r["cpus"], dict(n=0, run_ms=0.0, delay_ms=0.0, nonvol=0))
+        g["n"] += 1
+        g["run_ms"] += r["run_ms"]
+        g["delay_ms"] += r["delay_ms"]
+        g["nonvol"] += r["nonvol"]
     return dict(
         threads=len(rows),
         run_ms=round(sum(r["run_ms"] for r in rows), 1),
         delay_ms=round(sum(r["delay_ms"] for r in rows), 1),
         nonvol=sum(r["nonvol"] for r in rows),
+        by_cpus={k: {m: (round(v, 1) if isinstance(v, float) else v) for m, v in g.items()} for k, g in by.items()},
         top=[{k: (round(v, 1) if isinstance(v, float) else v) for k, v in r.items()} for r in rows[:top]],
     )
 
@@ -549,6 +562,53 @@ def compare_main(argv: list) -> int:
     return res["rc"]
 
 
+def ab_compare(files: list, widths=(8, 4)) -> dict:
+    """The one-cell A/B table (``g1_ab_v4.sh``): ``files`` = [(label, jsonl)] in run order, the FIRST is the baseline (a second ``base`` later in the list shows the drift between cells).  Per width: the loop wall of both runs of the
+    cell (median of ~90 steady rounds each; their mean is the cell's figure, ``d`` = the mean minus the first cell's), host_ms = loop - replay (the host share, device time unchanged by a host knob), the verdict wait and the host
+    phases before it, the 1 ms grid fraction, the run-queue delay of all our threads (ms; ``pin`` = of the pinned pool workers), involuntary switches, max load1.  Exit 4 when a cell's strict gate failed (the ids differ from the
+    reference: a knob must never change them), 5 when a cell is contaminated, else 0."""
+    data = [(lab, load_feed(path)) for lab, path in files]
+    nan = float("nan")
+    lines = [
+        "cell            W  loop_ms   rep_ms    mean       d  host_ms  read_wait  pre_wait   grid  delay_ms     pin  nonvol_k  load"
+    ]
+    base, rc, bad = {}, 0, []
+    for lab, d in data:
+        st, ct = d["strict"], d["contamination"]
+        if st is not None and not st.get("ok", True):
+            rc, bad = 4, bad + [f"{lab}: STRICT GATE FAILED ({'; '.join(st.get('failed') or [])})"]
+        for w in widths:
+            c = d["cells"].get(w)
+            if c is None:
+                continue
+            xs = [x for x in (c.get("loop_ms"), c.get("loop_ms_rep")) if x is not None]
+            mean = sum(xs) / len(xs) if xs else nan
+            base.setdefault(w, mean)
+            ph = c.get("host_phase_ms") or {}
+            rw = ph.get("read_wait", nan)
+            pre = sum(v for k, v in ph.items() if k != "read_wait")
+            sc = c.get("sched") or {}
+            pin = sum(g["delay_ms"] for k, g in (sc.get("by_cpus") or {}).items() if k.isdigit())
+            ld = max(
+                x for x in ((c.get("load") or {}).get("max"), (c.get("load_rep") or {}).get("max"), 0) if x is not None
+            )
+            lines.append(
+                f"{lab:<14} {w:>2} {c.get('loop_ms') or nan:8.3f} {c.get('loop_ms_rep') or nan:8.3f} {mean:8.3f} {mean - base[w]:+7.3f} {c.get('host_ms') or nan:8.3f} {rw:9.3f} {pre:9.3f} {(c.get('grid') or {}).get('frac', nan):6.2f} {sc.get('delay_ms', nan):9.1f} {pin:7.1f} {sc.get('nonvol', 0) / 1e3:9.1f}  {ld:.2f}"
+            )  # fmt: skip
+        if ct and ct.get("contaminated"):
+            bad.append(f"{lab}: TIMING CONTAMINATED (load1 max {ct.get('max_load1')} > {ct.get('limit')})")
+            rc = rc or 5
+    return dict(lines=lines + bad, rc=rc)
+
+
+def ab_main(argv: list) -> int:
+    argv = list(argv)
+    argv.remove("--ab-compare")
+    res = ab_compare([tuple(a.split("=", 1)) for a in argv])
+    print("\n".join(res["lines"]))
+    return res["rc"]
+
+
 def parse_extra(argv: list) -> tuple:
     """Pops the v4 flags (v2's parser does not know them); the rest goes to v2.parse."""
     argv = list(argv)
@@ -570,6 +630,8 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     if "--feed-compare" in argv:
         return compare_main(argv)
+    if "--ab-compare" in argv:
+        return ab_main(argv)
     if "--combine" in argv:
         return g1.main(argv)
     import faulthandler

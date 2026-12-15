@@ -49,7 +49,15 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import DRAM, SLOTS, ChipMismatch, _dev, _upload
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import (
+    DRAM,
+    SLOTS,
+    ChipMismatch,
+    _dev,
+    _upload,
+    ple_tap_mem,
+    read0_cadence,
+)
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_vk import MtpVkModel, PleLaneRingK, RowShiftK, VkCtx, ple_vk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.phase_log import phase
 
@@ -195,6 +203,9 @@ class PleLaneRingW(PleLaneRingK):
         super().__init__(mesh, B, W - 1)
         self.W = W
         self.kinds = WP.ple_tap_kinds(W)
+        self.tap_mem = (
+            ple_tap_mem()
+        )  # QWEN4_PLE_TAP_L1=1 (opt-in here, D-310 measured it at k = 1 only): the 4.7 MB tap product in L1, placement only
 
     def set_taps(self, pos, w=None):
         for c, taps in enumerate(I.ple_tap_plan(self.W if w is None else w, pos)):
@@ -278,6 +289,7 @@ class WideLaunch:
     flags: list
     pending: object
     t0: float
+    dev0: bool = False  # QWEN4_V2_READ0: ``pending`` is device 0's copy only (``read_dev0_async``)
 
 
 @dataclass
@@ -350,6 +362,9 @@ class MtpWideModel(MtpVkModel):
             getattr(self.parts, "multi", False)
         )  # every round: the verdict row must be identical on all devices
         self.async_read = os.environ.get("QWEN4_V2_ASYNC_READ", "1") == "1"
+        self.read0 = (
+            read0_cadence()
+        )  # QWEN4_V2_READ0=N: device 0's verdict row only, the identity check on rounds 0..2, every N-th and at the end
         self.widths = WP.widths_from_env(w)
         self.v2 = self.vk = WideCtx(
             self.mesh, self.wcfg, self.build.shared, widths=self.widths, dead_rows=o.v2_dead_rows, pairs=pairs
@@ -605,7 +620,14 @@ class MtpWideModel(MtpVkModel):
         flags = [self._run_stage(st, ctx)[1] for st in self.stages]
         tp = self._ph("stages_launch", tp)
         pending = None
-        if self.check_chips and self.async_read:  # the D2H queues behind the stage launches: one wake-up
+        dev0 = self.check_chips and not self._full_check_round()  # QWEN4_V2_READ0: one reader instead of one per device
+        if dev0:
+            try:
+                pending = self.parts.read_dev0_async((self.token_row,))
+            except Exception as e:  # noqa: BLE001 - an API problem must not cost the round: full reads for good
+                self.read0, dev0 = 0, False
+                logger.warning("QWEN4_V2_READ0: device-0 read unavailable (%s: %s): full reads", type(e).__name__, e)
+        if self.check_chips and self.async_read and not dev0:  # the D2H queues behind the stage launches: one wake-up
             try:
                 pending = self.parts.read_all_async((self.token_row,))
             except Exception as e:  # noqa: BLE001 - an API problem must not cost the round: blocking reads for good
@@ -613,7 +635,7 @@ class MtpWideModel(MtpVkModel):
                 logger.warning("async verdict read unavailable (%s: %s): blocking reads", type(e).__name__, e)
         self.stats["steps"] += 1
         self._pending, self._pending_w = True, w
-        return WideLaunch(w, pos, ctx_after, flags, pending, t0)
+        return WideLaunch(w, pos, ctx_after, flags, pending, t0, dev0)
 
     def read_wide(self, h: WideLaunch):
         """Finish a launched round: ``WideOut`` (K-F)."""
@@ -626,21 +648,33 @@ class MtpWideModel(MtpVkModel):
 
     def _read_verdict(self, h: WideLaunch) -> np.ndarray:
         B, w = self.B, h.w
-        if self.check_chips:
-            a = (
-                self.parts.read_all_finish(h.pending)[0]
-                if h.pending is not None
-                else self.parts.read_tokens_all(self.token_row)
-            )
-            bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
-            if bad:
-                raise ChipMismatch(
-                    f"verdict row differs on device(s) {bad} vs device 0 (round {self.stats['steps']}): d0 {a[0][: B * w].tolist()} vs {[a[d][: B * w].tolist() for d in bad]}"
-                )
-            row = a[0]
+        if h.dev0:
+            row = self.parts.read_dev0_finish(h.pending)[0]
+        elif self.check_chips:
+            row = self._checked_row(h.pending, w)
         else:
             row = self.parts.read_tokens(self.token_row, self._cand, self.chip)
         return np.stack([row[j * B : (j + 1) * B].numpy() for j in range(w)], axis=1)
+
+    def _checked_row(self, pending, w) -> torch.Tensor:
+        """The verdict row of every device (``pending`` = ``read_all_async``, else a blocking read), identical on all of them (``ChipMismatch``); device 0's row."""
+        B = self.B
+        a = (
+            self.parts.read_all_finish(pending)[0]
+            if pending is not None
+            else self.parts.read_tokens_all(self.token_row)
+        )
+        bad = (a != a[0]).any(dim=1).nonzero().flatten().tolist()
+        if bad:
+            raise ChipMismatch(
+                f"verdict row differs on device(s) {bad} vs device 0 (round {self.stats['steps']}): d0 {a[0][: B * w].tolist()} vs {[a[d][: B * w].tolist() for d in bad]}"
+            )
+        return a[0]
+
+    def final_chip_check(self):
+        """``QWEN4_V2_READ0``: one full identity check of the last verdict row (the rounds in between read device 0 only); the row survives the commit."""
+        if self.check_chips and self.read0:
+            self._checked_row(None, getattr(self, "_pending_w", self.W))
 
     def round_wide(self, x, d, pos, width=None, commit=None, feed=None):
         return self.read_wide(self.launch_wide(x, d, pos, width=width, commit=commit, feed=feed))
@@ -826,4 +860,5 @@ class MtpWideModel(MtpVkModel):
             if on_round is not None:
                 on_round(rounds[-1], ro)
             pos = v.p_next
+        self.final_chip_check()
         return WideResult([e[:new_tokens] for e in emitted], rounds, prefill_s, time.perf_counter() - tr)

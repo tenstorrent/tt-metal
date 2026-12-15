@@ -40,30 +40,36 @@ def test_grid_stats_sees_a_one_ms_quantum():
     assert V4.grid_stats(on)["R"] > 0.95 and V4.grid_stats(free)["R"] < 0.4
 
 
-def fake_task(root, tid, comm, run, delay, slices, nonvol):
+def fake_task(root, tid, comm, run, delay, slices, nonvol, cpus="0-3"):
     d = root / str(tid)
     d.mkdir()
     (d / "schedstat").write_text(f"{run} {delay} {slices}\n")
     (d / "comm").write_text(comm + "\n")
-    (d / "status").write_text(f"Name:\t{comm}\nvoluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t{nonvol}\n")
+    (d / "status").write_text(
+        f"Name:\t{comm}\nvoluntary_ctxt_switches:\t5\nnonvoluntary_ctxt_switches:\t{nonvol}\nCpus_allowed_list:\t{cpus}\n"
+    )
 
 
 def test_sched_snapshot_and_delta(tmp_path):
     root = tmp_path / "task"
     root.mkdir()
     fake_task(root, 11, "python3", 5_000_000, 100_000, 10, 1)
-    fake_task(root, 12, "reader", 9_000_000, 0, 4, 0)
+    fake_task(root, 12, "reader", 9_000_000, 0, 4, 0, cpus="2")  # a pool worker: pinned to one cpu
     (root / "13").mkdir()  # a thread that vanished: no files
     a = V4.sched_snapshot(str(root))
-    assert set(a) == {"11", "12"} and a["11"] == ("python3", 5_000_000, 100_000, 10, 1)
+    assert set(a) == {"11", "12"} and a["11"] == ("python3", 5_000_000, 100_000, 10, 1, "0-3") and a["12"][5] == "2"
     (root / "11" / "schedstat").write_text("9000000 4100000 30\n")
-    (root / "11" / "status").write_text("nonvoluntary_ctxt_switches:\t7\n")
+    (root / "11" / "status").write_text("nonvoluntary_ctxt_switches:\t7\nCpus_allowed_list:\t0-3\n")
     (root / "12" / "schedstat").write_text("19000000 200000 9\n")
     fake_task(root, 14, "new", 1_000_000, 3_000_000, 2, 2)  # a thread born during the window counts from 0
     d = V4.sched_delta(a, V4.sched_snapshot(str(root)), top=2)
     assert d["threads"] == 3 and d["nonvol"] == 6 + 0 + 2
     assert d["delay_ms"] == 7.2 and d["run_ms"] == 15.0
     assert [t["comm"] for t in d["top"]] == ["python3", "new"] and d["top"][0]["delay_ms"] == 4.0
+    assert d["by_cpus"]["2"] == dict(
+        n=1, run_ms=10.0, delay_ms=0.2, nonvol=0
+    )  # the pinned worker is told from the floating threads
+    assert d["by_cpus"]["0-3"]["n"] == 2 and d["by_cpus"]["0-3"]["delay_ms"] == 7.0
 
 
 def test_load_probe(tmp_path):
@@ -373,6 +379,65 @@ def test_compare_exit_codes(tmp_path):
     off_rerun = write(tmp_path, "off_rerun", [width_rec(8, 22.0, 3.0), strict_ok, hot1, hot2])
     assert V4.compare(dict(off=off_rerun, dev=dev))["rc"] == 0
     assert V4.compare(dict(off=off_hot, dev=bad))["rc"] == 4
+
+
+def test_ab_compare_table_and_exit_codes(tmp_path, capsys):
+    ok = dict(ev="strict", ok=True, failed=[])
+    sc = dict(
+        threads=36,
+        delay_ms=6000.0,
+        nonvol=2_000_000,
+        by_cpus={"0-3": dict(n=10, delay_ms=1000.0), "1": dict(n=4, delay_ms=5000.0)},
+    )
+    base = write(
+        tmp_path,
+        "base",
+        [
+            width_rec(8, 22.0, 3.0, loop_ms_rep=21.0, sched=sc, grid=dict(frac=0.8), load=dict(max=3.0)),
+            width_rec(4, 18.0, 1.5),
+            ok,
+        ],
+    )
+    pt = write(
+        tmp_path,
+        "pt",
+        [
+            width_rec(
+                8,
+                20.0,
+                2.0,
+                loop_ms_rep=19.0,
+                sched=dict(sc, delay_ms=900.0, by_cpus={"0-3": dict(n=10, delay_ms=900.0)}),
+            ),
+            width_rec(4, 17.0, 1.0),
+            ok,
+        ],
+    )
+    res = V4.ab_compare([("base", base), ("pt", pt), ("base2", base)])
+    text = "\n".join(res["lines"])
+    assert res["rc"] == 0 and "base2" in text
+    row = lambda lab, w: next(ln for ln in res["lines"] if ln.startswith(lab) and ln.split()[1] == str(w))  # noqa: E731
+    assert (
+        row("base ", 8).split()[4] == "21.500" and row("base ", 8).split()[5] == "+0.000"
+    )  # mean of the two runs; the baseline's d is 0
+    assert row("pt ", 8).split()[4] == "19.500" and row("pt ", 8).split()[5] == "-2.000"
+    assert (
+        float(row("base ", 8).split()[11]) == 5000.0 and float(row("pt ", 8).split()[11]) == 0.0
+    )  # pinned-worker delay
+    bad = write(
+        tmp_path,
+        "bad",
+        [
+            width_rec(8, 20.0, 2.0),
+            dict(ev="strict", ok=False, failed=["cross-feed ids differ from feed off"]),
+            dict(ev="contamination", max_load1=5.0, limit=4.5, contaminated=True),
+        ],
+    )
+    res = V4.ab_compare([("base", base), ("bad", bad)])
+    assert (
+        res["rc"] == 4 and "STRICT GATE FAILED" in "\n".join(res["lines"]) and "CONTAMINATED" in "\n".join(res["lines"])
+    )
+    assert V4.main(["--ab-compare", f"base={base}", f"pt={pt}"]) == 0 and "loop_ms" in capsys.readouterr().out
 
 
 def test_main_dispatch_and_flags(tmp_path, capsys, monkeypatch):

@@ -155,6 +155,7 @@ class FakeParts:
         self.dev, self.ple_host, self.devices, self.ple_uploads = dev, host, devices, []
         self.disagree = None
         self.read_log = []
+        self.dev0_error = False
 
     def upload_ids(self, ids, buf):
         self.dev.ids = np.asarray(ids).astype(np.int64).copy()
@@ -181,6 +182,17 @@ class FakeParts:
         assert pending == ("pending",)
         self.read_log.append("finish")
         return [self.read_tokens_all(None)]
+
+    def read_dev0_async(self, tensors):
+        self.read_log.append("async0")
+        if self.dev0_error:
+            raise RuntimeError("no device-0 read")
+        return ("pending0",)
+
+    def read_dev0_finish(self, pending):
+        assert pending == ("pending0",)
+        self.read_log.append("finish0")
+        return [self.dev.y_row.clone()]
 
 
 class FakeTable:
@@ -467,6 +479,56 @@ def test_chip_mismatch_is_loud(expect_error):
         m.round_wide(
             torch.zeros(B, dtype=torch.int64), torch.zeros(B, 3, dtype=torch.int64), np.zeros(B, dtype=np.int64)
         )
+
+
+def _read0_rounds(m, n, log=None):
+    B, W = m.B, m.W
+    z, d, one = torch.zeros(B, dtype=torch.int64), torch.zeros(B, W - 1, dtype=torch.int64), np.ones(B, dtype=np.int64)
+    for i in range(n):
+        m.parts.read_log.clear()
+        m.round_wide(z, d, one * i)
+        if log is not None:
+            log.append(tuple(m.parts.read_log))
+        m.commit_wide(one * i, one)
+
+
+def test_read0_reads_device0_between_the_full_checks(expect_error):
+    """``QWEN4_V2_READ0=N``: rounds 0..2 and every N-th read all devices, the rounds in between device 0 only; the last verdict row is checked on all devices at the end."""
+    m = make_model(4, 4, check_chips=True, devices=4, check_pos=False)
+    m.read0 = 3
+    log = []
+    _read0_rounds(m, 7, log)
+    full, dev0 = ("async", "finish", "read_all"), ("async0", "finish0")
+    assert log == [full, full, full, full, dev0, dev0, full]  # rounds 0..2, 3 and 6 are full
+    m.parts.disagree = 2  # a chip that went its own way is seen by the next full read, never by the device-0 rounds
+    m.read0 = 4
+    _read0_rounds(m, 1)  # round 7: dev0 (7 % 4 != 0)
+    with expect_error(mtp_wide.ChipMismatch, match=r"device\(s\) \[2\]"):
+        m.final_chip_check()
+    m.read0 = 0
+    m.final_chip_check()  # off: nothing read, nothing raised
+
+
+def test_read0_off_reads_every_device_every_round():
+    m = make_model(4, 4, check_chips=True, devices=4, check_pos=False)
+    assert m.read0 == 0
+    log = []
+    _read0_rounds(m, 5, log)
+    assert set(log) == {("async", "finish", "read_all")}
+
+
+def test_read0_falls_back_to_full_reads_when_the_device0_read_is_unavailable():
+    m = make_model(4, 4, check_chips=True, devices=4, check_pos=False)
+    m.read0, m.parts.dev0_error = 2, True
+    log = []
+    _read0_rounds(
+        m, 5, log
+    )  # round 0..2 full, round 3 (3 % 2) would be dev0: the read raises, the round is read in full for good
+    assert (
+        m.read0 == 0
+        and log[3] == ("async0", "async", "finish", "read_all")
+        and set(log[4:]) == {("async", "finish", "read_all")}
+    )
 
 
 def test_the_adapter_accepts_the_model_interface(monkeypatch):
