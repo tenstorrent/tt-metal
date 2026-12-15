@@ -84,6 +84,7 @@ from helpers.test_variant_parameters import (
     SFPU_POWER_ITERATIVE_EXPONENT,
     SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_SOFTPLUS_PARAMS,
     SFPU_TEST_ITERATIONS,
     SFPU_UNARY_MAX_MIN_SCALAR,
     SFPU_UNARY_MAX_MIN_SIGN_MAGNITUDE,
@@ -2219,6 +2220,7 @@ def run_eltwise_unary_sfpu_quasar(
     sigmoid_edges=False,
     int32_case=None,
     sfpu_iterations=None,
+    softplus_params=None,
 ):
     """Shared unary SFPU runner for the functional and perf tests.
 
@@ -2233,6 +2235,7 @@ def run_eltwise_unary_sfpu_quasar(
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
     and exact integer reference of a two's-complement Int32 run.
     *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
+    *softplus_params* (beta, threshold) replaces softplus's defaults in the kernel and the golden.
     """
     if format_variant is None:
         format_variant = resolve_quasar_sfpu_variant(mathop, formats, dest_acc)
@@ -2363,6 +2366,16 @@ def run_eltwise_unary_sfpu_quasar(
                     op_res, dtype=format_dict[formats.output_format]
                 )
 
+    if softplus_params is not None:
+        beta, threshold = softplus_params
+        golden_tensor = (
+            torch.nn.functional.softplus(
+                src_A.to(torch.float32), beta=beta, threshold=threshold
+            )
+            .to(golden_tensor.dtype)
+            .reshape(golden_tensor.shape)
+        )
+
     if sfpu_iterations is not None:
         untouched = _untouched_by_iterations(src_A.numel(), sfpu_iterations)
         if not is_perf:
@@ -2441,6 +2454,11 @@ def run_eltwise_unary_sfpu_quasar(
             *(
                 [SFPU_TEST_ITERATIONS(sfpu_iterations)]
                 if sfpu_iterations is not None
+                else []
+            ),
+            *(
+                [SFPU_SOFTPLUS_PARAMS(*softplus_params)]
+                if softplus_params is not None
                 else []
             ),
         ],
@@ -2675,7 +2693,7 @@ def run_eltwise_unary_sfpu_quasar(
             worst <= budget
         ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
 
-    if mathop == MathOperation.Softplus:
+    if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
         # where the output format's golden is still positive (Float16 underflows below ~-16).
         tail = src_A.to(torch.float32) < -5.0
@@ -2820,6 +2838,33 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    ],
+    softplus_params=[(2.0, 1.0), (0.5, 4.0)],
+    input_dimensions=runtime([[32, 32]]),
+)
+def test_eltwise_unary_sfpu_softplus_beta_quasar(
+    formats, softplus_params, input_dimensions
+):
+    """beta != 1 and a non-default threshold: the bf16 kernel's general-beta path and the fp32 path."""
+    run_eltwise_unary_sfpu_quasar(
+        formats,
+        (
+            DestAccumulation.Yes
+            if formats.output_format == DataFormat.Float32
+            else DestAccumulation.No
+        ),
+        MathOperation.Softplus,
+        ApproximationMode.No,
+        input_dimensions,
+        softplus_params=softplus_params,
     )
 
 

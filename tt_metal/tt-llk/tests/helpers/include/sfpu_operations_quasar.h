@@ -226,6 +226,17 @@ constexpr std::uint32_t kDropoutSeed        = 0xDEADBEEFu;
 constexpr std::uint32_t kDropoutScaleBits   = 0x40000000u; // scale = 2.0f
 #endif
 
+// Softplus defaults (beta = 1, threshold = 20) match UnarySFPUGolden._softplus; SFPU_SOFTPLUS_PARAMS overrides them.
+#ifdef SFPU_SOFTPLUS_BETA_BITS
+constexpr std::uint32_t kSoftplusBetaBits           = SFPU_SOFTPLUS_BETA_BITS;
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = SFPU_SOFTPLUS_BETA_RECIPROCAL_BITS;
+constexpr std::uint32_t kSoftplusThresholdBits      = SFPU_SOFTPLUS_THRESHOLD_BITS;
+#else
+constexpr std::uint32_t kSoftplusBetaBits           = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusBetaReciprocalBits = 0x3F800000u; // 1.0f
+constexpr std::uint32_t kSoftplusThresholdBits      = 0x41A00000u; // 20.0f
+#endif
+
 /**
  * @brief Seed the PRNG for dropout with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
  *
@@ -1121,8 +1132,6 @@ void call_unary_sfpu_operation_quasar(
     }
     else if constexpr (OPERATION == SfpuType::softplus)
     {
-        // Softplus params beta / (1/beta) / threshold as fp32 bit patterns, matching the
-        // UnarySFPUGolden._softplus reference defaults (beta = 1.0, threshold = 20.0).
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC,
             is_fp32_dest_acc_en,
@@ -1131,9 +1140,9 @@ void call_unary_sfpu_operation_quasar(
             (false, is_fp32_dest_acc_en, ITERATIONS),
             dst_index,
             vector_mode,
-            static_cast<std::uint32_t>(0x3F800000),  // beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x3F800000),  // 1/beta = 1.0 (fp32)
-            static_cast<std::uint32_t>(0x41A00000)); // threshold = 20.0 (fp32)
+            kSoftplusBetaBits,
+            kSoftplusBetaReciprocalBits,
+            kSoftplusThresholdBits);
     }
     else if constexpr (OPERATION == SfpuType::clamp)
     {
