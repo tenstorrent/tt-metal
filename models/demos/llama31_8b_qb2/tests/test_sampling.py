@@ -17,7 +17,7 @@ def make_generator(batch=1):
     generator.mesh_device = None
     generator.max_batch_size = batch
     generator.model = SimpleNamespace(supported_context=131072)
-    generator.sampler = SimpleNamespace(reset_params=Mock(), seeds_tt_tensor=object())
+    generator.sampler = SimpleNamespace(reset_params=Mock(), seeds_tt_tensor=object(), ttnn_sampler=None)
     generator._copy = Mock()
     return generator
 
@@ -97,3 +97,16 @@ def test_direct_generator_seed_leaves_room_for_full_context(seed):
     uploaded = generator._copy.call_args.args[0]
     assert (uploaded >= 0).all()
     assert (uploaded.long() + generator.model.supported_context < 2**31 - 1).all()
+
+
+@pytest.mark.parametrize("batch", [1, 4, 32])
+def test_min_p_keeps_padding_neutral_on_reload(batch):
+    generator = make_generator(batch)
+    generator.sampler.ttnn_sampler = Mock()
+    adapter = LlamaForCausalLM(generator)
+    params = sampling_params([42] * batch)
+    params.min_p = [0.125] + [0.0] * (batch - 1)
+    adapter._sampling(params, [127] * batch)
+    assert generator.sampler.reset_params.call_args.kwargs["min_p"] == [0.125] + [0.0] * 31
+    adapter._sampling(sampling_params([42] * batch), [128] * batch)
+    assert generator.sampler.reset_params.call_args.kwargs["min_p"] is None
