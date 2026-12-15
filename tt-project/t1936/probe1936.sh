@@ -16,7 +16,7 @@ if [ "$nf" -gt "$sf" ] || [ "$nb" -gt "$sb" ]; then
   new=$(ls -t $Q/f302/out/*/post-*.ok $Q/chain-steps.log 2> /dev/null | head -n 1)
   [ -n "$new" ] && [ $(( now - $(stat -c %Y "$new") )) -ge 1800 ] && { echo "t1936: clips are there for 30 minutes with no measure batch"; exit 0; }
 fi
-for f in $R/7694/t1936-f302i.rc $R/7679/chain1936.rc $R/7694/t1936-get.rc $R/7694/t1936-meas.rc; do
+for f in $R/7694/t1936-f302i.rc $R/7679/chain1936.rc $R/7694/t1936-get.rc $R/7694/t1936-meas2.rc; do
   [ -e $f ] && ! grep -qxF $f $Q/probe.rcseen 2> /dev/null && { echo "t1936: ${f##*/} is there (rc $(cat $f))"; exit 0; }
 done
 [ "$(date +%s)" -ge ${T1936_WAKE:-1797377100} ] && { echo "t1936: the set time has passed with no rows: a ROWS note with the real time is owed"; exit 0; }

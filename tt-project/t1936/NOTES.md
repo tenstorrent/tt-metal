@@ -442,9 +442,13 @@ read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when 
   minutes with no batch, when one of the four rc files is new (lane chain, blx04 chain, download watcher, measure
   watcher), or at `T1936_WAKE` (default 15:25 PST). The run that reads rows writes
   `<lane post-*.ok count> <lines of chain-steps.log> <meas.done>` into `probe.seen` and read rc paths into `probe.rcseen`.
-- Lane clips have shim lines only (the rule's item 1 and the wall figure). The table of `table1936.py` (wall S,
-  flicker F, teeth, first frames, background) needs `measures.jsonl`, which only `measure1936.sh` makes, from the
-  frames of a blx04 job: for lane clips that route is still to write (from the mp4 files) before the rule's items 2-5
-  are read on them.
+- Lane clips: after the shim lines the watcher (restarted 14:27 PST as `t1936-meas2`) runs `lane1936.sh <folder>`:
+  `rows1936.py --ref` on each k25 clip (S wall / knit / mouth, F, F23, teeth; no raw and no luma lines, the lane
+  brings no frames), first frames on the u00 clips, background against `full-s<seed>` once step b brought it, then
+  `table1936.py <folder>` into `<folder>/table.txt`. Dry test on one served clip: `<Q>/lanetest/` (log
+  `runs/7694/t1936-lanetest.log`).
+- To check at the first lane clips: steps a, c and b share the label t1936 and each lists base. The rule compares an
+  arm with the base of its own job: read in `<folder>/rows.jsonl` whether each job rendered base again or kept the
+  first job's clip, and say which in the rows.
 - At 14:18 PST: no clip anywhere. Lane `t1936ia1` waits (users on om-f3-gbh02 about once every 1-4 minutes, the
   rule wants 600 s); blx04 held by a live stream since 14:11 PST; yyz2-c21u08 94 G free against 137 G.
