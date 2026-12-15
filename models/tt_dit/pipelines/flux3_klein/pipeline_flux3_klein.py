@@ -26,9 +26,9 @@ from ...models.transformers.flux3_klein.transformer_flux3_klein import (
     IN_CHANNELS,
     SINGLE_DEPTH,
     TILE,
-    Flux3KleinTransformerState,
     Flux3KleinSequenceLayout,
     Flux3KleinTransformer,
+    Flux3KleinTransformerState,
     timestep_inputs,
 )
 from ...models.vae.vae_flux3_klein import WARMUP_REFERENCE_SIZES, Flux3KleinVae
@@ -308,8 +308,8 @@ class Flux3KleinPipeline:
             dit_ccl_manager=self._ccl,
             dit_sp_axis=sp_axis,
             sizes=SIZES,
-            w_axis=tp_axis,
             h_axis=sp_axis,
+            w_axis=tp_axis,
         )
         self._empty_prompt_text = None
         if "base" in snapshots:
