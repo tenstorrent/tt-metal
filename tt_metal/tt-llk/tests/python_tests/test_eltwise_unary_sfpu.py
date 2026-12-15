@@ -1201,6 +1201,76 @@ def test_eltwise_unary_sfpu_signbit_int32():
     )
 
 
+# INT_MIN is kept: abs(INT_MIN) wraps to INT_MIN in two's complement.
+_ABS_INT32_VALUES = [
+    -(2**31),
+    -(2**31) + 1,
+    -(2**30),
+    -1000,
+    -2,
+    -1,
+    0,
+    1,
+    2,
+    1000,
+    2**30,
+    2**31 - 2,
+    2**31 - 1,
+]
+
+
+@pytest.mark.parametrize(
+    "input_dimensions", [[64, 64], [128, 64]], ids=["4_tiles", "8_tiles"]
+)
+def test_eltwise_unary_sfpu_abs_int32(input_dimensions):
+    """abs on Int32 matches torch.abs on every lane, INT_MIN included, across face and tile boundaries.
+
+    The special values repeat over every lane so neighbouring rows differ, followed by random
+    words; the exact compare catches a wrong dest advance between rows, faces and tiles.
+    """
+    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
+    dest_acc = DestAccumulation.Yes
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    generator = torch.Generator().manual_seed(1)
+    special = torch.tensor(_ABS_INT32_VALUES, dtype=torch.int32).repeat(
+        num_elements // (4 * len(_ABS_INT32_VALUES))
+    )
+    random_words = torch.randint(
+        -(2**31),
+        2**31,
+        (num_elements - special.numel(),),
+        generator=generator,
+        dtype=torch.int64,
+    )
+    src_A = torch.cat([special, random_words.to(torch.int32)])
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=MathOperation.AbsInt32,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        twos_complement=True,
+        unpack_to_dest=True,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    golden = torch.abs(src_A).to(torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} of {golden.numel()} words differ from abs(input); first: "
+        + ", ".join(
+            f"[{i}] in {int(src_A[i])} got {int(res_tensor[i])} want {int(golden[i])}"
+            for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+        )
+    )
+
+
 # Predicate ops (write 1.0/0.0). Finite-only stimuli give constant output (PCC
 # undefined), so drive them with a spec interleaving +inf / -inf / nan and finite values.
 ISINF_ISNAN_MATHOPS = [
