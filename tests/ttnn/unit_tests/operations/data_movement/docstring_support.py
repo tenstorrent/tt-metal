@@ -168,6 +168,23 @@ def docstring_dtype_conversion_params(op, source, target):
         return _unreadable_params(op, "dtype changes", error, arity=2)
 
 
+def docstring_quasar_dtypes(op, tensor):
+    """The dtypes the docstring's Quasar sentence allows for ``tensor``, ``"input"`` or ``"output"``: "On Quasar, the
+    input must be a ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>`` tensor, and the output must be ``<DTYPE>``, ``<DTYPE>`` or
+    ``<DTYPE>``.".
+
+    Every name must be a ``ttnn.DataType``, and the sentence must be found; anything else fails the test.
+    """
+    text = " ".join(op.__doc__.split())
+    match = re.search(r"On Quasar, the input must be an? (.+?) tensor, and the output must be (.+?)\.(?:\s|$)", text)
+    assert match, "no 'On Quasar, the input must be ... tensor, and the output must be ...' sentence"
+    names = re.findall(r"``(\w+)``", match.group({"input": 1, "output": 2}[tensor]))
+    assert names, f"no dtype names for the {tensor} in the Quasar sentence"
+    unknown = [n for n in names if not isinstance(getattr(ttnn.DataType, n, None), ttnn.DataType)]
+    assert not unknown, f"not a ttnn.DataType: {unknown}"
+    return [getattr(ttnn.DataType, n) for n in names]
+
+
 def docstring_interleaved_buffer_type_params(op, label=None):
     """One ``pytest.param(buffer_type)`` per buffer type on the docstring's interleaved Memory Support item.
 
