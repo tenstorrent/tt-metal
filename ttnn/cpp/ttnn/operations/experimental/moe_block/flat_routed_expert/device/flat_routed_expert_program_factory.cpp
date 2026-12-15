@@ -613,6 +613,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
         // named compile-time args, common/kernels/expert_activation.hpp)
         auto& activation_args = program.kernels[kc].named_compile_time_args;
+        activation_args.emplace_back("gate_up_full_tile_mm", fidelity == MathFidelity::LoFi);
         activation_args.emplace_back(kExpertActivationArgName, cfg.activation);
         for (const auto& arg : expert_activation_constant_args(default_expert_activation(cfg.activation))) {
             activation_args.push_back(arg);
