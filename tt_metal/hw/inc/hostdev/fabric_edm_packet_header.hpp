@@ -1436,7 +1436,3 @@ static_assert(false, "non supported ROUTING_MODE: " TOSTRING(ROUTING_MODE));
 
 #pragma GCC diagnostic pop
 // NOLINTEND(misc-unused-parameters)
-
-// All-to-all packet header: included after the main namespace so it can be
-// included independently by host code and a2a API kernels.
-#include "fabric_a2a_packet_header.hpp"
