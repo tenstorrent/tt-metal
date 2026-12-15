@@ -829,3 +829,33 @@ Next steps, in order:
 - 12:50 PST: both copies of ex5 s46 have ended. Project host: 243 frames, LOCAL.sha256, all 245 rows of the box's
   R.sha256 equal (job pull-ex5-s46 rc 0 at 12:49). Rows rig on yyz2-c21u08: 243 frames, COPIED; the watch started the
   calibration box run of ex5-s46 at 12:50. From then on no process of this task is on yyz2-c31u02.
+
+## State at 13:05 PST 12-15 (run 7691; adds to the 12:45 PST section, which still holds)
+
+- Read 12:58 PST: ex2 s45 at block 9 and ex2 s46 at block 10 of 50 of forward 1 on yyz2-d26u08 (238 s a block now,
+  host load 35); ex4 s46 on yyz2-c21u08 in forward 4 at block 40 of 50 (149 s a block, CPUs 0,3-31, load 31.6; loop end
+  about 17:30, clip about 19:00-19:15). ex5 s46: eps.json on the project host since 12:52 (three runs identical).
+  All helper jobs alive (blockwatch, blockcopy, calwatch2 of run 7684; finalwait, copy1895b of run 7675).
+- ROWS note of 13:00 PST (coordinator's update of 12:55, item 2): ex5 s46 whole on the project host, release line
+  and hold-list release 12:41, times unchanged; ex5 s45 fallback time about 21:00.
+- Block copy rate (update of 12:55, item 4): the script sets no limit. `ttp copy` puts the shared copy lane's cap on it
+  (`ttp config FastH3 copy`: rate_kbps 2000, for every project's copies over the bridge) and the link is shared with
+  another project's bulk copy; measured 1.19 MB/s. It is the route's own: left as is.
+- Neither yyz2-c21u08 nor yyz2-d26u08 has a whole free core (c21u08: our render on 0,3-31, the storage client on 1-2;
+  d26u08: 30 threads of ours). So the ex5 s45 decode waits for Quad's end note (passed on by the coordinator).
+- Hand-off: waiting on `probe1895.sh 1797377400` (the epoch is 15:30 PST 12-15).
+
+Next steps, in order:
+1. A wake with Quad's end note in the spec: step 1 of the 12:45 PST section (hold entry, decode on yyz2-c31u02 with
+   THREADS=14, `read back` check, one-case watch, probe line, copy list line).
+2. A wake at 15:30 PST with no end note (update of 12:55, item 3): one ROWS note (under 900 characters) that the decode
+   goes to yyz2-c21u08 after ex4 s46 ends (about 19:15, so the clip about 21:00). State for it on the project host:
+   `state/ex5-s45/` (six forwards of 57 MB and final-latents.pt, 373 MB in all; sha256 equal to the box's). The folder
+   `ref-ex5-s45` on yyz2-c21u08 does not exist yet: `ttp copy rsync` the state into
+   `/mnt/raid/smarton/fasth3-t1895/ref-ex5-s45/` there (33 G free on /mnt/raid at 12:58), then once ex4 s46 has its
+   DONE: `ttp lock --cpu yyz2-c21u08 -- ttp detach --remote yyz2-c21u08 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex5-s45e -- env CPUS=3-16 THREADS=14 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex5 45`
+   (install the patched ref1517.py and job1895a.sh on that rig first, as the 12:35 PST section says). Risk: the text
+   state and noise are made again on that box; if run.log says `computed again` for forward 1, stop it by its own
+   process group (the saved forwards do not bind there) and wait for yyz2-c31u02 instead. Never two copies of the decode:
+   if Quad's end note comes first, the decode runs on yyz2-c31u02 and nothing starts on yyz2-c21u08.
+3. As in the 12:45 PST section: GONE wakes, calibration per case, finalwait, rows notes, o937 receipt, hold entries.
