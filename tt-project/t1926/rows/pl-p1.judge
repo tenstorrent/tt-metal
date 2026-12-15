@@ -1,0 +1,7 @@
+CLIP pl p1 arm lazy split off (key 0) sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded False t_factor [1] as expected wall_s 45.4 arm_s 117 kernels compiled 42
+TRY pl p1 arm lazy new-voice encode_s [0.671, 0.67, 0.672, 0.672, 0.671, 0.672] median after the first 0.672 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] lat 18d42b546302
+CLIP pl p1 arm lazyd split on sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded True t_factor [8] as expected wall_s 38.2 arm_s 75 kernels compiled 0
+TRY pl p1 arm lazyd new-voice encode_s [0.112, 0.109, 0.109, 0.112, 0.109, 0.109] median after the first 0.109 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] lat 18d42b546302
+QUIET tag=t1926-pl-p1 box=bh-glx-803-d30u08 load_start=7.67 load_end=5.29 aiclk=1350-1350MHz/x32 aiclk_end=1343-1350MHz/x32 wait_s=105 clips=2 clean_clips=2 per_clip=1=yes(7.67>7.67),2=yes(5.41>5.29) paused=2 pids=123752,123853 window=20:02:58-20:06:10 PST by=trap clean: yes
+LEFT lazy
+VERDICT ok

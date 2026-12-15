@@ -1,0 +1,4 @@
+CLIP warm p5 arm firstd split on sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded True t_factor [8] as expected wall_s 55.1 arm_s 386 kernels compiled 442
+TRY warm p5 arm firstd new-voice encode_s [0.193, 0.143, 0.119, 0.143, 0.139, 0.162] median after the first 0.143 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.001] lat 18d42b546302
+LEFT -
+VERDICT ok

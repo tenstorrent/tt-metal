@@ -1,0 +1,5 @@
+CLIP warm p4 arm first split off (key 0) sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded False t_factor [1] as expected wall_s 41.0 arm_s 390 kernels compiled 442
+TRY warm p4 arm first new-voice encode_s [0.682, 0.681, 0.681, 0.687, 0.681, 0.692] median after the first 0.681 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] lat 18d42b546302
+WARM warm p4 arm firstd did not run, kernels compiled ?
+LEFT firstd
+VERDICT ok
