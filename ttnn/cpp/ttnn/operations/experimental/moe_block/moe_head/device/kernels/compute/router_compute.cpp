@@ -34,6 +34,7 @@
 namespace names = moe_head_named_args;
 // (score tiles a token column: router candidates / 32)
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);
+constexpr uint32_t logits_prefix_tiles = get_named_compile_time_arg_val(names::kLogitsPrefixTiles);
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
 constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
@@ -196,9 +197,7 @@ void process_row_block(const RouterComputeArgs& args) {
         // every thread the same; an all-padding tile: every CB and word as ever, no sums, scores, top-K, rows or route
         // words - its route words are zero)
         const bool live = !padded_chunk || ((read_tile_value(cb_ready, 0, 0) >> iteration) & 1);
-        if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
-            cb_pop_front(cb_ready, 1);
-        }
+        cb_pop_front(cb_ready, 1);
         PACK(({
             volatile uint32_t* partials_word =
                 reinterpret_cast<volatile uint32_t*>(args.done_words + router_done_words::kPartialsIn);
@@ -229,7 +228,15 @@ void process_row_block(const RouterComputeArgs& args) {
             // ~1e-3 and the picks of close experts with them) (a score tile a pass: DEST 0 its score, 1 its key, 2 / 3
             // the operands - the score is kept: packed in score_block in cb_logits, where the joint rows read
             // the picks' weights exactly; the key's low bits are the id)
-            for (uint32_t tile = 0; tile < expert_tiles && live; ++tile) {
+            for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
+                // Padded rows consume both notifications even when they skip the math.
+                if (logits_prefix_tiles && (!live || tile == logits_prefix_tiles)) {
+                    cb_wait_front(cb_ready, 1);
+                    cb_pop_front(cb_ready, 1);
+                }
+                if (!live) {
+                    break;
+                }
                 tile_regs_acquire();
                 reconfig_data_format_srca(cb_logits);
                 copy_init(cb_logits);

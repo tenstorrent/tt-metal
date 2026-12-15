@@ -365,6 +365,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     auto router_named_values = [&](KernelDescriptor& kernel_descriptor) {
         router_named_args(kernel_descriptor);
         iteration_args_named(kernel_descriptor);
+        named_arg(kernel_descriptor, names::kLogitsPrefixTiles, model.logits_prefix_tiles());
         named_arg(kernel_descriptor, names::kRouterMathSyncOffset, region_of_router("msync"));
         named_arg(kernel_descriptor, names::kRouterFold, model.config.shape.fold);
     };

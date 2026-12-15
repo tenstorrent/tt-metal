@@ -8,6 +8,7 @@
 // x_gather_watcher's second). Each one's args are read once in kernel_main (read_*_args) and the sends poll them.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include "api/dataflow/dataflow_api.h"
@@ -82,9 +83,13 @@ FORCE_INLINE RouterLogitsStreamArgs read_router_logits_stream_args(uint32_t& arg
 }
 
 // Each bank is a contiguous range of slots, grouped by destination.
+// A split bank sends every slot's prefix before returning to the first slot for the tails.
+// Both phases use the original slot addresses and finish with a fused increment.
+template <uint32_t prefix_tiles>
 struct RouterLogitsStream {
     const RouterLogitsStreamArgs& args;
     uint32_t begin = 0, slot = 0, end = args.first_bank_slots;
+    bool sending_tail = false;
     uint32_t routed_unit = 0xFFFFFFFFu;  // (the unit the header is routed to: a route a unit, not a packet)
 
     // the header was routed elsewhere (tell_started): route it again at the next packet
@@ -114,9 +119,10 @@ struct RouterLogitsStream {
             const uint32_t sub_block_bytes = args.tiles_per_sub_block * moe_block_tiles::kFp32TileBytes;
             const uint32_t source_address = args.partials_address + slot * sub_block_bytes;
             const uint32_t destination_address = args.arrival_zone_address + unit_slot * sub_block_bytes;
-            for (uint32_t offset = 0; offset < sub_block_bytes; offset += args.packet_bytes) {
-                const uint32_t bytes =
-                    sub_block_bytes - offset < args.packet_bytes ? sub_block_bytes - offset : args.packet_bytes;
+            constexpr uint32_t prefix_bytes = prefix_tiles * moe_block_tiles::kFp32TileBytes;
+            const uint32_t limit = prefix_bytes && !sending_tail ? prefix_bytes : sub_block_bytes;
+            for (uint32_t offset = sending_tail ? prefix_bytes : 0; offset < limit; offset += args.packet_bytes) {
+                const uint32_t bytes = std::min(limit - offset, args.packet_bytes);
                 const uint64_t destination_noc_address = get_noc_addr(noc_x, noc_y, destination_address + offset);
                 noc_async_writes_flushed();  // (the header's previous packet has left)
                 if (routed_unit != unit) {
@@ -126,7 +132,7 @@ struct RouterLogitsStream {
                         static_cast<uint16_t>(mesh_id));
                     routed_unit = unit;
                 }
-                if (offset + bytes >= sub_block_bytes) {
+                if (offset + bytes == limit) {
                     header->to_noc_fused_unicast_write_atomic_inc(
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                             destination_noc_address,
@@ -143,6 +149,10 @@ struct RouterLogitsStream {
                     source_address + offset, bytes, reinterpret_cast<uint32_t>(header));
             }
             ++slot;
+            if (prefix_tiles && slot == end && !sending_tail) {
+                sending_tail = true;
+                slot = begin;
+            }
         }
     }
     void rearm() {
@@ -153,6 +163,7 @@ struct RouterLogitsStream {
     // Each bank is unit-major. With a single bank, wait for the engine
     // credit protocol to refill the same slots on every iteration.
     void next_iteration() {
+        sending_tail = false;
         rearm();
         if (args.first_bank_slots < args.num_slots) {
             begin = end;

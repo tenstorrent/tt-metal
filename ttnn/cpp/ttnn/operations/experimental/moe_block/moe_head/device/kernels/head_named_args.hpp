@@ -105,6 +105,7 @@ inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
 inline constexpr const char* kExpertTiles = "expert_tiles";
+inline constexpr const char* kLogitsPrefixTiles = "logits_prefix_tiles";
 inline constexpr const char* kRouterFold = "router_fold";
 inline constexpr const char* kRouterMathSyncOffset = "router_math_sync_offset";
 inline constexpr const char* kBufferedLogits = "buffered_logits";

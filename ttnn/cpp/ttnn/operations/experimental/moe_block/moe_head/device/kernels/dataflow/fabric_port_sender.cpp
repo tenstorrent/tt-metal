@@ -202,7 +202,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                router_done_gates_latent = reduce_scatter.router_done_gates_latent();
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
-    RouterLogitsStream logits_stream{args.logits};
+    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles)> logits_stream{args.logits};
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
     // the chips I tell "started" - their latent ports toward me)
     const FabricStartedTargets& latent_started_targets = latent.started_targets;

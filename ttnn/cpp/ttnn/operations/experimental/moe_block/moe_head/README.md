@@ -176,6 +176,13 @@ five router cores, two destinations and two links, each link sends five partials
 and four on the other. The stripe uses at most one link per router core so each destination uses the
 same links for data and credits. The port reads the destination and remote core from one word per slot.
 
+When splitting a partial in half preserves the packet count, a port sends the first expert tiles of
+every slot before sending the rest. Each part ends with a fused arrival increment. Once the first
+part from every source has landed, the router starts scoring those tiles in the usual FP32 order.
+The feeder clears each source counter only after both parts arrive. A second ready page releases
+the remaining tiles. Padded rows consume both pages even when they skip scoring. Each iteration
+keeps its slots until the whole scoring pass finishes.
+
 The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
 receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets
 its counter before sending the payload and its linked ready signal. Each receiver clears the signal

@@ -244,6 +244,18 @@ public:
     RouterLogitsLayout logits_layout(uint32_t destinations) const {
         return {router_row_tiles_per_iteration, gather_links, destinations};
     }
+    // Deliver half of every router row first, so scoring overlaps the remaining transfers.
+    // Keep rows whole if the extra boundary would cost a packet.
+    uint32_t logits_prefix_tiles() const {
+        if (tp_size < 2 || expert_tiles < 2 || !max_payload_bytes) {
+            return 0;
+        }
+        const auto packets = [&](uint32_t tiles) {
+            return head_math::ceil_div(int64_t(tiles) * kFp32TileBytes, max_payload_bytes);
+        };
+        const uint32_t prefix = expert_tiles / 2;
+        return packets(prefix) + packets(expert_tiles - prefix) == packets(expert_tiles) ? prefix : 0;
+    }
     bool sends_logits(uint32_t link) const { return link < router_row_tiles_per_iteration; }
     // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
     // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the

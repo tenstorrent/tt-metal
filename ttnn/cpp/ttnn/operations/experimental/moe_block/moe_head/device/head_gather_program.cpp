@@ -375,6 +375,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     set_port_named_args(sender);
     named_arg(sender, names::kRouterLogitsFirst, model.logits_first());
     named_arg(sender, names::kRouterIterations, model.router_iterations);
+    named_arg(sender, names::kLogitsPrefixTiles, model.logits_prefix_tiles());
     named_arg(sender, names::kBufferedLogits, model.buffered_logits);
     routing_args(sender);
     routing_accessors(sender);

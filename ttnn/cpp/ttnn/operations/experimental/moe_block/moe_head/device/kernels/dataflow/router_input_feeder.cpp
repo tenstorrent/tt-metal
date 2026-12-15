@@ -23,6 +23,7 @@ namespace names = moe_head_named_args;
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);  // (score tiles a token column)
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
+constexpr uint32_t logits_parts = get_named_compile_time_arg_val(names::kLogitsPrefixTiles) ? 2 : 1;
 constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
 // (router iterations: my row tile of each; 1: one)
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
@@ -114,16 +115,19 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             noc_semaphore_inc(get_noc_addr(address), 0u - expert_tiles);  // (re-arm)
             noc_async_atomic_barrier();
         }
-        {
+        // The tail can arrive before the feeder sees the prefix. Only clear a
+        // source's cumulative count after its last packet of this iteration.
+        auto wait_for_part = [&](uint32_t part) {
             DeviceZoneScopedN("SE-RLWAIT");
-            // Each source increments its own counter on the last packet. The
-            // next iteration cannot reuse the slots until the scoring pass ends.
             constexpr uint32_t stride = router_done_words::kStride / sizeof(uint32_t);
             for (uint32_t slot = 0; slot < tp_size - 1; ++slot) {
-                noc_semaphore_wait_min(arrival_words + stride * slot, 1);
-                arrival_words[stride * slot] = 0;
+                noc_semaphore_wait_min(arrival_words + stride * slot, part);
+                if (part == logits_parts) {
+                    arrival_words[stride * slot] = 0;
+                }
             }
-        }
+        };
+        wait_for_part(1);
         {
             cb_reserve_back(cb_ready, 1);
             if constexpr (padded_chunk) {
@@ -145,6 +149,12 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             cb_push_back(cb_ready, 1);
             // The CB gates UNPACK. PACK waits on a separate completion word.
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kPartialsIn) = 1;
+        }
+        if constexpr (logits_parts > 1) {
+            wait_for_part(logits_parts);
+            // The second ready page only gates UNPACK. The first holds the metadata.
+            cb_reserve_back(cb_ready, 1);
+            cb_push_back(cb_ready, 1);
         }
         {  // (my share of the joint rows - tokens 8 .. 15 - once the top-K is done)
             volatile tt_l1_ptr uint32_t* top_k_done =
