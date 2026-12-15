@@ -142,7 +142,7 @@ and the watcher, head_router_program.cpp for the router and planner cores):
 | `compute/shared_expert_compute.cpp` | matmul cores | compute | gate / up, the GLU, down, the router's partial logits, the dispatch prep's untilize |
 | `dataflow/fabric_port_stager.cpp` | port cores (a direction and link each) | RISCV_0 (BRISC), NoC 1 | stages what the port sends into CB 0 from the matmul cores' L1: the chip's own and the relayed x shards, the reduce-scatter sub-blocks (FINB), the latent rows |
 | `dataflow/fabric_port_sender.cpp` | port cores | RISCV_1 (NCRISC), NoC 0 | sends CB 0 over the fabric (x into the neighbour's matmul cores, reduce-scatter zones, latent rows), the router's logits partials and the routing exchange's X packets; fabric fences and credits |
-| `dataflow/x_gather_watcher.cpp` | the watcher core | RISCV_1 (NCRISC), NoC 1 | counts the fabric-landed shards and raises XREADY on every matmul core; with a second Y direction, that direction's routing exchange send |
+| `dataflow/x_gather_watcher.cpp` | the watcher core | RISCV_1 (NCRISC), NoC 1 | counts fabric arrivals and raises XREADY on the first multicast owner of each ready row; with a second Y direction, that direction's routing exchange send |
 | `dataflow/routing_exchange_y_sender.cpp` | the watcher core | RISCV_0 (BRISC), NoC 0 | the routing exchange's first Y direction (fabric writes into the destination chips' DRAM slots) and its Y hello |
 | `dataflow/router_input_feeder.cpp` | router cores | RISCV_1 (NCRISC), NoC 0 | reads the bias and expert-index tiles from DRAM; hands the compute the HOLD-ready page and the other chips' logits partials in a fixed order; builds tokens 8 .. 15 of the joint routing rows |
 | `compute/router_compute.cpp` | router cores | compute | the logits' sum, the scores, top-K, the route words |
@@ -182,6 +182,19 @@ part from every source has landed, the router starts scoring those tiles in the 
 The feeder clears each source counter only after both parts arrive. A second ready page releases
 the remaining tiles. Padded rows consume both pages even when they skip scoring. Each iteration
 keeps its slots until the whole scoring pass finishes.
+
+On a balanced ring the last activation shard comes from the opposite chip. With row reduce-scatter,
+that same chip needs the first output rows sent over two hops. The gather can finish those rows first
+when the final K segment has two separately signaled steps and each engine row has two tile rows.
+The host rounds the destination up to a whole stripe of links. This schedule requires one row chunk,
+complete stripes and at least one stripe remaining.
+
+For example, GLM 5.3 at 2,560 tokens on a 4×4 ring uses ten engine rows and two links per direction.
+Five tile rows span three engine rows, rounded to four for equal work per link. The stager waits for
+both steps, then sends both for those four engine rows before sending either for the remaining six.
+The watcher waits for all incoming lanes at each boundary and releases both step owners for those
+rows. The packet count, total increments and per-row K order stay fixed. Padding advances the same
+counters. Direct transfers and intermediate relays keep their original step order.
 
 The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
 receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets

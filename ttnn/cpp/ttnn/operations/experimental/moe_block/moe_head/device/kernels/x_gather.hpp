@@ -28,6 +28,7 @@ constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(x_gather_
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(x_gather_names::kKStepsPerShard);
 // The destination tables use engine segments. The fabric can deliver a
 // segment in smaller groups so the first X pair need not wait for the last.
+constexpr uint32_t x_priority_rows = get_named_compile_time_arg_val(x_gather_names::kXPriorityRows);
 constexpr uint32_t x_gather_steps = get_named_compile_time_arg_val(x_gather_names::kXGatherSteps);
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(x_gather_names::kXSegmentsPerShard);
 constexpr uint32_t x_segment_steps = k_steps_per_shard / x_segments_per_shard;
@@ -260,10 +261,10 @@ struct XGatherEntries {
 template <typename Visit, typename BeforeGroup>
 FORCE_INLINE void x_gather_walk(
     uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, BeforeGroup&& before_group) {
-    for (uint32_t group = 0; group < groups_per_shard; ++group) {
-        before_group();
-        for (uint32_t row_tile = chunk * chunk_row_tiles; row_tile < (chunk + 1) * chunk_row_tiles; ++row_tile) {
-            const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
+    auto walk_rows = [&](uint32_t group, uint32_t begin, uint32_t end) {
+        for (uint32_t index = begin; index < end; ++index) {
+            const uint32_t chunk_row_tile = index % chunk_row_tiles;
+            const uint32_t row_tile = chunk * chunk_row_tiles + chunk_row_tile;
             if ((chunk_row_tile / 2) % gather_links != link) {
                 continue;
             }
@@ -279,6 +280,29 @@ FORCE_INLINE void x_gather_walk(
                             k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet);
                     }
                 }
+            }
+        }
+    };
+    // The last split relay is the opposite chip's shard. Its rows need
+    // two reduction hops. Wait for both incoming steps before transposing
+    // their send order from step-major to destination-major.
+    const uint32_t groups = x_priority_rows && part ? groups_per_shard - 2 : groups_per_shard;
+    for (uint32_t group = 0; group < groups; ++group) {
+        before_group();
+        walk_rows(group, 0, chunk_row_tiles);
+    }
+    if constexpr (x_priority_rows) {
+        static_assert(!x_priority_rows || (x_gather_steps == 1 && x_segment_steps == 2));
+        if (part) {
+            before_group();
+            before_group();
+            const uint32_t first = shard * (chunk_row_tiles / tp_size) / row_tiles_per_core * row_tiles_per_core;
+            const uint32_t split = first + x_priority_rows * row_tiles_per_core;
+            for (uint32_t group = groups; group < groups_per_shard; ++group) {
+                walk_rows(group, first, split);
+            }
+            for (uint32_t group = groups; group < groups_per_shard; ++group) {
+                walk_rows(group, split, first + chunk_row_tiles);
             }
         }
     }

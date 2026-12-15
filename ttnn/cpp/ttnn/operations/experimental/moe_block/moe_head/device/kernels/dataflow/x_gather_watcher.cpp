@@ -17,6 +17,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/padded_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
 // (a padded forward: the row chunks up to the last with a real row only - the named arg skip_padding_chunks)
+constexpr uint32_t priority_rows = get_named_compile_time_arg_val(moe_head_named_args::kXPriorityRows);
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(moe_head_named_args::kSkipPaddingChunks) != 0;
 #ifdef WATCHER_ROUTING_ARGS_OFFSET
 #include "api/debug/kernel_profiler.hpp"
@@ -122,9 +123,16 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
                 noc_semaphore_inc(
                     get_noc_addr(args.rank_streams[word], args.rank_streams[word + 1], args.relay_address), 1);
             }
-            const uint32_t owner = args.rank_streams[word++];
-            for (uint32_t row = 0; row < args.engine_rows; ++row) {
-                noc_semaphore_inc(get_noc_addr(owner, args.row_y[row], args.x_ready_semaphore_address), 1);
+            // A paired relay has one arrival per row range instead of one
+            // per step. Both step owners can start on the rows just received.
+            const bool paired = priority_rows && group + 2 >= args.num_groups;
+            const uint32_t begin = paired && group + 1 == args.num_groups ? priority_rows : 0;
+            const uint32_t end = paired && group + 2 == args.num_groups ? priority_rows : args.engine_rows;
+            for (uint32_t step = 0; step < (paired ? 2 : 1); ++step) {
+                const uint32_t owner = args.rank_streams[word++];
+                for (uint32_t row = begin; row < end; ++row) {
+                    noc_semaphore_inc(get_noc_addr(owner, args.row_y[row], args.x_ready_semaphore_address), 1);
+                }
             }
         }
     }
