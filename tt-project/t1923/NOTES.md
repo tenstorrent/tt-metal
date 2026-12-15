@@ -195,3 +195,17 @@ Left, in order:
 3. `ttp obligation receipt o944`.
 4. Free `out/main/frames-*.npy` on yyz2-d30u08 (one ssh call).
 5. `tp-commit --check`, result.json with the full `message`.
+
+## Run 7573, state at 18:25 PST 12-14: finished
+
+- g2-c10 (rounding kernel at 0.10, centre 2780 over 2560): wall S 0.101, 0.111; F 0.061, 0.069; knit S 1.019, 0.794;
+  detail at frame 0 0.844, 0.863. So part of the 8-bit unsharp's 'detail' at 0.10 (0.893, 0.915) is its rounding pattern.
+- Page built 18:17 PST: `/home/smarton/fasth3/private/erosmax-fast-aliasing/index.html` (132 sources, none missing).
+  Its answer block is `answer.html` here.
+- Notes sent: `ROWS erosmax fast, point 2:`; reply to sulphur 5685d0c925d9ace7. Receipt on o944 recorded.
+- Box: `/mnt/raid/smarton/fasth3-d30u08/t1923` removed (the 54 exports, job.log and rows.jsonl are under
+  `/home/smarton/fasth3/data/t1923/`); ledger entry 10700 closed. The raw frames are gone: a first-generation
+  check of a changed sharpen needs a new render.
+- Conclusion: wall roughness = the export's 8-bit unsharp rounding down; knit = the sharpening itself, in step with
+  its factor; teeth (by look) = Euler with one refine forward. Proposal for stream clips: the fast recipe changed
+  (a sharpen that rounds to nearest, or none), not a split recipe; 2+2 only for sweater and teeth together.
