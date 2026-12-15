@@ -284,6 +284,18 @@ def ablate():
     rows = R_(1, 1, 32, h)
     ids_t = rk.P["ids"]
     logits = rk.mm(rows, rk.head)
+    # variants (count 0 = not in the round; they answer "is a weight matmul compute / dtype bound?"): bf8 head (the target's production head), LoFi + bf16-dest weight matmuls
+    head8 = rk._t(ttnn.to_torch(rk.head).float(), ttnn.bfloat8_b)
+    ckc_lofi = ttnn.init_device_compute_kernel_config(
+        dev.arch(),
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        math_approx_mode=True,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    mm_lofi = lambda a, b: ttnn.matmul(
+        a, b, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=ckc_lofi
+    )  # noqa: E731
     ring_rows_ = [R_(1, 1, 32, hd) for _ in range(2)]
     rings = [rk.ringK[0], rk.ringV[0]]
     q4 = R_(B, 1, 32, hd)
@@ -302,6 +314,10 @@ def ablate():
         "mm_rot_q": lambda: rk.mm(xq, rk.rot_k),
         "mm_rot_k": lambda: rk.mm(xk, rk.rot_k),
         "mm_head": lambda: rk.mm(rows, rk.head),
+        "mm_head_bf8": lambda: rk.mm(rows, head8),
+        "mm_head_lofi": lambda: mm_lofi(rows, rk.head),
+        "mm_wd_lofi": lambda: mm_lofi(xm, L0["wd"]),
+        "mm_wg_wu_lofi": lambda: mm_lofi(x32, L0["wg"]),
         "mm_sel": lambda: rk.select_rows(rows, K),
         "topk": lambda: ttnn.topk(logits, k=cfg.topk, dim=-1, largest=True, sorted=True),
         "rms_32x2048": lambda: rk.rms(x32, L0["in_ln"]),

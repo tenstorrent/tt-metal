@@ -46,6 +46,11 @@ ap.add_argument("--tp", type=int, default=4)
 ap.add_argument("--k", type=int, default=7)
 ap.add_argument("--cpu", action="store_true", help="dry run: the torch mirror stands in for the device")
 ap.add_argument(
+    "--head-bf8",
+    action="store_true",
+    help="the lm_head table (the draft's unary scores) quantised to bfloat8_b in the layout the device matmul reads ([hidden, vocab] TILE): what a draft that shares the target's bfp8 head would see (host-only experiment, with --cpu)",
+)
+ap.add_argument(
     "--fp32",
     action="store_true",
     help="with --cpu: the mirror in fp32 (== eval_al fp32): the bf16 noise floor of this metric",
@@ -65,6 +70,15 @@ emb, head = (
     t.clone() for t in E.load_target_tables()
 )  # anonymous memory: ttnn.from_torch on the mmap'd safetensors view pins file pages for minutes (window 1 hung 30 min on it)
 raw = load_raw(f"{G0}/draft")
+if args.head_bf8:
+    import ttnn as _ttnn
+
+    _h = head.t().contiguous().reshape(1, 1, cfg.hidden, cfg.vocab).float()
+    _q = _ttnn.to_torch(_ttnn.from_torch(_h, dtype=_ttnn.bfloat8_b, layout=_ttnn.TILE_LAYOUT))
+    head = _q.reshape(cfg.hidden, cfg.vocab).t().contiguous().to(torch.bfloat16)
+    say_ = f"lm_head quantised to bfloat8_b: max rel err {float((head.float() - _h.reshape(cfg.hidden, cfg.vocab).t()).abs().max() / _h.abs().max()):.4f} of the table max"
+    print(say_, flush=True)
+    del _h, _q
 DT = torch.float32 if args.fp32 else torch.bfloat16
 mir = DraftMirror(raw, cfg, TP, emb, head, dt=DT, ar_mode="seq", conv_exact=True, score_fp32=True)
 per = cfg.vocab // TP
