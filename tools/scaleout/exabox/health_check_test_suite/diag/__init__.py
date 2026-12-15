@@ -20,4 +20,10 @@ decides what each tier asks of each phase. The phase modules:
 and what they share: model.py (Check, Phase), common.py (subprocess, console and
 path helpers), galaxy.py (BH Galaxy topology), external.py (ingesting checks
 written by external tools).
+
+For the length of the run, telemetry_record.py records tt-telemetry, with
+telemetry_prom.py diffing each /metrics poll and telemetry_lease.py holding the
+shorter collection interval; reset_notify.py tells the collectors of each reset
+tt-smi does not announce. telemetry_files.py turns a recording into the files a
+person reads, on demand.
 """

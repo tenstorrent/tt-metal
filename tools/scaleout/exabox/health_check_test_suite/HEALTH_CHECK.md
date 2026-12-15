@@ -75,6 +75,10 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   names the ELF each chip needs and reads nothing.
 - Tokens and credentials reach the container through a 0600 `--env-file`, never
   a command line.
+- While [recording telemetry](#telemetry-recording) (the default), the host's
+  `/tmp/tt_umd_listeners` and `/dev/shm` are mounted, so that the host's
+  collector hears of the suite's resets and sees it holding a chip. An image
+  whose suite predates the recording gets none of its flags and records nothing.
 - `--output` is not forwardable — the wrapper owns the bind mount. Use
   `--output-dir`. Most flags in [Flags](#flags) are forwarded directly; pass
   `--tt-metal-path` after a `--` separator, using an in-container repo path.
@@ -96,7 +100,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 The [sys-triage phase](#sys-triage-phase) runs last on `flash`, `full`,
 `pre_bmc_reboot` and `post_bmc_reboot` only; it collects a bundle for the ticket
 and never gates the run. The [ERISC debug phase](#erisc-debug-phase) follows it on
-every tier, whatever the steps before it found, and never gates either.
+every tier, whatever the steps before it found, and never gates either. Every
+tier also [records tt-telemetry](#telemetry-recording) for the length of the
+run, which never gates either.
 
 The old names still run, with a deprecation warning: `light` and
 `medium` as `daily`, `deploy` as `weekly`, `pre_reboot` as `pre_bmc_reboot`. The
@@ -754,6 +760,53 @@ read, and a tally of the postcode names. The dump itself lands in
 per core) and `erisc_debug.log` (command, exit code and stderr), so
 `collect_run_artifacts()` attaches them to the JIRA ticket with no extra wiring.
 
+## Telemetry recording
+
+Unless `--no-telemetry-record` is given, every run records tt-telemetry from just
+before the first phase to just after the last, into `<output_dir>/telemetry/`
+(`diag/telemetry_record.py`). A source is a tt-telemetry collector: by default
+the deployed one, `deployed=localhost:18080`; `run_health_check.py` passes its
+deployment's port with `--telemetry-source`.
+
+- **Lease.** Each source is leased a 100 ms collection interval
+  (`--telemetry-lease`) through `/api/collection-rate`, which tt-telemetry 0.9.0
+  and later serve. The lease is renewed every 20 s for 60 s at a time and ended
+  when the run stops recording, so a run that dies leaves the collector at the
+  shorter interval for at most a minute.
+- **Polling.** The recorder polls `/metrics` once per collection cycle, half a
+  cycle after the collector says the last one ended, and keeps only what
+  changed, stamped with the end of the collector's cycle.
+- **Markers.** Phase, reset, snapshot and test boundaries go to `markers.jsonl`.
+- **Reset notices.** Around each `tt-smi -glx_reset`, which unlike `tt-smi -r`
+  does not announce itself, the suite tells the processes listening in
+  `/tmp/tt_umd_listeners` before and after, as UMD's warm reset does
+  (`diag/reset_notify.py`). The suite does not announce the resets the DIDT
+  runner does itself (`tt-smi -glx_reset_auto`).
+
+Only the raw recording is kept: `raw/<source>.prom.jsonl.gz`, `markers.jsonl`,
+`lease.jsonl` and `recording.json`, about 85 MB for an hour-long run.
+`run_health_check.py` keeps it off the JIRA ticket, and with `--cleanup` (its
+default) deletes it with the rest of the results. The files to read are built on
+demand: `changes.csv.gz`, a CSV per metric and per chip, a summary per phase, and
+the gaps around each reset. The `README.md` written with them describes each.
+
+```bash
+cd tools/scaleout/exabox/health_check_test_suite
+python3 -m diag.telemetry_files <output_dir>/telemetry
+```
+
+The `telemetry_recording` phase never gates the run. It has two checks per
+source:
+
+| Check | PASS | WARN | SKIP |
+|---|---|---|---|
+| `telemetry_<source>` | Polled for the whole run | Polls failed, or the recording stopped | The collector never answered |
+| `telemetry_lease_<source>` | Held from start to end, then ended | Refused, lost, failing, or left to run out | No collector answered, or it predates 0.9.0 |
+
+Stalls, gaps of more than 3 intervals between collector cycles, are counted in
+`details` but never WARN: at a 100 ms lease the collector's own CPU limit causes
+dozens in a run.
+
 ## Flags
 
 | Flag | Default | Purpose |
@@ -782,6 +835,9 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--tt-metal-path PATH` | `$TT_METAL_HOME` | tt-metal repo root. The deployment-test binary is looked up under `build_Release/`, `build/`, `build_Debug/` and `build_RelWithDebInfo/`, in that order (`DEPLOYMENT_BIN_CANDIDATES`). |
 | `--output PATH` | `./diag_report.json` | Where to write the JSON report. Gtest logs go to `<output_dir>/logs/`. |
 | `--snapshot-out PATH` | `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
+| `--no-telemetry-record` | off (recording on) | Do not [record tt-telemetry](#telemetry-recording) |
+| `--telemetry-source NAME=HOST:PORT` | `deployed=localhost:18080` | A collector to record; repeatable |
+| `--telemetry-lease MS` | `100` | Collection interval leased from each source for the run; `0` records at the collector's own interval. At least 20. |
 
 ## Checks (grouped by IP)
 
@@ -1034,7 +1090,12 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── qsfp_ingest.py      # phase 7: cluster-debug JSONL dump -> checks. No hardware in it: a stored
 │   │                       #   dump is all it needs, so it is tested at a desk. Runnable standalone.
 │   ├── sys_triage.py       # phase 8: sys-triage bundle
-│   └── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
+│   ├── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
+│   ├── telemetry_record.py # the run's tt-telemetry recording: /metrics pollers, markers, checks
+│   ├── telemetry_prom.py   # Prometheus text -> what changed between two polls
+│   ├── telemetry_lease.py  # the collection-rate lease held for the run
+│   ├── reset_notify.py     # announces a -glx_reset to UMD's warm-reset listeners
+│   └── telemetry_files.py  # a recording -> CSVs and summaries, run as `python -m diag.telemetry_files`
 ├── HEALTH_CHECK.md     # this file
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
     ├── run_health_check.py              # entrypoint: run diag as a subprocess, then JIRA + CSV + SFTP
@@ -1056,7 +1117,7 @@ tools/scaleout/exabox/health_check_test_suite/
 
 The unit tests for the parsers and the harness live outside this directory, in
 `tools/scaleout/exabox/tests/` (e.g. `test_diag_runner_parsers.py`, `test_diag_tiers.py`,
-`test_diag_eth_status.py`, `test_diag_erisc_debug.py`).
+`test_diag_eth_status.py`, `test_diag_erisc_debug.py`, `test_diag_telemetry_record.py`).
 
 The `test_infrastructure/` harness previously lived in the `exabox-infra` repo and
 spun up a nested Docker container to run the diag suite. Now that the harness ships
