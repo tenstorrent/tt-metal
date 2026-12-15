@@ -581,15 +581,22 @@ the saved forwards in `.../full`.
 - 17:55 PST: arm A alive (pid 2620952, state R, 1573 % of 24 cores, forward 5 since 17:32 PST); host up 19 h 40 min,
   so Quad's 17:45 PST test had not taken it down.
 
-### Added 18:05 PST 12-14 (run 7571): the wait from here on
+### Added 18:00 PST 12-14 (run 7571): the wait from here on
 
-- `beat1841.sh next EPOCH`: passes on the first forward that pass1841.sh has not noted yet (markers
-  `$D/snd-early/pass-<k>.noted`; with all six noted it waits for row 7, the DONE row), when the job is gone, or once
-  the clock passes EPOCH (the 2-hourly progress line).
+- `beat1841.sh next due [HARD]`: passes on the first forward that pass1841.sh has not noted yet (markers
+  `$D/snd-early/pass-<k>.noted`; with all six noted it waits for row 7, the DONE row), when the job is gone, 115 min
+  after the last progress line (`$D/snd-early/progress.stamp`, touched by pass1841.sh), or once the clock passes
+  the epoch HARD. Its not-yet line is the same every time (a changed not-yet line would wake a run).
 - `pass1841.sh` exits 10 once forward 6 is saved and its row is out: that wakes the task for the final steps (judge
   the forward-6 row, which is the final sound; the final `ROWS flash voice vs authors:` note on the line's seconds;
-  the reply to the serving project; `finish1841.sh` once the DONE row is there, then look at frames). A later wait
-  on the DONE row must not use pass1841.sh as its on_pass_cmd (it would exit 10 again): use
-  `bash tt-project/t1841/probe1841.sh c 7` alone.
-- Hand-off of run 7571: waits `beat1841.sh next` at 19:50, 21:45, 23:40, 01:35 and 03:30 PST, each with
-  pass1841.sh, and a last wake at 04:15 PST 12-15 whatever the state.
+  the reply to the serving project; `finish1841.sh` once the DONE row is there, then look at frames). It exits 11
+  once the clock passes the epoch in `$D/snd-early/wake-by` (set to 03:30 PST 12-15: o900 is due 04:00 PST). A
+  later wait on the DONE row must not use pass1841.sh as its on_pass_cmd (it would exit 10 again): use
+  `bash tt-project/t1841/probe1841.sh c 7` alone, and remove or move `wake-by`.
+- The daemon kills an on_pass_cmd after 600 s (`waiting.on_pass_timeout_s`) and allows at most 4 `then` waits.
+  pass1841.sh gives the early read 380 s and the same-seconds read 150 s; a slower one wakes the task (exit 6, or
+  the row on each track's own window and exit 9). Run `bash tt-project/t1841/pass1841.sh` by hand then.
+- Hand-off of run 7571: five waits `beat1841.sh next due 1797334200`, each with pass1841.sh. The fifth pass ends
+  the chain and wakes the task (about 02:10-02:55 PST if forward 6 is not saved before).
+- Run 7571 was woken at 17:35 PST by the probe with its on_pass_cmd not run, because the spec had changed (the
+  16:40 PST update): the daemon then hands the wait to the task.
