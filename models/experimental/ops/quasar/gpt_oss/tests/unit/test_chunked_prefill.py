@@ -435,7 +435,12 @@ def test_quasar_decoder_chunked_prefill_matches_unchunked(mesh_device, monkeypat
 
     try:
         # 1. Unchunked baseline
-        x_full_tt = ttnn.from_torch(x_pt.to(torch.bfloat16), device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+        x_full_tt = ttnn.from_torch(
+            x_pt.to(torch.bfloat16),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+        )
         out_unchunked_tt = layer(
             x_full_tt,
             position_embeddings=[cos_tt, sin_tt],
