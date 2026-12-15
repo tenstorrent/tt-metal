@@ -554,9 +554,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
                 // The full K slice occupies one CB traversal. Republish the same pages
                 // after each traversal, then reclaim the storage for the W stream.
                 constexpr uint32_t pages = router_expert_tiles_per_column * router_k_tiles;
-                // With a single iteration the first shared reads would compete
-                // with the last router weights. Let the normal stream start them.
-                if (iterating && iteration + 1 == router_iterations) {
+                // Short columns finish the router first. Keep their shared reads out of the way
+                // of the longer columns. Only the first sender in each full column gets a head
+                // start on the single iteration path. Later iterations reuse resident weights.
+                const bool start_column =
+                    first_round == 0 && args.router_expert_tiles == router_expert_tiles_per_column;
+                if ((iterating || start_column) && iteration + 1 == router_iterations) {
                     prefetch_w_blocks(0, /*reclaim_router=*/true);
                 }
                 cb_reserve_back(router_w_cb, pages);
