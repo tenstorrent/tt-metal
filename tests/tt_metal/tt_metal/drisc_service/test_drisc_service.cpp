@@ -35,6 +35,7 @@
 #include <tt-umd-workload/cluster.hpp>
 
 #include "impl/drisc_service/drisc_core.hpp"
+#include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "impl/drisc_service/service.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
@@ -1456,6 +1457,61 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     expect_mpfe(st1[0], bank0_seats[1].mpfe_ports[0], 0, true, "clean post-STOPPED b0 port0");
     expect_mpfe(st1[1], bank0_seats[1].mpfe_ports[1], 0, true, "clean post-STOPPED b0 port1");
     expect_mpfe(st1[2], bank0_seats[1].mpfe_ports[2], 0, true, "clean post-STOPPED b0 port2");
+}
+
+// Hole #1 proof: stale DRISC L1 CMD_STREAM receiver ACK words are zeroed on attach in both launch() and join() paths
+// (including reusing a previously detached slot) without perturbing other live slots.
+TEST_F(DriscService, StreamAckZeroedOnLaunchAndJoin) {
+    const auto seats = device().seats(0);
+    const std::array<DriscCore, 2> cores = {device().core(seats[0]), device().core(seats[1])};
+
+    // Poison all slots x all receivers on both seats while kernels are stopped.
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
+            for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
+                cores[noc].write_l1_u32(l1::stream_ack_addr(s, r), 0x02000100u + (s << 8) + r);
+            }
+        }
+    }
+
+    // 1. launch() path -> slot 0 must be zeroed on both seats; slot 1 still holds poison.
+    std::optional<Client> c0;
+    c0.emplace(device().umd, chip_id, std::vector<uint32_t>{0});
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        const uint32_t s0 = c0->seat(0, noc).device_seat().slot;
+        EXPECT_EQ(s0, 0u);
+        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
+            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s0, r)), 0u) << "launch noc=" << noc << " r=" << r;
+            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(1u, r)), 0x02000200u + r)
+                << "untouched slot1 noc=" << noc << " r=" << r;
+        }
+    }
+
+    // 2. join() path -> slot 1 must be zeroed on attach while c0 is running.
+    Client c1(device().umd, chip_id, std::vector<uint32_t>{0});
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        const uint32_t s1 = c1.seat(0, noc).device_seat().slot;
+        EXPECT_EQ(s1, 1u);
+        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
+            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s1, r)), 0u) << "join noc=" << noc << " r=" << r;
+        }
+    }
+
+    // 3. Reusing a previously detached slot with stale high-watermark ACKs (0x7FFFFFFF) -> zeroed on re-attach.
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
+            cores[noc].write_l1_u32(l1::stream_ack_addr(0u, r), 0x7FFFFFFFu);
+        }
+    }
+    c0.reset();
+    Client c2(device().umd, chip_id, std::vector<uint32_t>{0});
+    for (uint32_t noc = 0; noc < 2; ++noc) {
+        const uint32_t s2 = c2.seat(0, noc).device_seat().slot;
+        EXPECT_EQ(s2, 0u);
+        for (uint32_t r = 0; r < abi::STREAM_MAX_RECV; ++r) {
+            EXPECT_EQ(cores[noc].read_l1_u32(l1::stream_ack_addr(s2, r)), 0u) << "reattach noc=" << noc << " r=" << r;
+        }
+    }
 }
 
 }  // namespace

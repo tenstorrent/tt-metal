@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -28,11 +29,16 @@
 #include <tt-umd/io_window/io_window.hpp>
 #include <tt-umd-workload/cluster.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
+#include "impl/context/metal_context.hpp"
+#include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace tt::tt_metal::internal::drisc_service {
 
@@ -62,6 +68,10 @@ uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
 static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
+static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
+static_assert(stream_max_loads == abi::STREAM_MAX_LOADS);
+static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
+static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
 static_assert(__builtin_popcount(abi::NOC_ALIGNMENT) == 1, "validate_command checks it with a mask");
 
@@ -121,6 +131,26 @@ ll_api::ElfFile load_service_image(const std::string& path) {
         build.abi_version,
         abi::ABI_VERSION);
     return image;
+}
+
+bool service_image_valid(const std::string& path) {
+    if (!std::filesystem::is_regular_file(path)) {
+        return false;
+    }
+    try {
+        ll_api::ElfFile image;
+        image.ReadImage(path);
+        uint64_t build_vaddr = 0;
+        const std::span<std::byte> bytes = image.GetSectionContents(abi::BUILD_BLOCK_SECTION, build_vaddr);
+        if (bytes.size() < sizeof(abi::KernelBuildBlock)) {
+            return false;
+        }
+        abi::KernelBuildBlock build{};
+        std::memcpy(&build, bytes.data(), sizeof(build));
+        return build.magic == abi::BUILD_BLOCK_MAGIC && build.abi_version == abi::ABI_VERSION;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 }  // namespace
@@ -261,16 +291,18 @@ SeatClientImpl::SeatClientImpl(
     const Seat& seat,
     const ll_api::ElfFile& image,
     IssuePath issue_path,
-    MpfeWeights mpfe_weights) :
+    MpfeWeights mpfe_weights,
+    std::optional<DeviceControlPage> device_page) :
     seat_(seat),
     core_(cluster, seat.chip, seat.translated),
-    control_page_memory_(map_host_pages(abi::CONTROL_PAGE_SIZE)),
-    batch_memory_(map_host_pages(abi::BATCH_REGION_SIZE)),
+    control_page_memory_(device_page ? nullptr : map_host_pages(abi::CONTROL_PAGE_SIZE)),
+    batch_memory_(device_page ? nullptr : map_host_pages(abi::BATCH_REGION_SIZE)),
     control_page_(static_cast<abi::ControlPage*>(control_page_memory_.get())),
     batch_slots_(static_cast<abi::KernelCommand*>(batch_memory_.get())),
     pcie_noc_xy_addr_(pcie_noc_xy(cluster, seat.chip)),
     issue_path_(issue_path),
-    mpfe_weights_(mpfe_weights) {
+    mpfe_weights_(mpfe_weights),
+    device_page_(device_page) {
     for (uint32_t p = 0; p < num_mpfe_ports; p++) {
         TT_FATAL(
             mpfe_weights_[p] <= max_mpfe_weight,
@@ -450,9 +482,14 @@ void SeatClientImpl::request_attach(uint32_t slot) {
     slot_ = slot;
     exit_write_ = std::make_unique<ExitWrite>(
         core_, abi::L1CommandBlockLayout::exit_mailbox_addr(slot), abi::slot_word(abi::SLOT_DETACH, gen_));
-    control_page_device_addr_ = pin_host_pages(*exit_write_, control_page_memory_.get(), abi::CONTROL_PAGE_SIZE);
-    batch_device_addr_ = pin_host_pages(*exit_write_, batch_memory_.get(), abi::BATCH_REGION_SIZE);
-    const abi::NocEndpoint control_page{control_page_device_addr_, pcie_noc_xy_addr_};
+    abi::NocEndpoint control_page{};
+    if (device_page_.has_value()) {
+        control_page = abi::NocEndpoint{device_page_->local_addr, device_page_->noc_xy_addr};
+    } else {
+        control_page_device_addr_ = pin_host_pages(*exit_write_, control_page_memory_.get(), abi::CONTROL_PAGE_SIZE);
+        batch_device_addr_ = pin_host_pages(*exit_write_, batch_memory_.get(), abi::BATCH_REGION_SIZE);
+        control_page = abi::NocEndpoint{control_page_device_addr_, pcie_noc_xy_addr_};
+    }
     core_.write_l1(abi::L1CommandBlockLayout::control_page_addr(slot), &control_page, sizeof(control_page));
     const bool manages_mpfe =
         seat_.mpfe_ports[0] != 0 || seat_.mpfe_ports[1] != 0 || seat_.mpfe_ports[2] != 0;
@@ -460,6 +497,13 @@ void SeatClientImpl::request_attach(uint32_t slot) {
         manages_mpfe ? abi::pack_mpfe_weights(mpfe_weights_[0], mpfe_weights_[1], mpfe_weights_[2]) : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
+    // Zero per-slot CMD_STREAM receiver ACK slots (8 x 16 B) while holding SeatGate on a free/reset slot so stale L1
+    // values from prior runs or clients can never bypass GRANT pacing.
+    constexpr std::array<uint32_t, abi::STREAM_MAX_RECV * 4> zero_stream_acks{};
+    core_.write_l1(
+        l1::stream_ack_addr(slot, 0),
+        zero_stream_acks.data(),
+        static_cast<uint32_t>(zero_stream_acks.size() * sizeof(uint32_t)));
     tt_driver_atomics::sfence();
     core_.write_l1_u32(abi::L1CommandBlockLayout::request_addr(slot), abi::slot_word(abi::SLOT_ATTACH, gen_));
 }
@@ -477,10 +521,12 @@ bool SeatClientImpl::acked() const {
 }
 
 SeatClientImpl::~SeatClientImpl() {
-    try {
-        drain_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
-    } catch (const std::exception& e) {
-        log_error(tt::LogMetal, "drisc_service: drain at detach failed: {}", e.what());
+    if (!device_page_.has_value()) {
+        try {
+            drain_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
+        } catch (const std::exception& e) {
+            log_error(tt::LogMetal, "drisc_service: drain at detach failed: {}", e.what());
+        }
     }
     bool freed = false;
     // Held until the KMD's own DETACH is sent, so no client takes the freed slot and has its DETACH overwritten.
@@ -625,7 +671,7 @@ std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies
 uint32_t SeatClientImpl::in_flight() const { return static_cast<uint32_t>(issued_) - done_count(); }
 
 uint32_t SeatClientImpl::done_count() const {
-    return std::atomic_ref(control_page_->done_count).load(std::memory_order_acquire);
+    return control_page_ == nullptr ? 0u : std::atomic_ref(control_page_->done_count).load(std::memory_order_acquire);
 }
 
 void SeatClientImpl::drain_until(std::chrono::steady_clock::time_point deadline) const {
@@ -644,7 +690,7 @@ void SeatClientImpl::drain_until(std::chrono::steady_clock::time_point deadline)
 uint32_t SeatClientImpl::state() const { return core_.read_l1_u32(abi::L1CommandBlockLayout::state_addr); }
 
 uint32_t SeatClientImpl::heartbeat() const {
-    return std::atomic_ref(control_page_->heartbeat).load(std::memory_order_relaxed);
+    return control_page_ == nullptr ? 0u : std::atomic_ref(control_page_->heartbeat).load(std::memory_order_relaxed);
 }
 
 uint32_t SeatClientImpl::l1_heartbeat() const { return core_.read_l1_u32(abi::L1CommandBlockLayout::heartbeat_addr); }
@@ -689,13 +735,139 @@ bool SeatClient::running() const { return impl_->state() == abi::SERVICE_RUNNING
 uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::array<uint32_t, num_mpfe_ports> SeatClient::mpfe_status() const { return impl_->mpfe_status(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
+DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
+
+DeviceSeat SeatClientImpl::device_seat() const {
+    return DeviceSeat{
+        .drisc_x = static_cast<uint32_t>(seat_.translated.x),
+        .drisc_y = static_cast<uint32_t>(seat_.translated.y),
+        .noc = seat_.noc,
+        .slot = slot_,
+        .gen = gen_,
+        .command_queue_addr = abi::L1CommandBlockLayout::command_queue_addr(slot_),
+        .doorbell_addr = abi::L1CommandBlockLayout::doorbell_addr(slot_),
+        .bank_noc_xy_addr = seat_.bank_endpoint,
+        .bank_size = seat_.bank_size,
+        .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
+        .stream_ack_base = l1::stream_ack_addr(slot_, 0),
+        .stream_loads_addr = l1::stream_loads_addr(slot_),
+    };
+}
+
+tt::umd::Cluster& metal_umd_cluster() { return *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(); }
+
+void at_mesh_close(tt::tt_metal::distributed::MeshDevice& mesh_device, std::function<void()> hook) {
+    mesh_device.impl().add_close_hook(std::move(hook));
+}
+
+std::array<std::pair<uint32_t, uint32_t>, num_nocs> bank_seat_noc0_xy(ChipId chip, uint32_t bank) {
+    auto& cluster = metal_umd_cluster();
+    const metal_SocDescriptor soc = soc_descriptor(cluster, chip);
+    const auto seats = bank_seats(cluster, chip, soc, bank);
+    return {{
+        {seats[0].id.noc0_x, seats[0].id.noc0_y},
+        {seats[1].id.noc0_x, seats[1].id.noc0_y},
+    }};
+}
+
+std::pair<uint32_t, uint32_t> worker_noc0_xy(ChipId chip, uint32_t logical_x, uint32_t logical_y) {
+    auto& cluster = metal_umd_cluster();
+    const auto noc0 = cluster.get_soc_descriptor(chip).translate_coord_to(
+        tt::umd::CoreCoord(logical_x, logical_y, tt::CoreType::TENSIX, tt::CoordSystem::LOGICAL),
+        tt::CoordSystem::NOC0);
+    return {static_cast<uint32_t>(noc0.x), static_cast<uint32_t>(noc0.y)};
+}
+
+bool seats_acquirable(tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t num_banks) {
+    if (num_banks == 0 || mesh_device.arch() != tt::ARCH::BLACKHOLE) {
+        return false;
+    }
+    try {
+        const auto& ctx = tt::tt_metal::MetalContext::instance();
+        // Watcher's Tensix NoC sanitizer rejects inline DW writes to DRAM cores and writes to DRISC mailbox/queue L1.
+        if (ctx.rtoptions().get_watcher_enabled()) {
+            return false;
+        }
+        const auto& metal_cluster = ctx.get_cluster();
+        if (metal_cluster.get_target_device_type() != tt::TargetDevice::Silicon) {
+            return false;
+        }
+        auto* umd = metal_cluster.get_driver().get();
+        if (umd == nullptr) {
+            return false;
+        }
+        const auto* cluster_desc = umd->get_cluster_description();
+        if (cluster_desc == nullptr) {
+            return false;
+        }
+        const auto devices = mesh_device.get_devices();
+        if (devices.empty()) {
+            return false;
+        }
+        const std::string& root = runtime_options().get_root_dir();
+        if (!service_image_valid(elf_path(root, 0)) || !service_image_valid(elf_path(root, 1))) {
+            return false;
+        }
+        for (auto* dev : devices) {
+            const ChipId chip = dev->id();
+            if (!cluster_desc->is_chip_mmio_capable(chip)) {
+                return false;
+            }
+            const metal_SocDescriptor& soc = metal_cluster.get_soc_desc(chip);
+            if (num_banks > soc.get_num_dram_views()) {
+                return false;
+            }
+            for (uint32_t bank = 0; bank < num_banks; ++bank) {
+                const auto seats = bank_seats(*umd, chip, soc, bank);
+                for (uint32_t noc = 0; noc < num_nocs; ++noc) {
+                    const auto lock = SeatLock::try_acquire_client(seats[noc].id);
+                    if (!lock.has_value()) {
+                        return false;
+                    }
+                    const DriscCore core(*umd, chip, seats[noc].translated);
+                    const uint32_t st = core.read_l1_u32(abi::L1CommandBlockLayout::state_addr);
+                    if (st == abi::SERVICE_RUNNING || st == abi::SERVICE_STOPPING) {
+                        abi::KernelBuildBlock build{};
+                        core.read_l1(abi::L1CommandBlockLayout::build_addr, &build, sizeof(build));
+                        const bool ours =
+                            build.magic == abi::BUILD_BLOCK_MAGIC && build.abi_version == abi::ABI_VERSION;
+                        if (!ours) {
+                            if (!lock->sole()) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        bool has_free_slot = false;
+                        for (uint32_t s = 0; s < abi::MAX_CLIENTS; ++s) {
+                            if (abi::slot_word_type(core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(s))) !=
+                                abi::SLOT_ATTACH) {
+                                has_free_slot = true;
+                                break;
+                            }
+                        }
+                        if (!has_free_slot) {
+                            return false;
+                        }
+                    } else if (st != abi::SERVICE_STOPPED && !lock->sole()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        log_debug(tt::LogMetal, "drisc_service: seats_acquirable probe failed: {}", e.what());
+        return false;
+    }
+}
 
 Client::Client(
     tt::umd::Cluster& cluster,
     ChipId chip,
     std::vector<uint32_t> banks,
     IssuePath issue_path,
-    MpfeWeights mpfe_weights) :
+    MpfeWeights mpfe_weights,
+    std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page) :
     cluster_(&cluster),
     chip_(chip),
     banks_(std::move(banks)),
@@ -742,8 +914,9 @@ Client::Client(
     seats_.reserve(seats.size());
     for (const Seat& seat : seats) {
         const MpfeWeights seat_weights = (seat.noc == 1) ? mpfe_weights : MpfeWeights{};
-        seats_.push_back(std::unique_ptr<SeatClient>(
-            new SeatClient(std::make_unique<SeatClientImpl>(cluster, seat, images[seat.noc], issue_path, seat_weights))));
+        std::optional<DeviceControlPage> page = device_page ? device_page(seat.bank, seat.noc) : std::nullopt;
+        seats_.push_back(std::unique_ptr<SeatClient>(new SeatClient(
+            std::make_unique<SeatClientImpl>(cluster, seat, images[seat.noc], issue_path, seat_weights, page))));
     }
 }
 

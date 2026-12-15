@@ -119,8 +119,8 @@ struct StreamDesc {
     uint16_t num_receivers;                 // 1..STREAM_MAX_RECV
     uint16_t max_coalesce;                  // TP: max contiguous blocks per txn (0=auto)
     uint16_t recv_noc_xy[STREAM_MAX_RECV];  // TP/MoE: (y << 6) | x | Pipe streaming: rotation[r]
-    uint16_t per_e;                         // MoE: chunks per expert load (0 = non-MoE)
-    uint16_t n_load;                        // MoE: number of loads in loads[] (0 = non-MoE, 1..STREAM_MAX_LOADS)
+    uint16_t per_e;                         // MoE: chunks per expert load (must be >= 1 for MoE CMD_STREAM)
+    uint16_t n_load;                        // MoE: number of loads in loads[] (must be 1..STREAM_MAX_LOADS for MoE CMD_STREAM)
     uint8_t scatter_fan;                    // MoE: contiguous scatter factor (0=auto floor(CHUNK_SIZE/block_bytes), 1..4=explicit)
     uint8_t pipe_flags;                     // 0 = legacy TP/MoE; non-zero = STREAM_PIPE_* flags
     uint8_t stream_opts;                    // STREAM_OPT_* flags (0 = use seat's noc_index)

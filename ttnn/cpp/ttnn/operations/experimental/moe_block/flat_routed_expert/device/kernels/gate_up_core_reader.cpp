@@ -92,7 +92,8 @@ void kernel_main() {
     // The schedule: the active experts' weights and sub-blocks only; RT 5 + NH.. are the expert_schedule.hpp args, CB
     // 7 this RISC's scratch; the compute gets them in CB 6.
     ExpertSchedule schedule;
-    load_schedule<num_e>(schedule, heads0, schedule_scratch(ScratchOwner::Brisc));
+    load_schedule<num_e>(
+        schedule, heads0, schedule_scratch(ScratchOwner::Brisc), moe_block_args::arg(heads0 + kScheduleArgs) != 0);
     publish_schedule(schedule, tt::CBIndex::c_6);
     const uint32_t total_w = schedule.loads * nk_gu;  // gate/up loads
     const uint32_t num_v = schedule.total_sub_blocks;
