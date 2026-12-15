@@ -352,3 +352,53 @@ def test_mesh_read_ranks_each_by_default_and_one_composer_read_opt_in(monkeypatc
     calls.clear()
     monkeypatch.setenv("QWEN4_DRAFT_READ", "mesh")
     assert torch.equal(pl.read_ranks(t, 3), want) and calls == [("composer", 0)]  # opt-in: one composer read
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ devmerge (D-738 2b): the key math in torch
+def _key_merge(vals, gids, topk=16):
+    """The device merge's math in numpy: bf16 value bits | 16-bit id field (65535 - gid for value >= 0, gid for value < 0) as an fp32 key, top-k by key, decode."""
+    v = np.asarray(vals, np.float32)
+    g = np.asarray(gids, np.int64)
+    vb = v.view(np.uint32).astype(np.int64)
+    low = np.where(v < 0, g, 65535 - g)
+    key = (vb | low).astype(np.uint32).view(np.float32)
+    order = np.argsort(-key, axis=-1, kind="stable")[:, :topk]  # keys are distinct
+    kb = np.take_along_axis(key, order, 1).view(np.uint32).astype(np.int64)
+    low2 = kb & 0xFFFF
+    vf = (kb ^ low2).astype(np.uint32).view(np.float32)
+    return np.where(vf < 0, low2, 65535 - low2), vf
+
+
+def test_device_merge_key_is_the_host_merge_rule():
+    rng = np.random.default_rng(3)
+    for kind in ("normal", "ties", "neg", "mixed", "alltie"):
+        n = 28
+        gid = np.stack([rng.choice(62080, size=64, replace=False) for _ in range(n)])
+        if kind == "normal":
+            v = rng.standard_normal((n, 64)) * 3
+        elif kind == "ties":
+            v = rng.choice([-1.5, 0.5, 2.25, 7.0], size=(n, 64))
+        elif kind == "neg":
+            v = -np.abs(rng.standard_normal((n, 64))) * 10 - 0.01
+        elif kind == "mixed":
+            v = (
+                rng.choice([-1, 1], size=(n, 64))
+                * np.abs(rng.standard_normal((n, 64)))
+                * rng.choice([1e-3, 1.0, 50.0], size=(n, 64))
+            )
+        else:
+            v = np.where(np.arange(n)[:, None] % 2 == 0, 3.0, -3.0) + 0 * gid
+        v = torch.tensor(v, dtype=torch.float32).to(torch.bfloat16).float().numpy()
+        want_c, want_v = LS.merge_candidates(torch.from_numpy(v), torch.from_numpy(gid), 16)
+        got_c, got_v = _key_merge(v, gid)
+        assert (got_c == want_c.numpy()).all(), kind
+        assert (got_v == want_v.numpy()).all(), kind
+
+
+def test_mesh_drafter_merge_arg_is_checked():
+    try:
+        M.MeshDrafter([], merge="bogus")
+    except ValueError as e:
+        assert "host | dev | check" in str(e)
+    else:
+        raise AssertionError("an unknown merge mode must raise")

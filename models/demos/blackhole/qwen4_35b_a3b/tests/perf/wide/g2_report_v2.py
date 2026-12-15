@@ -89,6 +89,8 @@ def smoke_check(path: str, traced: bool = False) -> int:
     else:
         if len(batches) < 2:
             bad.append(f"{len(batches)} batch(es): the second-batch reset is not exercised")
+        if v.get("merge_mismatch"):
+            bad.append(f"device merge != host merge on {v['merge_mismatch']} round(s): {v.get('merge_diff')}")
         if traced:
             if v.get("trace_error"):
                 bad.append(f"trace_error {v['trace_error']}")

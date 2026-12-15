@@ -25,6 +25,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmerge import DeviceMerge
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DRAM, RM, TILE
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import LockstepDrafter
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import (
@@ -113,11 +114,16 @@ class MeshDrafter(LockstepDrafter):
         warm=2,
         W=iface.MAX_W,
         keep_hidden: bool | None = None,
+        merge: str = "host",
     ):
         """``ranks``: ONE ``DraftFused`` on a ``Mesh`` placement (SPMD; ``tp`` = the mesh's devices), or ``tp`` ``DraftFused`` on ``ViewRank`` placements of one device. ``reduce(parts)``: the all-reduce of the ranks'
         partials (default: ``ccl_reduce`` for the SPMD rank, the lockstep sum for the views). ``ks``: the K values served (their persistent tensors are allocated here, before any capture).
         ``keep_hidden``: expose the block's hidden as ``last_hid`` (default: when not tracing; a traced A would have to return a capture-time tensor, see ``TraceStage``: the traced drafter's hidden is ``rows[k]``).
+        ``merge`` (D-738 2b, ``devmerge``): ``host`` = the host merge (measured, default); ``dev`` = all_gather + one top-k on the device, trace A ends with trace B's inputs (no host round trip between A and B);
+        ``check`` = both: the host merge stays the one B reads, the device merge's results are compared with it every round (``merge_mismatch`` / ``merge_diff``).
         """
+        if merge not in ("host", "dev", "check"):
+            raise ValueError(f"merge {merge!r}: host | dev | check")
         super().__init__(ranks, W=W)
         r0 = ranks[0]
         self.spmd = len(ranks) == 1
@@ -127,6 +133,7 @@ class MeshDrafter(LockstepDrafter):
         if not self.spmd and len(ranks) != self.tp:
             raise ValueError(f"{len(ranks)} view ranks for tp {self.tp}")
         self.reduce = reduce or (ccl_reduce(self.tp) if self.spmd else sum_parts)
+        self.merge, self.merge_mismatch, self.merge_diff = merge, 0, []
         self.trace, self.warm, self.ks = trace, warm, tuple(ks)
         self.keep_hidden = (not trace) if keep_hidden is None else keep_hidden
         if trace and self.keep_hidden:
@@ -134,6 +141,10 @@ class MeshDrafter(LockstepDrafter):
                 "keep_hidden with trace: the hidden would be a tensor allocated during a capture (see TraceStage)"
             )
         cfg, B = self.cfg, self.B
+        if merge != "host" and self.tp * cfg.topk < 64:
+            raise ValueError(
+                f"merge {merge!r}: ttnn.topk needs a width >= 64, the merge sees tp * {cfg.topk} = {self.tp * cfg.topk}"
+            )
         self.per = cfg.vocab // self.tp
         self.rows, self.cand, self.vals, self.pidx, self.sidx, self.words = {}, {}, {}, {}, {}, {}
         self.tkv, self.tki = (
@@ -159,6 +170,22 @@ class MeshDrafter(LockstepDrafter):
                 z16 = torch.zeros(1, 1, n, cfg.topk, dtype=torch.int32)
                 self.tkv[k] = [r.up(z16.to(torch.bfloat16)) for r in ranks]
                 self.tki[k] = [r.place.put(z16, ttnn.uint16, TILE) for r in ranks]
+        self.dm = {}
+        if merge != "host":  # persistent constants / anchors of the device merge: allocated here, before any capture
+            for k in self.ks:
+                self.dm[k] = [
+                    DeviceMerge(
+                        r.place,
+                        self.tp,
+                        self.per,
+                        B,
+                        k,
+                        dict(cand=self.cand[k], vals=self.vals[k], pidx=self.pidx[k][i], sidx=self.sidx[k][i]),
+                        topk=cfg.topk,
+                        shared=i == 0,
+                    )
+                    for i, r in enumerate(ranks)
+                ]
         self._a, self._b = {}, {}
         if trace:
             trackernotes.install()  # no-op unless the process runs with TT_METAL_TRACE_ALLOC_TRACKING=1
@@ -242,9 +269,27 @@ class MeshDrafter(LockstepDrafter):
         outs = [
             ttnn.topk(r.mm(rows, r.head), k=cfg.topk, dim=-1, largest=True, sorted=True) for r in self.ranks
         ]  # (vals bf16 [1, 1, B k, 16], local ids uint16) per rank / per chip
+        if (
+            self.merge != "host"
+        ):  # D-738 2b: every chip's top-16 -> the merged candidates + trace B's inputs, on the device
+            g = self._gather([dm.pack(v, ix) for dm, (v, ix) in zip(self.dm[k], outs)])
+            for dm in self.dm[k]:
+                dm.finish(g)
+            if (
+                self.merge == "dev"
+            ):  # nothing leaves the capture (a returned tensor would be allocated while the model's traces exist)
+                return (hid if self.keep_hidden else None), None
         if self.trace:
             outs = [(ttnn.copy(v, self.tkv[k][i]), ttnn.copy(ix, self.tki[k][i])) for i, (v, ix) in enumerate(outs)]
         return (hid if self.keep_hidden else None), outs
+
+    def _gather(self, keys):
+        """The one collective of the device merge: every chip's key tensor [1, 1, n, 16] fp32 RM -> [1, 1, n, tp * 16] on every chip (the model's own ``candidate_gather`` call); the view stand-in concatenates on the one device."""
+        if self.spmd:
+            return (
+                ttnn.all_gather(keys[0], dim=3, cluster_axis=1, topology=ttnn.Topology.Ring) if self.tp > 1 else keys[0]
+            )
+        return ttnn.concat(keys, dim=3)
 
     def _stage_b(self, k):
         """The codebook rows of each chip's vocab shard (index = the merged candidate's local row, or the zero row), all-reduced, then the edge scores and the walk -> the device words."""
@@ -283,6 +328,36 @@ class MeshDrafter(LockstepDrafter):
             r.place.feed(self.pidx[k][i], pp, U32, RM)
             r.place.feed(self.sidx[k][i], ss, U32, RM)
 
+    def _check_merge(self, k, x, cand, val):
+        """``merge="check"``: the device merge's results (read BEFORE the host merge overwrites them) against the host merge of the same lists: cand, vals and every chip's pidx / sidx. A mismatch is counted, the first two kept."""
+        B, tk, n = self.B, self.cfg.topk, self.B * k
+        r0 = self.ranks[0]
+        pred = pred_ids(x, cand, B, k, tk)
+        want = dict(cand=cand, val=val.to(torch.bfloat16).float())
+        want["pp"] = torch.cat([local_ids(pred, d * self.per, self.per) for d in range(self.tp)])
+        want["ss"] = torch.cat([local_ids(cand, d * self.per, self.per) for d in range(self.tp)])
+
+        def rd(ts):  # every chip's [n, 16] stacked on rows
+            if self.spmd:
+                return r0.place.read_ranks(ts[0], 0).reshape(self.tp * n, tk).to(torch.int64) & 0xFFFFFFFF
+            return torch.cat(
+                [r.place.read(t).reshape(n, tk).to(torch.int64) & 0xFFFFFFFF for r, t in zip(self.ranks, ts)]
+            )
+
+        got = dict(
+            cand=r0.place.read(self.cand[k]).reshape(n, tk).to(torch.int64) & 0xFFFFFFFF,
+            val=r0.place.read(self.vals[k]).reshape(n, tk).float(),
+            pp=rd(self.pidx[k]),
+            ss=rd(self.sidx[k]),
+        )
+        bad = [name for name in want if not torch.equal(got[name], want[name].to(got[name].dtype))]
+        if bad:
+            self.merge_mismatch += 1
+            if len(self.merge_diff) < 2:
+                self.merge_diff.append(
+                    f"k={k} {bad}: first row got {got[bad[0]][0].tolist()} want {want[bad[0]][0].tolist()}"
+                )
+
     def _round(self, taps, x, k):
         if k not in self.ks:
             raise ValueError(f"k = {k}: this drafter allocated {self.ks}")
@@ -292,13 +367,35 @@ class MeshDrafter(LockstepDrafter):
             a = self._a[(k, taps is None)] = TraceStage(
                 self.dev, lambda t, kk: self._stage_a(t, kk), trace=self.trace and taps is not None, warm=self.warm
             )
+        if self.merge != "host":
+            for dm in self.dm[k]:
+                dm.set_anchors(x)  # (host write: in place, ordered before trace A on the queue)
         hid, outs = a(taps, k)
         self.last_hid = hid
         t1 = time.perf_counter()
+        if self.merge == "dev":
+            b = self._b.get(k)
+            if b is None:
+                b = self._b[k] = TraceStage(self.dev, self._stage_b, trace=self.trace, warm=self.warm)
+            words = b(k)  # trace A already wrote B's inputs: the host is out of the loop until the words are read
+            if self.profile:
+                self.prof.append(
+                    dict(
+                        a_ms=(t1 - t0) * 1e3,
+                        merge_ms=0.0,
+                        b_ms=(time.perf_counter() - t1) * 1e3,
+                        read_ms=0.0,
+                        cpu_ms=0.0,
+                        stage_ms=0.0,
+                    )
+                )
+            return words
         vals, ids = self._read_topk(outs, self.B * k)  # (traced: blocks until trace A has finished)
         t1r = time.perf_counter()
         cand, val = merge_candidates(vals, ids, self.cfg.topk)
         t1m = time.perf_counter()
+        if self.merge == "check":
+            self._check_merge(k, x, cand, val)
         self._stage_host(k, x, cand, val)
         t2 = time.perf_counter()
         b = self._b.get(k)

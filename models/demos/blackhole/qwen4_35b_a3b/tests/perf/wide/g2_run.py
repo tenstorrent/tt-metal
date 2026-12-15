@@ -493,6 +493,7 @@ def build_mesh(model, mesh, a, K, say):
         trace=a.trace_draft,
         warm=2,
         ks=(K,),
+        merge=a.draft_merge,
     )
     dr.profile = True
     say(f"mesh drafter up: 1 SPMD rank on {mesh}, opts {dr.ranks[0].o}, embed={a.drafter_embed}, trace={a.trace_draft}")
@@ -590,7 +591,7 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
         else ""
     )
     rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, projection=proj, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, token_gate="info" if info else "hard",
-        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None), trace_unsafe=list(getattr(drafter, "trace_unsafe", (0, []))), trace_known=list(getattr(drafter, "trace_known", [])), traces_live=getattr(drafter, "traces_live", None),
+        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None), trace_unsafe=list(getattr(drafter, "trace_unsafe", (0, []))), trace_known=list(getattr(drafter, "trace_known", [])), draft_merge=getattr(a, "draft_merge", "host"), merge_mismatch=getattr(drafter, "merge_mismatch", None), merge_diff=getattr(drafter, "merge_diff", None), traces_live=getattr(drafter, "traces_live", None),
         line=f"G2 {'PASS' if al_ok and not fail_tokens else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
         f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} ({'mesh drafter: D' if getattr(a, 'drafter', 'lockstep') == 'mesh' else 'serial lockstep'}) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
         f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else (('DIFFER (informational)' if info else 'FAIL') if gate_bad else 'equal')}"
@@ -634,6 +635,12 @@ def parse(argv=None):
         choices=("lockstep", "mesh"),
         default="lockstep",
         help="lockstep: the 4 tp ranks serial on a 1 x 1 submesh of chip 0 (taps bounced through the host); mesh: K-E phase 3, one SPMD rank on the model's own ring (see the docstring)",
+    )
+    ap.add_argument(
+        "--draft-merge",
+        default="host",
+        choices=["host", "dev", "check"],
+        help="mesh drafter, D-738 2b (``draft/devmerge.py``): the per-chip top-16 merge on the host (measured) / on the device (all_gather + one top-k, trace A ends with trace B's inputs) / 'check' = host merge feeds B, the device merge is compared with it every round (merge_mismatch)",
     )
     ap.add_argument(
         "--drafter-embed",

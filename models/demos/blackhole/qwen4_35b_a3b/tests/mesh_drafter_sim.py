@@ -38,6 +38,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="views", choices=["views", "spmd1", "mesh4"])
     ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument(
+        "--merge",
+        default="host",
+        choices=["host", "dev", "check"],
+        help="D-738 2b: the top-16 merge on the device (devmerge; the views stand-in concatenates the chips' keys on the one device) / both, compared per round",
+    )
     ap.add_argument("--fused", default="v3")
     ap.add_argument("--k", type=int, default=0, help="one K for every round (so a traced stage reaches its capture)")
     ap.add_argument(
@@ -89,7 +95,9 @@ def main(argv=None):
         ]
     )
     print(f"reference up {time.time() - t0:.0f}s", flush=True)
-    mesh = build_mesh_drafter(dev, raw, CFG_, emb_t, head, tp=tp, B=B, opts=opts, spmd=a.mode != "views", trace=a.trace)
+    mesh = build_mesh_drafter(
+        dev, raw, CFG_, emb_t, head, tp=tp, B=B, opts=opts, spmd=a.mode != "views", trace=a.trace, merge=a.merge
+    )
     print(
         f"mesh drafter up ({a.mode}, tp {tp}, {len(mesh.ranks)} rank objects, spmd={mesh.spmd}) {time.time() - t0:.0f}s",
         flush=True,
@@ -212,6 +220,10 @@ def main(argv=None):
     print(f"carry (snapshot lane 0 equal to the reference's, restore): {carry_ok}", flush=True)
     if not carry_ok:
         bad.append(("carry",))
+    if a.merge == "check":
+        print(f"merge check: {mesh.merge_mismatch} mismatching rounds {mesh.merge_diff}", flush=True)
+        if mesh.merge_mismatch and not a.mock:  # (mock: every read is zeros, nothing to compare)
+            bad.append(("merge", mesh.merge_mismatch))
     if a.trace:
         print(f"trace_errors: {mesh.trace_errors}", flush=True)
         n_unsafe, reports = mesh.trace_unsafe
