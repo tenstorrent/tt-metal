@@ -580,3 +580,16 @@ the saved forwards in `.../full`.
   order fails with "unrecognized arguments" (pass1841.sh had it wrong until this run).
 - 17:55 PST: arm A alive (pid 2620952, state R, 1573 % of 24 cores, forward 5 since 17:32 PST); host up 19 h 40 min,
   so Quad's 17:45 PST test had not taken it down.
+
+### Added 18:05 PST 12-14 (run 7571): the wait from here on
+
+- `beat1841.sh next EPOCH`: passes on the first forward that pass1841.sh has not noted yet (markers
+  `$D/snd-early/pass-<k>.noted`; with all six noted it waits for row 7, the DONE row), when the job is gone, or once
+  the clock passes EPOCH (the 2-hourly progress line).
+- `pass1841.sh` exits 10 once forward 6 is saved and its row is out: that wakes the task for the final steps (judge
+  the forward-6 row, which is the final sound; the final `ROWS flash voice vs authors:` note on the line's seconds;
+  the reply to the serving project; `finish1841.sh` once the DONE row is there, then look at frames). A later wait
+  on the DONE row must not use pass1841.sh as its on_pass_cmd (it would exit 10 again): use
+  `bash tt-project/t1841/probe1841.sh c 7` alone.
+- Hand-off of run 7571: waits `beat1841.sh next` at 19:50, 21:45, 23:40, 01:35 and 03:30 PST, each with
+  pass1841.sh, and a last wake at 04:15 PST 12-15 whatever the state.

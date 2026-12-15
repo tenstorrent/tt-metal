@@ -4,7 +4,8 @@
 # (early1841.sh), one note with its row, a progress line on o893 and o900. Nothing new saved: only the progress line
 # with arm A's live state. Exit 0 then (the daemon moves to the next wait). A non-zero exit wakes the task with the
 # lines printed here: arm A's job gone or failed, no answer from the box, the early read failed, or a row that needs
-# judging (the authors' likeness at 0.60 or more, more than 0.08 from ours at the same forward, or words wrong).
+# judging (the authors' likeness at 0.60 or more, more than 0.08 from ours at the same forward, or words wrong), or
+# forward 6 saved (exit 10: the final steps).
 # Safe to run twice: a row is noted once (snd-early/pass-<k>.noted). DRY=1 prints the note instead of sending it;
 # FROM=<k> starts at forward k (a test).
 set -uo pipefail
@@ -20,10 +21,12 @@ rows=$(v a); rc=$(v uprc)
 now=$(TZ=America/Los_Angeles date +"%H:%M PST %m-%d")
 prog() { [ -n "${DRY:-}" ] && { echo "DRY progress: $1"; return; }
   for ob in o893 o900; do $ttp obligation --task 1841 progress $ob "$1" > /dev/null 2>&1 || echo "t1841 pass: no progress line on $ob"; done; }
+# forward 6 is the final sound: its row is out, the rest needs the task (exit 10 wakes it)
+last6() { [ "${rows:-0}" -ge 6 ] 2> /dev/null && [ -z "${DRY:-}" ] && { echo "t1841 pass: forward 6 is saved and its row is out: the final steps need the task (NOTES.md: judge the row, the final ROWS note, the reply to the serving project, finish1841.sh once the DONE row is there)"; exit 10; }; return 0; }
 new=""; for k in $(seq ${FROM:-4} 6); do [ "$k" -le "${rows:-0}" ] 2> /dev/null && { [ -n "${DRY:-}" ] || [ ! -e $W/pass-$k.noted ]; } && new="$new $k"; done
 if [ -z "$new" ]; then
   prog "$now: arm A alive on $A, $rows forwards saved, now at $(v last), host load $(v load)"
-  echo "t1841 pass: nothing new saved ($rows forwards): progress recorded"; exit 0
+  echo "t1841 pass: nothing new saved ($rows forwards): progress recorded"; last6; exit 0
 fi
 timeout 520 bash $P/t1841/early1841.sh > $W/pass.log 2>&1; erc=$?
 [ $erc = 0 ] || { echo "t1841 pass: early1841.sh rc=$erc"; tail -n 6 $W/pass.log | cut -c1-300; exit 6; }
@@ -70,4 +73,5 @@ PY
   echo "t1841 pass: forward $k noted: $(echo "$note" | sed -e 's/.*s): authors/authors/' -e 's/.*seed 42): //' | cut -c1-160)"
 done
 [ $judge = 1 ] && { echo "t1841 pass: a row needs judging (the authors' likeness near the line, far from ours, or words wrong)"; exit 9; }
+last6
 exit 0
