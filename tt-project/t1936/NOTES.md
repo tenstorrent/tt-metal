@@ -258,3 +258,24 @@ Exact next step:
    om-f3-gbh02; new time), `ttp obligation progress o948`.
 4. Served em2 s43/s44 and our LightX2V Momo clips through shim.py (`fasth3-cpu`, `-I -B`).
 5. probe1936.sh: pass also when the f302 chain ends or new clips are fetched; result.json `waiting` by 13:50 PST.
+
+## Run 7688, state at 13:03 PST (after compaction 6)
+
+- Rule: message id 6330 confirms the dated line in RULE.txt (commit 799b75be19cf); shim.py scale first, my windows second.
+- shim.py rows of the served clips and our LightX2V clips: `/home/smarton/fasth3/data/t1936/shim/served.txt`.
+  ErosMax fast as served (em2) end pose sweater 0.962 / 0.712 / 0.681, mouth 0.374 / 0.249 / 0.261 (seeds 42-44):
+  equal to the owner's agent's figures. LightX2V `momo_h3-lightx2v_s42.mp4`: sweater 0.420, mouth 0.251 (the
+  owner's agent quoted mouth 0.436 for TT Console LightX2V: another file, `momo_console_s42.mp4` not measured yet).
+- om-f3-gbh02 lane: `chain302.sh` (detached as t1936-f302 at 12:54 PST) sent one job, t1936fw1 (broker job 844,
+  12:55:23 PST). It stopped itself before its start: `hold.out` = `busy: the worker is starting`. Cause as read:
+  `job1599.sh` lines 67-72 run the serving project's `ltx-idle-check` at the job's start; its 12-14 version counts
+  `/health`'s `preparing` as busy, and the serving worker the broker has just displaced reports that. The worker then
+  reloaded its model (12:57-12:59 PST). I stopped my chain at 12:58:27 PST (`ttp detach --stop t1936-f302`).
+  Nothing of ours ran on the box: no weight cache, no warm pass, no clip. DO NOT restart chain302.sh as it is: on
+  "STOPPED users first before the start" it resends, and each send costs that box's users a model reload.
+- Reply to the serving project's note eecb16f47a714a7c filed as 447c856ac0f399d3 (957 chars, over the 900 asked).
+- Ledger #10846 (om-f3-gbh02 lane files) end moved to 2026-12-18.
+- blx04: a user's stream holds it; chain1936 of run 7679 still waits there and has submitted nothing.
+- Next: (1) note to the serving project on thread c2bc2c99e45f7164: what happened at 12:55 PST, and how a guest job
+  must enter so their idle check stays idle at its start; (2) ROWS note to the coordinator with the new time;
+  (3) `ttp obligation progress o948` before 14:30 PST; (4) hand off `waiting` by 13:50 PST.
