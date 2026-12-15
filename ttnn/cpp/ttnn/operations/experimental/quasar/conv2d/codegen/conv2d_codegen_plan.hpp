@@ -294,11 +294,15 @@ struct Plan {
     i64 reach() const;
     i64 padded_base(i64 p) const;
     i64 compact_landing() const;
-    // STAIR: (tiles a NEO, passes, tiles a pass) of a group of `rows` padded tile-rows
-    std::array<i64, 3> stair_shape(i64 rows) const;
-    i64 stair_tiles() const { return stair_shape(group_tile_rows())[0]; }
-    i64 stair_passes() const { return stair_shape(group_tile_rows())[1]; }
-    i64 stair_len() const { return stair_shape(group_tile_rows())[2]; }
+    // STAIR: a whole group's path of group_tile_rows() x n_b() tiles in passes of stair_len() tiles, dealt to the NEOs
+    // in turn (NEO t's pass u is the path's pass u * C() + t). stair_len: the length, at most DEST's tiles, that costs
+    // the busiest NEO least, a pass's fixed work included. The busiest NEO is the first: its passes (stair_passes), the
+    // tiles of its last pass (stair_last) and of all its passes (stair_tiles). stair_group_passes: the passes of M
+    // group m's NEOs.
+    i64 stair_len() const;
+    i64 stair_passes() const;
+    i64 stair_last() const;
+    i64 stair_tiles() const;
     i64 stair_group_passes(i64 m) const;
     double stair_engine_weight() const;
     double slot_engine_weight() const;

@@ -110,14 +110,15 @@ ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w0, ui
 }
 
 // --- regime STAIR ---------------------------------------------------------------------------------------------------
-// The M group's R padded tile-rows x N_b channel tiles are ONE path, cut into C equal runs (one a NEO), each run into
-// passes of at most DEST tiles (the host's stair_len): a NEO's work is ceil(R * N_b / C) tiles x the whole K, where the
-// slots give it rounds x 2 x N_b (ResNet-50 layer3's 3x3 on a batch of 16, 256 -> 256 channels at 14 x 14: 7 tiles
-// against 8). The path: strips of two channel tiles, strip s top-down for even s and bottom-up for odd s, each strip's
-// rows walked left to right and right to left in turn, so two consecutive tiles share a tile-row (the next weight tile
-// is fresh: SrcA) or a channel tile (the next window tile is fresh: SrcB), the fresh side alternating (where two strips
-// meet: both fresh, or two moves of one kind). The products and the accumulators are the slots' (the bias, then K in
-// order), so the output is the slots' bit for bit.
+// The M group's R padded tile-rows x N_b channel tiles are ONE path, cut into passes of L tiles (the host's stair_len,
+// at most DEST's tiles; the path's last pass is what is left) that are dealt to the NEOs in turn: NEO t's pass u is the
+// path's pass u * C + t. A NEO's work is its passes' tiles x the whole K, where the slots give it rounds x 2 x N_b
+// (ResNet-50 layer3's 3x3 on a batch of 16, 256 -> 256 channels at 14 x 14: 7 tiles against 8). Dealt in turn, the
+// passes of one round lie side by side on the path. The path: strips of two channel tiles, strip s top-down for even s
+// and bottom-up for odd s, each strip's rows walked left to right and right to left in turn, so two consecutive tiles
+// share a tile-row (the next weight tile is fresh: SrcA) or a channel tile (the next window tile is fresh: SrcB), the
+// fresh side alternating (where two strips meet the tile-row stays: two moves in a row take a fresh weight). The
+// products and the accumulators are the slots' (the bias, then K in order), so the output is the slots' bit for bit.
 // q -> (r, c): the tile of position q of the path, on a group of `rows` tile-rows.
 ALWI void stair_tile(uint32_t q, uint32_t rows, uint32_t n_b, uint32_t& r, uint32_t& c) {
     const uint32_t s = q / (2 * rows);  // the strips before it are two tiles wide
@@ -283,9 +284,9 @@ void kernel_main() {
     }
 
 #ifdef CONV2D_PADGRID_STAIR
-    // Regime STAIR (stair_tile): NEO `neo` takes positions [neo * per_neo, + mine) of the group's path, in passes of at
-    // most L tiles (num_rounds passes, the same on every NEO: a pass without a tile recomputes the path's last one and
-    // the writer stores nothing of it).
+    // Regime STAIR (stair_tile): the group's path in passes of L tiles, NEO `neo`'s pass u the path's pass u * C + neo
+    // (num_rounds passes, the same on every NEO: a pass past the path's end recomputes the path's last tile and the
+    // writer stores nothing of it).
     constexpr uint32_t L = get_arg(args::stair_len);
     static_assert(L >= 1 && L <= compute_kernel_lib::DEST_AUTO_LIMIT, "a pass's accumulators must fit DEST");
     static_assert(L <= 8, "a pass's products are the bits of its eight-bit masks");
@@ -301,17 +302,14 @@ void kernel_main() {
         "the passes' table must stay within its budget of the thread's stack");
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
-    const uint32_t per_neo = (tiles + C - 1) / C;
-    const uint32_t mine0 = neo * per_neo;
-    const uint32_t mine = tiles > mine0 ? (tiles - mine0 < per_neo ? tiles - mine0 : per_neo) : 0;
     // Every pass's walk, worked out here, before the band is waited for: between two passes a thread then only reads
     // its table (working a pass's walk out takes a thread longer than the hand-over between two passes).
     stair::Pass<L> passes[max_passes];
     for (uint32_t u = 0; u < num_rounds; ++u) {
         stair::Pass<L>& pass = passes[u];
-        uint32_t count = mine > u * L ? (mine - u * L < L ? mine - u * L : L) : 0;
-        uint32_t q0 = mine0 + u * L;
-        if (count == 0) {  // nothing of the path left: recompute its last tile (never stored)
+        uint32_t q0 = (u * C + neo) * L;
+        uint32_t count = tiles > q0 ? (tiles - q0 < L ? tiles - q0 : L) : 0;
+        if (count == 0) {  // a pass past the path's end: recompute the path's last tile (never stored)
             count = 1;
             q0 = tiles - 1;
         }

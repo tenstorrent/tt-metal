@@ -34,11 +34,11 @@
 // The kernel's threads share its globals (ONE data segment of 4 KB a kernel, not one a thread: a single table would be
 // overwritten by every thread), so the piece table has a row of tables a thread, eight bytes an entry.
 //
-// Regime STAIR (CONV2D_PADGRID_STAIR): NEO t's tiles are a run of the M group's staircase path (stair_tile, the compute
-// kernel's function), in passes of L = stair_len tiles; tile j of pass u is position t * per_neo + u * L + j of the
-// path, packed j-th and pushed as it is packed, and every pass moves the column by L (a short pass pushes its unused
-// entries empty). Its tile-rows get a slot of the table each (a new slot where a tile's tile-row is not the previous
-// tile's: at most L a pass), worked out before the pass's first tile.
+// Regime STAIR (CONV2D_PADGRID_STAIR): the M group's staircase path (stair_tile, the compute kernel's function) in
+// passes of L = stair_len tiles, dealt to the NEOs in turn: NEO t's pass u is the path's pass u * C + t, its tile j
+// position (u * C + t) * L + j of the path, packed j-th and pushed as it is packed, and every pass moves the column by
+// L (a short pass pushes its unused entries empty). Its tile-rows get a slot of the table each (a new slot where a
+// tile's tile-row is not the previous tile's: at most L a pass), worked out before the pass's first tile.
 
 #include <cstdint>
 
@@ -199,20 +199,18 @@ void kernel_main() {
         }
     };
 #ifdef CONV2D_PADGRID_STAIR
-    // Regime STAIR: NEO t's run of the group's path, positions [t * per_neo, + mine), in num_rounds passes of L tiles.
+    // Regime STAIR: NEO t's num_rounds passes of the group's path, pass u the path's pass u * C + t.
     const uint32_t rows = row_end - row_start;
     const uint32_t tiles = rows * N_b;
-    const uint32_t per_neo = (tiles + C - 1) / C;
-    const uint32_t mine0 = t * per_neo;
-    const uint32_t mine = tiles > mine0 ? (tiles - mine0 < per_neo ? tiles - mine0 : per_neo) : 0;
     for (uint32_t u = 0; u < num_rounds; ++u) {
-        // the pass's real tiles (none: a pass that recomputes the path's last tile, never stored)
-        const uint32_t count = mine > u * L ? (mine - u * L < L ? mine - u * L : L) : 0;
+        // the pass's real tiles (none: a pass past the path's end, which recomputes its last tile, never stored)
+        const uint32_t first = (u * C + t) * L;
+        const uint32_t count = tiles > first ? (tiles - first < L ? tiles - first : L) : 0;
         uint32_t slot_of[L], ch_of[L];
         uint32_t slots = 0, prev = ~0u;
         for (uint32_t j = 0; j < count; ++j) {
             uint32_t r, c;
-            stair_tile(mine0 + u * L + j, rows, N_b, r, c);
+            stair_tile(first + j, rows, N_b, r, c);
             if (r != prev) {
                 row_table(slots++, row_start + r);
                 prev = r;
