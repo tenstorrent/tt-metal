@@ -164,7 +164,7 @@ Host requirements checked before starting:
   /dev/tenstorrent (required), /dev/ipmi0, /dev/hugepages, /dev/hugepages-1G,
   /etc/udev/rules.d, /lib/modules, /sys/kernel/debug, on full, pre_bmc_reboot
   and post_bmc_reboot /var/log/journal, /run/log/journal, /etc/machine-id, and
-  while recording telemetry /tmp/tt_umd_listeners and /dev/shm. A missing
+  while recording telemetry /dev/shm. A missing
   optional path is reported with what it costs rather than failing the
   container outright.
 
@@ -362,12 +362,9 @@ add_volume /lib/modules ro \
     "tt-kmd module metadata is not visible; triage cannot report the driver version"
 add_volume /sys/kernel/debug ro \
     "debugfs is unavailable; the triage device mappings section will be empty"
-# Reset notices go to the listeners in /tmp/tt_umd_listeners and UMD's chip
-# locks live in /dev/shm: with private copies, the host's collector hears of none
-# of the suite's resets and cannot see it holding a chip.
+# UMD's chip locks live in /dev/shm: with a private copy, the host's collector
+# cannot see the suite holding a chip.
 if ${TELEMETRY_RECORD}; then
-    add_volume /tmp/tt_umd_listeners "" \
-        "nothing on this host listens for reset notices"
     add_volume /dev/shm "" \
         "the collector on this host cannot see the suite holding a chip"
 fi

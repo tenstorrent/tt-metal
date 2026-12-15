@@ -75,10 +75,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   names the ELF each chip needs and reads nothing.
 - Tokens and credentials reach the container through a 0600 `--env-file`, never
   a command line.
-- While [recording telemetry](#telemetry-recording), the host's
-  `/tmp/tt_umd_listeners` and `/dev/shm` are mounted so the host's collector
-  hears of the suite's resets and sees it holding a chip. An image whose suite
-  predates the recording runs without its flags.
+- While [recording telemetry](#telemetry-recording), the host's `/dev/shm` is
+  mounted so the host's collector sees the suite holding a chip. An image whose
+  suite predates the recording runs without its flags.
 - `--output` is not forwardable — the wrapper owns the bind mount. Use
   `--output-dir`. Most flags in [Flags](#flags) are forwarded directly; pass
   `--tt-metal-path` after a `--` separator, using an in-container repo path.
@@ -775,10 +774,6 @@ Unless `--no-telemetry-record` is given, every run records tt-telemetry into
 - **Polling.** `/metrics` is polled once per collection cycle, half a cycle after
   the collector says the last one ended, and only what changed is kept.
 - **Markers.** Phase, reset, snapshot and test boundaries go to `markers.jsonl`.
-- **Reset notices.** Unlike `tt-smi -r`, `tt-smi -glx_reset` does not tell UMD's
-  warm-reset listeners in `/tmp/tt_umd_listeners`, so the suite does
-  (`diag/reset_notify.py`). The DIDT runner's own `tt-smi -glx_reset_auto`
-  resets go unannounced.
 
 Only the raw recording is kept, about 85 MB for an hour-long run.
 `run_health_check.py` keeps it off the JIRA ticket and, with `--cleanup` (its
@@ -1087,7 +1082,6 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── telemetry_record.py # the run's tt-telemetry recording: /metrics pollers, markers, checks
 │   ├── telemetry_prom.py   # Prometheus text -> what changed between two polls
 │   ├── telemetry_lease.py  # the collection-rate lease held for the run
-│   ├── reset_notify.py     # announces a -glx_reset to UMD's warm-reset listeners
 │   └── telemetry_files.py  # a recording -> CSVs and summaries, run as `python -m diag.telemetry_files`
 ├── HEALTH_CHECK.md     # this file
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
