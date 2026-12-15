@@ -903,8 +903,9 @@ def test_side_queries(runtime, block, geom, heads, kv_heads, kv_chains, inline):
     # The stored sum is 2^-28 times the true one (the kernel's exp headroom).
     lse_dev = case.scale * m_dev[kept] + l_dev[kept].log() + 28 * math.log(2)
     lse_err = (lse_dev - ref_lse[kept]).abs().max().item()
-    # Merge the devices' partials as documented: w_s = l_s exp(scale (m_s - max_s m_s)).
-    w = l_dev * torch.exp(case.scale * (m_dev - m_dev.max(dim=0, keepdim=True).values))
+    # Merge the devices' partials as documented: w_s = l_s exp(scale (m_s - M)), M over the nonempty partials.
+    m_live = m_dev.masked_fill(l_dev == 0, -math.inf)
+    w = (l_dev * torch.exp(case.scale * (m_live - m_live.max(dim=0, keepdim=True).values))).nan_to_num(0.0)
     merged = (w[..., None] * o_dev).sum(0) / w.sum(0)[..., None]
     wr = torch.exp(ref_lse - torch.logsumexp(ref_lse, dim=0, keepdim=True)).nan_to_num(0.0)
     ref_merged = (wr[..., None] * ref_out).sum(0)
