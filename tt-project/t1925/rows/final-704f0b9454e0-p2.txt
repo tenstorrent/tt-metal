@@ -1,0 +1,8 @@
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "load_s": 25.9}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 397, "pc_after": 398, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 11.4}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "clip", "wall_s": 54.3, "frames": [243, 1152, 1344], "sha": "cb3e5994dbb07653", "sound": [1, 2, 324000], "sound_sha": "6de36759eb4e705f", "adaln_precompute_end": true, "steps": 5, "reqenv": {}, "calls": {}, "pc_end": 722, "read_s": 11.4}
+job1925 tree 704f0b9454e0 build build-91b739f8f40b arms lazy req voice mesh serving model lx left 540 s load 43.39
+=== arm lazy rc 0 after 104 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1925/out/final-704f0b9454e0-p2/run-lazy-1214-203850.log
+2026-12-15 04:39:43.686 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1616 - adaLN tables: wrote 48 rows, 1 schedule(s) resident
+JIT cache stats lazy: 2306/2306 hits (100.0%) [2306 cached, 13765 build-once dedup, 0 merged artifacts, 0 merged genfile
+job1925 ends after 104 s load 34.79
