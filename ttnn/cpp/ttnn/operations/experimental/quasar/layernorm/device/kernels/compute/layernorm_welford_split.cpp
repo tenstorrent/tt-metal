@@ -103,9 +103,11 @@ inline void combine(const std::uint32_t eps_bits) {
         var = var - sum * sum;
         const sfpi::vFloat eps = __builtin_bit_cast(float, eps_bits);
         var = var + eps;
-        // Parked in the scratch tiles: the rsqrt needs the registers.
-        sfpi::dst_reg[2 * T] = mean;
+        // Parked in the scratch tiles: the rsqrt needs the registers. The variance goes first: it is reloaded
+        // straight away, and Quasar needs one instruction between a Dest store and a reload of the same slot
+        // (tenstorrent/tt-metal#51345), which the mean's store provides.
         sfpi::dst_reg[3 * T] = var;
+        sfpi::dst_reg[2 * T] = mean;
     }
     {
         sfpi::vFloat x = sfpi::dst_reg[3 * T];
@@ -124,8 +126,10 @@ inline void combine(const std::uint32_t eps_bits) {
 // Slot layout -> tile rows (the Row layout of welford_finalize_to_row): rstd to row 0 of tile 0, shift to every
 // row of tile 1. transpose_dest then gives rstd as column 0 and shift broadcast along its columns.
 inline void slots_to_rows() {
-    TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TILE);  // shift
+    // rstd first: combine() ends by storing rstd and then shift, and this runs right after it in one
+    // instruction stream, so each reload has one instruction after the store to its slot (#51345).
     TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);     // rstd
+    TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, TILE);  // shift
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG1, 0 /* instr_mod1: plain copy */);
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG2, 0 /* instr_mod1: plain copy */);
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, 0 /* instr_mod1: plain copy */);
