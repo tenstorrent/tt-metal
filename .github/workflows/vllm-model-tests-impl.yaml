@@ -278,6 +278,24 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Check host admission and eight-chip trace replay
+        if: ${{ matrix.test-group.sampling-probe == 'wide' }}
+        id: sampler
+        timeout-minutes: 12
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export OMP_NUM_THREADS=2
+          python3 -m pytest -vv -s -k "tp8 or test_full_vocab_layout" tests/ttnn/unit_tests/operations/reduce/test_full_vocab_sampling.py models/common/tests/test_full_vocab_sampler_device.py | tee output/ttnn-check.log
+          grep -q '16 passed' output/ttnn-check.log
+          python3 -m pytest -q models/common/tests/test_full_vocab_sampler.py models/ttt_compat/tests/test_full_vocab_decode.py
+
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +525,34 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
+          python3 - <<'PY'
+          import requests, math
+          for k in (32,65,0):
+              body=dict(model="${{ matrix.test-group.model }}", prompt=[1234]*128, top_k=k, logprobs=0, temperature=1.0, max_tokens=8, ignore_eos=True)
+              res=requests.post("http://localhost:8000/v1/completions",json=body,timeout=60)
+              res.raise_for_status()
+              lp=res.json()["choices"][0]["logprobs"]["token_logprobs"]
+              assert len(lp)==8 and all(math.isfinite(x) and x<=0 for x in lp)
+              print('PASS sampled-token logprobs',k)
+          for k in (32,65,0):
+              body=dict(model="${{ matrix.test-group.model }}", prompt=[1234]*128, top_k=k, top_p=1e-46, temperature=1.0, max_tokens=8, ignore_eos=True,return_token_ids=True)
+              res=requests.post("http://localhost:8000/v1/completions",json=body,timeout=60)
+              res.raise_for_status()
+              ids=res.json()["choices"][0]["token_ids"]
+              assert len(ids)==8 and all(0<=x<128256 for x in ids)
+              print('PASS FP32 top_p underflow',k)
+          PY
+          test "${{ steps.sampler.outcome }}" = "success"
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
