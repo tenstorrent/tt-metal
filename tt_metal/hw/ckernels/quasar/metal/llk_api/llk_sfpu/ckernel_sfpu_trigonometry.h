@@ -18,10 +18,6 @@
 
 namespace ckernel::sfpu {
 
-// sin_tile, cos_tile and tan_tile: one SFPU call covers the whole tile.
-inline constexpr int trig_tile_iterations = 32;
-inline constexpr VectorMode trig_tile_vector_mode = VectorMode::None;
-
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_reciprocal_gt0_(sfpi::vFloat x) {
     sfpi::vFloat y = sfpi::approx_recip(x);

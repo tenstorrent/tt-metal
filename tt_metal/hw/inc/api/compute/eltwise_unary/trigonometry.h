@@ -37,9 +37,9 @@ ALWI void sin_tile(uint32_t idst) {
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_sine,
-        (APPROX, is_fp32_dest_acc_en, ckernel::sfpu::trig_tile_iterations),
+        (APPROX, is_fp32_dest_acc_en, 32 /*ITERATIONS*/),
         idst,
-        ckernel::sfpu::trig_tile_vector_mode));
+        VectorMode::None));
 }
 
 /**
@@ -67,9 +67,9 @@ ALWI void cos_tile(uint32_t idst) {
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_cosine,
-        (APPROX, is_fp32_dest_acc_en, ckernel::sfpu::trig_tile_iterations),
+        (APPROX, is_fp32_dest_acc_en, 32 /*ITERATIONS*/),
         idst,
-        ckernel::sfpu::trig_tile_vector_mode));
+        VectorMode::None));
 }
 
 /**
@@ -140,9 +140,9 @@ ALWI void tan_tile(uint32_t idst) {
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
         calculate_tangent,
-        (APPROX, is_fp32_dest_acc_en, ckernel::sfpu::trig_tile_iterations),
+        (APPROX, is_fp32_dest_acc_en, 32 /*ITERATIONS*/),
         idst,
-        ckernel::sfpu::trig_tile_vector_mode));
+        VectorMode::None));
 }
 
 /**
