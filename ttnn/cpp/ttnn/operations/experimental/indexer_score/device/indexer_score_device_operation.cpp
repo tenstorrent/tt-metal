@@ -681,15 +681,15 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(w.layout() == Layout::TILE, "weights must be TILE layout");
     }
 
-    // q/k are matmul inputs (never packed), so each may be bfp8_b (halves BW); both bfp8 -> LoFi, any bf16
-    // -> HiFi2.
+    // Only the ring factory supports BFP4 keys. The local shard and gathered K must share the format.
     TT_FATAL(
         q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B,
         "q must be bfloat16 or bfloat8_b (got {})",
         q.dtype());
     TT_FATAL(
-        k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B,
-        "k must be bfloat16 or bfloat8_b (got {})",
+        k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B ||
+            (attrs.has_fused_ring() && k.dtype() == DataType::BFLOAT4_B),
+        "k must be bfloat16 or bfloat8_b, or bfloat4_b for the ring scorer (got {})",
         k.dtype());
     TT_FATAL(q.layout() == Layout::TILE && k.layout() == Layout::TILE, "q, k must be TILE layout");
 
@@ -1171,13 +1171,13 @@ ttnn::Tensor launch_indexer_score(
         }
     }
 
-    // Default math_fidelity follows the matmul-input dtypes (both bfp8 -> LoFi, else HiFi2); a caller config
+    // Keep the same default fidelity for BFP4 and BFP8 keys (both inputs block float -> LoFi). A caller config
     // overrides per field. fp32-dest acc / full-sync default off (the only modes the custom LLK is validated for).
-    const bool both_bfp8 = q.dtype() == DataType::BFLOAT8_B && k.dtype() == DataType::BFLOAT8_B;
+    const bool both_block_float = is_block_float(q.dtype()) && is_block_float(k.dtype());
     const auto resolved = ttnn::init_device_compute_kernel_config(
         q.device()->arch(),
         compute_kernel_config,
-        /*default_fidelity=*/both_bfp8 ? tt::tt_metal::MathFidelity::LoFi : tt::tt_metal::MathFidelity::HiFi2,
+        /*default_fidelity=*/both_block_float ? tt::tt_metal::MathFidelity::LoFi : tt::tt_metal::MathFidelity::HiFi2,
         /*default_approx_mode=*/false,
         /*default_fp32_acc=*/false,
         /*default_l1_acc=*/false,

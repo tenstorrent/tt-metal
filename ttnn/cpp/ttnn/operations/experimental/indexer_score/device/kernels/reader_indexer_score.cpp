@@ -40,7 +40,7 @@
 
 constexpr uint32_t q_tile_bytes = get_tile_size(cb_q);     // q: bf16 or bfp8_b (smaller tile)
 constexpr uint32_t bf16_tile_bytes = get_tile_size(cb_w);  // w / mask: always bf16
-constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16 or bfp8_b (smaller tile)
+constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16, bfp8_b or bfp4_b
 
 // CT arg layout after the common args: fused-ring flag, q/k/w/k_local TensorAccessors, then 8 multicast args.
 // The regular factory supplies an unused k accessor in the k_local slot, keeping all following offsets fixed.
