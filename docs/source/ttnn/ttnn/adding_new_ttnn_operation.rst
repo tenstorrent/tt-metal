@@ -197,12 +197,6 @@ Full example files:
    :caption: ttnn/cpp/ttnn/operations/examples/example/device/example_device_operation.cpp
 
 
-.. literalinclude::  examples/example/device/single_core_program_factory.cpp
-   :language: cpp
-   :linenos:
-   :caption: ttnn/cpp/ttnn/operations/examples/example/device/single_core_program_factory.cpp
-
-
 .. literalinclude::  examples/example/device/multi_core_program_factory.cpp
    :language: cpp
    :linenos:
