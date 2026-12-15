@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "untilize_device_operation.hpp"
+
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include "ttnn/device_operation.hpp"
 
 #include "ttnn/operation.hpp"
@@ -87,6 +89,9 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     using namespace tt::constants;
     const auto& input_tensor_a = tensor_args.input;
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
 
     uint32_t tensor_width = input_tensor_a.padded_shape()[-1];
     // tensor_width is 0 for a zero-width input; the height is 0 there in any case.
@@ -318,14 +323,26 @@ UntilizeDeviceOperation::spec_return_value_t UntilizeDeviceOperation::compute_ou
     const auto& input_tensor = tensor_args.input;
     DataType output_dtype = ttnn::operations::data_movement::untilize_output_dtype(input_tensor.dtype());
 
-    return {tt::tt_metal::TensorSpec(
-        input_tensor.logical_shape(),
-        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+    const auto& logical_shape = input_tensor.logical_shape();
+    const auto layout_padded_as = [&](const Shape& padded_shape) {
+        return tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             output_dtype,
             PageConfig(Layout::ROW_MAJOR),
             operation_attributes.output_mem_config,
-            input_tensor.logical_shape(),
-            input_tensor.padded_shape()))};
+            logical_shape,
+            padded_shape);
+    };
+    const auto output_layout = layout_padded_as(input_tensor.padded_shape());
+    // The output keeps the input's tile padding, so a 2D shard spec sized for the logical shape doesn't fit it
+    // (#68197). The layout check doesn't know the padding came from untilize, so say so here.
+    TT_FATAL(
+        tt::tt_metal::can_shape_fits_shard_grid(output_layout, logical_shape) ||
+            !tt::tt_metal::can_shape_fits_shard_grid(layout_padded_as(logical_shape), logical_shape),
+        "untilize keeps the input's tile padding, so the output's shards must cover its padded shape {} rather than "
+        "its logical shape {}; use untilize_with_unpadding for an output without the padding",
+        input_tensor.padded_shape(),
+        logical_shape);
+    return {tt::tt_metal::TensorSpec(logical_shape, output_layout)};
 }
 
 UntilizeDeviceOperation::tensor_return_value_t UntilizeDeviceOperation::create_output_tensors(

@@ -36,12 +36,18 @@ from models.demos.gemma4.tt.vision.embedders import (
 )
 from models.demos.gemma4.tt.vision.vision_model_config import VisionModelArgs
 from models.demos.gemma4.tt.vision.vision_tower import VisionTower
-from models.demos.gemma4.tt.warmup_isls import gemma4_padded_prefill_len, prefill_trim_width
+from models.demos.gemma4.tt.warmup_isls import (
+    gemma4_padded_prefill_len,
+    plan_prefill_pieces,
+    prefill_split_enabled,
+    prefill_trim_width,
+)
 from models.tt_transformers.tt.ccl import TT_CCL
 from models.tt_transformers.tt.common import Mode, get_block_size, get_max_prefill_chunk_size, num_blocks_in_seq
 from models.tt_transformers.tt.generator import (
     MAX_BATCHED_PREFILL_SEQ_LEN,
     SUPPORTED_PREFILL_BATCH_SIZES,
+    DeferredDecodeSampling,
     Generator,
     _pad_or_create_page_table,
     batched_prefill_padded_batch,
@@ -124,16 +130,22 @@ def load_vision_state_dict(model_path):
     tensorbins are complete. The vision encoders are not part of that cache, so on a
     warm run they must read their weights from the checkpoint themselves: the 31B
     SigLIP tower and the 12B unified embedder (~1.1 GB / ~80 MB) via the safetensors
-    index, selecting only the vision keys. Hub ids resolve to the local snapshot.
+    index, selecting only the vision keys. Hub ids resolve to the local snapshot, else to the served checkpoint.
     """
     import glob
     from pathlib import Path
 
     path = Path(model_path)
     if not path.is_dir():
-        from huggingface_hub import snapshot_download
+        # A hub id: the local snapshot, as load_state_dict resolves it. huggingface_hub 1.x raises
+        # (IncompleteSnapshotError) for a snapshot that holds only the config and tokenizer vLLM fetched; the served
+        # checkpoint below then serves.
+        try:
+            from huggingface_hub import snapshot_download
 
-        path = Path(snapshot_download(str(model_path), local_files_only=True))
+            path = Path(snapshot_download(str(model_path), local_files_only=True))
+        except Exception as e:
+            logger.info(f"No complete local snapshot for {model_path} ({e}); trying the served checkpoint")
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:
         # The served checkpoint (tt-inference-server's MODEL_WEIGHTS_DIR / HF_MODEL
@@ -1547,6 +1559,15 @@ class ChunkedPrefillPageTableGuardMixin:
                 else:
                     attn._release_sliding_prefill_tail(clear_persistent=clear_persistent)
 
+    def _sliding_tail_pool_slots(self):
+        """Slots in a sliding layer's boot-allocated tail pool, or None when no layer has one."""
+        for model in self.model:
+            for layer in getattr(model, "layers", []):
+                pool = getattr(getattr(layer, "self_attn", None), "_tail_pool", None)
+                if pool:
+                    return len(pool)
+        return None
+
     def _bind_sliding_tail_key(self, req_key):
         for model in self.model:
             for layer in getattr(model, "layers", []):
@@ -1554,9 +1575,79 @@ class ChunkedPrefillPageTableGuardMixin:
                 if cfg is not None:
                     cfg._g4_active_req_key = req_key
 
+    def _g4_prefill_pieces(self, tokens, page_table, kv_cache, num_cached_tokens, kwargs):
+        """``plan_prefill_pieces`` for an eager single-user text call, or None: the knob off, a piece of a split
+        call, a batched or multimodal call, no paged KV, a bounded sliding cache (its last chunk is ring-aligned),
+        lane-sharded tables, the traced chunk walk, or per-layer token inputs."""
+        if getattr(self, "_g4_in_prefill_pieces", False) or not prefill_split_enabled():
+            return None
+        last = kwargs.get("last_token_idx")
+        if page_table is None or kv_cache is None or last is None or isinstance(last, (list, tuple)):
+            return None
+        if int(kwargs.get("batch_size", 1) or 1) != 1 or not isinstance(kwargs.get("user_id", 0), int):
+            return None
+        if tokens.dim() != 2 or int(tokens.shape[0]) != 1 or torch.is_tensor(kwargs.get("pixel_values")):
+            return None
+        model_id = kwargs.get("model_id", -1)
+        model = self.model[model_id]
+        if getattr(model, "_g4_mm_prefill_blocks", None) or getattr(model, "_g4_mm_prefill_embeds", None) is not None:
+            return None
+        if bool(getattr(model, "hidden_size_per_layer_input", 0)) or self._uses_bounded_sliding_kv(model_id):
+            return None
+        if bool(getattr(getattr(model, "mesh_config", None), "lane_sharded", False)) or chunked_prefill_trace_enabled():
+            return None
+        rows = int(last) - int(num_cached_tokens or 0) + 1
+        chunk = int(self.model_args[model_id].max_prefill_chunk_size)
+        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+
+    def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
+        """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
+        piece's logits are returned (each earlier piece's last-token logits are dropped)."""
+        logger.debug(
+            "Gemma4 prefill pieces (GEMMA4_PREFILL_SPLIT): {} rows padded to {} after {} cached -> {}",
+            int(kwargs["last_token_idx"]) - int(num_cached_tokens or 0) + 1,
+            int(tokens.shape[-1]),
+            int(num_cached_tokens or 0),
+            pieces,
+        )
+        done, out = 0, None
+        # One request, one sequential row: activate it once and hold it across the pieces (every piece re-enters
+        # this method, whose activation would otherwise move the row cursor to the next user).
+        self._activate_sequential_per_layer_row(page_table)
+        held = [(m, getattr(m, "_sequential_row_active", False)) for m in self.model]
+        for m, _ in held:
+            m._sequential_row_active = True
+        self._g4_in_prefill_pieces = True
+        try:
+            for width, rows in pieces:
+                piece = tokens[:, done : done + rows]
+                if width > rows:
+                    piece = torch.nn.functional.pad(piece, (0, width - rows))
+                if isinstance(out, ttnn.Tensor):
+                    ttnn.deallocate(out)
+                piece_kwargs = dict(kwargs, last_token_idx=int(num_cached_tokens or 0) + done + rows - 1)
+                out = self.prefill_forward_single_user_text(
+                    piece,
+                    page_table,
+                    kv_cache=kv_cache,
+                    num_cached_tokens=int(num_cached_tokens or 0) + done,
+                    **piece_kwargs,
+                )
+                done += rows
+        finally:
+            self._g4_in_prefill_pieces = False
+            for m, was_active in held:
+                m._sequential_row_active = was_active
+        return out
+
     def prefill_forward_single_user_text(
         self, tokens, page_table=None, *, kv_cache=None, num_cached_tokens=0, **kwargs
     ):
+        # GEMMA4_PREFILL_SPLIT: a call whose padding fills most of its last chunk runs as exact pieces + a tail at
+        # its own bucket (warmup_isls.plan_prefill_pieces)
+        pieces = self._g4_prefill_pieces(tokens, page_table, kv_cache, num_cached_tokens, kwargs)
+        if pieces is not None:
+            return self._g4_prefill_in_pieces(tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs)
         # GEMMA4_PREFILL_PAD_BUCKETS: the shared loop padded ``tokens`` to its bucket (1024 for 129..1024 rows);
         # the call runs at Gemma 4's own bucket from here on (the page-table trim, the sliding-tail generation's
         # expected continuation offset and the multimodal embedding suffix all follow ``tokens.shape[-1]``).
@@ -1597,27 +1688,37 @@ class ChunkedPrefillPageTableGuardMixin:
                 # slot 0 legitimately starts at block id 0, and a falsy key
                 # would silently bypass the pool for that request.
                 req_key = int(pt2d[0, 0]) + 1
-        # Slot source: global_user_id (lane-sharded paths) or the per-call user_id kwarg. Batched prefill
-        # passes a list and stays on the legacy key (it requires num_cached==0, so cold-start reset isolates it).
-        _slot_src = _gid if isinstance(_gid, int) else kwargs.get("user_id")
-        if req_key is not None and isinstance(_slot_src, int):
-            # Prefix caching lets first-block ids collide across requests, so key the stash on the slot plus a
-            # per-slot generation; a start offset other than the slot's expected continuation begins a new one.
-            _slot = int(_slot_src)
+        # Tail owner: global_user_id on lane-sharded paths, else the request's own page key. The shared sequential
+        # loop's user_id is the row of a one-row page table (always 0), so keying on it hands one request's window to
+        # another. Batched prefill passes a list and stays on the legacy key (it requires num_cached==0, so
+        # cold-start reset isolates it).
+        is_single_request_call = isinstance(_gid, int) or isinstance(kwargs.get("user_id"), int)
+        if req_key is not None and is_single_request_call:
+            # Each owner keeps a generation; a start offset other than the owner's expected continuation begins a
+            # new one. The page key is unique per live request only because bounded rings refuse prefix caching
+            # (generator_vllm.py); requests sharing a first block would share an owner and could bind each other's tail.
+            _owner = int(_gid if isinstance(_gid, int) else req_key)
             _start = int(num_cached_tokens or 0)
-            _gens = getattr(self, "_g4_slot_tail_gen", None)
+            _gens = getattr(self, "_g4_tail_gen_by_owner", None)
             if _gens is None:
                 _gens = {}
-                self._g4_slot_tail_gen = _gens
-            _gen, _expected = _gens.get(_slot, (0, None))
+                self._g4_tail_gen_by_owner = _gens
+            _gen, _expected = _gens.pop(_owner, (0, None))  # re-inserted below, so the dict runs oldest first
             if _start == 0 or _expected is None or _start != _expected:
                 if _gen:
                     # Release the previous generation's tail on every layer, or dead keys exhaust the pool
                     # and grow the spill dict without bound.
-                    self._release_all_sliding_prefill_tails(req_key=((_slot + 1) << 24) + _gen)
+                    self._release_all_sliding_prefill_tails(req_key=((_owner + 1) << 24) + _gen)
                 _gen += 1
-            _gens[_slot] = (_gen, _start + int(tokens.shape[-1]))
-            req_key = ((_slot + 1) << 24) + _gen
+            _gens[_owner] = (_gen, _start + int(tokens.shape[-1]))
+            req_key = ((_owner + 1) << 24) + _gen
+            # Page-keyed owners never learn their request finished, so keep at most a pool's worth of them.
+            tail_pool_slots = self._sliding_tail_pool_slots()
+            if not isinstance(_gid, int) and tail_pool_slots:
+                while len(_gens) > tail_pool_slots:
+                    _oldest, (_oldest_gen, _) = next(iter(_gens.items()))
+                    del _gens[_oldest]
+                    self._release_all_sliding_prefill_tails(req_key=((_oldest + 1) << 24) + _oldest_gen)
         self._bind_sliding_tail_key(req_key)
         if page_table is not None and kv_cache is not None:
             block_size = self._effective_paged_block_size(kv_cache)
@@ -3066,8 +3167,9 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
         """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
-        the plain sampling keys this bucket replays, bound to the key's logits and token-feedback buffers, so no key
-        falls back to eager sampling for the rest of the process. Only keys whose programs ran before are captured
+        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
+        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
+        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
         (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
         if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
             return
@@ -3093,47 +3195,41 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling._penalties_active = False
                 sampling._log_probs_active = False
                 log_probs.set_log_probs_mode(False, num_logprobs=0)
-                for force_argmax in (True, False):
-                    if (False, False, force_argmax) not in warm:
-                        continue
-                    if force_argmax and not tt_sampling._allow_force_argmax_sampling:
-                        continue
-                    if not force_argmax and not getattr(tt_sampling, "_allow_topk_sampling", True):
-                        continue
-                    tt_sampling._force_argmax_sampling = force_argmax
-                    _, slot = sampling._trace_slot(False, False, force_argmax, False)
-                    if slot["id"] is not None:
-                        continue
-                    sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
-                    logger.info(
-                        "Gemma4 sampling trace: captured bucket {} force_argmax={} after a decode-trace capture",
-                        sampling._active_trace_bucket,
-                        force_argmax,
-                    )
+                if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
+                    tt_sampling._force_argmax_sampling = True
+                    _, slot = sampling._trace_slot(False, False, True, False)
+                    if slot["id"] is None:
+                        sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                        logger.info(
+                            "Gemma4 sampling trace: captured bucket {} (greedy) after a decode-trace capture",
+                            sampling._active_trace_bucket,
+                        )
             finally:
                 sampling._penalties_active = saved[0]
                 sampling._log_probs_active = saved[1]
                 tt_sampling._force_argmax_sampling = saved[2]
                 log_probs.set_log_probs_mode(saved[3], num_logprobs=saved[4])
 
-    def sample_decode_on_device(
+    def _sample_decode(
         self,
         tt_logits,
         sampling_params,
-        start_pos=None,
-        prompt_tokens=None,
-        output_tokens=None,
-        slot_remap=None,
-        enable_trace=False,
         *,
-        reload_sampling_params: bool,
-        reset_sampling_state: bool,
-        reload_inputs: bool | None = None,
-        skip_precompile: bool = False,
+        start_pos,
+        prompt_tokens,
+        output_tokens,
+        slot_remap,
+        enable_trace,
+        skip_precompile,
+        reload_inputs,
+        reload_sampling_params,
+        reset_sampling_state,
+        grammar_bitmask,
     ):
         """Eager ``tt_out_tok`` inject for padded decode feedback (#51186).
 
-        Shared ``Generator.sample_decode_on_device`` only passes ``tt_out_tok`` when
+        Both ``sample_decode_on_device`` and ``sample_deferred_decode`` sample here.
+        Shared ``Generator._sample_decode`` only passes ``tt_out_tok`` when
         the sampling *trace* is enabled. Gemma4 skips sampling traces
         (``_tt_disable_sampling_trace``), so inject the padded feedback buffer for
         eager sample. Sync only after a real eager writeback — unconditional
@@ -3189,7 +3285,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling_module.sample = _make_sample(orig_sample, feedback, sampling_module)
                 restores.append((sampling_module, orig_sample))
 
-            out = super().sample_decode_on_device(
+            out = super()._sample_decode(
                 tt_logits,
                 sampling_params,
                 start_pos=start_pos,
@@ -3201,6 +3297,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
             if host_commit:
                 try:
@@ -3251,11 +3348,22 @@ class ChunkedPrefillPageTableGuardMixin:
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        grammar_bitmask: torch.Tensor | None = None,
         skip_trace_precompile: bool = False,
         prepare_trace: bool = False,
         **kwargs,
     ):
         """Gemma4 decode with batch-keyed traces and explicit reload commands."""
+        if self._deferred_decode_sampling_failed:
+            raise RuntimeError(
+                "a prior deferred device-sampling step failed after decode "
+                "submission; restart the model runner before decoding again"
+            )
+        if self._pending_deferred_decode_sampling is not None:
+            raise RuntimeError(
+                "decode_forward cannot submit another decode before the "
+                "previous deferred device-sampling payload is consumed"
+            )
         if "reset_batch" in kwargs:
             raise TypeError("reset_batch is not supported by decode input update contract v1")
         # Sequential prefill narrows per-layer tables to one row; decode needs
@@ -3303,7 +3411,20 @@ class ChunkedPrefillPageTableGuardMixin:
             )
 
         if defer_device_sampling and on_device_sampling:
-            return tt_decode_output
+            deferred = DeferredDecodeSampling(
+                tt_logits=tt_decode_output,
+                start_pos=start_pos,
+                prompt_tokens=prompt_tokens,
+                output_tokens=output_tokens,
+                slot_remap=slot_remap,
+                enable_trace=enable_trace,
+                skip_precompile=skip_trace_precompile,
+                reload_inputs=reload_inputs,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            self._pending_deferred_decode_sampling = deferred
+            return deferred
         if sampling_params is not None:
             tt_decode_output = self.sample_decode_on_device(
                 tt_decode_output,
@@ -3317,6 +3438,7 @@ class ChunkedPrefillPageTableGuardMixin:
                 reset_sampling_state=reset_sampling_state,
                 reload_inputs=reload_inputs,
                 skip_precompile=skip_trace_precompile,
+                grammar_bitmask=grammar_bitmask,
             )
         if read_from_device:
             to_host = self.read_decode_output(tt_decode_output)

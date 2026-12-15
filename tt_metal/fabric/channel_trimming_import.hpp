@@ -109,6 +109,9 @@ std::optional<Vc0TrimFastPathInfo> try_derive_vc0_trim_fast_path_info(
     std::size_t actual_sender_channels_vc0,
     const ChannelTrimmingGlobalOverrides& global_overrides);
 
+// Deadlock avoidance after trimming: VC0's terminal/source-only trim drops it only where VC1 doesn't forward too.
+bool deadlock_avoidance_after_trim(bool deadlock_avoidance, bool vc0_terminal_or_source_only, bool vc1_forwards);
+
 // Whether VC0 can use the speedy path after trimming has been resolved.
 bool vc0_speedy_path_enabled(
     std::size_t actual_sender_channels_vc0, bool deadlock_avoidance_enabled, const Vc0TrimFastPathInfo& info);

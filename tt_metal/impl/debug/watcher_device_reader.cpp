@@ -28,7 +28,7 @@
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "llrt.hpp"
 #include "llrt/hal.hpp"
 #include "impl/dispatch/dispatch_engine_cores.hpp"
@@ -300,7 +300,7 @@ string get_l1_target_str(
 constexpr uint64_t watcher_ring_buf_sem_peek_addr =
     TENSIX_GLOBAL_REGS_SEMAPHORE_REGS_SEMAPHORE_31__REG_ADDR + 4 * (0 + 8);
 
-// A NOC sanitize record still partially written after this many consecutive polls is reported as corruption.
+// A NOC sanitize or assert record still partially written after this many consecutive polls is reported.
 constexpr uint32_t max_partial_sanitize_polls = 3;
 
 dev_msgs::launch_msg_t::ConstView get_valid_launch_message(dev_msgs::mailboxes_t::ConstView mbox_data) {
@@ -369,8 +369,8 @@ private:
     void DumpWaypoints(bool to_stdout = false) const;
     void DumpEthFwStage() const;
     void DumpSyncRegs() const;
-    // Returns NEO TC keys (neo_id * NUM_TENSIX_TILE_COUNTERS_FOR_DM + tc_id) covered by
-    // programmed remapper pairs so the bypass dump can skip them.
+    // Returns NEO TC keys (neo_id * NUM_TENSIX_TILE_COUNTERS_FOR_DM + tc_id) the bypass dump must skip:
+    // counters of armed remapper pairs and the NEO copies a pair cuts off.
     std::unordered_set<uint32_t> DumpTileCountersWithRemapper() const;
     void DumpTileCountersBypass(const std::unordered_set<uint32_t>& skip_tc_keys = {}) const;
     void DumpStackUsage() const;
@@ -981,25 +981,31 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     const bool qsr_s1 = reader_.env.get_rtoptions().is_qsr_s1_simulator();
     const bool tolerant_record = qsr_s1;
     if (assert_status.tripped() == dev_msgs::DebugAssertOK) {
-        if (assert_status.line_num() != DEBUG_SANITIZE_SENTINEL_OK_16 ||
-            assert_status.which() != DEBUG_SANITIZE_SENTINEL_OK_8) {
-            if (tolerant_record) {
-                log_warning(
-                    tt::LogMetal,
-                    "Watcher assert record on {} reported OK with non-sentinel fields (which={} line=0x{:x}); ignoring "
-                    "(qsr.s1 simulator, partial record)",
-                    core_str_,
-                    assert_status.which(),
-                    assert_status.line_num());
-                return;
-            }
-            TT_THROW(
-                "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
-                virtual_coord_.str(),
+        if (assert_status.line_num() == DEBUG_SANITIZE_SENTINEL_OK_16 &&
+            assert_status.which() == DEBUG_SANITIZE_SENTINEL_OK_8) {
+            reader_.partial_assert_polls_.erase(virtual_coord_);
+            return;  // no assert tripped, nothing to do
+        }
+        // assert_and_hang() writes tripped last, so a record read as OK with its other fields set may be one the
+        // device is still writing: read it again at the next dump.
+        if (++reader_.partial_assert_polls_[virtual_coord_] < max_partial_sanitize_polls) {
+            return;
+        }
+        if (tolerant_record) {
+            log_warning(
+                tt::LogMetal,
+                "Watcher assert record on {} reported OK with non-sentinel fields (which={} line=0x{:x}); ignoring "
+                "(qsr.s1 simulator, partial record)",
+                core_str_,
                 assert_status.which(),
                 assert_status.line_num());
+            return;
         }
-        return;  // no assert tripped, nothing to do
+        TT_THROW(
+            "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
+            virtual_coord_.str(),
+            assert_status.which(),
+            assert_status.line_num());
     }
     if (tolerant_record) {
         // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record
@@ -1457,7 +1463,7 @@ void WatcherDeviceReader::Core::DumpTileCountersBypass(const std::unordered_set<
 //   - clientL_is_producer=true:  1 producer (clientL) -> 1-4 consumers (clientR)
 //   - clientL_is_producer=false: 1-4 producers (clientR) -> 1 consumer (clientL)
 // tiles_to_consume = posted - acked; non-zero indicates stuck tiles.
-// Returns NEO TC keys covered by valid pairs so DumpTileCountersBypass can skip them.
+// Returns the NEO TC keys DumpTileCountersBypass must skip: counters of armed pairs and the NEO copies a pair cuts off.
 std::unordered_set<uint32_t> WatcherDeviceReader::Core::DumpTileCountersWithRemapper() const {
     const auto& hal = reader_.env.get_hal();
     std::unordered_set<uint32_t> remapped_tc_keys;
@@ -1469,12 +1475,10 @@ std::unordered_set<uint32_t> WatcherDeviceReader::Core::DumpTileCountersWithRema
     uint32_t neo_tc_buffer_capacity_offset = hal.get_neo_tile_counters_buffer_capacity_offset();
 
     auto claim_neo_tc = [&](uint32_t client_id, uint32_t tc_id) {
-        // Bypass dump only scans NEO overlay TC banks (tc_id < 16 per Neo). Tensix-only TCs
-        // (>= 16) are not in that scan, so they need no skip entry.
-        if (client_id < overlay::NEO_0 || tc_id >= dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
+        if (tc_id >= dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
             return;
         }
-        uint32_t neo_id = client_id - overlay::NEO_0;
+        uint32_t neo_id = client_id % overlay::NEO_0;
         remapped_tc_keys.insert(neo_id * dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM + tc_id);
     };
 
@@ -1525,6 +1529,9 @@ std::unordered_set<uint32_t> WatcherDeviceReader::Core::DumpTileCountersWithRema
                 uint32_t cons_id = id_R[slot];
                 uint32_t cons_tc_id = cnt_sel_R[slot];
                 claim_neo_tc(cons_id, cons_tc_id);
+                if (cons_id < overlay::NEO_0) {
+                    continue;
+                }
 
                 auto [tiles_to_consume, buffer_capacity] = read_tiles_to_consume(cons_id, cons_tc_id);
                 if (tiles_to_consume != 0 && tiles_to_consume <= buffer_capacity) {
@@ -1546,6 +1553,9 @@ std::unordered_set<uint32_t> WatcherDeviceReader::Core::DumpTileCountersWithRema
                     continue;
                 }
                 claim_neo_tc(id_R[slot], cnt_sel_R[slot]);
+            }
+            if (cons_id < overlay::NEO_0) {
+                continue;
             }
 
             auto [tiles_to_consume, buffer_capacity] = read_tiles_to_consume(cons_id, cons_tc_id);

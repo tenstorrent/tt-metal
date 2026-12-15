@@ -376,6 +376,7 @@ class RunTimeOptions {
 
     // feature flag to enable 2-erisc mode on Blackhole (general, not fabric-specific)
     bool enable_2_erisc_mode = true;
+    bool simulation_backend_is_ttsim = false;  // the connected simulator runs ttsim (set by the cluster)
 
     // Only Blackhole acts on this; resolved down when base FW predates debug_buf_t::scratchpad.
     bool eth_ptp_trace = true;
@@ -422,6 +423,7 @@ class RunTimeOptions {
     bool fabric_graph_builder = false;
 
     bool fabric_inter_domain = false;
+    std::set<uint32_t> fabric_inter_domain_down_planes;
 
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
@@ -429,6 +431,11 @@ class RunTimeOptions {
 
     // Mock cluster initialization using a provided cluster descriptor
     std::string mock_cluster_desc_path;
+
+    // SoC descriptor of the emulated chip; empty means the architecture's default descriptor
+    std::string emule_soc_desc_path;
+    // TT_METAL_EMULE_MODE is set; the target is Emule unless TT_METAL_SIMULATOR is set too
+    bool emule_mode_requested = false;
 
     // Cluster id handed to UMD topology discovery; unset means UMD uses the OS hostname
     std::optional<std::string> cluster_id;
@@ -613,6 +620,8 @@ public:
 
     bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
+    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: the CPUs in the affinity mask), process-wide.
+    static size_t get_executor_threads();
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
     static bool get_trace_allocation_skip_program_cache_enabled();
@@ -952,8 +961,12 @@ public:
         return std::filesystem::path(simulator).filename().string();
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
-    // UMD picks ttsim over RTL emulation by the .so extension.
-    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
+    // UMD picks ttsim over RTL emulation by the .so extension. A simulation server's client (a directory) learns
+    // the host's backend from the served devices once the cluster connects.
+    bool is_ttsim_simulator() const {
+        return get_simulator_enabled() && (simulator_path.extension() == ".so" || simulation_backend_is_ttsim);
+    }
+    void set_simulation_backend_is_ttsim(bool ttsim) { simulation_backend_is_ttsim = ttsim; }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
@@ -1082,6 +1095,10 @@ public:
 
     bool get_fabric_inter_domain() const { return fabric_inter_domain; }
     void set_fabric_inter_domain(bool enable) { fabric_inter_domain = enable; }
+    const std::set<uint32_t>& get_fabric_inter_domain_down_planes() const { return fabric_inter_domain_down_planes; }
+    void set_fabric_inter_domain_down_planes(std::set<uint32_t> planes) {
+        fabric_inter_domain_down_planes = std::move(planes);
+    }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }
@@ -1092,8 +1109,12 @@ public:
     const std::optional<std::string>& get_cluster_id() const { return cluster_id; }
 
     // Mock cluster accessors
-    bool get_mock_enabled() const { return !mock_cluster_desc_path.empty(); }
+    // A mock cluster has no device behind it. An emulated device takes its cluster shape from the same
+    // descriptor but runs kernels, so it is not mock.
+    bool get_mock_enabled() const { return has_mock_cluster_desc() && runtime_target_device_ != TargetDevice::Emule; }
+    bool has_mock_cluster_desc() const { return !mock_cluster_desc_path.empty(); }
     const std::string& get_mock_cluster_desc_path() const { return mock_cluster_desc_path; }
+    const std::string& get_emule_soc_desc_path() const { return emule_soc_desc_path; }
     // Set mock cluster descriptor from a filename.
     // Searches the tt-cluster-descriptors submodule first (these take precedence when
     // the same filename exists in both locations), then falls back to the UMD

@@ -8,6 +8,7 @@
 #include <ttnn/tensor/tensor_utils.hpp>
 
 #include "metal/common/kv_tile_ranges.hpp"
+#include "metal/common/program_utils.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -65,17 +66,32 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         grad_output.device() == query.device() && query.device() == key.device() && key.device() == value.device(),
         "All input tensors must be on the same device");
 
-    TT_FATAL(tensor_args.u_scaler.device() == query.device(), "u_scaler must be on the same device as query");
-    check_device_tensor(
-        tensor_args.u_scaler,
-        "SDPABackwardKV",
-        "u_scaler",
-        {.dtypes = {tt::tt_metal::DataType::FLOAT32}, .memory_layout = std::nullopt});
+    // Requested outputs. Only grad_K consumes u_scaler (through dS).
+    TT_FATAL(
+        operation_attributes.outputs.grad_key || operation_attributes.outputs.grad_value,
+        "SDPABackwardKV: at least one of outputs.grad_key and outputs.grad_value must be set");
+    TT_FATAL(
+        operation_attributes.outputs.grad_key || !tensor_args.preallocated_grad_key.has_value(),
+        "SDPABackwardKV: preallocated_grad_key given but outputs.grad_key is false");
+    TT_FATAL(
+        operation_attributes.outputs.grad_value || !tensor_args.preallocated_grad_value.has_value(),
+        "SDPABackwardKV: preallocated_grad_value given but outputs.grad_value is false");
+    TT_FATAL(
+        !operation_attributes.outputs.grad_key || tensor_args.u_scaler.has_value(),
+        "SDPABackwardKV: u_scaler is required when outputs.grad_key is set");
 
     const auto [qB, qH, qS, qE] = query_shape.to_array_4D();
 
-    {
-        const auto u_shape = tensor_args.u_scaler.padded_shape();
+    if (tensor_args.u_scaler.has_value()) {
+        const auto& u_scaler = tensor_args.u_scaler.value();
+        TT_FATAL(u_scaler.device() == query.device(), "u_scaler must be on the same device as query");
+        check_device_tensor(
+            u_scaler,
+            "SDPABackwardKV",
+            "u_scaler",
+            {.dtypes = {tt::tt_metal::DataType::FLOAT32}, .memory_layout = std::nullopt});
+
+        const auto u_shape = u_scaler.padded_shape();
         const auto expected_rows = qB * qH * qS;
         TT_FATAL(
             u_shape[-2] == expected_rows && u_shape[-1] == tt::constants::TILE_WIDTH,
@@ -154,7 +170,6 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
-    TT_FATAL(kS == vS, "Key and Value must have the same sequence length. Got key={}, value={}", kS, vS);
     // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
     // K).
     TT_FATAL(
@@ -165,7 +180,7 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.attn_mask.has_value()) {
         const auto& mask = tensor_args.attn_mask.value();
         check_device_tensor(mask, "SDPABackwardKV", "attn_mask", any_memory_layout);
@@ -177,7 +192,7 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
             mB == 1 && mH == 1,
             "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
@@ -225,8 +240,8 @@ void SDPABackwardKVDeviceOperation::validate_on_program_cache_miss(
 SDPABackwardKVDeviceOperation::spec_return_value_t SDPABackwardKVDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     if (!operation_attributes.tile_ranges.empty()) {
-        // Key-tile-range mode: fp32 partial sums in kv_partial_slots slots per KV head ([B, kNH * slots, S, D]);
-        // sdpa_bw sums each head's slots.
+        // Key-tile-range mode: fp32 partial sums in kv_partial_slots slots per KV head ([B, kNH * slots, S, D]) for
+        // each requested output; sdpa_bw sums each head's slots.
         const uint32_t slots =
             kv_partial_slots(tensor_args.query.logical_shape()[1] / tensor_args.key.logical_shape()[1]);
         auto partial = [&](const ttnn::Tensor& t) {
@@ -236,25 +251,33 @@ SDPABackwardKVDeviceOperation::spec_return_value_t SDPABackwardKVDeviceOperation
                 tt::tt_metal::TensorLayout(
                     tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, t.memory_config()));
         };
-        return {partial(tensor_args.key), partial(tensor_args.value)};
+        return {
+            operation_attributes.outputs.grad_key ? std::make_optional(partial(tensor_args.key)) : std::nullopt,
+            operation_attributes.outputs.grad_value ? std::make_optional(partial(tensor_args.value)) : std::nullopt};
     }
     // Handle grad_key spec
-    tt::tt_metal::TensorSpec grad_key_spec =
-        tensor_args.preallocated_grad_key.has_value()
-            ? tensor_args.preallocated_grad_key->tensor_spec()
-            : tt::tt_metal::TensorSpec(
-                  tensor_args.key.logical_shape(),
-                  tt::tt_metal::TensorLayout(
-                      tensor_args.key.dtype(), tt::tt_metal::Layout::TILE, tensor_args.key.memory_config()));
+    std::optional<tt::tt_metal::TensorSpec> grad_key_spec = std::nullopt;
+    if (operation_attributes.outputs.grad_key) {
+        grad_key_spec =
+            tensor_args.preallocated_grad_key.has_value()
+                ? tensor_args.preallocated_grad_key->tensor_spec()
+                : tt::tt_metal::TensorSpec(
+                      tensor_args.key.logical_shape(),
+                      tt::tt_metal::TensorLayout(
+                          tensor_args.key.dtype(), tt::tt_metal::Layout::TILE, tensor_args.key.memory_config()));
+    }
 
     // Handle grad_value spec
-    tt::tt_metal::TensorSpec grad_value_spec =
-        tensor_args.preallocated_grad_value.has_value()
-            ? tensor_args.preallocated_grad_value->tensor_spec()
-            : tt::tt_metal::TensorSpec(
-                  tensor_args.value.logical_shape(),
-                  tt::tt_metal::TensorLayout(
-                      tensor_args.value.dtype(), tt::tt_metal::Layout::TILE, tensor_args.value.memory_config()));
+    std::optional<tt::tt_metal::TensorSpec> grad_value_spec = std::nullopt;
+    if (operation_attributes.outputs.grad_value) {
+        grad_value_spec =
+            tensor_args.preallocated_grad_value.has_value()
+                ? tensor_args.preallocated_grad_value->tensor_spec()
+                : tt::tt_metal::TensorSpec(
+                      tensor_args.value.logical_shape(),
+                      tt::tt_metal::TensorLayout(
+                          tensor_args.value.dtype(), tt::tt_metal::Layout::TILE, tensor_args.value.memory_config()));
+    }
 
     return {grad_key_spec, grad_value_spec};
 }
@@ -271,17 +294,10 @@ SDPABackwardKVDeviceOperation::tensor_return_value_t SDPABackwardKVDeviceOperati
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     auto [grad_key_spec, grad_value_spec] = compute_output_specs(operation_attributes, tensor_args);
 
-    // Handle grad_key
-    ttnn::Tensor grad_key = tensor_args.preallocated_grad_key.has_value()
-                                ? tensor_args.preallocated_grad_key.value()
-                                : ttnn::create_device_tensor(grad_key_spec, tensor_args.key.device());
-
-    // Handle grad_value
-    ttnn::Tensor grad_value = tensor_args.preallocated_grad_value.has_value()
-                                  ? tensor_args.preallocated_grad_value.value()
-                                  : ttnn::create_device_tensor(grad_value_spec, tensor_args.value.device());
-
-    return {grad_key, grad_value};
+    return {
+        create_optional_output_tensor(grad_key_spec, tensor_args.preallocated_grad_key, tensor_args.key.device()),
+        create_optional_output_tensor(
+            grad_value_spec, tensor_args.preallocated_grad_value, tensor_args.value.device())};
 }
 
 }  // namespace ttml::metal::ops::sdpa_bw::device
@@ -296,15 +312,19 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     ttml::metal::AttentionMaskType mask_type,
     const std::optional<ttnn::Tensor>& attn_mask,
     const ttnn::Tensor& intermediates,
-    const ttnn::Tensor& u_scaler,
+    const std::optional<ttnn::Tensor>& u_scaler,
     const float dropout_probability,
+    const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
     const std::optional<ttnn::Tensor>& preallocated_grad_value,
     const std::vector<uint32_t>& tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation;
 
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .tile_ranges = tile_ranges};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .outputs = outputs,
+        .tile_ranges = tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

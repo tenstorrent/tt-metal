@@ -17,6 +17,7 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     const float dropout_probability,
     const bool return_intermediates,
     const std::optional<ttnn::Tensor>& gate,
+    const SDPAForwardProgramConfig& program_config,
     const std::vector<uint32_t>& kv_tile_ranges) {
     auto result = ttnn::prim::ttml_sdpa_fw(
         query,
@@ -26,6 +27,7 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
         mask,
         dropout_probability,
         return_intermediates,
+        program_config,
         /*preallocated_intermediate=*/std::nullopt,
         /*preallocated_output=*/std::nullopt,
         gate,

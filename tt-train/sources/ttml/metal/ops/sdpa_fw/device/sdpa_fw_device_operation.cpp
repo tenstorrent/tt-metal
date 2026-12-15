@@ -5,8 +5,10 @@
 #include "sdpa_fw_device_operation.hpp"
 
 #include "metal/common/kv_tile_ranges.hpp"
+#include "metal/common/program_utils.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "metal/ops/sdpa_fw/device/sdpa_fw_device_operation_types.hpp"
+#include "sdpa_fw_config.hpp"
 #include "sdpa_fw_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -95,7 +97,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.mask.has_value()) {
         const auto& mask = tensor_args.mask.value();
         check_tensor(mask, "Attention Mask", tt::tt_metal::Layout::TILE, tt::tt_metal::DataType::BFLOAT16);
@@ -107,7 +109,7 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             mB == 1 && mH == 1,
             "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
@@ -221,6 +223,13 @@ void SDPAForwardDeviceOperation::validate_on_program_cache_miss(
             interm_shape,
             qHt);
     }
+
+    // Program config: knob checks and the L1 budget of a fully specified config. The unset knobs are picked
+    // by the program factory on a cache miss (this validator also runs on cache hits).
+    check_chunks(
+        args.program_config,
+        shape_of(query, key, value, args.mask_type, args.has_gate, args.return_intermediates),
+        available_l1_bytes(*query.device()));
 }
 
 spec_return_value_t SDPAForwardDeviceOperation::compute_output_specs(
@@ -302,6 +311,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const std::optional<ttnn::Tensor>& mask,
     const float dropout_probability,
     const bool return_intermediates,
+    const ttml::metal::SDPAForwardProgramConfig& program_config,
     const std::optional<ttnn::Tensor>& preallocated_intermediate,
     const std::optional<ttnn::Tensor>& preallocated_output,
     const std::optional<ttnn::Tensor>& gate,
@@ -313,6 +323,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
         .mask_type = mask_type,
         .dropout_probability = dropout_probability,
         .has_gate = gate.has_value(),
+        .program_config = program_config,
         .kv_tile_ranges = kv_tile_ranges};
     auto tensor_args = OperationType::tensor_args_t{
         .query = query_tensor,

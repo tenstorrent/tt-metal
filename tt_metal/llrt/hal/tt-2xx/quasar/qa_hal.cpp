@@ -371,7 +371,7 @@ public:
         if (hal_.quasar_arch_variant_ == IpVariant::HORIZON) {
             defines.push_back("IP_VARIANT_HORIZON");
         }
-        // ttsim does not model the tensix global semaphore registers.
+        // Gates only the NOC ATT builds' address-generator path, which ttsim does not model.
         if (params.rtoptions.is_ttsim_simulator()) {
             defines.push_back("TT_METAL_TTSIM");
         }
@@ -419,7 +419,6 @@ public:
     }
 
     std::string common_flags(const Params& params) const override {
-        // TODO: Use correct tt-qsr cpu options #32893
         std::string cflags =
             params.processor_class == HalProcessorClassType::DM ? "-mcpu=tt-qsr64-rocc " : "-mcpu=tt-qsr32-tensix ";
         cflags += "-fno-extern-tls-init ";

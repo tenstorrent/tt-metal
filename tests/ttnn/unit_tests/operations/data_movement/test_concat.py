@@ -744,7 +744,7 @@ def test_concat_int32_2d_dim1_regression(device):
 
     TILE_H = 32
     elem_size = 4  # int32
-    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size(device)
     min_overflow_rows = (l1_unreserved // elem_size) + 1
     rows = ((min_overflow_rows + TILE_H - 1) // TILE_H) * TILE_H
 

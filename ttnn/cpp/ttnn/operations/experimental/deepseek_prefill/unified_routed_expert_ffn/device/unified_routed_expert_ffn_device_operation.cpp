@@ -494,6 +494,42 @@ ttnn::Tensor unified_routed_expert_moe(
         TT_FATAL(x_row_index->storage_type() == ttnn::StorageType::DEVICE, "x_row_index must be on device");
         TT_FATAL(x_row_index->device() == x.device(), "x_row_index must be on the same mesh device as x");
     }
+    // Weights stored in transposed tiles (ttnn.Tile(..., transpose_tile=True)): the matmuls transpose each weight tile
+    // back as they unpack it, as ttnn.matmul does for a transposed in1 tile. The program hash holds only
+    // gate_projs[0]'s setting, so every weight's tile is checked here, on cache hits too: a cached program would
+    // otherwise transpose a weight stored in normal tiles (or the reverse). All or nothing, and the whole tile (faces
+    // and within them).
+    const bool weights_tile_transposed =
+        !gate_projs.empty() && gate_projs[0].tensor_spec().tile().get_transpose_within_face();
+    for (const auto& [name, weights] : std::initializer_list<std::pair<const char*, const std::vector<ttnn::Tensor>&>>{
+             {"gate_proj", gate_projs}, {"up_proj", up_projs}, {"down_proj", down_projs}}) {
+        for (size_t e = 0; e < weights.size(); ++e) {
+            const auto& tile = weights[e].tensor_spec().tile();
+            // The factory sizes the weight CB pages with tt::tile_size, i.e. a 32x32 tile of 16x16 faces: a weight
+            // in any other tile shape would not match those pages. Checked here so cache hits are covered too.
+            TT_FATAL(
+                tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH &&
+                    tile.get_face_shape()[0] == tt::constants::FACE_HEIGHT &&
+                    tile.get_face_shape()[1] == tt::constants::FACE_WIDTH,
+                "{}[{}] tile ({}) must be {}x{} with {}x{} faces",
+                name,
+                e,
+                tile,
+                tt::constants::TILE_HEIGHT,
+                tt::constants::TILE_WIDTH,
+                tt::constants::FACE_HEIGHT,
+                tt::constants::FACE_WIDTH);
+            TT_FATAL(
+                tile.get_transpose_within_face() == weights_tile_transposed &&
+                    tile.get_transpose_of_faces() == weights_tile_transposed,
+                "{}[{}] tile ({}) must be transposed like gate_proj[0]'s (transposed: {}): all weights share one "
+                "program",
+                name,
+                e,
+                tile,
+                weights_tile_transposed);
+        }
+    }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .m_tiles = m_tiles,
@@ -507,7 +543,8 @@ ttnn::Tensor unified_routed_expert_moe(
             .l1_end = l1_end,
             .x_indexed = x_row_index.has_value(),
             .output_row_major = output.layout() == tt::tt_metal::Layout::ROW_MAJOR,
-            .zero_output_row = zero_output_row},
+            .zero_output_row = zero_output_row,
+            .weights_tile_transposed = weights_tile_transposed},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,

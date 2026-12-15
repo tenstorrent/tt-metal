@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -14,7 +15,8 @@ namespace ttml::metal {
 
 // Per-row key ranges for the SDPA kernels: each row (a query tile in the forward and dQ ops, a key tile in the dK/dV
 // op) visits at most two half-open ranges of tiles on the other side, written as 4 runtime arguments per row of the
-// core. A core holds at most kMaxRangeRows rows so the arguments stay within the per-core runtime-argument limit.
+// core (the forward op, whose work items hold several query tile rows, gets them per item: row_block_step_ranges).
+// A core holds at most kMaxRangeRows rows or items so the arguments stay within the per-core runtime-argument limit.
 // Every token row in a query tile with a restricted range must have at least one unmasked key inside its range; for a
 // query tile containing a fully masked token row, cover all key tiles [0, Kt) to match full-mask finite-(-1e9) output.
 inline constexpr uint32_t kRangeValuesPerRow = 4U;
@@ -60,6 +62,43 @@ inline std::array<uint32_t, 4> chunk_ranges(const std::vector<uint32_t>& tile_ra
         c[2] = c[3] = c[1];
     }
     return c;
+}
+
+// The K/V steps (`step` key tiles each, `num_steps` in all) that query tile rows [first_row, first_row + num_rows)
+// visit, as two ranges like chunk_ranges: the union of the rows' ranges in steps, covered by its first run and one
+// range from the next run to its last step. The steps in a gap only add key tiles the mask zeroes.
+inline std::array<uint32_t, 4> row_block_step_ranges(
+    const std::vector<uint32_t>& tile_ranges,
+    uint32_t first_row,
+    uint32_t num_rows,
+    uint32_t step,
+    uint32_t num_steps) {
+    std::vector<bool> visited(num_steps, false);
+    for (uint32_t row = first_row; row < first_row + num_rows; ++row) {
+        const auto c = chunk_ranges(tile_ranges, row, step);
+        std::fill(visited.begin() + c[0], visited.begin() + c[1], true);
+        std::fill(visited.begin() + c[2], visited.begin() + c[3], true);
+    }
+    uint32_t s0 = 0U;
+    while (s0 < num_steps && !visited[s0]) {
+        ++s0;
+    }
+    uint32_t e0 = s0;
+    while (e0 < num_steps && visited[e0]) {
+        ++e0;
+    }
+    uint32_t s1 = e0;
+    while (s1 < num_steps && !visited[s1]) {
+        ++s1;
+    }
+    if (s1 == num_steps) {
+        return {s0, e0, e0, e0};
+    }
+    uint32_t e1 = num_steps;
+    while (!visited[e1 - 1U]) {
+        --e1;
+    }
+    return {s0, e0, s1, e1};
 }
 
 // SDPA backward dK/dV under key tile ranges: a key row's query heads are split into up to this many pieces (a power of
