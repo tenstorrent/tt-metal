@@ -3502,3 +3502,11 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   merged tree could not build inside any DS41 task. A task's `legacy_fork_edits: true` now lets that task change legacy
   flat forks; another model's namespace folder stays refused. Selftest:
   test_fork_scope.py::test_a_task_with_legacy_fork_edits_may_change_a_legacy_fork_only.
+
+## F354: an agent's new isolation test never reached the gate (2026-12-15, DeepSeek-V4.1 MG.1, IX.4)
+- The F339 reach check told the agent to "add one isolation test that reaches it", but the gate runs only the tests in
+  its command (tasks.yaml), which an agent cannot edit: IX.4 attempt 2 wrote test_ix4_block_topk_isolation.py, the next
+  gate counted the same three isolation units and failed again, and attempt 3 started with nothing it could do (MG.1
+  hit the same with the fast tier). PENDING (applied after the DeepSeek-V4.1 port chain, so passed units keep their stamps): the message says the overseer adds the new test to the gate; the real
+  fix, not done unattended): the gate adds an attempt's new ISOLATION_TEST files under the task's paths as units by
+  itself, and a reach-only failure stops for the overseer instead of starting an agent attempt.
