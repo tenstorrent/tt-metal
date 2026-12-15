@@ -3049,5 +3049,8 @@
   "top5_overlap_c8192_from0_limit": 0.994286,
   "top5_overlap_c8192_last": 1.0,
   "top5_overlap_c8192_last_limit": 0.994286
+ },
+ "WD.5": {
+  "determinism_max_abs_diff": 0.0
  }
 }
