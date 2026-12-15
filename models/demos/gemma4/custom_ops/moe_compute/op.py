@@ -384,7 +384,7 @@ class MoeComputeCustom:
         self.tiles_per_txn = mcu._tiles_per_txn(self.Ht, self.Nt, has_bias, self.ring_size)
         self.w01_tiles = w0_w1_region_tiles(self.Ht, self.Nt, self.ring_size, has_bias, self.tiles_per_txn)
         self.w2_tiles = w2_region_tiles(self.Ht, self.Nt, self.ring_size, has_bias, self.tiles_per_txn)
-        self.l1_alignment = ttnn.device.get_l1_alignment()
+        self.l1_alignment = ttnn.device.get_l1_alignment(mesh_device)
         self._plans = {}
 
     # ------------------------------------------------------------------------------------------------ outputs
@@ -667,7 +667,7 @@ class MoeComputeCustom:
             ("brisc_activated_count_cb_id", 13),
             ("remote_counts_cb_id", 14),
             ("l1_alignment", l1a),
-            ("dram_alignment", ttnn.device.get_dram_alignment()),
+            ("dram_alignment", ttnn.device.get_dram_alignment(dev)),
             ("e_t_entry_size", l1a),
             ("input_pages", in_pages),
             ("indices_pages", idx_pages),

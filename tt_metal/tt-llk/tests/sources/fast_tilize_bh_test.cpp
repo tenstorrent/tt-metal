@@ -67,7 +67,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_A          = params.buffer_A;
 #endif
     // Row-only contract: one row of tiles per call. Multi-row iteration belongs
@@ -196,7 +195,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
 #endif
 #ifdef SPEED_OF_LIGHT
     static_assert(BLOCK_RT_DIM == 1, "fast_tilize_bh_test: row-only — set BLOCK_RT_DIM=1");
@@ -281,7 +279,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t BLOCK_CT_DIM = params.BLOCK_CT_DIM;
-    const std::uint32_t LOOP_FACTOR  = params.LOOP_FACTOR;
     const Operand& buffer_Res        = params.buffer_Res;
 #endif
 #ifdef SPEED_OF_LIGHT

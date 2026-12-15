@@ -5,8 +5,8 @@
 // sparse_kv_plan on the TRISCs: workers 2-4 of a core take their share of the L1 loops BRISC and NCRISC run
 // (sparse_kv_plan.cpp, run_helper): bucket, scatter, dirty map, copy lists, OR, ranks, their share of the owner
 // slot, bases, the rewrite and the rank pages.
-// No NoC: BRISC and NCRISC move the data. Sync through the kPlanMisc words (kPlanMiscSync), released by BRISC's push of
-// the kPlanMisc CB.
+// No NoC: BRISC and NCRISC move the data. Sync through the cb_misc words (kPlanMiscSync), released by BRISC's push of
+// cb_misc.
 
 #include <cstdint>
 
@@ -27,23 +27,33 @@ void kernel_main() {
     constexpr uint32_t max_rows = bitmap_words * kPlanTableRowsPerWord;
     constexpr uint32_t array_words = plan_dirty_array_words(cores);
     constexpr uint32_t word_bytes = sizeof(uint32_t);
+    // Circular buffers (the program factory's PlanCb).
+    constexpr uint32_t cb_table_image = get_named_compile_time_arg_val("cb_table_image");
+    constexpr uint32_t cb_idx = get_named_compile_time_arg_val("cb_idx");
+    constexpr uint32_t cb_dirty_chunks = get_named_compile_time_arg_val("cb_dirty_chunks");
+    constexpr uint32_t cb_dirty_maps = get_named_compile_time_arg_val("cb_dirty_maps");
+    constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
+    constexpr uint32_t cb_partials = get_named_compile_time_arg_val("cb_partials");
+    constexpr uint32_t cb_misc = get_named_compile_time_arg_val("cb_misc");
+    constexpr uint32_t cb_buckets = get_named_compile_time_arg_val("cb_buckets");
+    constexpr uint32_t cb_word_ranks = get_named_compile_time_arg_val("cb_word_ranks");
     const uint32_t index_count = get_arg_val<uint32_t>(PlanRuntimeArgs::index_count);
     const uint32_t core_idx = get_arg_val<uint32_t>(PlanRuntimeArgs::core_index);
     constexpr uint32_t worker = UNPACK(2) MATH(3) PACK(4);
 
-    // BRISC zeroed the sync words: UNPACK waits for its kPlanMisc push; MATH and PACK block in get_tile_address's
+    // BRISC zeroed the sync words: UNPACK waits for its cb_misc push; MATH and PACK block in get_tile_address's
     // mailbox read until UNPACK has passed that wait and posted the address (cb_api.h), so none reads a stale sync
     // word.
-    UNPACK((cb_wait_front(kPlanMisc, 1)));
-    const uint32_t misc_l1 = get_tile_address(kPlanMisc, 0);
-    const uint32_t idx_l1 = get_tile_address(kPlanIdx, 0);
-    const uint32_t table_image_l1 = get_tile_address(kPlanTableImage, 0);
-    const uint32_t dirty_chunks_l1 = get_tile_address(kPlanDirtyChunks, 0);
-    const uint32_t dirty_maps_l1 = get_tile_address(kPlanDirtyMaps, 0);
-    const uint32_t scratch_l1 = get_tile_address(kPlanScratch, 0);
-    const uint32_t buckets_l1 = get_tile_address(kPlanBuckets, 0);
-    auto* word_ranks = reinterpret_cast<uint16_t*>(get_tile_address(kPlanWordRanks, 0));
-    auto* partials = reinterpret_cast<uint32_t*>(get_tile_address(kPlanPartials, 0));
+    UNPACK((cb_wait_front(cb_misc, 1)));
+    const uint32_t misc_l1 = get_tile_address(cb_misc, 0);
+    const uint32_t idx_l1 = get_tile_address(cb_idx, 0);
+    const uint32_t table_image_l1 = get_tile_address(cb_table_image, 0);
+    const uint32_t dirty_chunks_l1 = get_tile_address(cb_dirty_chunks, 0);
+    const uint32_t dirty_maps_l1 = get_tile_address(cb_dirty_maps, 0);
+    const uint32_t scratch_l1 = get_tile_address(cb_scratch, 0);
+    const uint32_t buckets_l1 = get_tile_address(cb_buckets, 0);
+    auto* word_ranks = reinterpret_cast<uint16_t*>(get_tile_address(cb_word_ranks, 0));
+    auto* partials = reinterpret_cast<uint32_t*>(get_tile_address(cb_partials, 0));
 
     auto* misc = reinterpret_cast<uint32_t*>(misc_l1);
     auto* idx = reinterpret_cast<uint32_t*>(idx_l1);
@@ -62,6 +72,9 @@ void kernel_main() {
 
     // 1. Scatter and map the dirty chunks (as run_helper's scatter_and_map).
     wait_at_least(sem_step, kStepScatter);
+    if (plan_skipped(sem_step)) {
+        return;
+    }
     misc[kPlanMiscRowEnd + worker] = scatter_step<max_rows>(
         idx, index_count, buckets, bucket_cap, misc + kPlanMiscBucketed, bitmap, dirty_chunks, worker, sem_done, [&]() {
             wait_at_least(sem_zeroed, 1);
@@ -77,21 +90,27 @@ void kernel_main() {
     or_copies<cores>(scratch, lists, copies, misc[kPlanMiscChunks], core_idx, bitmap, worker);
     post(sem_done(worker), kOred);
 
-    // 3. Ranks of this core's ranges.
+    // 3. Ranks of this core's ranges (not table_only).
+    constexpr bool table_only = get_named_compile_time_arg_val("table_only") != 0;
     wait_at_least(sem_step, kStepRanks);
-    visit_ranges<cores, range_blocks>(
-        core_idx,
-        misc[kPlanMiscRanges],
-        misc[kPlanMiscActiveBlocks],
-        [&](uint32_t range, uint32_t first_block, uint32_t end) {
-            range_ranks<num_devices, words_per_block>(
-                bitmap, word_ranks, partials + range * range_words, first_block, end, worker);
-        });
-    post(sem_done(worker), kRanked);
+    if constexpr (!table_only) {
+        visit_ranges<cores, range_blocks>(
+            core_idx,
+            misc[kPlanMiscRanges],
+            misc[kPlanMiscActiveBlocks],
+            [&](uint32_t range, uint32_t first_block, uint32_t end) {
+                range_ranks<num_devices, words_per_block>(
+                    bitmap, word_ranks, partials + range * range_words, first_block, end, worker);
+            });
+        post(sem_done(worker), kRanked);
+    }
     // NCRISC waits for kSlotted before writing the owner slot. BRISC can exchange ranks in parallel.
     if (core_idx < num_devices) {
         build_slot_share<num_devices, words_per_block>(bitmap, scratch, core_idx, misc[kPlanMiscActiveBlocks], worker);
         post(sem_done(worker), kSlotted);
+    }
+    if constexpr (table_only) {
+        return;
     }
 
     // 4. Bases and 5. rewrite of this worker's share of the indices, and its share of the core's rank pages.

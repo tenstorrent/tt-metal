@@ -200,6 +200,47 @@ def xfail_bf8_on_quasar(*names: str) -> None:
         )
 
 
+def is_mx_stand_in(name: str) -> bool:
+    """True when ``DTYPES`` key ``name`` is bfloat8_b and the switch replaces it with an MX format."""
+    return name == "bfp8" and BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
+def xfail_bf16_mx_activation_on_quasar(a_dt: str, b_dt: str) -> None:
+    """xfail on Quasar for a bf16 + bfloat8_b binary op with a fused activation when bfloat8_b runs as MX.
+
+    Quasar binary_ng refuses a bf16 and an MX operand with an activation (#69692).
+    """
+    if sorted((a_dt, b_dt)) == ["bf16", "bfp8"] and is_mx_stand_in("bfp8"):
+        xfail_on_quasar(
+            "Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692); "
+            "run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
+        )
+
+
+# =============================================================================
+# uint32 stand-in (Quasar has no uint32 format)
+# =============================================================================
+
+# Quasar has no uint32 either (``is_supported_quasar``), so a uint32 tensor is rejected before the
+# op runs. ``TTNN_GRAPH_OPS_UINT32_AS_INT32=1`` runs uint32 tensors as int32 instead. Results are
+# the same as long as every value stays below 2^31; tests that use ``uint32_dtype`` keep them there.
+# Like the bfloat8_b switches, it applies on every architecture, so the stand-in can also be
+# checked on Wormhole / Blackhole.
+
+UINT32_AS_INT32 = _env_flag("TTNN_GRAPH_OPS_UINT32_AS_INT32")
+
+
+def uint32_dtype():
+    """``ttnn.uint32``, or ``ttnn.int32`` when ``TTNN_GRAPH_OPS_UINT32_AS_INT32`` is set."""
+    return ttnn.int32 if UINT32_AS_INT32 else ttnn.uint32
+
+
+def xfail_uint32_on_quasar() -> None:
+    """xfail on Quasar when a uint32 case runs without ``TTNN_GRAPH_OPS_UINT32_AS_INT32``."""
+    if not UINT32_AS_INT32:
+        xfail_on_quasar("Quasar has no uint32 format; set TTNN_GRAPH_OPS_UINT32_AS_INT32 to run it as int32")
+
+
 # =============================================================================
 # Memory-config helpers for the model's 20-core grid
 # =============================================================================
@@ -298,14 +339,18 @@ def run_binary(
 
     ``a_mem`` / ``b_mem`` / ``out_mem`` are ``resolve_memcfg`` specs. ``relu`` fuses ReLU via
     ``activations`` (the ResNet residual adds ran with ``PACK_RELU``). ``b_transform`` maps the
-    random torch ``b`` into the op's valid domain (e.g. nonzero divisors).
+    random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
+    runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
+    # An MX operand moved from DRAM to interleaved L1 goes through ttnn.copy, which refuses MX (#69695).
+    if any(is_mx_stand_in(dt) and mem == "l1" for dt, mem in ((a_dt, a_mem), (b_dt, b_mem))):
+        xfail_on_quasar("ttnn.copy (the DRAM -> L1 move) refuses MX (#69695); run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
         b_torch = b_transform(b_torch)
-    a = to_tt_mem(a_torch, mesh, a_mem, dtype=DTYPES[a_dt], layout=layout)
-    b = to_tt_mem(b_torch, mesh, b_mem, dtype=DTYPES[b_dt], layout=layout)
+    a = to_tt_mem(a_torch, mesh, a_mem, dtype=bf8_dtype(a_dt), layout=layout)
+    b = to_tt_mem(b_torch, mesh, b_mem, dtype=bf8_dtype(b_dt), layout=layout)
 
     kwargs = {"memory_config": resolve_memcfg(out_mem, mesh)}
     if relu:

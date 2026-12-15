@@ -25,12 +25,19 @@
     tests/ttnn/unit_tests/operations/data_movement/test_fill_pad.py::test_fill_pad_complex_sharding
     tests/ttnn/unit_tests/operations/data_movement/test_concat.py::test_tiled_concat
     tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_identity
+    "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_permute_rm_ragged_nd_shards[w_ragged-default-dtype=DataType.BFLOAT16-op=transpose]"
+    "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_permute_rm_ragged_nd_shards[h_ragged_full_width-default-dtype=DataType.BFLOAT16-op=transpose]"
+    "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_permute_rm_ragged_nd_shards[both_ragged_grid-default-dtype=DataType.BFLOAT16-op=transpose]"
+    "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_permute_rm_ragged_nd_shards_prim_path[h_ragged_full_width-dims=(1, 0, 3, 2)-default-dtype=DataType.BFLOAT16]"
+    "tests/ttnn/unit_tests/operations/data_movement/test_permute.py::test_transpose_rm_padded_width_height_sharded[b2_h64-output_shard-op=transpose-dtype=DataType.BFLOAT16]"
     tests/ttnn/unit_tests/operations/data_movement/test_slice.py::test_slice_usecase1
     tests/ttnn/unit_tests/operations/data_movement/test_repeat.py::test_pc_with_different_shapes_in_sequence
     tests/ttnn/unit_tests/operations/data_movement/test_embedding.py::test_base_case
     tests/ttnn/unit_tests/operations/data_movement/test_backward_embedding.py::test_embedding_bw_with_program_cache
     tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_general
     tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_codegen
+    tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_native_cache_hit_replacement_allocations
+    tests/ttnn/unit_tests/operations/data_movement/test_gather.py::test_gather_native_rm_multi_core_sharded
     tests/ttnn/unit_tests/operations/data_movement/test_tosa_scatter.py::test_tosa_scatter_normal
     tests/ttnn/unit_tests/operations/data_movement/test_clone.py::test_clone_callback
     tests/ttnn/unit_tests/operations/data_movement/test_sort.py::test_sort_indices
@@ -405,7 +412,7 @@
 
 - name: "ttnn quasar resnet50 ops"
   cmd: >-
-    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape_tiled.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_padded_slice.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reallocate.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_sharded_to_interleaved.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_slice_write.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_tilize.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_memory_config.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_untilize_with_unpadding.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_add.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_avg_pool2d.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_global_avgpool.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer3_downsample_split.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer_conv2_modelcfg.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_1x3.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_strided_reduce.py
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape_tiled.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_padded_slice.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reallocate.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_reshape.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_sharded_to_interleaved.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_slice_write.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_tilize.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_layout.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_to_memory_config.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_untilize_with_unpadding.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_add.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_linear.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_avg_pool2d.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_global_avgpool.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer3_downsample_split.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer_conv2_modelcfg.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_1x3.py models/demos/vision/classification/resnet50/quasar/tests/ops/test_max_pool2d_strided_reduce.py tests/ttnn/unit_tests/operations/quasar_data_movement/
   skus:
     sim_quasar:
       timeout: 5
