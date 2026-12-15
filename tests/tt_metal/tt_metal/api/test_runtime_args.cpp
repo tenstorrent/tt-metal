@@ -992,11 +992,7 @@ TEST_F(MeshDeviceFixture, TensixSetCommonRuntimeArgsMultipleCreateKernel) {
 
 // Test that active ethernet cores correctly validate max runtime args
 TEST_F(MeshDeviceFixture, ActiveEthIllegalTooManyRuntimeArgs) {
-    // Ethernet kernels exist only in the Gen 1 API (EthernetConfig): a Metal 2.0 KernelSpec is either a
-    // data-movement or a compute kernel on a Tensix node, so there is nothing to port this to.
-    SKIP_ON_QUASAR(
-        "this test checks the runtime-argument limit of a kernel on an active ethernet core, and Quasar has no "
-        "ethernet cores.");
+    SKIP_ON_QUASAR("Quasar has no ethernet cores.");
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     // Mirror the enforced ceiling in Kernel::validate_runtime_args_size: 2 words are reserved for the watcher
     // count words (one for the unique RTA region, one for the common) unconditionally, whether or not watcher
@@ -1082,11 +1078,7 @@ TEST_F(MeshDeviceFixture, ActiveEthIllegalTooManyRuntimeArgs) {
 
 // Test that idle ethernet cores correctly validate max runtime args using IDLE_ETH kernel config size
 TEST_F(MeshDeviceFixture, IdleEthIllegalTooManyRuntimeArgs) {
-    // Ethernet kernels exist only in the Gen 1 API (EthernetConfig): a Metal 2.0 KernelSpec is either a
-    // data-movement or a compute kernel on a Tensix node, so there is nothing to port this to.
-    SKIP_ON_QUASAR(
-        "this test checks the runtime-argument limit of a kernel on an idle ethernet core, and Quasar has no "
-        "ethernet cores.");
+    SKIP_ON_QUASAR("Quasar has no ethernet cores.");
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
     // Mirror the enforced ceiling in Kernel::validate_runtime_args_size: 2 words are reserved for the watcher
     // count words (one for the unique RTA region, one for the common) unconditionally, whether or not watcher

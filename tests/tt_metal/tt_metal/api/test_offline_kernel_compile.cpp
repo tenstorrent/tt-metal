@@ -261,15 +261,7 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSub
     EXPECT_TRUE(contains_nonempty_elf(kernel_subdir)) << "Expected at least one non-empty .elf under " << kernel_subdir;
 }
 
-// The tests below check that a program loads kernels that were compiled offline. The only way to give a kernel a
-// PrecompiledKernelConfig is experimental::CreateKernelFromPrecompiled, which takes a Gen 1 kernel config
-// (DataMovementConfig / ComputeConfig / EthernetConfig), as does experimental::CompileKernelOffline; a Metal 2.0
-// KernelSpec has no precompiled-kernel option (nothing in tt-metalium/experimental/metal2_host_api/ refers to one).
-// So there is no Metal 2.0 program to port them to, and Quasar rejects Gen 1 kernels.
-constexpr const char* kPrecompiledKernelsAreGen1Only =
-    "this test checks that a program loads offline-compiled kernels (experimental::CreateKernelFromPrecompiled), "
-    "which exists only for Gen 1 kernel configs: a Metal 2.0 KernelSpec has no precompiled-kernel option, and "
-    "Quasar rejects Gen 1 kernels.";
+constexpr const char* kPrecompiledKernelsAreGen1Only = "Precompiled kernels are not supported on Quasar.";
 
 }  // namespace
 

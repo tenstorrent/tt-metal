@@ -212,8 +212,7 @@ TEST_F(MeshDispatchFixture, TensixDRAMtoL1Multicast) {
 
     for (const auto& mesh_device : devices_) {
         if (mesh_device->arch() == tt::ARCH::QUASAR && mesh_device->compute_with_storage_grid_size().x < 2) {
-            GTEST_SKIP() << "On Quasar a multicast without MCAST_INCL_SRC needs a rectangle that excludes the sender; "
-                            "this device has a single worker column.";
+            GTEST_SKIP() << "Needs a compute grid at least 2 cores wide.";
         }
         ASSERT_TRUE(
             unit_tests_common::dram::test_dram_to_l1_multicast::dram_to_l1_multicast(this, mesh_device, test_config));

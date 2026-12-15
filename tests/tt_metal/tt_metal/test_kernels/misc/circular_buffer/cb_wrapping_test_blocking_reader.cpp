@@ -12,9 +12,6 @@
  *
  */
 
-// Metal 2.0 kernel: the buffer is the DataflowBuffer bound as "cb". Wormhole/Blackhole only: there a DataflowBuffer
-// is backed by the circular buffer interface, whose 16-bit page counters (in NOC stream registers) this test wraps.
-
 void core_agnostic_main();
 
 #ifdef COMPILE_FOR_TRISC
@@ -24,13 +21,11 @@ void core_agnostic_main();
 #endif
 
 #include <cstdint>
-#include "api/dataflow/dataflow_buffer.h"
-#include "experimental/kernel_args.h"
+#include "api/dataflow/circular_buffer.h"
 
 using namespace tt;
 
-// The circular buffer index of the DataflowBuffer.
-static constexpr uint32_t CB_ID = static_cast<uint16_t>(dfb::cb);
+static constexpr auto CB_ID = CBIndex::c_0;
 static constexpr std::size_t CB_STEP_SIZE = 32;
 
 using DataT = std::uint32_t;
@@ -47,7 +42,7 @@ static constexpr std::size_t NUM_WAIT_CYCLES = 1024 * 1024;
 // The page should contain the same value, so the sample is the or product of every element in the page.
 void report_page(std::size_t i) {
     invalidate_l1_cache();
-    auto result_ptr = reinterpret_cast<DataT*>(get_arg(args::result_addr));
+    auto result_ptr = get_arg_val<DataT*>(0);
 
     DataT* read_ptr;
 
@@ -67,7 +62,7 @@ void report_page(std::size_t i) {
 }
 
 void core_agnostic_main() {
-    DataflowBuffer cb(dfb::cb);
+    CircularBuffer cb(CB_ID);
     for (auto i = 0ul; i < CHURN_LOOP_COUNT; i++) {
         cb.wait_front(CB_STEP_SIZE);
         cb.pop_front(CB_STEP_SIZE);

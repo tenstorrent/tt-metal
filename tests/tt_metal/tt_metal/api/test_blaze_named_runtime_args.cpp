@@ -38,22 +38,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 using NamedArgsTest = MeshDevice1x1Fixture;
 
-// Why the tests in this file are skipped on Quasar rather than ported to Metal 2.0.
-//
-// Their subject is the Gen 1 ProgramDescriptor path: KernelDescriptor::blaze_named_args (the Blaze named kernel
-// args, tt_metal/impl/experimental/blaze/named_kernel_args.cpp, and the blaze_rt_args:: / blaze_ct_args:: kernel
-// header generated from them, with dotted "<kernel>.<arg>" names merged after the positional args) and
-// apply_descriptor_runtime_args(), which re-applies a ProgramDescriptor's runtime args on a program-cache hit.
-// A KernelDescriptor only takes a Gen 1 kernel config (DataMovementConfigDescriptor / ComputeConfigDescriptor), and
-// Program{ProgramDescriptor} creates Gen 1 kernels, which Quasar rejects. Metal 2.0 has no ProgramDescriptor and no
-// blaze_named_args: a ProgramSpec declares named args in KernelSpec (runtime_arg_schema, compile_time_args) and
-// updates them with Program::set_program_run_args / update_program_run_args. Those have their own tests, which run on Quasar:
-// api/metal2_host_api/integration_tests/kernel_args_loopbacks.cpp and the ProgramRunArgs unit tests.
-constexpr const char* kBlazeNamedArgsAreGen1Only =
-    "this test checks Blaze named kernel args (KernelDescriptor::blaze_named_args), which exist only in the Gen 1 "
-    "ProgramDescriptor path: a Metal 2.0 ProgramSpec has no blaze_named_args (its named args are declared in "
-    "KernelSpec and tested in api/metal2_host_api/), and Quasar rejects the Gen 1 kernels a ProgramDescriptor "
-    "creates.";
+constexpr const char* kBlazeNamedArgsAreGen1Only = "Blaze named kernel args are not supported on Quasar.";
 
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
     SKIP_ON_QUASAR(kBlazeNamedArgsAreGen1Only);

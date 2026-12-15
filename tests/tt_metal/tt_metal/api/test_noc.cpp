@@ -627,8 +627,7 @@ TEST_F(MeshDeviceFixture, TensixInlineWriteDedicatedNocMisaligned) {
 // Both data movement riscs issue inline writes using the same noc
 TEST_F(MeshDeviceFixture, TensixInlineWriteDynamicNoc) {
     if (this->devices_[0]->arch() == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "This test checks inline writes in DM_DYNAMIC_NOC mode, where each data-movement kernel "
-                        "alternates between the two NOCs. Quasar has a single NOC and no DM_DYNAMIC_NOC mode.";
+        GTEST_SKIP() << "DM_DYNAMIC_NOC is not supported on Quasar.";
     }
     CoreCoord writer_core{0, 0};
     uint32_t value_to_write = 39;

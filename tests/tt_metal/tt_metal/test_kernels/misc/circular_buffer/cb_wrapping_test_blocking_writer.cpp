@@ -12,9 +12,6 @@
  *
  */
 
-// Metal 2.0 kernel: the buffer is the DataflowBuffer bound as "cb". Wormhole/Blackhole only: there a DataflowBuffer
-// is backed by the circular buffer interface, whose 16-bit page counters (in NOC stream registers) this test wraps.
-
 void core_agnostic_main();
 
 #ifdef COMPILE_FOR_TRISC
@@ -25,8 +22,6 @@ void core_agnostic_main();
 
 #include "debug/debug.h"
 #include "internal/circular_buffer_interface.h"
-#include "api/dataflow/dataflow_buffer.h"
-#include "experimental/kernel_args.h"
 
 using namespace tt;
 
@@ -34,8 +29,7 @@ using namespace tt;
  * The CB holds 64 pages (2 steps).
  */
 
-// The circular buffer index of the DataflowBuffer.
-static constexpr uint32_t CB_ID = static_cast<uint16_t>(dfb::cb);
+static constexpr auto CB_ID = tt::CBIndex::c_0;
 static constexpr std::size_t CB_STEP_SIZE = 32;
 
 using DataT = std::uint32_t;

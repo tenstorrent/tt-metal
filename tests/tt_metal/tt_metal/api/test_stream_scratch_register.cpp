@@ -18,8 +18,7 @@ namespace tt::tt_metal {
 // Test stream scratch register APIs on Tensix cores
 TEST_F(UnitMeshFixture, StreamScratchRegisterTensixCores) {
     if (!MetalContext::instance().hal().has_stream_registers()) {
-        GTEST_SKIP() << "This test reads and writes NOC stream scratch registers, and the NOC of this device's "
-                        "architecture has no stream registers (Hal::has_stream_registers() is false).";
+        GTEST_SKIP() << "This architecture has no NOC stream registers.";
     }
     // Use core (0,0) for testing
     const NodeCoord test_core{0, 0};

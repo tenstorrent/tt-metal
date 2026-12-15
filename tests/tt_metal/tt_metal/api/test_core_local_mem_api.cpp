@@ -142,19 +142,13 @@ namespace tt::tt_metal {
 // PR #45624 (2026-05-29) but still failing (0.545%). Pending codeowner fix; see
 // https://github.com/tenstorrent/tt-metal/actions/runs/26685226265/job/78652589121
 TEST_F(UnitMeshCQSingleCardSharedFixture, DISABLED_TestSimpleL1Read) {
-    // The kernel compares the cycle counts of raw-pointer and CoreLocalMem L1 reads, which it measures with
-    // c_tensix_core::read_wall_clock().
     if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "Skipped on Quasar: the kernel of this test times its L1 reads with "
-                        "c_tensix_core::read_wall_clock(), which exists only in the Wormhole/Blackhole (tt-1xx) "
-                        "kernel headers; the Quasar (tt-2xx) headers have no c_tensix_core.";
+        GTEST_SKIP() << "c_tensix_core::read_wall_clock() is not available on Quasar.";
     }
     for (auto& mesh_device : devices_) {
         const auto grid = mesh_device->compute_with_storage_grid_size();
         if (grid.x < 2) {
-            GTEST_SKIP() << "Needs a compute grid at least 2 cores wide (the kernel sends to core (1, 0)); this "
-                            "device has "
-                         << grid.x << "x" << grid.y << ".";
+            GTEST_SKIP() << "Needs a compute grid at least 2 cores wide.";
         }
         test_core_local_mem_api_ns::RunTest(mesh_device.get());
     }
