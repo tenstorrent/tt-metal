@@ -702,7 +702,7 @@ Next step (the table wake, when the probe passes, about 03:00-04:00 PST 12-15):
    or `cells_unrunnable`, or `continue:` follow-ups for what still runs (fl243's fp32 file about 05:30 PST then job
    r6a; R4's half-precision twin forwards 2-4 about 10:50 PST; closing the ledger entries).
 
-## Run 7630 (01:10 to about 01:30 PST 12-15): the route is down, the R5 input-row answer, the feed check (read this first)
+## Run 7630 (01:10 to about 01:30 PST 12-15): the route is down, the R5 input-row answer, the feed check
 
 - The route from the project host to every yyz2 box (the access bridge, loopback forwards kept by the user's Mac)
   is down since between 00:41 and 00:55 PST 12-15 ("Connection refused ... route (bridge or tunnel) down"; checked
@@ -750,3 +750,45 @@ Next step (when the probe passes):
 3. Post the ROWS note(s) and the rows-only reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`, under 900
    characters, "[Authored by AI]"). When R1-R4 are whole (R4 needs the twin's forwards 2-4): `ttp obligation receipt o942`,
    `touch /home/smarton/fasth3/private/t1917/beat.stop`, hand off done with the eight cells, or `continue:` follow-ups.
+
+## Run 7644 (03:49 to about 04:15 PST 12-15): the wait made patient (read this first)
+
+Woken by a false "copy job of R3's state ended with 0": snapmir1917.sh took a cut copy of `mirror/r3b/forward03.pt`
+(3,342,336 of 57,496,751 bytes) for the whole file. No new row since 01:25 PST. The route to every yyz2 box opened
+only for minutes (about 02:01-02:10 and 03:41 PST), down again at 04:02 PST ("the loopback forward refused"). R3's
+forward 4 ended on yyz2-c21u08 about 02:47 PST by its pace; `forward03.pt` and `final-latent-video.pt` are not here.
+
+What changed (all in tt-project/t1917/):
+- `watchfw1917b.sh <r3|twin> <K0>`: patient form of watchfw1917.sh. Poll 30 s; pull with
+  `rsync --partial-dir=.part` (a cut copy is kept and resumed; the file gets its name only when whole), sha256 of the
+  box read once into `<local dir>/.sum-<file>`; forward 4 pulls the final latent first. After the pull it reads half
+  precision against fp32 on the project host (`fasth3-cpu python -I cmpfw1917.py --ref <fp32> --half <bf16> --k K`;
+  fp32 of lxr-fl: /home/smarton/fasth3/data/t1542/ref-lxr-fl-s44, of fl107: /home/smarton/fasth3/data/t1917/r4) and
+  posts that row (`$P/note-fw-<ser>-forward<K>-local.{txt,id}`, `$P/fw-<ser>-forward<K>-local.txt`). Then the copy to
+  yyz2-d30u08 and the three-way row there as before (`$P/note-fw-<ser>-forward<K>.txt`). Each step until it passes or
+  WAIT_S (33600 s, so about 13:21 PST) is over: code 75.
+- Old watchers t1917-fw2-r3 and t1917-fw2-twin (run 7574) stopped with `ttp detach --stop` (rc 137, expected).
+  New: `7644/t1917-fw3-r3` (K0 3, pid 3911542) and `7644/t1917-fw3-twin` (K0 1, pid 3913373).
+- `beat1917.sh` fixed (it died at 03:02 PST: "LIVE: unbound variable"); runs as `7644/t1917-beat2` (pid 3927805),
+  a progress note every 100 minutes, ends after 10 h or on `touch /home/smarton/fasth3/private/t1917/beat.stop`.
+- `r5c2.sh` (`7644/t1917-r5c2`, pid 3914765): when the fl243 sender r5c (run 7596) ends with 75 at 07:36 PST it
+  starts `sendr5.sh c` again with a wait until 13:20 PST; any other code of r5c is its own code.
+- `wake1917d.sh <soft> <hard>`: the wake probe now. New events: `rc-fw3-r3`, `dead-fw3-r3`, `rc-fw3-twin`,
+  `dead-fw3-twin`, `rc-r5c2`, `dead-r5c2`, `r3f4` (R3 forward 4 posted three ways, or half against fp32 posted 45
+  minutes ago), `all2`; then it runs wake1917c.sh. Switched off in wake-state-b (seen files): mir-r3, rc-r3, dead-r3,
+  rc-twin, dead-twin, table, all, stale-r3, rc-r5c.
+- Still alive from earlier runs: 7547/t1917-mir-twin, 7581/t1917-r5-start, 7596/t1917-r5c, 7596/t1917-sheetw (cap
+  09:44 PST, then 75), 7630/t1917-r5d (cap 09:15 PST, then 75).
+- Notes: 04:04 PST times note (`$P/note-times-7644.txt`). ROWS.md has a state note of 04:05 PST.
+
+Next step (when the probe passes):
+1. `for n in fw3-r3 fw3-twin r5c2 beat2; do tail -3 tt-project/state/runs/7644/t1917-$n.log; done`, the tails of
+   `runs/7596/t1917-{r5c,sheetw}.log` and `runs/7630/t1917-r5d.log`; `ls -t /home/smarton/fasth3/private/t1917 | head -20`.
+2. Event r3f4: put R3 forward 4 (and the final latent, three ways) into ROWS.md, bring the reading up to date (three
+   readings per job, no verdict), `touch wake-state-b/seen-r3f4`. The pixel row of R3's decode (`pix-r3-half.txt`) and
+   the sheet's third column come from sheetwait1917.sh when yyz2-c21u08 answers.
+3. r5d or sheetw ended with 75 (about 09:15 / 09:44 PST): start it again with a longer WAIT (see its header) and
+   switch its event off; a wake at the hard cap (09:20 PST) does this.
+4. When R1-R4 are whole (R4 needs the twin's forwards 2-4, forward 4 due about 11:05 PST on its box): final ROWS.md,
+   ROWS note(s), rows-only reply to ltx-rt-mac, `ttp obligation receipt o942`, `touch .../beat.stop`, hand off done
+   with the eight cells or `continue:` follow-ups. Due 14:00 PST 12-15.

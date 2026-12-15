@@ -2,7 +2,7 @@
 # tt-project/t1917/beat1917.sh: run 7630. A progress note with no model run every BEAT_EVERY seconds (100 minutes;
 # the spec wants one at least every 2 hours) while task 1917 waits on the route and the CPU runs. Facts only: which
 # boxes answer one `ssh <box> true`, which awaited rows are on the project host, which watchers are alive.
-# Run detached: ttp detach t1917-beat --step none --idle-ok "posts a progress note every 100 minutes" -- bash tt-project/t1917/beat1917.sh
+# Run detached (run 7644: as t1917-beat2): ttp detach t1917-beat --step none --idle-ok "posts a progress note every 100 minutes" -- bash tt-project/t1917/beat1917.sh
 # It ends after BEAT_S seconds (10 h), or once /home/smarton/fasth3/private/t1917/beat.stop exists, or once every
 # watcher has ended. A later run of task 1917 may stop it by the pid in its .started file. BEAT_ONCE=1: one line, not posted.
 set -u
@@ -17,11 +17,11 @@ line() {
   for b in yyz2-d30u08 yyz2-c21u08 yyz2-d35u02 yyz2-c31u02; do
     if timeout 45 ssh -o BatchMode=yes -o ConnectTimeout=25 $b true 2> /dev/null; then up="$up $b"; else down="$down $b"; fi
   done
-  for w in 7574/t1917-fw2-r3 7574/t1917-fw2-twin 7596/t1917-sheetw 7596/t1917-r5c 7581/t1917-r5-start 7630/t1917-r5d; do
+  for w in 7644/t1917-fw3-r3 7644/t1917-fw3-twin 7596/t1917-sheetw 7596/t1917-r5c 7581/t1917-r5-start 7630/t1917-r5d; do
     [ -e $R/$w.rc ] && continue
     if [ -s $R/$w.started ] && [ -d /proc/$(tr -dc 0-9 < $R/$w.started) ]; then live=$(( live + 1 )); else gone="$gone ${w#*/t1917-}"; fi
   done
-  LIVE=$live
+  :
   echo "ROWS per-forward read, progress: $(now), a timed note with no model run. Route from the project host, one ssh a box: answering:${up:- none}; not answering:${down:- none}. On the project host: lxr-fl half precision forward 4 $(have $D/r3/forward03.pt here), its sheet column $(ended $R/7596/t1917-sheetw ended); ErosMax stream half-precision bar $(have $P/note-r5-half.txt posted), its feed check (job r5d) $(have $P/note-r5d.txt posted); fl243 row $(ended $R/7596/t1917-r5c "sender ended"); fl107 half precision forwards 2-4 $(have $D/r4h/forward03.pt here). Each row posts by itself when its file arrives. Watchers alive: $live${gone:+; GONE with no exit code:$gone}."
 }
 if [ "${BEAT_ONCE:-0}" = 1 ]; then line; exit 0; fi
@@ -33,5 +33,5 @@ while :; do
   echo "$X"
   ttp note "$X" > /dev/null 2>&1
   ttp obligation progress o942 "timed progress note $(now): $(echo "$X" | cut -c60-400)" > /dev/null 2>&1
-  [ "$LIVE" = 0 ] && exit 0
+  case "$X" in *"Watchers alive: 0"*) exit 0 ;; esac  # run 7644: line runs in a subshell, so its count is read from the text (LIVE was unbound here: the job of run 7630 ended after one note)
 done
