@@ -23,6 +23,16 @@
     "every later start or resume"
    ],
    "change": "a state is saved after every transformer block and a forward can go on after the newest saved block; the arithmetic of a block is not touched"
+  },
+  "order_6367": {
+   "ref1517.py": "48168ddb413863fc8aff85d14280a4af5d492157fbdd688709e62bf86c3e8692",
+   "job1895a.sh": "c6754461a10382f63f3a69795c916a2c2ce7f04eb4da42b10b49828d5c62923d",
+   "what": "--loop-threads / LOOP_THREADS: the thread count changes at the loop's first input, so a forward or block state saved with 15 threads up to that input is still read back; nothing else in the render changes",
+   "installed": "yyz2-d26u08 and yyz2-c31u02 (author/install6367.sh), 2026-12-15 about 15:30 PST; not on yyz2-c21u08",
+   "renders": [
+    "ex2-s46 from block 46 of forward 1",
+    "ex2-s45 from forward 2 (after its move to yyz2-c31u02)"
+   ]
   }
  },
  "resumes": [
@@ -35,6 +45,17 @@
    "state_tensor_sha256": "1a6fb1ef8ea8bedacf13146d61bc582ebdb667bda85c0a870b7479ca4f2a55ca",
    "why": "the proof order 6316 asks for, not a loss",
    "record": "ref-ex2-s45/RESUMED.txt on yyz2-d26u08"
+  },
+  {
+   "case": "ex2-s46",
+   "forward": 1,
+   "after_block": 45,
+   "when": "2026-12-15 15:37:15 PST",
+   "state": "blockstate-f1-b45.pt",
+   "state_tensor_sha256": "c0a79d9d645243fd116ba4df66de3929981b9dd3e00d5d42c513731d1eabcacb",
+   "box": "yyz2-d26u08",
+   "threads": "15 up to the loop's first input, 30 from block 46 of forward 1 on (before: 15 throughout)",
+   "why": "order 6367 (a box per render): ended by its own process group right after the save of block 45 (15:35:53 PST) and started again with more threads in the loop; not a loss of the render"
   }
  ],
  "resume_proof": {
