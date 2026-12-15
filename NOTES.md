@@ -1289,3 +1289,31 @@ NEXT (exact order):
    small files also under tt-project/t1891/flashpacket/. Then one reply `ttp note --reply 682c711ffde8f8c3`.
 3. Preset rework in tmp/land2 (or a followups entry with these findings), tell ltx-rt-mac first (aeee52ee9f426306).
 4. `ttp obligation receipt o932`, result.json.
+
+## Run 7555, hand-off state at 17:45 PST 12-14
+
+Done in this run after 17:20 PST:
+- Serving has job 398's rows: replies b5f1017ee530ec18 and 00921018e2ba79fa in thread 94150c248a888034.
+- Flash packet exported (no device job): `/home/smarton/fasth3/data/t1891/flashpacket-20261214/`, read-only, 119 files,
+  sha256 of MANIFEST.sha256 3a7a62af2341d6eb406372c0e014188e7af674127e18e004d7f76dedb35d9762. Small files mirrored
+  byte-exact in tt-project/t1891/flashpacket/ (commit ba5a12bb8d63). Reply a4bd2214fd7e1243 in thread 682c711ffde8f8c3.
+  Findings: 26 of 26 arrays equal for each pair; 419,901,461 values a folder, 0 nan, 0 inf; fB/fC loaded 4 files that are
+  not 07f7fdc43340's (audio encoder, both pipelines, references.py = c1386094baad's content); against 5b8e5dee0004 two
+  loaded files differ (encoder_minimax_h3_audio.py, transformer_block_minimax_h3.py); rows of jobs 382/391 have no
+  identity row; no Flash arm was rerun on 5b8e5dee0004. Open: ltx-rt-mac names the repository, then copy it there.
+- Preset commit drafted, NOT pushed: tmp/land2, branch ttp/t1891-device-hang-on-ltx-rt-33060df8d39f-light-land2, head
+  1768454c98be over bc8cee8b9d9e over 5b8e5dee0004 (94 added, 27 deleted against origin/ltx-rt). `audio_t_shard` is a
+  property (key first, else the preset's value, off on the class's `_audio_t_shard_off_meshes`; Flash: {(4, 8)});
+  `_prepare_audio_encoder` drops an encoder built with the other split and builds it again. Host tests (subagent):
+  test_flash_minimax_h3.py 106 passed; test_pipeline_minimax_h3.py 25 passed, 84 skipped;
+  test_transformer_switch_minimax_h3.py -k audio_encoder 10 passed. Tell-first notice sent: 70bd063817a21d2d
+  (reply to aeee52ee9f426306).
+  Review points left: the dropped encoder's `on_evict` callbacks are not run and cached audio CCL buffers are not freed;
+  the key is now read at each use; test_audio_minimax_h3.py:905 (device test) edited, not run; `adopt` has no caller in
+  this repository (serving calls it).
+- 17:31 PST update: no rerun of the `first` arm as its own job; before any device job on an arm with uncompiled kernels,
+  compile-only warm passes, each its own broker job that ends by itself, until a pass compiles nothing (about 195
+  kernels a minute); no job may end by the broker's limit or a kill.
+- o932 receipt recorded.
+
+NEXT (the continuation): the preset commit's proof job and landing, see the follow-up in result.json of run 7555.
