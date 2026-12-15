@@ -14,6 +14,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "work_queue.hpp"
+#include "expert_dealer.hpp"
 #include "expert_prof.hpp"
 
 void kernel_main() {
@@ -63,6 +64,15 @@ void kernel_main() {
     constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
     constexpr bool PREFETCH = get_named_compile_time_arg_val("prefetch") != 0;
     constexpr uint32_t BATCHES = get_named_compile_time_arg_val("batches");  // work_queue.hpp; 0: none
+    // group order (expert_dealer.hpp): the ring size R (0: off), this device's ring position, x rows per batch,
+    // the consumer cores to signal (common args 8 ...: NoC x | y << 16) and their semaphore id
+    constexpr uint32_t GROUP_RING = get_named_compile_time_arg_val("group_ring");
+    constexpr uint32_t RING_INDEX = get_named_compile_time_arg_val("ring_index");
+    constexpr uint32_t ROWS_PER_BATCH = get_named_compile_time_arg_val("rows_per_batch");
+    constexpr uint32_t NUM_SIGNAL = get_named_compile_time_arg_val("num_signal_cores");
+    constexpr uint32_t SIGNAL_SEM = get_named_compile_time_arg_val("signal_semaphore");
+    constexpr uint32_t X_RM_BYTES = get_named_compile_time_arg_val("x_rm_bytes");
+    constexpr bool GROUPED = GROUP_RING > 0;
     // slots: 2 waits for a gate / up block's room, 3 queue takes, 4 weight reads, 5 row id reads, 6 waits for x room,
     // 7 x gathers, 8 units, 9 row tiles, 10 unit_tiles
     expert_prof::Counters<PROF> pc;
@@ -130,8 +140,8 @@ void kernel_main() {
     work_queue::Units<unit_tiles> queue(
         expert_tiles, num_experts, BATCHES > 0 ? expert_batch : nullptr, BATCHES > 0 ? BATCHES : 1);
     // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows,
-    // batch
-    const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows) {
+    // group (the writer counts finished units per group)
+    const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows, uint32_t group) {
         cbplan.reserve_back(1);
         cbplanw.reserve_back(1);
         volatile tt_l1_ptr uint32_t* pages[2] = {
@@ -142,7 +152,7 @@ void kernel_main() {
             page[1] = first;
             page[2] = mt;
             page[3] = rows;
-            page[4] = mt > 0 ? expert_batch[e] : 0;
+            page[4] = group;
         }
         asm volatile("fence" ::: "memory");  // the page's stores reach L1 before it is handed on
         cbplan.push_back(1);
@@ -175,8 +185,93 @@ void kernel_main() {
         pc.add(4);
     };
 
+    if (dealer && GROUPED) {
+        hand_on(0, 0, 0, 0, 0);  // no units here
+        // the dealer's scratch: its x row buffer (it computes no units): the unit list, the last batch's slice
+        // boundaries (R + 1 words per expert), then a chunk of row ids
+        constexpr uint32_t R = GROUP_RING > 0 ? GROUP_RING : 2;
+        constexpr uint32_t B = BATCHES > 0 ? BATCHES : 1;
+        constexpr uint32_t IDS_BYTES = 4096;
+        constexpr uint32_t BND_BYTES = (num_experts * (R + 1) * 4 + 63) & ~63u;
+        ASSERT(X_RM_BYTES > IDS_BYTES + BND_BYTES + 64 * 12);  // the host checks it (group mode)
+        const uint32_t scratch = cbx.get_write_ptr();
+        const uint32_t ids_scratch = scratch + X_RM_BYTES - IDS_BYTES;
+        uint32_t* bnd = reinterpret_cast<uint32_t*>(ids_scratch - BND_BYTES);
+        const uint32_t list_capacity = (X_RM_BYTES - IDS_BYTES - BND_BYTES) / (expert_dealer::kUnitWords * 4);
+        constexpr uint32_t NB_ROWS = ROWS_PER_BATCH >= R ? ROWS_PER_BATCH : R;
+        constexpr uint32_t T = NB_ROWS / R;  // tokens per slice
+        // boundaries by slice of expert e's rows (its x row ids, in chunks); false if the ids are not increasing
+        const auto scan = [&](uint32_t e, uint32_t* b) -> bool {
+            const uint32_t n = expert_rows[e], first = expert_first[e];
+            uint32_t next_s = 0, prev = 0;
+            for (uint32_t r = 0; r < n; r += IDS_BYTES / 4 - 16) {
+                const uint32_t chunk = n - r < IDS_BYTES / 4 - 16 ? n - r : IDS_BYTES / 4 - 16;
+                const uint32_t first_byte = (first + r) * 4;
+                const uint32_t start = first_byte & ~63u;
+                uint32_t nbytes = (first_byte - start + chunk * 4 + 63) & ~63u;
+                nbytes = start + nbytes > row_index_bytes ? row_index_bytes - start : nbytes;
+                noc.async_read(
+                    row_index_acc,
+                    CoreLocalMem<uint32_t>(ids_scratch),
+                    nbytes,
+                    {.page_id = 0, .offset_bytes = start},
+                    {});
+                noc.async_read_barrier();
+                invalidate_l1_cache();
+                volatile tt_l1_ptr uint32_t* ids =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_scratch + (first_byte - start));
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t id = ids[k];
+                    if (r + k > 0 && id < prev) {
+                        return false;
+                    }
+                    prev = id;
+                    const uint32_t s = (id % NB_ROWS) / T;
+                    while (next_s <= s && next_s <= R) {
+                        b[next_s++] = r + k;
+                    }
+                }
+            }
+            while (next_s <= R) {
+                b[next_s++] = n;
+            }
+            return true;
+        };
+        const uint32_t sem_l1 = NUM_SIGNAL > 0 ? get_semaphore(SIGNAL_SEM) : 0;
+        expert_dealer::deal<unit_tiles, R, B>(
+            slots_l1,
+            num_cores,
+            box_l1,
+            scratch,
+            list_capacity,
+            bnd,
+            expert_tiles,
+            expert_rows,
+            expert_batch,
+            num_experts,
+            RING_INDEX,
+            scan,
+            [&](uint32_t g) {
+                // group g's rows have all landed: one increment on every consumer core, in group order
+                for (uint32_t c = 0; c < NUM_SIGNAL; ++c) {
+                    const uint32_t xy = get_common_arg_val<uint32_t>(8 + c);
+                    noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem_l1), 1);
+                }
+                if constexpr (PROF) {  // slots 9 + g (g < 7): group g reported, cycles from the kernel start
+                    if (g < 7) {
+                        pc.c[9 + g] = expert_prof::now() - pc.c[0];
+                    }
+                }
+            });
+        noc_async_atomic_barrier();
+        pc.end();
+        if constexpr (PROF) {
+            EXPERT_PROF_EMIT(pc);
+        }
+        return;
+    }
     if (dealer) {
-        hand_on(0, 0, 0, 0);  // no units here
+        hand_on(0, 0, 0, 0, 0);  // no units here
         work_queue::deal(slots_l1, num_cores, box_l1, work_queue::count_units<unit_tiles>(expert_tiles, num_experts));
         if constexpr (BATCHES > 0) {
             // each batch's rows all written: slot 11 + b (b < 4) the time from the kernel start (profiling)
@@ -208,6 +303,23 @@ void kernel_main() {
     // Takes the next unit and hands it on; read_ids then reads its row ids (over the previous unit's: x gathered).
     const auto take = [&](Unit& u) -> bool {
         pc.mark();
+        if constexpr (GROUPED) {
+            // the dealer's reply is the unit: [seq, e | group << 16, first row in the expert, rows]
+            volatile tt_l1_ptr uint32_t* r = client.take_reply();
+            const uint32_t eg = r[1], row0 = r[2], rows = r[3];
+            pc.add(3);
+            if (eg == expert_dealer::kEnd) {
+                return false;
+            }
+            u.e = eg & 0xFFFF;
+            u.rows = rows;
+            u.mt = (rows + 31) >> 5;
+            u.first = expert_first[u.e] + row0;
+            hand_on(u.e, u.first, u.mt, u.rows, eg >> 16);
+            pc.count(8);
+            pc.count(9, u.mt);
+            return true;
+        }
         uint32_t off = 0;
         if (!queue.at(num_cores > 1 ? client.take() : local_next++, u.e, off, u.mt)) {
             pc.add(3);
@@ -217,7 +329,7 @@ void kernel_main() {
         const uint32_t row0 = off * 32;
         u.rows = expert_rows[u.e] - row0 < u.mt * 32 ? expert_rows[u.e] - row0 : u.mt * 32;
         u.first = expert_first[u.e] + row0;
-        hand_on(u.e, u.first, u.mt, u.rows);
+        hand_on(u.e, u.first, u.mt, u.rows, expert_batch[u.e]);
         pc.count(8);
         pc.count(9, u.mt);
         return true;
@@ -332,7 +444,7 @@ void kernel_main() {
             cur ^= 1;
         }
     }
-    hand_on(0, 0, 0, 0);  // no more units
+    hand_on(0, 0, 0, 0, 0);  // no more units
     client.finish();
     pc.end();
     if constexpr (PROF) {

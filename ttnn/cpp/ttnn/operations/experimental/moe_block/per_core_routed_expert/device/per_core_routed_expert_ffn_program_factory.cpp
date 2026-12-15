@@ -68,6 +68,7 @@ constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul
 constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
 constexpr uint32_t OPT_RESERVE_ROWS_SHIFT = 16;  // bits 16-19: grid rows left out (from the last), for other work
 constexpr uint32_t OPT_BATCHES_SHIFT = 24;  // bits 24-27: units dealt in batches of global experts (work_queue.hpp)
+constexpr uint32_t OPT_GROUP_RING_SHIFT = 28;  // bits 28-31: with batches, group order for this ring size (no consumers)
 
 }  // namespace
 
@@ -85,7 +86,10 @@ uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRouted
 }
 
 tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
-    const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
+    const PerCoreRoutedExpertFfnParams& op,
+    const PerCoreRoutedExpertFfnInputs& t,
+    ttnn::Tensor& output,
+    const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = t.x.device();
     const uint32_t options = experimental_options();
@@ -121,17 +125,37 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
     const uint32_t routing_bytes = 7 * routing_stride + 64;
 
-    const uint32_t batches = (options >> OPT_BATCHES_SHIFT) & 0xF;
+    // batches / group order: from group_signal, else (study) from MOE_EXPERT_OPTS without consumers, ring position 0
+    const uint32_t batches = group_signal ? group_signal->batches : (options >> OPT_BATCHES_SHIFT) & 0xF;
+    const uint32_t group_ring = group_signal ? group_signal->ring_size : (options >> OPT_GROUP_RING_SHIFT) & 0xF;
+    const uint32_t ring_index = group_signal ? group_signal->ring_index : 0;
     TT_FATAL(
         batches == 0 || num_global_experts % batches == 0,
-        "MOE_EXPERT_OPTS batches {} must divide the {} global experts",
+        "per_core_routed_expert_moe: batches {} must divide the {} global experts",
         batches,
         num_global_experts);
     const auto full_grid = device->compute_with_storage_grid_size();
     const uint32_t reserve_rows = (options >> OPT_RESERVE_ROWS_SHIFT) & 0xF;
     TT_FATAL(reserve_rows < full_grid.y, "MOE_EXPERT_OPTS leaves out {} of {} grid rows", reserve_rows, full_grid.y);
-    const CoreCoord grid(full_grid.x, full_grid.y - reserve_rows);
+    const CoreCoord grid = group_signal ? group_signal->grid : CoreCoord(full_grid.x, full_grid.y - reserve_rows);
+    TT_FATAL(
+        grid.x >= 1 && grid.y >= 1 && grid.x <= full_grid.x && grid.y <= full_grid.y,
+        "per_core_routed_expert_moe: expert grid {} outside the device's {}",
+        grid.str(),
+        full_grid.str());
     const uint32_t num_cores = grid.x * grid.y;
+    const uint32_t groups = group_ring > 0 ? (batches - 1) + (group_ring / 2 + 1) : batches;
+    const uint32_t rows_per_batch = batches > 0 ? x_rows / batches : 0;
+    if (group_ring > 0) {
+        TT_FATAL(
+            op.x_indexed && batches >= 1 && num_cores > 1 && group_ring >= 2 && group_ring % 2 == 0 &&
+                x_rows % batches == 0 && rows_per_batch % group_ring == 0,
+            "per_core_routed_expert_moe group order needs x_row_index, >= 1 batch, > 1 core, an even ring size and x "
+            "rows ({}) split evenly over batches ({}) and ring slices ({})",
+            x_rows,
+            batches,
+            group_ring);
+    }
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
     const auto footprint = [&](uint32_t unit_tiles) -> uint64_t {
@@ -143,7 +167,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
                + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
                + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
                + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
-               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores, batches);
+               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores, groups);
     };
     const uint32_t l1_free = l1_free_bytes(t);
     const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
@@ -171,6 +195,15 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         });
     };
     // x rows for a whole unit: the reader reads the next unit's rows (gathered, latency-bound) while this unit computes
+    // (on the dealer, which computes none: its lists in group order)
+    const uint32_t x_rm_bytes = std::max(2u, unit_tiles) * d_tiles * BF16_TILE_BYTES;
+    if (group_ring > 0) {
+        const uint32_t list_bytes = x_rm_bytes - 4096 - tt::round_up(num_experts * (group_ring + 1) * 4, 64);
+        TT_FATAL(
+            x_rm_bytes > 4096 + tt::round_up(num_experts * (group_ring + 1) * 4, 64) && list_bytes / 12 >= 2048,
+            "per_core_routed_expert_moe group order: the dealer's x row buffer ({} B) is too small for its lists",
+            x_rm_bytes);
+    }
     add_cb(CB_X_RM, std::max(2u, unit_tiles) * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_GATE_UP, 2 * 2 * block_tiles * d_tiles, weight_format, weight_tile_bytes);
     add_cb(CB_DOWN, 2 * block_tiles * d_tiles, weight_format, weight_tile_bytes);
@@ -180,7 +213,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     add_cb(CB_OUT, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_PLAN, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
     add_cb(CB_PLAN_WRITER, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
-    add_cb(CB_QUEUE, 1, tt::DataFormat::UInt32, queue_bytes(num_cores, batches));
+    add_cb(CB_QUEUE, 1, tt::DataFormat::UInt32, queue_bytes(num_cores, groups));
     const CoreCoord dealer_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
     add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
@@ -226,6 +259,13 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
         {"batches", batches},
+        {"group_ring", group_ring},
+        {"ring_index", ring_index},
+        {"rows_per_batch", rows_per_batch},
+        {"num_signal_cores",
+         group_signal ? static_cast<uint32_t>(group_signal->consumer_cores.size()) : 0u},
+        {"signal_semaphore", group_signal ? group_signal->semaphore_id : 0u},
+        {"x_rm_bytes", x_rm_bytes},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).
@@ -262,6 +302,13 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     }
     // without x_tail its slot holds x (never read past x's rows)
     reader_args.push_back(t.x_tail.has_value() ? t.x_tail->buffer() : t.x.buffer());
+    if (group_signal) {
+        // common args 8 ...: the consumer cores (NoC x | y << 16) the dealer signals per group
+        for (const auto& c : group_signal->consumer_cores) {
+            const CoreCoord w = device->worker_core_from_logical_core(c);
+            reader_args.push_back(static_cast<uint32_t>(w.x) | (static_cast<uint32_t>(w.y) << 16));
+        }
+    }
     reader.emplace_common_runtime_args(reader_args);
     reader.config = tt::tt_metal::ReaderConfigDescriptor{};
 

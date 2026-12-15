@@ -114,7 +114,10 @@ public:
     }
 
     // The next unit's index (past the last unit: the end).
-    uint32_t take() {
+    uint32_t take() { return take_reply()[1]; }
+
+    // The next reply record (valid until the next take).
+    volatile tt_l1_ptr uint32_t* take_reply() {
         noc_async_writes_flushed();  // the request record is not read by a write in flight when changed
         ++seq_;
         volatile tt_l1_ptr uint32_t* req = request();
@@ -126,7 +129,7 @@ public:
         while (true) {
             invalidate_l1_cache();
             if (reply()[0] == seq_) {
-                return reply()[1];
+                return reply();
             }
             if (++polls == kResendPolls) {
                 polls = 0;
