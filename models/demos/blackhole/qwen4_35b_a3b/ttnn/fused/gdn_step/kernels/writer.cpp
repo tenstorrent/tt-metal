@@ -52,7 +52,19 @@
 #define GDN_OUT_SPLIT_TILES 0
 #endif
 
+// G-A0b (see compute.cpp): R rows per lane, tile row lane * R + j of repetition j.  rec_on: every repetition's pending
+// record (k, u, g rows) goes to the record buffer; snap_on: every repetition but the last writes its state to its own
+// snapshot tensor (V1).
+#ifndef GDN_ROWS_STUB
+#define GDN_ROWS_STUB 1
+#endif
+#ifndef GDN_ROWS_FULL
+#define GDN_ROWS_FULL 0
+#endif
 namespace {
+constexpr bool pr = GDN_ROWS_STUB > 1 && (GDN_ROWS_FULL & 1), rec_on = pr && (GDN_ROWS_FULL & 2),
+               snap_on = pr && (GDN_ROWS_FULL & 4);
+constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, cb_rec = 37, rec_tiles = 9;
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
 constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
@@ -80,6 +92,9 @@ void kernel_main() {
     constexpr uint32_t rows = get_compile_time_arg_val(0);
     constexpr auto state_args = TensorAccessorArgs<1>();
     constexpr auto out_args = TensorAccessorArgs<state_args.next_compile_time_args_offset()>();
+#if GDN_ROWS_REC
+    constexpr auto rec_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+#endif
     uint32_t arg = 0;
     const uint32_t state_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
@@ -89,6 +104,13 @@ void kernel_main() {
 #if GDN_ROW_BASES
     const uint32_t out_row_base = get_arg_val<uint32_t>(arg++);
 #endif
+#if GDN_ROWS_REC
+    const uint32_t rec_addr = get_arg_val<uint32_t>(arg++);
+#endif
+    const uint32_t snap_arg0 = arg;  // G-A0b V1: the R - 1 snapshot tensors' addresses (same layout as the state)
+    if constexpr (snap_on) {
+        arg += pr_rows - 1;
+    }
     const uint32_t items = get_arg_val<uint32_t>(arg++);
     const auto state = TensorAccessor(state_args, state_addr);
 #if GDN_STATE_OUT
@@ -97,6 +119,9 @@ void kernel_main() {
     const auto& state_w = state;
 #endif
     const auto out = TensorAccessor(out_args, out_addr);
+#if GDN_ROWS_REC
+    const auto rec = TensorAccessor(rec_args, rec_addr);
+#endif
     const Noc noc;
     GDN_STAMP(1);
 
@@ -135,45 +160,22 @@ void kernel_main() {
         }
     }
 
-    // The items' read-outs o (4 bf16 tiles each, only the item's lane row valid) are merged row by row into one set of
-    // tiles (cb_om) for the gated norm, which the compute then runs once per core for all of the core's lanes.
-    CircularBuffer om(cb_om);
-    om.reserve_back(head_tiles);
-    const uint32_t om_l1 = om.get_write_ptr();
-    const uint32_t items_arg0 = arg;
-
-    for (uint32_t item = 0; item < items; ++item) {
-        const uint32_t lane = get_arg_val<uint32_t>(arg++);
-        const uint32_t head = get_arg_val<uint32_t>(arg++);
-
-        CircularBuffer(cb_osend).wait_front(head_tiles);
-        {
-            const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
-            const uint32_t row_offset = ((lane >> 4) * 2) * face_bytes + (lane & 15) * half_row_bytes;
-            for (uint32_t c = 0; c < head_tiles; ++c) {
-                for (uint32_t half = 0; half < 2; ++half) {
-                    const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
-                    CoreLocalMem<volatile uint32_t> src(send_l1 + offset), dst(om_l1 + offset);
-                    for (uint32_t w = 0; w < half_row_bytes / 4; ++w) {
-                        dst[w] = src[w];
-                    }
-                }
-            }
-        }
-        CircularBuffer(cb_osend).pop_front(head_tiles);
-        GDN_STAMP(30 + item);
-        if (item + 1 == items) {
-            om.push_back(head_tiles);
-        }
-
-        if constexpr (!GDN_STATE_WRITE_IN_READER) {
+    if constexpr (pr) {
+        // G-A0b: R rows per lane.  Per repetition: the o row (merged into row lane * R + j of cb_om), the V2 record
+        // rows, the state (V1: every repetition; else the last one only)
+        constexpr uint32_t rows = get_compile_time_arg_val(0);
+        CircularBuffer om(cb_om);
+        om.reserve_back(head_tiles);
+        const uint32_t om_l1 = om.get_write_ptr();
+        const uint32_t items_arg0 = arg;
+        const auto write_state = [&](const auto& dst, uint32_t lane, uint32_t head) {
             CircularBuffer(cb_outs).wait_front(state_write_tiles);
             if constexpr (state_chunk) {
                 for (uint32_t c = 0; c < (skip_state_write ? 0 : state_write_tiles * fp32_tile_bytes / state_chunk);
                      ++c) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state_w,
+                        dst,
                         state_chunk,
                         {.offset_bytes = c * state_chunk},
                         {.page_id =
@@ -183,35 +185,175 @@ void kernel_main() {
                 for (uint32_t t = 0; t < (skip_state_write ? 0 : state_write_tiles); ++t) {
                     noc.async_write(
                         CircularBuffer(cb_outs),
-                        state_w,
-                        state_w.get_aligned_page_size(),
+                        dst,
+                        dst.get_aligned_page_size(),
                         {.offset_bytes = t * fp32_tile_bytes},
                         {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
                 }
             }
             noc.async_write_barrier();
             CircularBuffer(cb_outs).pop_front(state_write_tiles);
+        };
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg++);
+            const uint32_t head = get_arg_val<uint32_t>(arg++);
+            for (uint32_t j = 0; j < pr_rows; ++j) {
+                const uint32_t row = lane * pr_rows + j;
+                CircularBuffer(cb_osend).wait_front(head_tiles);
+                {
+                    const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
+                    const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
+                    for (uint32_t c = 0; c < head_tiles; ++c) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
+                            CoreLocalMem<volatile uint32_t> src(send_l1 + offset), dst(om_l1 + offset);
+                            for (uint32_t w = 0; w < half_row_bytes / 4; ++w) {
+                                dst[w] = src[w];
+                            }
+                        }
+                    }
+                }
+                CircularBuffer(cb_osend).pop_front(head_tiles);
+                if (item + 1 == items && j + 1 == pr_rows) {
+                    om.push_back(head_tiles);
+                }
+#if GDN_ROWS_REC
+                if constexpr (rec_on) {
+                    // 1,088 B record: k rows (tiles 0-3) | u rows (tiles 4-7) | g (tile 8), one 64 B segment per (tile,
+                    // face half): row r of an fp32 tile is at face (r >> 4) * 2 + half, (r & 15) * 64 B in it
+                    CircularBuffer rc(cb_rec);
+                    rc.wait_front(rec_tiles);
+                    const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
+                    const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            noc.async_write(
+                                rc,
+                                rec,
+                                64,
+                                {.offset_bytes = t * fp32_tile_bytes + src_row + half * 1024},
+                                {.page_id = page, .offset_bytes = (t * 2 + half) * 64});
+                        }
+                    }
+                    noc.async_write(
+                        rc, rec, 64, {.offset_bytes = 8 * fp32_tile_bytes}, {.page_id = page, .offset_bytes = 1024});
+                    noc.async_write_barrier();
+                    rc.pop_front(rec_tiles);
+                }
+#endif
+                if (j + 1 == pr_rows) {
+                    write_state(state_w, lane, head);
+                } else if constexpr (snap_on) {
+                    const auto snap = TensorAccessor(state_args, get_arg_val<uint32_t>(snap_arg0 + j));
+                    write_state(snap, lane, head);
+                }
+            }
         }
-        GDN_STAMP(40 + item);
-    }
-    // the gated outputs of all the core's lanes (one gated norm per core)
-    CircularBuffer(cb_outg).wait_front(head_tiles);
-    GDN_STAMP(50);
-    for (uint32_t item = 0; item < items; ++item) {
-        const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
-        const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
-        for (uint32_t c = 0; c < head_tiles; ++c) {
-            const uint32_t page = head * head_tiles + c;
-            const uint32_t tile_offset = c * bf16_tile_bytes;
-            if constexpr (rows == 1 && !GDN_ROW_BASES) {
-                noc.async_write(
-                    CircularBuffer(cb_outg),
-                    out,
-                    out.get_aligned_page_size(),
-                    {.offset_bytes = tile_offset},
-                    {.page_id = page});
-            } else {
-                // the lane's tile row: its left 16 columns at row_offset, the right 16 one face further
+        // the gated outputs of all the core's rows (one gated norm per core)
+        CircularBuffer(cb_outg).wait_front(head_tiles);
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
+            for (uint32_t j = 0; j < pr_rows; ++j) {
+                const uint32_t row = lane * pr_rows + j;
+                const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
+                for (uint32_t c = 0; c < head_tiles; ++c) {
+                    const uint32_t page = head * head_tiles + c, tile_offset = c * bf16_tile_bytes;
+                    noc.async_write(
+                        CircularBuffer(cb_outg),
+                        out,
+                        half_row_bytes,
+                        {.offset_bytes = tile_offset + row_offset},
+                        {.page_id = page, .offset_bytes = row_offset});
+                    noc.async_write(
+                        CircularBuffer(cb_outg),
+                        out,
+                        half_row_bytes,
+                        {.offset_bytes = tile_offset + row_offset + face_bytes},
+                        {.page_id = page, .offset_bytes = row_offset + face_bytes});
+                }
+            }
+        }
+        noc.async_write_barrier();
+        CircularBuffer(cb_outg).pop_front(head_tiles);
+    } else {
+        // The items' read-outs o (4 bf16 tiles each, only the item's lane row valid) are merged row by row into one set
+        // of tiles (cb_om) for the gated norm, which the compute then runs once per core for all of the core's lanes.
+        CircularBuffer om(cb_om);
+        om.reserve_back(head_tiles);
+        const uint32_t om_l1 = om.get_write_ptr();
+        const uint32_t items_arg0 = arg;
+
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(arg++);
+            const uint32_t head = get_arg_val<uint32_t>(arg++);
+
+            CircularBuffer(cb_osend).wait_front(head_tiles);
+            {
+                const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
+                const uint32_t row_offset = ((lane >> 4) * 2) * face_bytes + (lane & 15) * half_row_bytes;
+                for (uint32_t c = 0; c < head_tiles; ++c) {
+                    for (uint32_t half = 0; half < 2; ++half) {
+                        const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
+                        CoreLocalMem<volatile uint32_t> src(send_l1 + offset), dst(om_l1 + offset);
+                        for (uint32_t w = 0; w < half_row_bytes / 4; ++w) {
+                            dst[w] = src[w];
+                        }
+                    }
+                }
+            }
+            CircularBuffer(cb_osend).pop_front(head_tiles);
+            GDN_STAMP(30 + item);
+            if (item + 1 == items) {
+                om.push_back(head_tiles);
+            }
+
+            if constexpr (!GDN_STATE_WRITE_IN_READER) {
+                CircularBuffer(cb_outs).wait_front(state_write_tiles);
+                if constexpr (state_chunk) {
+                    for (uint32_t c = 0; c < (skip_state_write ? 0 : state_write_tiles * fp32_tile_bytes / state_chunk);
+                         ++c) {
+                        noc.async_write(
+                            CircularBuffer(cb_outs),
+                            state_w,
+                            state_chunk,
+                            {.offset_bytes = c * state_chunk},
+                            {.page_id =
+                                 item_page(lane, head, rows) * head_state_tiles + c * (state_chunk / fp32_tile_bytes)});
+                    }
+                } else {
+                    for (uint32_t t = 0; t < (skip_state_write ? 0 : state_write_tiles); ++t) {
+                        noc.async_write(
+                            CircularBuffer(cb_outs),
+                            state_w,
+                            state_w.get_aligned_page_size(),
+                            {.offset_bytes = t * fp32_tile_bytes},
+                            {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
+                    }
+                }
+                noc.async_write_barrier();
+                CircularBuffer(cb_outs).pop_front(state_write_tiles);
+            }
+            GDN_STAMP(40 + item);
+        }
+        // the gated outputs of all the core's lanes (one gated norm per core)
+        CircularBuffer(cb_outg).wait_front(head_tiles);
+        GDN_STAMP(50);
+        for (uint32_t item = 0; item < items; ++item) {
+            const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
+            const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
+            for (uint32_t c = 0; c < head_tiles; ++c) {
+                const uint32_t page = head * head_tiles + c;
+                const uint32_t tile_offset = c * bf16_tile_bytes;
+                if constexpr (rows == 1 && !GDN_ROW_BASES) {
+                    noc.async_write(
+                        CircularBuffer(cb_outg),
+                        out,
+                        out.get_aligned_page_size(),
+                        {.offset_bytes = tile_offset},
+                        {.page_id = page});
+                } else {
+                    // the lane's tile row: its left 16 columns at row_offset, the right 16 one face further
 #if GDN_ROW_BASES
                 const uint32_t out_lane = lane + out_row_base;
 #else
@@ -233,11 +375,12 @@ void kernel_main() {
                     half_row_bytes,
                     {.offset_bytes = tile_offset + row_offset + face_bytes},
                     {.page_id = page, .offset_bytes = dst_row_offset + face_bytes});
+                }
             }
         }
-    }
     noc.async_write_barrier();
     CircularBuffer(cb_outg).pop_front(head_tiles);
+    }
     GDN_STAMP(90);
     GDN_DUMP("W");
 }

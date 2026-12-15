@@ -85,6 +85,37 @@ constexpr uint32_t cb_obf = cb_om, cb_nrmw = cb_sq, cb_nrm = cb_unit, cb_sig = c
 constexpr bool abl_conv = GDN_ABLATE & 32, abl_l2 = GDN_ABLATE & 64, abl_gates = GDN_ABLATE & 128,
                abl_gnorm = GDN_ABLATE & 512, abl_p2 = GDN_ABLATE & 2048, abl_p3 = GDN_ABLATE & 4096,
                abl_p4 = GDN_ABLATE & 8192, abl_rec = GDN_ABLATE & 16384;
+// G-A0 TIMING STUB (QWEN4_GDN_ROWS_STUB = R, 2..8; default 1 compiles the code below exactly as before): the recurrence
+// of one item (v_read matmul, delta, k^T transpose, state update, q read-out) runs R times back to back on the
+// L1-resident state, every repetition from the same state tile and the same k / q / v / decay / beta (NOT chained: the
+// numbers are those of one row, the time is that of R).  Only the last repetition hands its state and its o row to the
+// writer; the others drop their state and read-out.  Needs one item per core and every state CB at one item of depth
+// (the host refuses anything else), so that the extra push / pop cycles wrap the CB pointers exactly (the snew / outs
+// and the state / smm aliases stay in step).
+#ifndef GDN_ROWS_STUB
+#define GDN_ROWS_STUB 1
+#endif
+constexpr uint32_t rows_stub = GDN_ROWS_STUB;
+constexpr bool stub = rows_stub > 1;
+// G-A0b (QWEN4_GDN_ROWS_FULL bits, QWEN4_GDN_ROWS_REPLAY = P; default off and compiled out): the per-row work around
+// the repeated recurrence.  Needs the stub (R rows per lane, tile row lane * R + j for repetition j).  bit 1 (pr):
+// every repetition has its own decay / beta / mask tile (the reader builds R of them) and hands its o row to the writer
+// (which merges row lane * R + j); bit 2 (rec_on, V2): every repetition packs its k rows, u rows and decay tile into
+// cb_rec for the writer (the pending record); bit 4 (snap_on, V1): every repetition hands its state to the writer (a
+// snapshot slot) instead of dropping it.  replay_n: P replay passes of the V2 read side (k^T, the state update pass
+// from a record) before the repetitions.  Still timing, not chained: every repetition and every replay pass reads the
+// same S_0.
+#ifndef GDN_ROWS_FULL
+#define GDN_ROWS_FULL 0
+#endif
+#ifndef GDN_ROWS_REPLAY
+#define GDN_ROWS_REPLAY 0
+#endif
+constexpr bool pr = stub && (GDN_ROWS_FULL & 1), rec_on = pr && (GDN_ROWS_FULL & 2),
+               snap_on = pr && (GDN_ROWS_FULL & 4);
+constexpr uint32_t replay_n = pr ? GDN_ROWS_REPLAY : 0;
+constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_rec = 37,
+                   rec_tiles = 9;  // replay k / u row tiles (reader), record out (k 4, u 4, g 1 tiles)
 #ifndef GDN_OUTLINE
 #define GDN_OUTLINE 0
 #endif
@@ -223,6 +254,13 @@ ALWI void snew_to_outs() {
     if constexpr (out_split) {
         cb_pop(cb_snewb, out_split);
         cb_push(cb_outsb, out_split);
+    }
+}
+// G-A0 stub: a repetition whose state is not written out is read back and dropped (pop snew, no push outs)
+ALWI void snew_drop() {
+    cb_pop(cb_snew, snew_a_tiles);
+    if constexpr (out_split) {
+        cb_pop(cb_snewb, out_split);
     }
 }
 constexpr uint32_t eps_bits = 0x358637BD;       // 1e-6f: l2 norm eps and RMS_NORM_EPS
@@ -556,6 +594,81 @@ GDN_OL void mm_readout() {
     }
 }
 
+// G-A0b V2 record write: this repetition's k rows (cb_krow), u rows (cb_deltab) and decay tile (cb_decay) copied into
+// cb_rec for the writer, which sends the item's row of each (k_j, u_j, g_j: 1,088 B) to the record buffer.
+ALWI void record_pack() {
+    cb_reserve(cb_rec, rec_tiles);
+    pack_reconfig_data_format(cb_rec);
+    for (uint32_t part = 0; part < 3; ++part) {
+        const uint32_t src = part == 0 ? cb_krow : part == 1 ? cb_deltab : cb_decay;
+        const uint32_t n = part == 2 ? 1 : head_tiles;
+        cb_wait(src, n);
+        tile_regs_acquire();
+        cfg_copy(src);
+        copy_n(src, 0, n);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_n(cb_rec, n);
+        tile_regs_release();
+    }
+    cb_push(cb_rec, rec_tiles);
+}
+
+// G-A0b V2 read side: one pending record (k row tiles cb_rk and u row tiles cb_ru, row 0 only, built by the reader; g
+// as a full tile in cb_decay) replayed onto the L1-resident state: k^T, then the state update pass of the recurrence
+// (copy S, S * g, += k^T u on the matmul unit, pack), the result dropped (timing: every pass reads S_0).
+ALWI void replay_pass() {
+    cb_wait(cb_rk, head_tiles);
+    cb_wait(cb_ru, head_tiles);
+    cb_wait(cb_decay, 1);
+    reconfig_data_format_srca(cb_rk);
+    transpose_init(cb_rk);
+    pack_reconfig_data_format(cb_kcol);
+    cb_reserve(cb_kcol, head_tiles);
+    for (uint32_t i = 0; i < head_tiles; ++i) {
+        tile_regs_acquire();
+        transpose_tile(cb_rk, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_kcol);
+        tile_regs_release();
+    }
+    cb_push(cb_kcol, head_tiles);
+    cb_pop(cb_rk, head_tiles);
+    cb_wait(cb_kcol, head_tiles);
+    outs_reserve();
+    pack_reconfig_data_format(cb_snew);
+    for (uint32_t t0 = 0; t0 < head_state_tiles; t0 += 3) {
+        const uint32_t n = head_state_tiles - t0 < 3 ? head_state_tiles - t0 : 3;
+        tile_regs_acquire();
+        cfg_copy(state_cb(t0));
+        for (uint32_t s = 0; s < n; ++s) {
+            copy_tile(state_cb(t0 + s), state_idx(t0 + s), s);
+        }
+        copy_tile(cb_decay, 0, 3);
+        mulb_init();
+        for (uint32_t s = 0; s < n; ++s) {
+            mulb(s, 3, s);
+        }
+        cfg_mm(cb_kcol, cb_ru);
+        for (uint32_t s = 0; s < n; ++s) {
+            matmul_tiles(cb_kcol, cb_ru, (t0 + s) / head_tiles, (t0 + s) % head_tiles, s);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t s = 0; s < n; ++s) {
+            pack_tile(s, snew_cb(t0 + s));
+        }
+        tile_regs_release();
+    }
+    snew_push();
+    cb_pop(cb_kcol, head_tiles);
+    cb_pop(cb_ru, head_tiles);
+    cb_pop(cb_decay, 1);
+    snew_wait();
+    snew_drop();
+}
+
 // The items of one core share a head: the head's v, q and k^T tiles (cb_qkv v part, cb_qrow, cb_kcol) are built by the
 // first item and kept until the last (`first` / `last`).
 // With g = decay: v_read = g (k S); delta_b = ((v - v_read) * mask) * beta; S_new = g S + k^T delta_b (one pass: copy,
@@ -588,146 +701,184 @@ ALWI void recurrence(bool first, bool last) {
         return;
     }
     state_wait();
-    cb_wait(cb_decay, 1);
-    cb_wait(cb_beta, 1);
-    cb_wait(cb_mask, 1);
+    if constexpr (!pr) {  // G-A0b: every repetition has its own decay / beta / mask tile
+        cb_wait(cb_decay, 1);
+        cb_wait(cb_beta, 1);
+        cb_wait(cb_mask, 1);
+    }
     cb_wait(cb_krow, head_tiles);
     cb_wait(cb_qrow, head_tiles);
     cb_wait(cb_qkv, head_tiles);  // v
 
-    // the matmul view of the state tiles the reader pushed (same bytes)
-    cb_reserve(cb_smm, state_a_tiles);
-    cb_push(cb_smm, state_a_tiles);
-    cb_wait(cb_smm, state_a_tiles);
-    if constexpr (split_tiles) {
-        cb_reserve(cb_smmb, split_tiles);
-        cb_push(cb_smmb, split_tiles);
-        cb_wait(cb_smmb, split_tiles);
+#if GDN_ROWS_STUB > 1
+    if constexpr (replay_n) {
+        for (uint32_t p = 0; p < replay_n; ++p) {
+            replay_pass();
+        }
     }
+    for (uint32_t rep = 0; rep < rows_stub; ++rep) {
+        const bool fin = rep + 1 == rows_stub;  // the repetition whose state and o row go out
+        if constexpr (pr) {
+            cb_wait(cb_decay, 1);
+            cb_wait(cb_beta, 1);
+            cb_wait(cb_mask, 1);
+        }
+#else
+    {
+        constexpr bool fin = true;
+#endif
+        // the matmul view of the state tiles the reader pushed (same bytes)
+        cb_reserve(cb_smm, state_a_tiles);
+        cb_push(cb_smm, state_a_tiles);
+        cb_wait(cb_smm, state_a_tiles);
+        if constexpr (split_tiles) {
+            cb_reserve(cb_smmb, split_tiles);
+            cb_push(cb_smmb, split_tiles);
+            cb_wait(cb_smmb, split_tiles);
+        }
 
-    cfg_mm(cb_krow, cb_smm);
-    pack_reconfig_data_format(cb_vread);
-    tile_regs_acquire();
-    mm_vread();
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_reserve(cb_vread, head_tiles);
-    pack_n(cb_vread, head_tiles);
-    cb_push(cb_vread, head_tiles);
-    tile_regs_release();
-    cb_pop(cb_smm, state_a_tiles);
-    if constexpr (split_tiles) {
-        cb_pop(cb_smmb, split_tiles);
-    }
-
-    cb_wait(cb_vread, head_tiles);
-    pack_reconfig_data_format(cb_deltab);
-    cb_reserve(cb_deltab, head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+        cfg_mm(cb_krow, cb_smm);
+        pack_reconfig_data_format(cb_vread);
         tile_regs_acquire();
-        cfg_copy(cb_vread);
-        copy_tile(cb_vread, j, 1);
-        copy_tile(cb_decay, 0, 2);
-        mulb_init();
-        mulb(1, 2, 1);
-        cfg_copy(cb_qkv);
-        copy_tile(cb_qkv, j, 0);
-        sub_binary_tile_init();
-        sub_binary_tile(0, 1, 0);
-        cfg_copy(cb_mask);
-        copy_tile(cb_mask, 0, 1);
-        mulb_init();
-        mulb(0, 1, 0);
-        cfg_copy(cb_beta);
-        copy_tile(cb_beta, 0, 1);
-        mulb(0, 1, 0);
+        mm_vread();
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_deltab);
+        cb_reserve(cb_vread, head_tiles);
+        pack_n(cb_vread, head_tiles);
+        cb_push(cb_vread, head_tiles);
         tile_regs_release();
-    }
-    cb_push(cb_deltab, head_tiles);
-    cb_pop(cb_vread, head_tiles);
-    if (last) {
-        cb_pop(cb_qkv, head_tiles);
-    }
+        cb_pop(cb_smm, state_a_tiles);
+        if constexpr (split_tiles) {
+            cb_pop(cb_smmb, split_tiles);
+        }
 
-    if (first) {
-        reconfig_data_format_srca(cb_krow);
-        transpose_init(cb_krow);
-        pack_reconfig_data_format(cb_kcol);
-        cb_reserve(cb_kcol, head_tiles);
-        for (uint32_t i = 0; i < head_tiles; ++i) {
+        cb_wait(cb_vread, head_tiles);
+        pack_reconfig_data_format(cb_deltab);
+        cb_reserve(cb_deltab, head_tiles);
+        for (uint32_t j = 0; j < head_tiles; ++j) {
             tile_regs_acquire();
-            transpose_tile(cb_krow, i, 0);
+            cfg_copy(cb_vread);
+            copy_tile(cb_vread, j, 1);
+            copy_tile(cb_decay, 0, 2);
+            mulb_init();
+            mulb(1, 2, 1);
+            cfg_copy(cb_qkv);
+            copy_tile(cb_qkv, j, 0);
+            sub_binary_tile_init();
+            sub_binary_tile(0, 1, 0);
+            cfg_copy(cb_mask);
+            copy_tile(cb_mask, 0, 1);
+            mulb_init();
+            mulb(0, 1, 0);
+            cfg_copy(cb_beta);
+            copy_tile(cb_beta, 0, 1);
+            mulb(0, 1, 0);
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(0, cb_kcol);
+            pack_tile(0, cb_deltab);
             tile_regs_release();
         }
-        cb_push(cb_kcol, head_tiles);
-    }
-    if (last) {
-        cb_pop(cb_krow, head_tiles);
-    }
+        cb_push(cb_deltab, head_tiles);
+        cb_pop(cb_vread, head_tiles);
+        if constexpr (rec_on) {
+            record_pack();
+        }
+        if (last && fin) {
+            cb_pop(cb_qkv, head_tiles);
+        }
 
-    cb_wait(cb_kcol, head_tiles);
-    cb_wait(cb_deltab, head_tiles);
-    outs_reserve();
-    pack_reconfig_data_format(cb_snew);
-    // 3 state tiles per DST section (slot 3 holds the decay): tile t = (i, j) = (t / 4, t % 4)
-    for (uint32_t t0 = 0; t0 < (abl_p3 ? 3 : head_state_tiles); t0 += 3) {
-        const uint32_t n = head_state_tiles - t0 < 3 ? head_state_tiles - t0 : 3;
+        if (first || stub) {  // the stub rebuilds k^T every repetition: a real row has its own k
+            reconfig_data_format_srca(cb_krow);
+            transpose_init(cb_krow);
+            pack_reconfig_data_format(cb_kcol);
+            cb_reserve(cb_kcol, head_tiles);
+            for (uint32_t i = 0; i < head_tiles; ++i) {
+                tile_regs_acquire();
+                transpose_tile(cb_krow, i, 0);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_tile(0, cb_kcol);
+                tile_regs_release();
+            }
+            cb_push(cb_kcol, head_tiles);
+        }
+        if (last && fin) {
+            cb_pop(cb_krow, head_tiles);
+        }
+
+        cb_wait(cb_kcol, head_tiles);
+        cb_wait(cb_deltab, head_tiles);
+        outs_reserve();
+        pack_reconfig_data_format(cb_snew);
+        // 3 state tiles per DST section (slot 3 holds the decay): tile t = (i, j) = (t / 4, t % 4)
+        for (uint32_t t0 = 0; t0 < (abl_p3 ? 3 : head_state_tiles); t0 += 3) {
+            const uint32_t n = head_state_tiles - t0 < 3 ? head_state_tiles - t0 : 3;
+            tile_regs_acquire();
+            cfg_copy(state_cb(t0));
+            for (uint32_t s = 0; s < n; ++s) {
+                copy_tile(state_cb(t0 + s), state_idx(t0 + s), s);  // both state CBs have the same format
+            }
+            copy_tile(cb_decay, 0, 3);
+            mulb_init();
+            for (uint32_t s = 0; s < n; ++s) {
+                mulb(s, 3, s);
+            }
+            cfg_mm(cb_kcol, cb_deltab);
+            for (uint32_t s = 0; s < n; ++s) {
+                matmul_tiles(cb_kcol, cb_deltab, (t0 + s) / head_tiles, (t0 + s) % head_tiles, s);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t s = 0; s < n; ++s) {
+                pack_tile(s, snew_cb(t0 + s));
+            }
+            tile_regs_release();
+        }
+        snew_push();
+        if (last || stub) {
+            cb_pop(cb_kcol, head_tiles);
+        }
+        cb_pop(cb_deltab, head_tiles);
+        if (fin) {  // the stub repetitions before the last keep the state and the scalars
+            state_pop();
+        }
+        if (fin || pr) {  // (G-A0b: the scalars of every repetition are its own)
+            cb_pop(cb_decay, 1);
+            cb_pop(cb_beta, 1);
+            cb_pop(cb_mask, 1);
+        }
+
+        snew_wait();
+        cfg_mm(cb_qrow, cb_snew);
+        pack_reconfig_data_format(cb_osend);
         tile_regs_acquire();
-        cfg_copy(state_cb(t0));
-        for (uint32_t s = 0; s < n; ++s) {
-            copy_tile(state_cb(t0 + s), state_idx(t0 + s), s);  // both state CBs have the same format
-        }
-        copy_tile(cb_decay, 0, 3);
-        mulb_init();
-        for (uint32_t s = 0; s < n; ++s) {
-            mulb(s, 3, s);
-        }
-        cfg_mm(cb_kcol, cb_deltab);
-        for (uint32_t s = 0; s < n; ++s) {
-            matmul_tiles(cb_kcol, cb_deltab, (t0 + s) / head_tiles, (t0 + s) % head_tiles, s);
+        mm_readout();
+        binop_with_scalar_tile_init();
+        for (uint32_t j = 0; j < head_tiles; ++j) {
+            mul_unary_tile(j, qk_scale_bits);
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t s = 0; s < n; ++s) {
-            pack_tile(s, snew_cb(t0 + s));
-        }
+        constexpr uint32_t unused_o = cb_outg;  // stub: a dropped repetition's o row goes to the gated-norm output CB
+                                                // (idle until the tail) and is popped at once
+        const uint32_t o_cb = (fin || pr) ? cb_osend : unused_o;
+        cb_reserve(o_cb, head_tiles);
+        pack_n(o_cb, head_tiles);
+        cb_push(o_cb, head_tiles);
         tile_regs_release();
-    }
-    snew_push();
-    if (last) {
-        cb_pop(cb_kcol, head_tiles);
-    }
-    cb_pop(cb_deltab, head_tiles);
-    state_pop();
-    cb_pop(cb_decay, 1);
-    cb_pop(cb_beta, 1);
-    cb_pop(cb_mask, 1);
-
-    snew_wait();
-    cfg_mm(cb_qrow, cb_snew);
-    pack_reconfig_data_format(cb_osend);
-    tile_regs_acquire();
-    mm_readout();
-    binop_with_scalar_tile_init();
-    for (uint32_t j = 0; j < head_tiles; ++j) {
-        mul_unary_tile(j, qk_scale_bits);
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    cb_reserve(cb_osend, head_tiles);
-    pack_n(cb_osend, head_tiles);
-    cb_push(cb_osend, head_tiles);
-    tile_regs_release();
-    snew_to_outs();
-    if (last) {
-        cb_pop(cb_qrow, head_tiles);
-    }
+        if (fin || snap_on) {
+            snew_to_outs();
+        } else {
+            snew_drop();
+            if constexpr (!pr) {  // (G-A0b: the writer pops every repetition's o row)
+                cb_wait(o_cb, head_tiles);
+                cb_pop(o_cb, head_tiles);
+            }
+        }
+        if (last && fin) {
+            cb_pop(cb_qrow, head_tiles);
+        }
+    }  // the stub's repetitions (a plain block when GDN_ROWS_STUB is 1)
 }
 
 // L-C (GDN_EARLY_SIG = N > 0): the sigmoid of the first N z tiles is computed at kernel start (the reader pushes z

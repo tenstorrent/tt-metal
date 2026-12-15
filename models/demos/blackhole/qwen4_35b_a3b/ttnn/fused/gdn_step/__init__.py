@@ -16,6 +16,7 @@ kernel's arithmetic in torch.
 
 from __future__ import annotations
 
+import math
 import os
 
 import torch
@@ -145,6 +146,93 @@ def state_allocs(depth_in: int):
     if OUT_SPLIT:
         allocs.append(((CB_SNEW_B, CB_OUTS_B), OUT_SPLIT * DEPTH_OUT))
     return allocs
+
+
+ROWS_STUB_ENV = "QWEN4_GDN_ROWS_STUB"
+
+
+def rows_stub() -> int:
+    """G-A0 timing stub (default 1 = off, the kernels are compiled exactly as before): ``QWEN4_GDN_ROWS_STUB=R`` (2..8) runs the recurrence of every item R times on the L1-resident state
+    (same inputs every time: NOT chained, the numbers are those of one row, the time that of R rows).  Needs one item per core (rows <= 8 at 8 heads) and ``QWEN4_GDN_DEPTH_IN_ITEMS=1`` +
+    ``QWEN4_GDN_DEPTH_OUT=1`` (every state CB one item deep, so the extra push / pop cycles wrap the CB pointers exactly); ``run`` refuses anything else.
+    """
+    n = int(os.environ.get(ROWS_STUB_ENV, "1"))
+    if not 1 <= n <= 8:
+        raise ValueError(f"{ROWS_STUB_ENV} is the repetition count of the G-A0 stub, 1..8, got {n}")
+    return n
+
+
+def check_rows_stub(stub: int, max_items: int, snap_only: bool = False) -> None:
+    """``snap_only`` (G-A0b V1: every repetition hands its state to the writer, so snew and outs advance together): the output CBs may be two items deep."""
+    depth_out_ok = DEPTH_OUT == 1 or (snap_only and DEPTH_OUT in (1, 2))
+    if stub > 1 and not (max_items == 1 and depth_out_ok and depth_in_items_enabled()):
+        raise ValueError(
+            f"{ROWS_STUB_ENV}={stub} needs one item per core (got {max_items}), QWEN4_GDN_DEPTH_OUT=1 (got {DEPTH_OUT}) and QWEN4_GDN_DEPTH_IN_ITEMS=1"
+        )
+
+
+ROWS_FULL_ENV = "QWEN4_GDN_ROWS_FULL"
+ROWS_REPLAY_ENV = "QWEN4_GDN_ROWS_REPLAY"
+FULL_PER_ROW, FULL_REC, FULL_SNAP = 1, 2, 4
+REC_PAGE_BYTES = 1088  # one pending record: k row (4 tiles x 2 face halves x 64 B) | u row (512 B) | g (64 B)
+REC_PAGE_ELEMS = REC_PAGE_BYTES // 4
+CB_RK, CB_RU, CB_REC = (
+    35,
+    36,
+    37,
+)  # G-A0b: replay k / u row tiles (reader -> compute, fp32 x 4 each), record out (compute -> writer, fp32 x 9)
+REC_TILES = 9
+
+
+def rows_full() -> tuple[int, int]:
+    """G-A0b (default (0, 0) = off, the kernels are compiled exactly as before).  ``QWEN4_GDN_ROWS_FULL`` bits (all need ``QWEN4_GDN_ROWS_STUB=R`` >= 2, R rows per lane at projection tile row
+    lane * R + j): 1 = per-row work (the reader builds R decay / beta / mask tiles per item from the all-row gate tiles, the writer merges the R o rows and writes the B * R gated rows),
+    2 = + the V2 pending record of every row (k_j, u_j, g_j: ``REC_PAGE_BYTES`` to the ``rec`` tensor), 4 = + the V1 snapshot: the state after every row but the last goes to its own
+    state-shaped tensor (``snaps``).  ``QWEN4_GDN_ROWS_REPLAY=P`` (0..7, needs bit 1 and the ``rec`` tensor): P V2 replay passes (k^T + the state update pass from a record) before the rows.
+    Still timing: every row and every replay pass starts from the same S_0 (not chained)."""
+    full, replay = int(os.environ.get(ROWS_FULL_ENV, "0")), int(os.environ.get(ROWS_REPLAY_ENV, "0"))
+    if not 0 <= full <= 7 or (full & (FULL_REC | FULL_SNAP) and not full & FULL_PER_ROW):
+        raise ValueError(
+            f"{ROWS_FULL_ENV} is a bitmask 0..7 (1 per-row, 2 records, 4 snapshots; 2 and 4 need 1), got {full}"
+        )
+    if not 0 <= replay <= 7 or (replay and not full & FULL_PER_ROW):
+        raise ValueError(f"{ROWS_REPLAY_ENV} is 0..7 and needs {ROWS_FULL_ENV} bit 1, got {replay}")
+    return full, replay
+
+
+def check_rows_full(
+    stub: int, full: int, replay: int, lanes: int, projection_rows: int, max_items: int, rec, snaps, recurrent
+) -> None:
+    """The G-A0b host contract: R >= 2, B * R rows in one tile, one item per core, the replay reads records that an earlier round wrote (P < R), the tensors the bits need."""
+    if not full:
+        return
+    if stub < 2:
+        raise ValueError(f"{ROWS_FULL_ENV} needs {ROWS_STUB_ENV}=R >= 2")
+    if projection_rows != lanes * stub or projection_rows > fp.TILE:
+        raise ValueError(
+            f"G-A0b: {lanes} lanes x {stub} rows = {lanes * stub} rows must equal the projection rows {projection_rows} and fit one tile ({fp.TILE})"
+        )
+    if replay >= stub:
+        raise ValueError(
+            f"{ROWS_REPLAY_ENV}={replay}: the replay reads the first P records of the previous round, P < R = {stub}"
+        )
+    if max_items != 1:
+        raise ValueError(f"G-A0b needs one item per core, got {max_items}")
+    if full & FULL_REC or replay:
+        if (
+            rec is None
+            or rec.dtype != FP32
+            or tuple(rec.shape)[-1] != REC_PAGE_ELEMS
+            or math.prod(tuple(rec.shape)[:-1]) < lanes * HEADS * stub
+        ):
+            raise ValueError(
+                f"G-A0b records: a [>= {lanes * HEADS * stub}, 1, 1, {REC_PAGE_ELEMS}] fp32 ROW_MAJOR tensor (rec) is required"
+            )
+    if full & FULL_SNAP:
+        if snaps is None or len(snaps) != stub - 1:
+            raise ValueError(f"G-A0b snapshots: {stub - 1} state-shaped tensors (snaps) are required")
+        for snap in snaps:
+            check_state_out(recurrent, snap)
 
 
 EARLY_SIG_ENV = "QWEN4_GDN_EARLY_SIG"
@@ -439,6 +527,8 @@ def run(
     in_row_base=None,
     out_row_base=None,
     packed_taps=None,
+    rec=None,
+    snaps=None,
 ):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
@@ -449,10 +539,22 @@ def run(
     of the same layout that receives the NEW state; ``recurrent`` is then only read (not updated in place).  ``in_row_base`` / ``out_row_base`` (L-B; give either or both):
     lane L reads projection tile row L + in_row_base and writes its gated row to out tile row L + out_row_base (default 0); ``out`` keeps every other row.
     ``packed_taps`` (E1, only with ``QWEN4_GDN_TAPS_PACKED=1``): ``pack_taps(taps)`` made once at load; default = built at the first call and cached (do not let that call be inside a trace capture).
+    ``rec`` / ``snaps`` (G-A0b, ``QWEN4_GDN_ROWS_FULL`` / ``QWEN4_GDN_ROWS_REPLAY`` only): the V2 record buffer and the V1 snapshot tensors (see ``rows_full``); then ``projected`` / ``out`` / the ring
+    tensors have B * R rows (R = ``QWEN4_GDN_ROWS_STUB``, tile row lane * R + j) and the state has B lanes.
     """
 
     if rows is None:
         rows = fp.rows_of(projected)
+    stub = rows_stub()
+    full, replay = rows_full()
+    projection_rows, width = rows, (stub if full else 1)
+    use_rec = bool(full & FULL_REC or replay)
+    if full:  # G-A0b: R rows per lane share one lane's state
+        if rows % stub:
+            raise ValueError(f"G-A0b: {rows} projection rows are not a multiple of R = {stub}")
+        rows //= stub
+        if in_row_base or out_row_base:
+            raise ValueError("G-A0b does not combine with the row bases (L-B)")
     if fp.tile_width_of(projected) != PROJECTION_WIDTH:
         raise ValueError(f"gdn_step projection width must be {PROJECTION_WIDTH}, got {projected.shape[-1]}")
     head_major = tuple(recurrent.shape) == (HEADS, rows, HEAD_DIM, HEAD_DIM)
@@ -501,6 +603,8 @@ def run(
     reader_cta = [rows]
     for tensor in (projected, *older, *taps, constants, norm, recurrent, newest):
         reader_cta.extend(fp.accessor_args(tensor))
+    if use_rec:
+        reader_cta.extend(fp.accessor_args(rec))
     reader_addrs = [
         projected.buffer_address(),
         *(t.buffer_address() for t in older),
@@ -511,6 +615,8 @@ def run(
         newest.buffer_address(),
     ]
     writer_cta = [rows, *fp.accessor_args(recurrent), *fp.accessor_args(out)]
+    if use_rec:
+        writer_cta.extend(fp.accessor_args(rec))
     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
     out_defines, reader_state_out, writer_state_out = [], [], []
     if (
@@ -524,6 +630,12 @@ def run(
     ):  # L-B: reader arg after the state_out one, writer arg after the state_out one (kernels: GDN_ROW_BASES)
         out_defines.append(("GDN_ROW_BASES", "1"))
         reader_row_base, writer_row_base = [in_row_base], [out_row_base]
+    reader_rec = (
+        [rec.buffer_address()] if use_rec else []
+    )  # G-A0b: after the row base, in the reader and the writer; then the V1 snapshot addresses (both: the reader writes the OUT_SPLIT tail)
+    snap_addrs = [s.buffer_address() for s in snaps] if full & FULL_SNAP else []
+    writer_rec = reader_rec + snap_addrs
+    reader_rec = reader_rec + snap_addrs
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
     head_defines = [("GDN_VALUE_HEADS", str(HEADS)), ("GDN_QK_HEADS", str(QK_HEADS))]
@@ -577,12 +689,31 @@ def run(
         head_defines.append(("GDN_TRACE", "1"))
     if int(os.environ.get("QWEN4_GDN_ABLATE", "0")):  # perf ablation bitmask, see kernels/reader.cpp
         head_defines.append(("GDN_ABLATE", os.environ["QWEN4_GDN_ABLATE"]))
+    check_rows_stub(stub, max(w.count for w in work), snap_only=bool(full & FULL_SNAP) and not replay)
+    check_rows_full(stub, full, replay, rows, projection_rows, max(w.count for w in work), rec, snaps, recurrent)
+    if stub > 1:  # G-A0 timing stub: the compute kernel only reads it (G-A0b: the reader and writer too)
+        head_defines.append(("GDN_ROWS_STUB", str(stub)))
+    if full:
+        head_defines.append(("GDN_ROWS_FULL", str(full)))
+    if replay:
+        head_defines.append(("GDN_ROWS_REPLAY", str(replay)))
+    if use_rec:
+        head_defines.append(("GDN_ROWS_REC", "1"))
+    if full & FULL_SNAP:
+        head_defines.append(("GDN_ROWS_SNAP", "1"))
     cbs = [
         fp.cb_descriptor(index, dtype, TAP_PIECE_BYTES, TAP_IMAGE_PAGES, cores)
         if taps_packed and index == CB_TAPS
         else fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
         for index, dtype, pages in CBS
     ]
+    if replay:  # G-A0b V2 read side: the record's k / u row tiles
+        cbs += [
+            fp.cb_descriptor(CB_RK, FP32, fp.TILE_BYTES[FP32], 4, cores),
+            fp.cb_descriptor(CB_RU, FP32, fp.TILE_BYTES[FP32], 4, cores),
+        ]
+    if full & FULL_REC:  # G-A0b V2 record out: k rows, u rows, g tile
+        cbs.append(fp.cb_descriptor(CB_REC, FP32, fp.TILE_BYTES[FP32], REC_TILES, cores))
     early_sig = early_sig_tiles()
     if early_sig:  # L-C: kernels read GDN_EARLY_SIG (reader: z first; compute: sigmoid at start into CB_SIGE)
         head_defines.append(("GDN_EARLY_SIG", str(early_sig)))
@@ -614,7 +745,10 @@ def run(
         cores,
         reader_cta,
         [
-            (w.core, [*reader_addrs, w.count, write_flags(w), *reader_state_out, *reader_row_base, *pairs(w)])
+            (
+                w.core,
+                [*reader_addrs, w.count, write_flags(w), *reader_state_out, *reader_row_base, *reader_rec, *pairs(w)],
+            )
             for w in work
         ],
         defines=reader_defines,
@@ -623,14 +757,18 @@ def run(
         WRITER,
         cores,
         writer_cta,
-        [(w.core, [*writer_addrs, *writer_state_out, *writer_row_base, w.count, *pairs(w)]) for w in work],
+        [(w.core, [*writer_addrs, *writer_state_out, *writer_row_base, *writer_rec, w.count, *pairs(w)]) for w in work],
         defines=[*defines, *head_defines, *out_defines],
     )
     compute = fp.compute_kernel(
         COMPUTE,
         cores,
         [],
-        [(w.core, [w.count, items[w.start][0], items[w.start + w.count - 1][0]]) for w in work],
+        # (the SiLU rows of a core's lanes: G-A0b spreads each lane over its R tile rows)
+        [
+            (w.core, [w.count, items[w.start][0] * width, items[w.start + w.count - 1][0] * width + width - 1])
+            for w in work
+        ],
         defines=[*defines, *head_defines[2:]],
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
@@ -646,6 +784,8 @@ def run(
         recurrent,
         newest,
         *([recurrent_out] if recurrent_out is not None else []),
+        *([rec] if use_rec else []),
+        *(snaps if full & FULL_SNAP else []),
     ]
     fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))
     return out
