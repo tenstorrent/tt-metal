@@ -27,6 +27,7 @@ namespace ckernel::sfpu {
 //   = (0x548c2b4b/256.0 - i * 1.0/3.0/256.0) + 2^23
 //
 // Then a left shift by 8 restores the integer result.
+constexpr int CBRT_SCALE_LOG2 = 8;
 
 // 16-bit Dest: two Dest rows a pass, interleaved statement by statement so that no SFPMAD result is
 // read by the very next instruction. d is computed as (x*y)*y to fit the eight LRegs.
@@ -42,8 +43,8 @@ inline void _calculate_cube_root_bf16_(const sfpi::vFloat negative_third_256, co
         sfpi::vFloat y1 = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(x1), sfpi::RoundMode::Nearest);
         y0 = y0 * negative_third_256 + magic;
         y1 = y1 * negative_third_256 + magic;
-        y0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y0) << 8);
-        y1 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y1) << 8);
+        y0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y0) << CBRT_SCALE_LOG2);
+        y1 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y1) << CBRT_SCALE_LOG2);
         sfpi::vFloat d0 = x0 * y0;
         sfpi::vFloat d1 = x1 * y1;
         d0 = d0 * y0;
@@ -83,8 +84,8 @@ inline void _calculate_cube_root_fp32_(const sfpi::vFloat negative_third_256, co
         sfpi::vFloat y1 = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(x1), sfpi::RoundMode::Nearest);
         y0 = y0 * negative_third_256 + magic;
         y1 = y1 * negative_third_256 + magic;
-        y0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y0) << 8);
-        y1 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y1) << 8);
+        y0 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y0) << CBRT_SCALE_LOG2);
+        y1 = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(y1) << CBRT_SCALE_LOG2);
         sfpi::vFloat t0 = y0 * y0;
         sfpi::vFloat t1 = y1 * y1;
         x0 = x0 * y0;
@@ -108,8 +109,8 @@ inline void _calculate_cube_root_fp32_(const sfpi::vFloat negative_third_256, co
         y0 = x0 * y0 - 1.0f;
         y1 = x1 * y1 - 1.0f;
         // One copy of -1/3 a row: the SFPMAD after a single SFPDIVP2 would wait for its result.
-        t0 = sfpi::addexp(negative_third_256, 8);
-        t1 = sfpi::addexp(negative_third_256, 8);
+        t0 = sfpi::addexp(negative_third_256, CBRT_SCALE_LOG2);
+        t1 = sfpi::addexp(negative_third_256, CBRT_SCALE_LOG2);
         y0 = y0 * t0 + 1.0f;
         y1 = y1 * t1 + 1.0f;
         y0 = y0 * y0;
