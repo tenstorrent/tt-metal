@@ -62,11 +62,68 @@ def test_predicate_rejects_only_32x16(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+_GUARD = re.compile(
+    r"^\s*LLK_ASSERT\(\s*is_unpack_A_row_acc_to_dest_supported\(\s*BType == BroadcastType::ROW,\s*acc_to_dest,\s*tensor_shape\)",
+    re.M,
+)
+
+
+def _live_source(text):
+    """The source without comments and without `#if 0` branches."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+    kept, stack = [], []  # one [is_if_0, dead] entry per open conditional
+    for line in text.splitlines():
+        directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if directive:
+            kind, rest = directive.groups()
+            if kind in ("if", "ifdef", "ifndef"):
+                zero = kind == "if" and rest.strip() == "0"
+                stack.append([zero, zero])
+            elif kind == "else" and stack and stack[-1][0]:
+                stack[-1][1] = not stack[-1][1]
+            elif kind == "elif" and stack and stack[-1][0]:
+                stack[-1][1] = False
+            elif kind == "endif" and stack:
+                stack.pop()
+        elif not any(dead for _, dead in stack):
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _init_asserts_guard(header):
+    init = header[header.index("inline void _llk_unpack_A_init_(") :]
+    init = _live_source(init[: init.index("\n}\n") + 2])
+    return bool(_GUARD.search(init))
+
+
+_ACTIVE = '    LLK_ASSERT(\n        is_unpack_A_row_acc_to_dest_supported(BType == BroadcastType::ROW, acc_to_dest, tensor_shape),\n        "msg");\n'
+
+
+def _init_with(body):
+    return f"inline void _llk_unpack_A_init_(\n    int x)\n{{\n{body}}}\n"
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (_ACTIVE, True),
+        ("    // " + _ACTIVE.replace("\n", "\n    // ", 2), False),
+        ("    /*\n" + _ACTIVE + "    */\n", False),
+        ("#if 0\n" + _ACTIVE + "#endif\n", False),
+        ("#if 0\n#else\n" + _ACTIVE + "#endif\n", True),
+        (
+            '    const char* s = "LLK_ASSERT(is_unpack_A_row_acc_to_dest_supported(BType == BroadcastType::ROW, acc_to_dest, tensor_shape)";\n',
+            False,
+        ),
+    ],
+    ids=["active", "line_comment", "block_comment", "if_0", "if_0_else", "in_string"],
+)
+def test_guard_matcher_controls(body, expected):
+    assert _init_asserts_guard(_init_with(body)) is expected
+
+
 def test_wh_unpack_A_init_asserts_predicate():
     header = (_LLK / "tt_llk_wormhole_b0/llk_lib/llk_unpack_A.h").read_text()
-    init = header[header.index("inline void _llk_unpack_A_init_(") :]
-    init = init[: init.index("\n}\n")]
-    assert re.search(
-        r"LLK_ASSERT\(\s*is_unpack_A_row_acc_to_dest_supported\(\s*BType == BroadcastType::ROW,\s*acc_to_dest,\s*tensor_shape\)",
-        init,
+    assert _init_asserts_guard(
+        header
     ), "WH _llk_unpack_A_init_ no longer asserts is_unpack_A_row_acc_to_dest_supported"
