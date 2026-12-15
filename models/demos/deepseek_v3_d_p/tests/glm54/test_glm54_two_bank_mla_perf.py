@@ -4,7 +4,9 @@
 """Time one GLM-5.4 pass-2 attention layer on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
 Each full layer builds a joint list. Only the first starts the chunk.
-Shared layers reuse the list and the rows sent ahead by the full layer.
+Both shared roles reuse the list and incoming prefix. Only shared_presend
+overlaps attention with sending the next shared layer its prefix.
+The shared_presend timings are informational until calibrated.
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
 Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
@@ -23,12 +25,12 @@ from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     CAPTURE_MODEL,
-    GATED_SCENARIOS,
     KV_FORMAT,
-    LOOP_PAIRS,
+    LOOP_GROUPS,
     PRIOR_KV,
     PRIOR_SCENARIO,
     ROLES,
+    SHARED_ROLES,
     TwoBankSparseSdpaPerfCase,
     _mesh_params,
     build_two_bank_sparse_sdpa_perf_case,
@@ -52,19 +54,19 @@ from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_powe
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
-CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ("first_full", "shared", "full")}
+CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Each row lists (untraced, traced) in ms for warm/long or 64k/512k on a 14 kW Galaxy.
 _TARGETS_MS = {
     "Galaxy": {
         CASE["first_full"]: (5.237, 1.871, 5.266, 1.961),
-        CASE["shared"]: (2.209, 1.122, 2.193, 1.074),
+        CASE["shared_last"]: (2.209, 1.122, 2.193, 1.074),
     },
 }
 # Traced targets that missed in CI run 49376222923 use the midpoint of the extremes across CI and five local runs.
-# Skip the untraced L42 shared target at 512k because the runs differed by 10.7%.
+# Skip the untraced L42 shared_last target at 512k because the runs differed by 10.7%.
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (5.28, 1.917, 5.652, 2.282), "L42-max": (5.455, 2.072, 7.006, 3.574)},
-    CASE["shared"]: {"L58-median": (2.157, 1.079, 2.194, 1.07), "L42-max": (2.188, 1.072, None, 1.148)},
+    CASE["shared_last"]: {"L58-median": (2.157, 1.079, 2.194, 1.07), "L42-max": (2.188, 1.072, None, 1.148)},
     CASE["full"]: {"L58-median": (2.933, 1.555, 3.265, 1.936), "L42-max": (3.038, 1.716, 4.584, 3.202)},
 }
 PERF_TARGETS_MS = {
@@ -144,7 +146,6 @@ def _measure_and_report(
 
     With ``free_stage=False``, the caller retains the stage for decoder timing and frees it afterward.
     """
-    gated = scenario in GATED_SCENARIOS
     storage = stage.cache.storage
     groups = {role: stage.timed_group if role == "full" else 0 for role in roles}
     distinct = {group: stage.distinct_rows_chip0(group) for group in set(groups.values())}
@@ -197,7 +198,7 @@ def _measure_and_report(
                     "target_ms": target,
                     "margin_pct": margin * 100.0,
                     "within_band": target is not None and band_failure(mode, measured_ms, target, margin) is None,
-                    "gated": gated,
+                    "gated": target is not None,
                     "trace_pcc": pcc[role],
                 },
             )
@@ -218,7 +219,7 @@ def _measure_and_report(
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, layer, data):
-    """Time the first full and shared roles on captured inputs."""
+    """Time the first full and both shared roles on captured inputs."""
     real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
@@ -236,7 +237,10 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
         stage,
         prior=prior,
         scenario=f"real_{layer}_{data}",
-        weights={"first_full": "pretrained", "shared": "random, reusing a pretrained full layer's top-k"},
+        weights={
+            "first_full": "pretrained",
+            **dict.fromkeys(SHARED_ROLES, "random, reusing a pretrained full layer's top-k"),
+        },
     )
 
 
@@ -264,7 +268,7 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer
         prior,
         real_data=real_data_for(CAPTURE_MODEL, "L58-median"),
         second_real_data=real_data,
-        layer_ids=(1, 2, real_data.layer, real_data.layer + 1),
+        groups=((1, 2), (real_data.layer, real_data.layer + 1)),
     )
     _measure_and_report(
         mesh_device,
@@ -298,10 +302,8 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
 
 
 def _measure_1m(mesh_device, device_params, layer=None):
-    """Time L26, L27 and L30 with separate top-k sets for the two groups."""
-    stage = build_two_bank_sparse_sdpa_perf_case(
-        mesh_device, GLM_1M_START, staged_topk_layer=layer, layer_ids=LOOP_PAIRS
-    )
+    """Time L26, L27 with and without a pre-send to L28, and L30 in the next group."""
+    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=LOOP_GROUPS)
     roles = (*ROLES, "full")
     weights = "random" if layer is None else "random, staged real GLM-5.3 top-k"
     _measure_and_report(

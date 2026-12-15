@@ -75,7 +75,9 @@ def _dense_reference(stage, layer, q_copy):
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
 def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params, layer, presend):
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
+    stage = build_two_bank_sparse_sdpa_perf_case(
+        mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
+    )
     recorded = _attention_outputs(stage, presend)
     failures = []
     refs = {}
@@ -148,7 +150,9 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
     require_high_power("GLM-5.4 two-bank dispatch perf")
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
+    stage = build_two_bank_sparse_sdpa_perf_case(
+        mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
+    )
     first = LOOP_LAYERS[0]
     free(stage.forward(first))  # Build the joint list and record dispatches.
     ttnn.synchronize_device(mesh_device)

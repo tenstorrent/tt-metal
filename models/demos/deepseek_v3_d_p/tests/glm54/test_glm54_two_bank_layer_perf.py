@@ -7,7 +7,13 @@ Full layers use GLM-5.3 weights, captured inputs and pass-1 top-k. The shared la
 reuses the full layer's input and indices. Its random weights can change MoE routing,
 so its timing may differ from a trained model.
 
-Both L58 (median) and L42 (max) have timing targets at 64k and 512k.
+Run locally on a high-power 8x4 Galaxy with the GLM-5.3 checkpoint, prefill
+weight cache and prompt captures mounted. For example, from the repo root
+
+    MESH_DEVICE=TG python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_layer_perf.py -s
+
+Both L58 (median) and L42 (max) have timing targets at 64k and 512k for
+first_full, shared_last and full. Report shared_presend until calibrated.
 """
 
 import os
@@ -23,8 +29,9 @@ from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank_mla_perf impor
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import (
     CACHE_LAYERS,
     CAPTURE_MODEL,
-    GATED_SCENARIOS,
     KV_FORMAT,
+    ROLES,
+    SHARED_ROLES,
     SP_AXIS,
     TP_AXIS,
     _mesh_params,
@@ -53,13 +60,13 @@ from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_powe
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 NUM_LINKS = 2
-LAYER_CASE = {role: f"glm_5_4-two_bank_layer_{role}" for role in ("first_full", "shared", "full")}
-# Mean ms over two 14 kW runs, except three for shared L58 512k untraced.
+LAYER_CASE = {role: f"glm_5_4-two_bank_layer_{role}" for role in (*ROLES, "full")}
+# Mean ms over two 14 kW runs, except three for shared_last L58 512k untraced.
 # Order: 64k untraced, 64k traced, 512k untraced, 512k traced.
 # Only some targets were measured after switching bank A to captured data.
 _REAL_TARGETS_MS = {
     LAYER_CASE["first_full"]: {"L58-median": (6.773, 3.485, 7.341, 3.928), "L42-max": (6.992, 3.441, 8.787, 5.365)},
-    LAYER_CASE["shared"]: {"L58-median": (3.861, 2.755, 5.115, 3.83), "L42-max": (3.982, 2.851, 4.408, 3.268)},
+    LAYER_CASE["shared_last"]: {"L58-median": (3.861, 2.755, 5.115, 3.83), "L42-max": (3.982, 2.851, 4.408, 3.268)},
     LAYER_CASE["full"]: {"L58-median": (4.37, 3.083, 4.946, 3.577), "L42-max": (4.505, 3.04, 6.37, 5.071)},
 }
 PERF_TARGETS_MS = {
@@ -139,7 +146,6 @@ def two_bank_block_factory(kinds: dict):
 
 def _report_layer_roles(mesh_device, device_params, stage, *, roles, scenario, prior, weights, distinct):
     """Time each decoder role and check its targets."""
-    gated = scenario in GATED_SCENARIOS
     failures = []
     for role in roles:
         step = stage.role_steps(role, "layer")
@@ -174,7 +180,7 @@ def _report_layer_roles(mesh_device, device_params, stage, *, roles, scenario, p
                     "target_ms": target,
                     "margin_pct": margin * 100.0,
                     "within_band": target is not None and band_failure(mode, measured_ms, target, margin) is None,
-                    "gated": gated,
+                    "gated": target is not None,
                     "trace_pcc": pcc,
                 },
             )
@@ -207,14 +213,14 @@ def _setup(request, mesh_device, layer, data):
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_layer_first_full_and_shared_perf(request, mesh_device, device_params, layer, data):
-    """Time the first full block and its shared successor separately."""
+    """Time the first full block and its shared successor with and without a pre-send."""
     real_data = _setup(request, mesh_device, layer, data)
     prior = REAL_DATA_CASES[data]
     stage = build_two_bank_sparse_sdpa_perf_case(
         mesh_device,
         prior,
         real_data=real_data,
-        layer_ids=(real_data.layer, real_data.layer + 1),
+        groups=((real_data.layer, real_data.layer + 1, real_data.layer + 2),),
         layer_factory=two_bank_block_factory({real_data.layer: "pretrained", real_data.layer + 1: "random"}),
         raw_input=True,
     )
@@ -224,10 +230,13 @@ def test_glm54_two_bank_layer_first_full_and_shared_perf(request, mesh_device, d
         mesh_device,
         device_params,
         stage,
-        roles=("first_full", "shared"),
+        roles=ROLES,
         scenario=f"real_{layer}_{data}",
         prior=prior,
-        weights={"first_full": "pretrained", "shared": "random (MoE routes unlike the trained router)"},
+        weights={
+            "first_full": "pretrained",
+            **dict.fromkeys(SHARED_ROLES, "random (MoE routes unlike the trained router)"),
+        },
         distinct=distinct,
     )
     stage.free()
@@ -250,7 +259,7 @@ def test_glm54_two_bank_layer_full_perf(request, mesh_device, device_params, lay
         prior,
         real_data=first_data,
         second_real_data=real_data,
-        layer_ids=(1, 2, real_data.layer, real_data.layer + 1),
+        groups=((1, 2), (real_data.layer, real_data.layer + 1)),
         layer_factory=two_bank_block_factory({real_data.layer: "pretrained"}),
         raw_input=True,
     )

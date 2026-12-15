@@ -54,7 +54,7 @@ on:
       glm54_perf_suite:
         type: boolean
         default: false
-        description: "GLM-5.4 > glm54_perf_suite (two-bank MLA, layer, joint list, dispatch and damp gate perf)"
+        description: "GLM-5.4 > glm54_perf_suite (two-bank MLA, joint list, dispatch and damp gate perf)"
       minimax_m3:
         type: boolean
         default: false

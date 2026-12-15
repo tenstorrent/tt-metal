@@ -1068,23 +1068,19 @@
   budget_type: demo
   sp_config: sc1
 
-# GLM-5.4 two-bank (loop pass 2) perf on a 14 kW Galaxy, as the GLM-5.3 sparse MLA perf leg: the two-bank MLA and
-# decoder layer (first full, shared, and the full layer of the second top-k group) at warm and long and on the real
-# prompt (L58 median, L42 max, 64K-512K; 64K and 512K gated), the joint list and window ring host time, the damp gate,
-# and the two-bank dispatch + attention steps at the 1M request on real GLM-5.3 top-k (L14, L62) against their
-# ceilings. GLM-5.3 supplies the weights and captures. Only GLM-5.4 is timed.
-- name: "(GLM-5.4-744B) two-bank MLA + layer perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
+# GLM-5.4 loop pass 2 on a 14 kW Galaxy. Time MLA for both full roles and shared layers
+# with and without a pre-send. GLM-5.3 supplies weights and captures (L58 median, L42 max)
+# at 64K-512K and staged 1M top-k (L14, L62) for dispatch. Decoder block timing stays local.
+- name: "(GLM-5.4-744B) two-bank MLA perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
     export LOGURU_LEVEL=ERROR
     export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
-    export TT_GLM53_PREFILL_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill
     export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_mla_perf.py -vvv --tb=short || exit $?
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_layer_perf.py -vvv --tb=short || exit $?
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_index_perf.py models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate_perf.py -vvv --tb=short || exit $?
       # (the staged 1M top-k must be there: both layers must run, none skip)
       set -o pipefail  # (pytest | tee keeps the pytest status)
@@ -1092,7 +1088,7 @@
       grep -qE "(^|[^0-9])2 passed" /tmp/glm54_dispatch_perf.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_dispatch_perf.out || exit 1
     '
   test_type: glm54_perf_suite
-  test_tags: [glm_5_4, mla, block, sparse_kv_dispatch]
+  test_tags: [glm_5_4, mla, sparse_kv_dispatch]
   test_group: module
   skus:
     bh_sc1_high_power:
