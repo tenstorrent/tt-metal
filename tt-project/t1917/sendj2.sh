@@ -10,6 +10,7 @@ now() { TZ=America/Los_Angeles date '+%H:%M:%S PST'; }
 clear_read() {  # 0: the broker answered and lists no job of task 1916; 1: it lists one; 2: no answer
   local o; o=$(timeout 25 ssh -o BatchMode=yes -o ConnectTimeout=12 $BOX "tt-device-mcp status" 2> /dev/null) || return 2
   [ -n "$o" ] || return 2
+  o=${o%%RECENT*}   # only the RUNNING and QUEUED parts: a finished job in RECENT kept this at 1 for 20 min (run 7547)
   case $o in */t1916/*) return 1 ;; esac
   return 0
 }

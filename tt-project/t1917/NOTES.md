@@ -318,3 +318,23 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   paths); `$Q/in/cpu-fl107/forward00.pt` must not exist until all four forwards do (drive1917.py loads
   four); the forward-1 row against R4 fp32's forward00.pt needs a `--cond-rows` option in cmpcpu1917.py
   (no final-latent file yet; do not break watchr3.sh's use of it at about 18:10 PST).
+
+## 16:41 PST 12-14: run 7547, the j2 sender's fault, new detached jobs, the compare for R4
+
+- The j2 sender of run 7531 never sent: `clear_read` in sendj2.sh matched `/t1916/` in the RECENT part of the
+  broker's status (finished job 381), so j2a and j2b waited from 15:47 to 16:37 PST for nothing. Fix: only the
+  RUNNING and QUEUED parts are read (`o=${o%%RECENT*}`). The old sender and reader were stopped by their rc paths.
+- Jobs of this run (logs and rc in `tt-project/state/runs/7547/`; they outlive the run):
+  `t1917-j2s` (sendj2.sh: j2a sent 16:37:24 PST behind 4 queued jobs of others, then j2b),
+  `t1917-j2r` (readj2.sh with RC of this run: rows of j2 to `/home/smarton/fasth3/private/t1917/j2/`, ROWS notes),
+  `t1917-r4a` (sendr4.sh: waits for t1917-j2s.rc, then sends r4a = fl107 fl2v free, video shift 6, to yyz2-d30u08;
+  its inputs are in `$Q/in/fl/`, out `$Q/out/r4a/free-fl2v.pt`),
+  `t1917-mir-r3b2`, `t1917-mir-r42` (state mirrors), `t1917-r4-bf16` (remote, yyz2-c31u02: R4's half-precision twin).
+- `cmpcpu1917.py` now takes `--cond-rows <N|dev>` and runs without `--half` (device rows against fp32 only).
+  Staged on yyz2-d30u08 as `$Q/bin/cmpcpu1917-b.py` (the old `cmpcpu1917.py` there is what watchr3.sh calls: left as is).
+  Test on j1: same cells as before (forward 1 fed-in 0.8459/0.557, condition rows 2016).
+- Next: `watchr4.sh` (waits for `mirror/r4-fp32/forward00.pt` and `$Q/out/r4a/free-fl2v.pt`, copies forward00.pt to
+  yyz2-d30u08 `$Q/in/r4cmp/`, runs `cmpcpu1917-b.py --ref in/r4cmp --dev out/r4a/free-fl2v.pt --cond-rows dev`,
+  writes `/home/smarton/fasth3/private/t1917/r4-forward1.txt`, posts the ROWS note). Never put forward00.pt into
+  `$Q/in/cpu-fl107/` before all four forwards exist (drive1917.py would try to load four).
+- After each device job: `bin/fasth3-box-hours add yyz2-d30u08 1917 <seconds> <what>` (j2a, j2b, r4a: not yet added).
