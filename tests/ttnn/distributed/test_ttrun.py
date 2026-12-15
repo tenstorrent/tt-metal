@@ -900,6 +900,26 @@ class TestLegacyFlow:
             # Dry-run should succeed
             assert result.exit_code == 0
 
+    @pytest.mark.parametrize("ttrun_args, unbound", [([], False), (["--rank-cpu-binding", "none"], True)])
+    def test_legacy_flow_keeps_its_own_binding_unless_told(self, runner, sample_rank_binding_yaml, ttrun_args, unbound):
+        """A --rank-binding run's own rankfile binds its ranks: tt-run adds --bind-to none only when asked to."""
+        with patch.object(ttrun_module, "print_command") as printed:
+            result = runner.invoke(
+                main,
+                [
+                    "--rank-binding",
+                    str(sample_rank_binding_yaml),
+                    *ttrun_args,
+                    "--mpi-args",
+                    "--rankfile rf",
+                    "--dry-run",
+                    "echo",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        cmd = printed.call_args_list[-1].args[0]
+        assert (("--bind-to", "none") in list(zip(cmd, cmd[1:]))) is unbound
+
     def test_legacy_flow_single_process_works(self, runner, temp_dir):
         """Test legacy flow with single process works (multihost args are safe for single-process)."""
         import subprocess

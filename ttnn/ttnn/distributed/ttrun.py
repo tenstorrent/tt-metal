@@ -1510,7 +1510,7 @@ def resolve_rank_cpu_binding(
     so ranks reach the handshake far apart and time out. Device worker threads keep apart without it, each pinned to
     its device's own block of CPUs. With ``auto`` or ``cores``, a setting that would undo the binding is a warning
     (the run goes on as ``none``) or an error. ``--rank-binding`` runs have no Phase 1 to write each rank's cores,
-    so only ``none`` applies there.
+    so only an explicit ``none`` applies there; unset, they keep the binding their ``--mpi-args`` give.
     """
     if not new_mode:
         if rank_cpu_binding == "cores" or rank_cpu_exclude:
@@ -4564,15 +4564,14 @@ def new_mode_flow(
 @click.option(
     "--rank-cpu-binding",
     type=click.Choice(["auto", "cores", "none"]),
-    default="none",
-    show_default=True,
+    default=None,
     help="With --mesh-graph-descriptor, Phase 1's rankfile can give each rank an equal, contiguous share of its "
     "host's cores, at least 2, and Open MPI binds the rank to them. Ranks run unbound by default: device worker "
     "threads already keep to their own device's CPUs, and binding slows each rank's host-side startup work, which "
     "spreads out when ranks reach the fabric handshake. Binding cannot apply when a host has too few cores per rank, "
     "--mpi-args overrides it (--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. "
-    "none: leave ranks unbound. auto: bind when it can, else warn and leave ranks unbound (--rank-binding runs: "
-    "unbound). cores: bind, else fail.",
+    "none (default): leave ranks unbound. auto: bind when it can, else warn and leave ranks unbound. cores: bind, "
+    "else fail. --rank-binding runs keep whatever binding their --mpi-args give unless none is passed.",
 )
 @click.option(
     "--rank-cpu-exclude",
