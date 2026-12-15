@@ -5945,7 +5945,8 @@ def test_ring_joint_attention_sdpa_concat_heads_and_v_in_row():
 # One case per refusal of output_concat_heads, v_heads_in_row, streaming_fp32_dest and ccl_row_sdpa_start_x: (changes
 # to a valid non-causal MHA call, text of that refusal). "v": "row" passes V and its gathered buffer as
 # [B, 1, N, NH * DH], "row_v_only" only V. "x0": the CCL-row start column, "grid" for one past the SDPA grid,
-# "overlap" for the last all-gather core. "d": the head dim, "chunked": Q half as long as K (chunked prefill),
+# "overlap" for the last all-gather core; "full_height": the SDPA grid takes every core row. "heads": local heads (one
+# MHA head takes the shared-K chain). "d": the head dim, "chunked": Q half as long as K (chunked prefill),
 # "metadata": pass slot_id and kv_actual_isl_tensor, "sink": an attention sink (its own checks pass: fp32 dest off),
 # "bf8_kv": K, V and their buffers in bf8, "bf8_joint": the replicated joint K and V in bf8 (no other check reads their
 # dtype on the causal path). The latent-V and missing-V refusals are C++-only (no Python call reaches them):
@@ -6060,6 +6061,9 @@ OPT_IN_REFUSALS = {
     "ccl_row_overlap": ({"x0": "overlap"}, "overlaps the"),
     "ccl_row_gqa": ({"x0": 4, "gqa": True}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_k_splits": ({"x0": 4, "k_splits": 2}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_full_height": ({"x0": 4, "full_height": True}, "needs grid.y"),
+    "ccl_row_shared_k": ({"x0": 4, "heads": 1}, "ccl_row_sdpa_start_x supports neither K split"),
+    "ccl_row_sliding": ({"x0": 4, "sliding_window_size": 128}, "ccl_row_sdpa_start_x supports neither K split"),
     "ccl_row_dynamic_local_n": (
         {"x0": 4, "dynamic_local_n": True},
         "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths",
@@ -6109,7 +6113,7 @@ class TestRingJointSdpaOptInRefusals:
         mesh_config = MESH_CONFIG
         runtime = refusal_runtime
         mesh_device = runtime.mesh_device
-        local_heads, d = 2, change.get("d", 128)
+        local_heads, d = change.get("heads", 2), change.get("d", 128)
         sq = 256 * mesh_config.sp_size
         nhq = local_heads * mesh_config.tp_size
         nhkv = nhq // 2 if change.get("gqa") else nhq
@@ -6166,7 +6170,7 @@ class TestRingJointSdpaOptInRefusals:
         grid, ccl_offset, column_major = runtime.sdpa_compute_grid, (runtime.ccl_column, 0), True
         if x0 is not None and not change.get("column_major"):
             full = mesh_device.compute_with_storage_grid_size()
-            grid, column_major = (full.x, full.y - 1), False
+            grid, column_major = (full.x, full.y if change.get("full_height") else full.y - 1), False
             ccl_offset = (0, grid[1])
         program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid,
