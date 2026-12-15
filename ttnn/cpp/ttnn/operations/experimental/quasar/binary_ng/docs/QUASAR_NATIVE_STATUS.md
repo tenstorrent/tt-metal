@@ -20,6 +20,38 @@ retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to 
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
+# ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
+
+## 1. TL;DR
+
+- **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX
+  operand only without an activation, so the VAD and OFT ResNet residual adds (a fused RELU) could not run with an MX
+  operand. It now admits an activation on a, on b or on the result. MX with a subtile broadcast and an activation
+  stays refused, and the output rule does not change: a's format, bfloat16 from an MX input, or MX from a bfloat16 a.
+- **One condition changes, and no kernel.** The old refusal and the new one differ only for the pair with an
+  activation, no subtile broadcast and an admitted output, so no other op changes its route. The unpacker expands
+  each operand to Float16_b; an activation on an operand runs into a ring of its own (Float16_b for the MX operand);
+  a RELU on the result alone is the packer's, which clamps before it picks each MX block's scale.
+- **89 new exact cases** in `test_binary_ng_mx.py`: add (FPU kernel) and multiply (SFPU kernel), the MX operand as a
+  or as b, a RELU or a SQUARE on the result, on a or on b, and a RELU on both operands with a SQUARE on the result,
+  into bfloat16 or MX (56); the three MX tile sizes at five placements with a RELU on the result or on the MX operand
+  (30); an outer-dim broadcast (2); and the issue's repro, a bfloat16 a and an mxfp8_e5m2 b with a RELU (1).
+- **Green on ttsim v1.18.0:** the 89 new cases passed (all 89 were refused before the change). The MX module gave
+  236 passed, 2 skipped and 1 known expected failure; the codec's host test gave 40 passed and its 13 known expected
+  failures. Three planted defects were each caught on every case they were predicted to fail: the packer's RELU off
+  (25 cases), an operand's activation skipped (56), the SFPU activation on the result skipped (16).
+- **The packer's RELU is the one that Quasar conv uses.** Its July defect, one 16x16 face per tile left unclamped in
+  conv, was a software bug: `pack_init` reset the RELU config (tt-metal#50711), fixed by #50849. A binary_ng program
+  with a RELU on the result sets the RELU once, after start-up, and never initializes the packer again, and every
+  RELU case compares all four faces of each tile exactly.
+- **Generality to-dos** (`QUASAR_PARITY_GAPS.md` §5): the gate admits any activation beside the pair, but only RELU
+  and SQUARE ran; a bfloat16 x MX multiply without an activation has no test; no test asserts the refusals that stay.
+- **The public MX docstrings are corrected.** The six `ttnn.experimental.quasar` binary ops with MX text said that
+  activations are not supported with MX. They now say that a subtile broadcast or an activation is supported, but not
+  both in one call, and that a scalar is not supported beside an MX tensor.
+
+---
+
 # ► Week of 2026-12-07 — row-major runs through the front end, and a float32/bfloat16 pair runs native
 
 ## 1. TL;DR
@@ -46,7 +78,7 @@ and the emulator.**
 - **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
   and inf for NaN. The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, and it turns the -0.0 into +0.0 before
   the SFPU sees it. A strict expected failure asserts the 119 differing elements of its tile (the 5 pairs with a
-  -0.0 divisor); an LLK follow-up is drafted.
+  -0.0 divisor). The LLK fix is tracked in tt-metal#69237 (open).
 - **The gate refuses what is not validated on the pair:** a subtile broadcast of the bfloat16 operand (it would need
   `unary_bcast` in a kernel that unpacks to Dest), an op beyond the six, a user activation, and an output other than
   float32 or bfloat16. A float32 broadcast operand is admitted: the reader fills it.
@@ -2844,7 +2876,7 @@ columns stay. (`F#` in the review-findings doc is an unrelated namespace.)
 | 2.6 | F15 | **in-flight concurrency** (`implicit_sync`, ring depth, batching) | **batching PULLED FORWARD and measured on craq-sim: 1.81x at `1,1,1`, n=1 -> n=8** (research §5.0.8-§5.0.13) — the "no latency to hide" reasoning held for `implicit_sync` and ring depth, not for batching. **The two knobs ship together.** Dataflow batching works at every clean `(R,C,W)` with a counter-major walk (a batch from one counter strides by `num_tcs * num_threads`; 260 runs bit-exact). Compute batching is correct only at ring stride 1 until tt-metal#56194 lands. **The deliverable is `4,4,2` n=8: 26.56 cyc/tile measured vs n=1's 44.00 on the same basis — 1.66x — blocked only by #56194**, which therefore gates the op's largest available speedup. `2,2,2` n=8 (48.70 projected) is an engine-constrained option. **Above stride 1 compute batching is not "blocked" — it DATA-CORRUPTS, silently.** At `2,2,2` n=8 the dataflow half is bit-exact; the compute half writes 50% of each batch to the wrong L1 offset and returns wrong data with no error, hang or warning. Our factory `TT_FATAL`s so the corruption cannot escape, which is the only reason it looks like a refusal. ONE bug: the metal LLK pack path adds +1 entry per tile where the cursor converter divides by `stride_size_tiles`, so a batch of n at stride S covers only `ceil(n/S)` slots (**tt-metal#56194**, `hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`). `implicit_sync` and ring depth remain emulator-only, same campaign as F14. One axis, not three (`capacity >= 2n`). Writer batching is a known negative |
 | **3.0** | — | **milestone 3 — reached 2026-10-31** | broadcast-complete; the rest is the long tail |
 | 3.1 | F11 | row-major | 16-byte RM shard-width alignment |
-| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 blocked on the DFB-compute bug |
+| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 needs unpack-to-Dest for Int32 (it would unpack through SrcA, which Quasar does not support; ttsim v1.18.0, 2026-12-15) |
 | 3.3 | F6 | MX formats | **last**; cost is dominated by work outside this op |
 
 **The boundaries are where the op changes kind.** Milestone 1 is "the same op, wider" — more dtypes,
@@ -3101,7 +3133,7 @@ Milestone-0 or phase-1 work** — it is the first follow-on *after* the criterio
 | F9 | **Mixed broadcast** | Preserve the ROW-via-LLK / COL-via-reader-fill hybrid |
 | F10 | **Tensor-scalar** | Writer fills `in1` once; same fence dependency as F8 |
 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment |
-| F12 | **where / quantization / int32** | Furthest out; int32 blocked on a DFB-compute bug |
+| F12 | **where / quantization / int32** | Furthest out; int32 needs unpack-to-Dest for Int32 (SrcA cannot take it on Quasar) |
 
 **Cross-cutting, before any of this is production-ready:** validate **fast dispatch** for DFB-bearing specs,
 then the hardening pass — strict gate, CI wiring, env-var default flip, knobs into the program hash.
