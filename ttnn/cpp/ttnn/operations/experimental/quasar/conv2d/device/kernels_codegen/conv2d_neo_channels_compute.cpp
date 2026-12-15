@@ -52,7 +52,6 @@
 
 #include <cstdint>
 
-#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
@@ -199,6 +198,12 @@ void kernel_main() {
     if constexpr (activation == ACT_RELU) {
         pack_relu_config(ReluConfig::zero());  // the ReLU by the packer: every pack of this kernel is an output tile
     }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
+    // passes changes it (the bias broadcast runs under it). The row pitch is one stick of the band (C_in_t tiles wide).
+    mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
+#endif
 
 #ifdef CONV2D_HAS_BIAS
     bias.wait_front(N_b);
@@ -223,22 +228,20 @@ void kernel_main() {
             tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
             // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
-            unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-            for (uint32_t i = 0; i < rows; ++i) {
-                for (uint32_t d = 0; d < N_sub; ++d) {
-                    unary_bcast<BroadcastType::ROW>(dfb::cb_bias, col0 + d, i * N_sub + d);
-                }
+            // A channel tile's bias is loaded once for the accumulators of all the pass's tile-rows, and the product's
+            // set-up stays as it is: the window's unpacker reads the bias in between.
+            mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+            for (uint32_t d = 0; d < N_sub; ++d) {
+                mm_tilize_in0_bcast_row(dfb::cb_bias, col0 + d, d, N_sub, rows);
             }
+            mm_tilize_in0_bcast_row_end(dfb::cb_band);
 #endif
-            reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-            // The row pitch is one stick of the band (C_in_t tiles wide).
-            mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
             // Where the pass's operands lie, taken once a pass: its first tile-row of the band in L1 rows one tile wide
             // (C_in_t a stick, 32 sticks a tile-row), and the pass group's slots of this NEO in cb_weight.
             const uint32_t win0 = mm_tilize_in0_front_row(dfb::cb_band) + row * 32 * C_in_t;
             const uint32_t w0 = mm_tilize_in0_in1_front(dfb::cb_weight) + (p * K_t * G + neo * N_sub) * s_wt;
             // The band comes row-pair by row-pair, in order (conv2d_neo_channels_band_reader.cpp): the first pass group
-            // waits for the sticks of the tile-rows it is about to start, under its bias preload and inits; the ring is
+            // waits for the sticks of the tile-rows it is about to start, under its bias broadcast; the ring is
             // ALL and nothing is popped before the end, so the count is the ring's row-pairs through the pass's last
             // tile-row. The wait holds the unpacker's instruction stream alone (unpack_wait_front_stream): the
             // window's unpacks queue behind it, and this thread reads nothing of the band itself, so a wait_front a
