@@ -166,6 +166,7 @@ tt::tt_fabric::Topology FabricContext::get_topology_from_config(tt::tt_fabric::F
 size_t FabricContext::compute_packet_header_size_bytes(const ControlPlane& control_plane) const {
     const PacketHeaderConfig config{
         .is_2d = is_2D_routing_enabled_,
+        .is_all_to_all = is_all_to_all_routing_enabled_,
         .extension_words = routing_1d_extension_words_,
         .route_buffer_size = routing_2d_buffer_size_};
     const size_t header_size =

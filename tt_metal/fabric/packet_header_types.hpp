@@ -84,12 +84,19 @@ constexpr uint32_t compute_2d_pkt_hdr_route_buffer_size(uint32_t required_bytes)
 // HybridMeshPacketHeaderT<route_buffer_size>. The field for the other mode is ignored.
 struct PacketHeaderConfig {
     bool is_2d = false;
+    bool is_all_to_all = false;
     uint32_t extension_words = 0;    // 1D
     uint32_t route_buffer_size = 0;  // 2D
 
     // Whether this config and other name the same header type: the same routing mode, and the same template argument
     // for that mode. The other mode's field isn't compared, since neither config uses it.
     constexpr bool picks_same_header(const PacketHeaderConfig& other) const {
+        if (is_all_to_all != other.is_all_to_all) {
+            return false;
+        }
+        if (is_all_to_all) {
+            return true;
+        }
         if (is_2d != other.is_2d) {
             return false;
         }
@@ -112,6 +119,7 @@ constexpr void for_each_packet_header_type(const F& f) {
                .is_2d = true, .route_buffer_size = static_cast<uint32_t>(PKT_HDR_2D_ROUTE_BUFFER_SIZES[I])}),
          ...);
     }(std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>{});
+    f(std::type_identity<AllToAllPacketHeader>{}, PacketHeaderConfig{.is_all_to_all = true});
 }
 
 // Finds the appropriate packet header type based on config, calls f with the header type, and returns what f returns.

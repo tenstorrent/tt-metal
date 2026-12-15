@@ -234,7 +234,7 @@ void HorizonA2AMcastCommon(
     ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_packet_type) {
-    auto& cluster = src_device.get_device(0)->cluster();
+    auto& cluster = MetalContext::instance().get_cluster();
     distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
     distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
 
@@ -348,8 +348,6 @@ void HorizonA2AMcastCommon(
     cluster.read_core(result.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf->address());
     EXPECT_EQ(result[0], 1u) << "a2a mcast checker failed: 0x" << std::hex << result[0];
 }
-
-}  // namespace
 
 // ── Multicast unicast write ───────────────────────────────────────────────────
 
