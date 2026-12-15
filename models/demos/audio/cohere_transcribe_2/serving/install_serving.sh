@@ -38,7 +38,7 @@
 #   vllm-0.32.0.patch                      the upload reader (larger reads, an in-memory
 #                                          path) and an engine-core hook that lets the model
 #                                          take in queued requests while a decode trace runs
-#   vllm-omni-01-qwen3-asr-backport.patch  the transcription route hands a whole upload to a
+#   vllm-omni-01-host-frontend-route.patch  the transcription route hands a whole upload to a
 #                                          model class with its own host front end
 #                                          (has_host_frontend), and the pipeline lookup loads
 #                                          the general plugins first, so that the plugin's
@@ -82,7 +82,7 @@ step_sources() {
     sha256sum "$tgz"
     mkdir "$SERVING_DIR/vllm-omni"
     tar -xzf "$tgz" -C "$SERVING_DIR/vllm-omni" --strip-components=1
-    patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-01-qwen3-asr-backport.patch"
+    patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-01-host-frontend-route.patch"
     patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-02-cohere-transcribe.patch"
   fi
 }
