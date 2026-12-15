@@ -100,7 +100,7 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             (not tt::tt_metal::is_mx(input_tensor_a.dtype()) and
              not tt::tt_metal::is_mx(operation_attributes.output_dtype)),
         "ttnn.copy cannot change the dtype to or from an MX dtype ({} -> {}); an MX tensor can only be copied into one "
-        "of the same dtype",
+        "of the same dtype. Use ttnn.typecast to convert it.",
         input_tensor_a.dtype(),
         operation_attributes.output_dtype);
     TT_FATAL(

@@ -51,7 +51,7 @@ void bind_copy(nb::module_& mod) {
 
                 On Quasar, `input_a` and `input_b` can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
                 ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
-                both of the same dtype.
+                both of the same dtype. Use ``ttnn.typecast`` to convert to or from an MX dtype.
 
             Memory Support:
                 - Interleaved: DRAM and L1
@@ -113,7 +113,7 @@ void bind_assign(nb::module_& mod) {
 
                 On Quasar, the input and the output can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
                 ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
-                both of the same dtype.
+                both of the same dtype. Use ``ttnn.typecast`` to convert to or from an MX dtype.
 
             Memory Support:
                 - Interleaved: DRAM and L1

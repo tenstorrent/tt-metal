@@ -2983,6 +2983,45 @@ def test_assign_mx_dtype_change_refused(input_dtype, output_dtype, device, expec
         ttnn.assign(input_tensor, memory_config=ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
 
 
+@pytest.mark.parametrize("dtype", ttnn.MX_DTYPES, ids=lambda d: d.name)
+@pytest.mark.parametrize(
+    "source, destination",
+    [(ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG), (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)],
+    ids=["DRAM-to-L1", "L1-to-DRAM"],
+)
+def test_to_memory_config_mx_interleaved(dtype, source, destination, device):
+    """Moves an MX tensor between interleaved DRAM and L1 with ttnn.to_memory_config, which runs ttnn.copy, and back
+    again. Values come back exactly."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=source
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    moved = ttnn.to_memory_config(input_tensor, destination)
+    assert moved.dtype == dtype
+    assert moved.memory_config() == destination
+    assert_exact(expected, ttnn.to_torch(moved))
+
+    back = ttnn.to_memory_config(moved, source)
+    assert back.memory_config() == source
+    assert_exact(expected, ttnn.to_torch(back))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2)]
+)
+def test_to_memory_config_mx_dtype_change_refused(input_dtype, output_dtype, device, expect_error):
+    """ttnn.to_memory_config refuses a dtype change to or from MX through ttnn.copy and points at ttnn.typecast."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    input_tensor = ttnn.from_torch(torch.randn(32, 32), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype .* Use ttnn.typecast"):
+        ttnn.to_memory_config(input_tensor, ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
+
+
 @pytest.mark.parametrize("dtype", [ttnn.mxfp8_e5m2, ttnn.mxint4])
 @pytest.mark.parametrize(
     "strategy", [ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK], ids=lambda s: s.name
