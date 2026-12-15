@@ -44,7 +44,7 @@ def report(label: str, recs: list) -> list:
     lines = [head]
     lines.append(
         f"{label}: in-loop AL {p.get('al')} (gate >= {v.get('al_gate')}: {'ok' if v.get('al_ok') else 'BELOW'}) over {p.get('rounds')} rounds; "
-        f"steady round {p.get('loop_ms')} ms = verify {p.get('verify_ms')} + commit {p.get('commit_ms')} + draft {p.get('draft_ms')} (D of the {v.get('drafter')} drafter as run) + host {p.get('host_ms')}; tok/s/user {p.get('tok_s_user')}"
+        f"steady round {p.get('loop_ms')} ms = verify {p.get('verify_ms')} + commit {p.get('commit_ms')} + draft {p.get('draft_ms')} (D of the {v.get('drafter')} drafter as run) + host {p.get('host_ms')} (the two quiesce hand-offs of the lockstep drafter: {p.get('sync_ms')} ms, inside draft / host); tok/s/user {p.get('tok_s_user')}"
     )
     lines.append(
         f"{label}: per lane (mean over the {len(batches)} batches): AL {_mean_lists([b.get('al_users') for b in batches])}  tok/s/user {_mean_lists([b.get('tok_s_users') for b in batches])}"

@@ -20,7 +20,7 @@
 # Do not edit while it runs (fixes go in g2_window_v3.sh).
 P=${P:-/home/ttuser/ssinghal/qwen4_program}; CH=${CH:-$P/bin/chips.sh}; TREE=${TREE:-/home/ttuser/ssinghal/wt/qwen4_wide_g2b}; BUILT=${BUILT:-/home/ttuser/ssinghal/wt/qwen4_merged_build}
 PY=${PY:-/home/ttuser/ssinghal/main/tt-metal/python_env/bin/python}; TASK=kh-g2v2; T=models/demos/blackhole/qwen4_35b_a3b
-NEW=${NEW:-128}; COLD=${COLD:-4}; KINDS=${KINDS-agentx}; TI_DIR=${TI_DIR:-$P/dfl_ka/ti}; TRACE_DRAFT=${TRACE_DRAFT:-1}; REF=${REF:-1}; REFQ=${REFQ:-2}; EQ=${EQ:-4}; READ0=${READ0:-8}
+NEW=${NEW:-128}; COLD=${COLD:-4}; KINDS=${KINDS-agentx}; TI_DIR=${TI_DIR:-$P/dfl_ka/ti}; TRACE_DRAFT=${TRACE_DRAFT:-1}; REF=${REF:-1}; REFQ=${REFQ:-2}; EQ=${EQ:-4}; READ0=${READ0:-8}; QUIESCE=${QUIESCE:-1}; NOQ=""; [ "$QUIESCE" = 1 ] || NOQ="--no-quiesce"
 TIME_CPUS=${TIME_CPUS:-0-3}; LOAD_MAX=${LOAD_MAX:-4.5}; RERUN=${RERUN:-1}; QUIET_WAIT=${QUIET_WAIT:-600}; CLAIM_MIN=${CLAIM_MIN:-180}
 OUT=${OUT:-$P/dfl_kh/g2}; mkdir -p "$OUT"; STAMP=$(date -u +%m%d_%H%MZ); LOG=$OUT/window_v2_$STAMP.log; IDS=$OUT/g2v2_${STAMP}_ids.json
 say() { echo "$(date -u +%H:%M:%SZ) $*" | tee -a "$LOG"; }
@@ -65,9 +65,9 @@ cell() { # cell <label> <timeout_s> <grep> <jsonl or -> <env...> -- <python args
   [ "$jl" != "-" ] && echo "{\"ev\": \"contamination\", \"cell\": \"$lab\", \"max_load1\": $MAXL, \"pre_load1\": $pre, \"first_max_load1\": $first, \"limit\": $LOAD_MAX, \"contaminated\": $c, \"rerun\": $([ $rerun = 1 ] && echo true || echo false)}" | tee -a "$jl" | tee -a "$LOG"
   CONTAM=$c; return $rc
 }
-cell smoke 900 'round [0-9]|SUMMARY' - -- $T/tests/g2_smoke.py --rounds 5 || { say "STOP: the 1x4 mesh / submesh / taps-feed smoke failed (rc=$?): fix before the boot"; exit 7; }
+cell smoke 900 'round [0-9]|SUMMARY' - -- $T/tests/g2_smoke.py --rounds 5 $NOQ || { say "STOP: the 1x4 mesh / submesh / taps-feed smoke failed (rc=$?): fix before the boot"; exit 7; }
 if [ "$TRACE_DRAFT" = 1 ]; then
-  cell smoke_trace 900 'round [0-9]|traced|SUMMARY|TRACE' - -- $T/tests/g2_smoke.py --trace-draft --rounds 6 || { say "smoke_trace failed: TRACE_DRAFT off (the main cell runs the eager drafter)"; TRACE_DRAFT=0; }
+  cell smoke_trace 900 'round [0-9]|traced|SUMMARY|TRACE' - -- $T/tests/g2_smoke.py --trace-draft --rounds 6 $NOQ || { say "smoke_trace failed: TRACE_DRAFT off (the main cell runs the eager drafter)"; TRACE_DRAFT=0; }
 fi
 TRACE_MB=${TRACE_MB:-$([ "$TRACE_DRAFT" = 1 ] && echo 1024 || echo 768)}
 # the plan-of-record env of every g2_run cell: the K-H chunk contract (as g1_window_v5.sh) + the h5 verify levers
@@ -76,7 +76,7 @@ W="QWEN4_WIDE=8 QWEN4_WIDE_WIDTHS=8 QWEN4_QSA_INDEX_K2=1 QWEN4_DFL_TAPS=1 QWEN4_
 G=$T/tests/perf/wide/g2_run.py; GREP='^\{"ev": "(built|batch|batch_cold|cold_loss|verdict|ids_ref|contamination)"|prefill|drafter'
 args() { # args <jsonl> <rounds jsonl> <quartets> <cold> <extra...>
   local jl=$1 rl=$2 q=$3 cold=$4; shift 4
-  local a="--kinds '$KINDS' --new-tokens $NEW --ring prefill --cold-quartets $cold --ti-dir $TI_DIR --out $jl --rounds-out $rl --drafter lockstep --trace-mb $TRACE_MB --token-gate info $*"
+  local a="--kinds '$KINDS' --new-tokens $NEW --ring prefill --cold-quartets $cold --ti-dir $TI_DIR --out $jl --rounds-out $rl --drafter lockstep --trace-mb $TRACE_MB --token-gate info $NOQ $*"
   [ -n "$q" ] && a="$a --quartets $q"; echo "$a"
 }
 TD=""; [ "$TRACE_DRAFT" = 1 ] && TD="--trace-draft"

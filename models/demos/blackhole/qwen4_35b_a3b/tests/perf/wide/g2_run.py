@@ -8,6 +8,11 @@
     The seams of K-H are untouched: ``DraftInLoop`` wraps ``model.reset_state`` / ``round`` / ``commit_wide`` on the INSTANCE (restored by ``uninstall``) and is the ``draft_hook`` / ``on_round`` of ``generate_wide``.
     D and the verify run SERIALIZED on the 1 x 4 mesh (one queue order: the draft's device work is enqueued after the commit and read before the next launch).
 
+    D-733 (found by the mock 1 x 4 smoke): the verify model's MeshDevice and the drafter's 1 x 1 submesh are parent and child of ONE physical cq 0 on chip 0, and tt-metal allows one MeshDevice per hardware CQ at a time
+    (``mesh_device.cpp``: 'cq ID 0 is in use by child submesh' at the parent's close; ``quiesce_devices`` = drain + reset the event ids / in-use state of the mesh and its submeshes). ``sync`` (``mesh.quiesce_devices``,
+    ``--no-quiesce`` turns it off) runs at the two hand-offs (after the commit before the taps are read, after the proposals are read) and once before the mesh closes; ``sync_ms`` per round is reported. NOT measured on silicon yet:
+    the window's smoke cell is the first test (rounds of parent writes -> submesh steps -> parent writes; a hang there = the op timeout, exit 7).
+
 D-733 PLAN OF RECORD OF THIS TREE (wt/qwen4_wide_g2b = K-H h5 line + K-E): the verify loop runs with QWEN4_WIDE_PLE_BATCH=1, QWEN4_WIDE_FEED=dev, QWEN4_V2_READ0=8 and the real chunked GDN kernel (``run`` sets these three with
 ``setdefault`` before the model is built: anything exported wins), the drafter is the LOCKSTEP drafter below. READ THE NUMBERS RIGHT: G-E2b's 3.315 ms is ONE tp rank (one quarter of the draft: 4 q heads, 1 KV head, 1/4 of the MLP and of the
 lm_head), which on its own does not produce proposals (the 12 partial sums need the ring all-reduce). The lockstep drafter runs the 4 ranks one after the other on chip 0, so its measured ``draft_ms`` is ~4 x 3.3 = ~13 ms [E] (+ the
@@ -122,19 +127,31 @@ class DraftInLoop:
     """
 
     def __init__(
-        self, model, drafter, k: int, B: int, *, ring: str = "prefill", taps_feed=None, clock=time.perf_counter
+        self,
+        model,
+        drafter,
+        k: int,
+        B: int,
+        *,
+        ring: str = "prefill",
+        taps_feed=None,
+        sync=None,
+        clock=time.perf_counter,
     ):
         if ring not in ("prefill", "cold"):
             raise ValueError("ring: prefill | cold")
         self.m, self.dr, self.k, self.B, self.ring, self.clock = model, drafter, k, B, ring, clock
         self.feed = taps_feed or (lambda: model.taps.slots)
+        self.sync = sync  # D-733: a callable run at the two hand-offs between the verify mesh and the drafter's submesh (``mesh.quiesce_devices()``), None = no-op
         self._orig, self.rec, self.rounds_total = {}, [], 0
         self._clear()
 
     def _clear(self):
         self.pending = self.pos_next = self.last_y = self._stamp = None
         self.hook_calls = 0
-        self.verify_s = self.commit_s = self.step_s = self.prev_step_s = self.read_s = self.pre_draft_s = 0.0
+        self.verify_s = (
+            self.commit_s
+        ) = self.step_s = self.prev_step_s = self.read_s = self.pre_draft_s = self.sync_s = 0.0
         self.prefill_rounds = 0
 
     # ---- wrappers ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -180,12 +197,19 @@ class DraftInLoop:
         x_next = self.last_y[
             np.arange(self.B), adv_a - 1
         ]  # y[u, a] = y[u, adv - 1]: the next anchor (also the first generated token after the tail prefill round)
+        self._sync()  # the verify mesh is done: drain + reset its command queue (and the submesh's) before the drafter's device ops use chip 0's queue
         self.pending = self.dr.step(self.feed(), RoundIn(pos_a, adv_a, x_next, np.ones(self.B, bool)), self.k)
         self.step_s = self.clock() - t1
         if self.hook_calls == 0:
             self.prefill_rounds += 1
             self.pre_draft_s += self.step_s
         return r
+
+    def _sync(self):
+        if self.sync is not None:
+            t = self.clock()
+            self.sync()
+            self.sync_s += self.clock() - t
 
     # ---- the loop's callbacks -----------------------------------------------------------------------------------------------------------------------------------
     def hook(self, rnd, emitted, d):
@@ -202,6 +226,7 @@ class DraftInLoop:
             )
         d_new, _ = self.pending.read()  # blocks on the draft's device work
         self.read_s = self.clock() - t0
+        self._sync()  # the drafter is done: drain + reset the submesh's queue before the verify mesh's next round
         self.hook_calls += 1
         return d_new.astype(np.int64)
 
@@ -222,9 +247,11 @@ class DraftInLoop:
                     (self.read_s + self.prev_step_s) * 1e3, 3
                 ),  # this round's proposals: the previous step's enqueue + the wait for them
                 loop_ms=None if loop_s is None else round(loop_s * 1e3, 3),
+                sync_ms=round(self.sync_s * 1e3, 3),
             )
         )
         self.prev_step_s = self.step_s
+        self.sync_s = 0.0
 
 
 def summarize(rec: list, skip: int = SKIP) -> dict:
@@ -250,6 +277,7 @@ def summarize(rec: list, skip: int = SKIP) -> dict:
             verify_ms=ver,
             commit_ms=com,
             draft_ms=dr,
+            sync_ms=med("sync_ms"),
             host_ms=round(loop - ver - com - dr, 3),
             al_steady=round(al_st, 4),
             tok_s_user=round(al_st / (loop / 1e3), 2),
@@ -302,7 +330,11 @@ class SubmeshTapsFeed:
         for i, s in enumerate(self.slots):
             ttnn.copy_host_to_device_tensor(
                 ttnn.from_torch(
-                    host[i].reshape(1, 1, 32, self.h).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT
+                    host[i][:, : self.h]
+                    .reshape(1, 1, 32, self.h)
+                    .contiguous(),  # (crop: a no-op at the real hidden 2048; the smoke's tiny fixture is 512 wide)
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
                 ),
                 s,
             )
@@ -603,6 +635,16 @@ def parse(argv=None):
     )
     ap.add_argument("--g0", default=G0)
     ap.add_argument("--trace-mb", type=int, default=768)
+    ap.add_argument(
+        "--no-quiesce",
+        action="store_true",
+        help="lockstep drafter: skip mesh.quiesce_devices() at the verify <-> drafter hand-offs (default: on; tt-metal allows ONE MeshDevice per hardware CQ at a time)",
+    )
+    ap.add_argument(
+        "--no-model-trace",
+        action="store_true",
+        help="host smoke on a MOCK cluster only (trace capture segfaults there): the verify model runs eager (use_trace=False)",
+    )
     ap.add_argument("--l1-small", type=int, default=4096)
     ap.add_argument("--torch-threads", type=int, default=1)
     ap.add_argument("--no-prompts-sha", action="store_true")
@@ -624,7 +666,6 @@ def run(a) -> int:
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import mesh_slices as msl
     from models.demos.blackhole.qwen4_35b_a3b.ttnn import model as M
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_wide import MtpWideModel
 
     torch.set_num_threads(a.torch_threads)
@@ -669,19 +710,21 @@ def run(a) -> int:
     context = a.context or context_for(batches, a.new_tokens)
     ti = load_ti(a.ti_dir)
     ti_ok = bool(ti.get("a")) and ti["a"]["meta"].get("prompt_len") in (a.prompt_len, 0, None) and bool(ti.get("b"))
-    gdn_p3.configure()
+    gdn_p3.configure()  # BEFORE gdn_step is imported (its P3 preset is read at import): the mock smoke caught the import-first order
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step
+
     M.apply_lever_defaults(B, v2=True, ring=True)
     kernel_real = bool(gdn_step.KERNEL_REAL)
     if not kernel_real and os.environ.get("QWEN4_WIDE_GDN") == "chunk":
         raise SystemExit("gdn_step.KERNEL_REAL is False: the census stub's tokens are not the serial path's")
     mesh, ms, hooks = dd.open_ring(a)
-    model = loop = None
+    model = loop = ddev = None
     try:
         opts = M.ModelOptions(
             live=B,
             context=context,
             split_trace=True,
-            use_trace=True,
+            use_trace=not a.no_model_trace,
             share_qsa_inputs=True,
             ple_mode=os.environ.get("QWEN4_PLE_MODE", "mmap"),
             ple_warm=os.environ.get("QWEN4_PLE_WARM", "1") == "1",
@@ -711,7 +754,8 @@ def run(a) -> int:
         else:
             drafter, ddev, dcfg = build_drafter(mesh, a, say)
             feed = SubmeshTapsFeed(model.taps, ddev, dcfg.hidden)
-        loop = DraftInLoop(model, drafter, K, B, ring=a.ring, taps_feed=feed).install()
+        sync = None if a.drafter == "mesh" or a.no_quiesce else mesh.quiesce_devices
+        loop = DraftInLoop(model, drafter, K, B, ring=a.ring, taps_feed=feed, sync=sync).install()
         return run_batches(model, loop, batches, a, ti, rec, W)
     finally:
         if loop is not None:
@@ -719,6 +763,10 @@ def run(a) -> int:
         if model is not None:
             model.close()
         msl.MeshSlices.reset_programs()
+        if (
+            ddev is not None and ddev is not mesh
+        ):  # the parent and its drafter submesh both used cq 0 of chip 0: drain + reset them or the parent's close throws ('cq is in use by child submesh')
+            mesh.quiesce_devices()
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 

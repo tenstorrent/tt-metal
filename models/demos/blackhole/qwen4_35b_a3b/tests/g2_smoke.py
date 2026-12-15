@@ -34,6 +34,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--single", action="store_true")
 ap.add_argument("--trace-draft", action="store_true")
 ap.add_argument("--rounds", type=int, default=5)
+ap.add_argument(
+    "--no-quiesce",
+    action="store_true",
+    help="skip mesh.quiesce_devices() at the verify <-> drafter hand-offs (default on: tt-metal allows ONE MeshDevice per hardware CQ at a time)",
+)
 a = ap.parse_args()
 CFG, B, tp, K = CFG_TP4, 4, 4, 7
 H = CFG.hidden
@@ -78,10 +83,13 @@ else:
     taps = hc_taps.Taps(mesh)
     rep = ttnn.ReplicateTensorToMesh(mesh)
 
-    def write_slot(i, rows):
+    def write_slot(
+        i, rows
+    ):  # the real Taps slots are [1, 1, 32, 2048] (hc_taps.HIDDEN): the tiny fixture's H = 512 columns go into the first H, the rest is zero (SubmeshTapsFeed crops to H)
+        full = torch.zeros(1, 1, 32, hc_taps.HIDDEN, dtype=torch.bfloat16)
+        full[..., :H] = rows.reshape(1, 1, 32, H)
         ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(rows.reshape(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep),
-            taps.slots[i],
+            ttnn.from_torch(full, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), taps.slots[i]
         )
 
 
@@ -109,6 +117,9 @@ def drafter(cls=LockstepDrafter):
     )
 
 
+Q = (
+    (lambda: None) if a.single or a.no_quiesce else mesh.quiesce_devices
+)  # D-733: the parent mesh and its 1x1 submesh both use cq 0 of chip 0 (the mock's close throws 'cq is in use by child submesh' without it)
 dA, dB = drafter(), drafter()
 dC = drafter(g2.traced_lockstep(LockstepDrafter)) if a.trace_draft else None
 feed = g2.SubmeshTapsFeed(taps, sub, H)
@@ -137,10 +148,12 @@ for rnd in range(a.rounds):
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(rows[i].reshape(1, 1, 32, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT), slotsB[i]
         )
+    Q()  # the parent's writes are done: drain + reset before the submesh's ops
     ri = RoundIn(pos.copy(), adv, x_next, np.ones(B, bool))
     outs = [dA.step(feed(), ri, K), dB.step(slotsB, ri, K)] + ([dC.step(feed(), ri, K)] if dC else [])
     props = [o.read()[0] for o in outs]
     hids = [ttnn.to_torch(x.last_hid).float() for x in (dA, dB) + ((dC,) if dC else ())]
+    Q()  # the submesh is done: drain + reset before the parent's next writes
     eq_h = [bool((hids[0] == h).all()) for h in hids[1:]]
     eq_p = [bool((props[0] == p).all()) for p in props[1:]]
     dmax = max(float((hids[0] - h).abs().max()) for h in hids[1:])
@@ -155,6 +168,7 @@ if dC is not None:
 if a.single:
     close_dev(mesh)
 else:
+    Q()
     ttnn.close_mesh_device(mesh)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 print(

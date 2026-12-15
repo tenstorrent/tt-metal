@@ -379,3 +379,28 @@ def test_window_report_lines(tmp_path):
     assert R.main(["main", str(p)]) == 0
     p.write_text("noise\n")
     assert R.main(["main", str(p)]) == 1
+
+
+def test_sync_runs_at_both_hand_offs_before_the_feed_and_after_the_read():
+    """D-733 (the mock caught it: the parent mesh + its drafter submesh share cq 0 of chip 0; tt-metal allows one MeshDevice per CQ): ``sync`` (= ``mesh.quiesce_devices``) runs once before every
+    ``feed()`` (after the model's round + commit) and once after every proposals read, in that order; the tokens do not change; the cost is recorded per round (``sync_ms``).
+    """
+    B, W, P, n = 4, 8, 10, 24
+    m, dr, loop = loop_for(install=False)
+    events = []
+    m.taps = SimpleNamespace(slots=["s0"] * 5)
+    loop.feed = lambda: events.append("feed") or m.taps.slots
+    loop.sync = lambda: events.append("sync")
+    loop.install()
+    orig_step = dr.step
+    dr.step = lambda *a, **k: events.append("step") or orig_step(*a, **k)
+    prompts = prompts_of(B, P, seed=4)
+    res = m.generate_wide(prompts, n, draft_hook=loop.hook, on_round=loop.on_round)
+    assert res.tokens == [greedy(p, n) for p in prompts]
+    assert events[:3] == ["sync", "feed", "step"]  # the first commit: sync, then the taps, then the drafter's step
+    steps = [i for i, e in enumerate(events) if e == "step"]
+    assert all(events[i - 2 : i + 1] == ["sync", "feed", "step"] for i in steps)
+    assert events.count("sync") >= 2 * (len(steps) - 1)  # ... and (but the last) its post-read sync
+    assert all("sync_ms" in r for r in loop.rec)
+    s = g2.summarize(loop.rec, skip=1)
+    assert "sync_ms" in s or s.get("steady", 0) == 0
