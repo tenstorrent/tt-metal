@@ -41,8 +41,9 @@ if [ -e $te.rc ]; then
 elif [ -s $te.started ] && [ ! -d /proc/$(tr -dc 0-9 < $te.started) ]; then
   ev dead-te && { echo "task 1917: the watcher of the text-encoder run is gone with no exit code"; exit 0; }
 fi
+# run 7596: yyz2-c21u08 at load 52 took 10.3 s for one ssh, so 8 s read as down three times (a false wake at 21:08 PST): 25 s to connect, 5 misses in a row
 probe() {  # probe TAG ALIAS PROGRESS-FILE STALE-SECONDS: one word into $ST/TAG.now
-  o=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 $2 "stat -c %Y $3 2>/dev/null || echo 0; date +%s" 2>/dev/null | tr '\n' ' ')
+  o=$(timeout 45 ssh -o BatchMode=yes -o ConnectTimeout=25 $2 "stat -c %Y $3 2>/dev/null || echo 0; date +%s" 2>/dev/null | tr '\n' ' ')
   set -- $1 $2 $3 $4 $o
   if [ -z "${6:-}" ]; then echo down > $ST/$1.now
   elif [ "$5" != 0 ] && [ $(( $6 - $5 )) -gt $4 ]; then echo stale > $ST/$1.now
@@ -59,7 +60,7 @@ for t in r3 r4 twin; do
   case $w in
     stale) ev stale-$t && { echo "task 1917: CPU run $t saved no block for too long (ended, or its box restarted)"; exit 0; } ;;
     down) c=$(( $(cat $ST/$t.down 2>/dev/null || echo 0) + 1 )); echo $c > $ST/$t.down
-          [ $c -ge 3 ] && ev down-$t && { echo "task 1917: the box of CPU run $t did not answer on $c probes in a row"; exit 0; } ;;
+          [ $c -ge 5 ] && ev down-$t && { echo "task 1917: the box of CPU run $t did not answer on $c probes in a row"; exit 0; } ;;
     *) echo 0 > $ST/$t.down ;;
   esac
 done
