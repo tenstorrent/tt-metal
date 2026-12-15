@@ -76,7 +76,7 @@ def _decoder_conv_params(
     per-device input: 64 activation rows per core (_DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
     activations and weights, and the full inner dimension height-sharded where a conv's full-K weights fit in L1.
     Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
-    configs, splits = {}, {}
+    configs, parts_by_shape = {}, {}
     for size in sizes:
         h = w = size
         for level in _DECODER_CONV_CHANNELS_PER_LEVEL:
@@ -84,7 +84,7 @@ def _decoder_conv_params(
             local_w = w // w_factor + 2 if w_factor > 1 else w
             for cin, cout in level:
                 shape = (local_h, local_w, cin, cout)
-                parts = _out_channel_slices(cin, cout, local_h * local_w)
+                parts = parts_by_shape[shape] = _out_channel_slices(cin, cout, local_h * local_w)
                 full_k = parts > 1 or _full_k_fits(cin, cout)
                 double_buffer = shape not in _DECODER_SINGLE_BUFFER_CONVS
                 configs[shape] = {
@@ -96,10 +96,8 @@ def _decoder_conv_params(
                         ttnn.TensorMemoryLayout.HEIGHT_SHARDED if full_k else ttnn.TensorMemoryLayout.BLOCK_SHARDED
                     ),
                 }
-                if parts > 1:
-                    splits[shape] = parts
             h, w = h // 2, w // 2
-    return configs, splits
+    return configs, {shape: parts for shape, parts in parts_by_shape.items() if parts > 1}
 
 
 class Flux3KleinVaeDecoder(Flux2VaeDecoder):
@@ -125,6 +123,9 @@ class Flux3KleinVaeEncoder(Flux2VaeEncoder):
 
 
 class Flux3KleinVae:
+    """The FLUX 3 Klein VAE: Flux2's decoder and encoder split over the image's rows and columns, loaded once and
+    serving every size."""
+
     def __init__(
         self,
         snapshot: str | os.PathLike,
