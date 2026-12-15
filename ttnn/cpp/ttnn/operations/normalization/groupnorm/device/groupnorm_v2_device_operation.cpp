@@ -188,6 +188,23 @@ GroupNormParams check_support(
     if (input.storage_type() != StorageType::DEVICE || !input.is_allocated()) {
         throw std::invalid_argument(fmt::format("{}: input must be an allocated device tensor", kOp));
     }
+    // The planner and the CB page sizes assume 32x32 tiles.
+    auto check_tile = [](std::string_view name, const Tensor& t) {
+        if (t.layout() == Layout::TILE) {
+            const auto& tile = t.tensor_spec().tile();
+            if (tile.get_height() != tt::constants::TILE_HEIGHT || tile.get_width() != tt::constants::TILE_WIDTH) {
+                throw std::invalid_argument(fmt::format(
+                    "{}: {} must use {}x{} tiles, got {}x{}",
+                    kOp,
+                    name,
+                    tt::constants::TILE_HEIGHT,
+                    tt::constants::TILE_WIDTH,
+                    tile.get_height(),
+                    tile.get_width()));
+            }
+        }
+    };
+    check_tile("input", input);
     const auto& shape = input.logical_shape();
     if (shape.rank() != 4) {
         throw std::invalid_argument(
@@ -212,6 +229,7 @@ GroupNormParams check_support(
                 throw std::invalid_argument(
                     fmt::format("{}: {} must be an allocated tensor on the input's device", kOp, name));
             }
+            check_tile(name, **t);
             const auto& s = (*t)->logical_shape();
             if (s.rank() != 4 || s[0] != 1 || s[1] != 1 || s[2] != 1 || s[3] != C) {
                 throw std::invalid_argument(
