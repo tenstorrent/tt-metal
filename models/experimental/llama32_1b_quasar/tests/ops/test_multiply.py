@@ -27,6 +27,7 @@ _SHAPES = [pytest.param((1, 1, seq, U.DIM), id=f"prefill-seq{seq}") for seq in U
 _EMBED_SCALE = 2.0
 
 
+@U.xfail_on_quasar("ttnn.multiply has no Quasar port yet; prototype_ops/test_multiply.py covers the Quasar copy")
 @U.with_default_mesh()
 @pytest.mark.parametrize("shape", _SHAPES)
 def test_multiply_scalar(ttnn_mesh_device, reset_seeds, shape):
@@ -42,6 +43,7 @@ def test_multiply_scalar(ttnn_mesh_device, reset_seeds, shape):
     U.assert_pcc(ref, out, pcc=0.99, mesh_device=mesh)
 
 
+@U.xfail_on_quasar("ttnn.multiply has no Quasar port yet; prototype_ops/test_multiply.py covers the Quasar copy")
 @U.with_default_mesh()
 @pytest.mark.parametrize("shape", _SHAPES)
 def test_multiply_tensor(ttnn_mesh_device, reset_seeds, shape):

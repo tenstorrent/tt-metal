@@ -4,10 +4,9 @@
 
 """Qwen3 HF <-> ttml weight conversion and loading.
 
-This module is the single source of truth for the Qwen3 weight helpers that the
-``examples/qwen3`` and ``examples/grpo`` examples both need; it lives beside the
-Qwen3 model implementation (``ttml.models.qwen3``) so neither example has to
-vendor a private copy or depend on the other's import layout.
+This module holds the Qwen3 weight helpers that the GRPO trainer and its
+checkpoint converter use; it lives beside the Qwen3 model implementation
+(``ttml.models.qwen3``).
 
 Contents:
 
@@ -184,13 +183,13 @@ def expected_fused_load_shape(config, hf_name: str, tie_word_embeddings: bool = 
     """GLOBAL LOGICAL (un-tile-padded) shape of an HF tensor AS LOADED into the
     fused-KV ttml Qwen3 model, or ``None`` if unknown.
 
-    Shared by every HF -> ttml Qwen3 loader (single-device, FSDP, TP, and resume)
-    so they all verify the checkpoint against the same config-derived shape before
-    tile-padding. The HF ``k_proj`` key is the fused-KV mapping key, so it returns
+    ``load_weights_from_hf`` checks the checkpoint against this config-derived
+    shape before tile-padding, on both its single-device and FSDP paths. The HF
+    ``k_proj`` key is the fused-KV mapping key, so it returns
     the POST-fuse ``kv_proj`` shape (rows = ``2 * num_key_value_heads * head_dim``);
     ``v_proj`` is consumed by the fuse (never a mapping key) so it has no entry.
-    Shapes are global -- callers reconstruct any per-device/TP scaling of the
-    destination target themselves.
+    Shapes are global -- the caller reconstructs any per-device (FSDP) scaling of
+    the destination target itself.
     """
     h = config.hidden_size
     q_dim = config.num_attention_heads * config.head_dim
@@ -240,9 +239,7 @@ def torch_to_ttml(
     ``mapper`` (a ``ttnn`` mesh mapper) is provided the full host tensor is
     distributed across the mesh according to the mapper's placements, so an
     FSDP-sharded parameter only ever lands on device as its per-device slice
-    (the full weight stays in host RAM). This mirrors how
-    ``ttml.fsdp._shard_replicated_param`` redistributes via
-    ``Tensor.from_numpy(full_np, TILE, dtype, mapper)``.
+    (the full weight stays in host RAM).
     """
     if mapper is not None:
         full_np = t.float().numpy()
@@ -278,9 +275,9 @@ def load_weights_from_hf(
       runs serially in the main thread (concurrent device ops race on the
       program-cache binary commit -- same as the sharded path below).
 
-    - ``sharded=True`` (lazy + FSDP path): the model has already been
-      ``fully_shard``-ed and materialized, so each parameter is allocated
-      already-sharded. Each HF weight is uploaded distributed to match the
+    - ``sharded=True`` (FSDP path): the model has already been
+      ``fully_shard``-ed (and materialized, if built lazily), so each parameter
+      is already sharded. Each HF weight is uploaded distributed to match the
       destination parameter's existing placements, so the full unsharded weight
       never lands on a single device (only its per-device slice does; the full
       tensor stays in host RAM). The materialized parameter's value is loaded
@@ -326,15 +323,9 @@ def load_weights_from_hf(
             sharding = Sharding.from_tensor(ttml_params[name])
             mapper = sharding.derive_mapper()
             if mapper is not None and not sharding.is_fully_replicated:
-                # The param is genuinely sharded on some mesh axis. Scale the
-                # local per-device shape back up to the global shape on each
-                # sharded dim using the live distribution shape, writing it back
-                # into ``ttml_shapes`` so ``_prepare_hf_weights`` pads to the global shape
-                # (the mapper re-slices the per-device shards). Then reuse the
-                # mapper Sharding built from that same topology.
-                for axis_idx, placement in enumerate(sharding.placements):
-                    if isinstance(placement, ttnn.PlacementShard):
-                        ttml_shapes[name][placement.dim] *= sharding.dist_shape[axis_idx]
+                # Sharded on some mesh axis: ``_prepare_hf_weights`` pads to the global shape and the mapper
+                # slices out each device's shard.
+                ttml_shapes[name] = sharding.global_shape
                 sharded_mappers[name] = mapper
             else:
                 # Replicated (any param fully_shard leaves un-sharded) or

@@ -4,16 +4,16 @@
 
 #pragma once
 
+#include <cstdint>
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
-
 // Replay slot and length shared by mac_init() (which records) and calculate_mac()
-// (which replays).  lltt::record() captures exactly `length` instructions, so the two
+// (which replays).  TTI_REPLAY(, 0, 1) captures exactly `length` instructions, so the two
 // must agree: an under-count leaves the tail of the body out of the buffer, an
 // over-count swallows whatever the caller emits next - here that would be the
 // STALL_SFPU/MATH TTI_STALLWAIT from _llk_math_eltwise_ternary_sfpu_start_, which is
@@ -22,29 +22,18 @@ namespace ckernel::sfpu {
 //
 // The lengths below are the instructions sfpi emits for mac_init()'s two-row body:
 //   6x SFPLOAD, 2x SFPMAD, [2x SFPSTOCHRND for bf16,] 2x SFPSTORE
-// Two rows per record so the second row's SFPMAD and store sit between the first row's
-// dependent SFPMAD and store, which a one-row body issues back to back and stalls on.
+// Two rows per record so the second row's SFPMAD fills the latency between the first row's
+// SFPMAD and its SFPSTORE, which a one-row body issues back to back and stalls on.
 // The count is therefore a property of what sfpi emits for this arch, not of the source
 // below - if mac_init()'s body changes, or sfpi changes how it schedules the block,
 // re-check these against the generated kernel's disassembly.
+// See tenstorrent/tt-metal#67156.
 inline constexpr int MAC_REPLAY_SLOT = 0;
 template <bool is_fp32_dest_acc_en>
 inline constexpr int mac_replay_len = is_fp32_dest_acc_en ? 10 : 12;
 
 template <bool APPROXIMATE, bool is_fp32_dest_acc_en, DataFormat data_format>
 inline void mac_init() {
-    // eltwise_ternary_sfpu_configure_addrmod only sets ADDR_MOD_6 (dest.incr=2)
-    // for SfpuType::where.  mac's replay sequence uses ADDR_MOD_6 on the second row's
-    // SFPSTORE (physical slot 6, direct on Blackhole since there is no addr_mod_base
-    // offset) to advance dest by the two rows the record just wrote, so we must
-    // configure it explicitly here.
-    addr_mod_t{
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 4},
-    }
-        .set(ADDR_MOD_6);
-
     // Record the replay sequence once at init time with fixed dest offsets.
     // All callers use tile indices (0, 1, 2, 0), i.e. dst_reg[0], dst_reg[32], dst_reg[64]
     // (sfpi indexes dst_reg in rows; the row stride is 2, so tile n starts at row n * 32).
@@ -58,8 +47,9 @@ inline void mac_init() {
     // format DST is configured with".
     //
     // sfpi defaults the loads to the arch's no-increment addr_mod (ADDR_MOD_7 here), which
-    // is what we want; only the second row's store overrides it, with the auto-advancing mod
-    // set above. Rows +0 and +1 are computed together so their dependent chains interleave.
+    // is what we want; only the second row's store overrides it, with the auto-advancing ADDR_MOD_6
+    // (set to dest += 4 by calculate_mac). sfpi rows +0 and +1 (two Dest rows each) are computed together so their
+    // dependent chains interleave.
     constexpr sfpi::DataLayout dst_fmt = is_fp32_dest_acc_en ? sfpi::DataLayout::F32 : sfpi::DataLayout::FSrcB;
 
     // Slots from replay_buf_offset up belong to the FPU; the recording must stay below them.
@@ -92,6 +82,7 @@ inline void mac_init() {
 // matching tile indices 0, 1, 2, two rows each) and replayed ITERATIONS / 2 times here.
 // ADDR_MOD_6 on the second row's SFPSTORE auto-advances the dest base register by 4
 // (two rows) per replay, so the next replay's SFPLOADs read the next row pair automatically.
+// calculate_mac programs that stride and restores the ADDR_MOD_6 invariant (dest += 2) on exit.
 // This avoids the explicit sfpi::dst_reg++ used in a plain for-loop, which
 // only advances the write counter and not the read counter.
 //
@@ -105,19 +96,21 @@ inline void mac_init() {
 // mac_tile call is only valid immediately after mac_tile_init.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, DataFormat data_format, int ITERATIONS>
 inline void calculate_mac(
-    [[maybe_unused]] const uint dst_index_in0,  // input a  (fixed at 0)
-    [[maybe_unused]] const uint dst_index_in1,  // input b  (fixed at 1)
-    [[maybe_unused]] const uint dst_index_in2,  // input c  (fixed at 2)
-    [[maybe_unused]] const uint dst_index_out) {  // output  (fixed at 0)
+    [[maybe_unused]] const std::uint32_t dst_index_in0,    // input a  (fixed at 0)
+    [[maybe_unused]] const std::uint32_t dst_index_in1,    // input b  (fixed at 1)
+    [[maybe_unused]] const std::uint32_t dst_index_in2,    // input c  (fixed at 2)
+    [[maybe_unused]] const std::uint32_t dst_index_out) {  // output  (fixed at 0)
     static_assert(
         data_format == DataFormat::Float32 || data_format == DataFormat::Float16_b,
         "Unsupported data format for calculate_mac(). Supported data formats are: Float32, Float16_b.");
 
     static_assert(ITERATIONS % 2 == 0, "two rows per replay");
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d += 2) {
-        lltt::replay(MAC_REPLAY_SLOT, mac_replay_len<is_fp32_dest_acc_en>);
+        TTI_REPLAY(MAC_REPLAY_SLOT, mac_replay_len<is_fp32_dest_acc_en>, 0, 0);
     }
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 }  // namespace ckernel::sfpu

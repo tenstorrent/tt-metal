@@ -73,6 +73,7 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
+#include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
 #include "llk_sfpu/ckernel_sfpu_mish.h"
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"
@@ -98,6 +99,9 @@
 #include "llk_sfpu/ckernel_sfpu_sign.h"
 #include "llk_sfpu/ckernel_sfpu_signbit.h"
 #include "llk_sfpu/ckernel_sfpu_silu.h"
+#ifdef ARCH_BLACKHOLE
+#include "llk_sfpu/ckernel_sfpu_silu_glu.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_snake_beta.h"
 #include "llk_sfpu/ckernel_sfpu_softplus.h"
 #ifndef SOFTPLUS_TEST_BETA
@@ -157,6 +161,13 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+// lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
+#ifdef LERP_FAST_INTERPOLATE
+inline constexpr bool LERP_FAST_INTERPOLATE_SELECTED = true;
+#else
+inline constexpr bool LERP_FAST_INTERPOLATE_SELECTED = false;
+#endif
 
 //
 // SFPU typecast dispatch.
@@ -433,7 +444,8 @@ template <
     bool FUSED_SORT         = false>
 void call_unary_sfpu_operation_init(std::uint32_t math_format)
 {
-    // Only the topk branches (_init_topk / _init_topk_fused_) need this; every other op's llk_math_eltwise_unary_sfpu_init sets it.
+    // The standalone LLK harness bypasses metal's full-init entry points, so it runs the
+    // once-per-kernel SFPU init (SFPU config reg) itself.
     llk_math_sfpu_init_once();
 
     if constexpr (OPERATION == SfpuType::acosh || OPERATION == SfpuType::asinh)
@@ -622,7 +634,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     }
     else if constexpr (OPERATION == SfpuType::gelu_tanh)
     {
-        llk_math_eltwise_unary_sfpu_init<OPERATION>(gelu_tanh_init);
+        llk_math_eltwise_unary_sfpu_init<OPERATION>(gelu_tanh_init<is_fp32_dest_acc_en>);
     }
     else if constexpr (OPERATION == SfpuType::hardsigmoid)
     {
@@ -699,7 +711,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         OPERATION == SfpuType::lrelu || OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity ||
         OPERATION == SfpuType::cast_fp32_to_fp16a || OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
     {
-        // These ops need only the generic per-op init (SFPU config reg + ADDR_MOD_7 from
+        // These ops need only the generic per-op init (SFPU config reg from
         // llk_math_sfpu_init_once() above, plus a dest RWC counter reset), so route them through
         // the bare `unused` init. The reason each op is safe to route this way varies:
         //   - floor/ceil/trunc/frac/round/relu_max/relu_min/lrelu/hardtanh/clamp: their production/metal
@@ -716,7 +728,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         // Comparison-to-zero ops pair the generic per-op init with the matching metal
         // *_init from llk_sfpu/ckernel_sfpu_comp.h, mirroring production SFPU_UNARY_INIT
         // (eqz_tile_init -> equal_zero_init, etc.). All six of those *_init are byte-identical
-        // (program ADDR_MOD_6 + reset the dest RWC counter), so one representative init covers
+        // (reset the dest RWC counter), so one representative init covers
         // the whole group; OPERATION is still forwarded so the per-op init tag stays correct.
         llk_math_eltwise_unary_sfpu_init<OPERATION>(sfpu::equal_zero_init);
     }
@@ -828,7 +840,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 
     if constexpr (OPERATION == SfpuType::abs)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_abs, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::abs_int32)
     {
@@ -1399,11 +1411,11 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::erf)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erf, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::erfc)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_erfc, (ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::expm1)
     {
@@ -1415,7 +1427,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::i1)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i1, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_i1, (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE), dst_index, vector_mode);
     }
     else if constexpr (OPERATION == SfpuType::sign)
     {
@@ -1454,7 +1466,20 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::identity)
     {
+#ifdef ARCH_BLACKHOLE
+        // No runtime format dispatch: it costs ~3 cycles per call in the perf loop.
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+#else
+        // Integer Dest takes the bit-exact vUInt copy, as the compute API's identity_tile_uint32 does.
+        if (math_format == ckernel::to_underlying(DataFormat::Int32) || math_format == ckernel::to_underlying(DataFormat::UInt32))
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity_uint, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        }
+        else
+        {
+            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_identity, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
+        }
+#endif
     }
     else if constexpr (OPERATION == SfpuType::prelu)
     {
@@ -1649,7 +1674,13 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     else if constexpr (OPERATION == SfpuType::hardshrink)
     {
         SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_hardshrink, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 0x3f000000u /* lambda = 0.5f */);
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_hardshrink,
+            (APPROX_MODE, ITERATIONS, DST_ACCUM_MODE),
+            dst_index,
+            vector_mode,
+            0x3f000000u /* lambda = 0.5f */);
     }
     else if constexpr (OPERATION == SfpuType::softplus)
     {
@@ -1720,12 +1751,14 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::DIV || BINOP == BinaryOp::RSUB ||
         BINOP == BinaryOp::XLOGY)
     {
-        // BinaryOps without a dedicated SfpuType use the baseline binary addrmod setup.
+        // BinaryOps without a dedicated SfpuType use the baseline binary init
+        // (config reg + counter reset).
         SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {
-        SFPU_BINARY_INIT_FN(power, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+        // The init power_binary_tile_init() runs: the log2/exp2 constants calculate_sfpu_binary_pow reads.
+        SFPU_BINARY_INIT_FN(power, sfpu_binary_pow_init, (APPROXIMATION_MODE));
     }
     else if constexpr (BINOP == BinaryOp::ADD_TOP_ROW)
     {
@@ -1746,11 +1779,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::MAX)
     {
-        // binary_max_min uses SFPLOADMACRO templates programmed by its init.
-        // The SfpuType must be max/min (not a generic placeholder): the LLK init
-        // selects a max/min-specific address-mod setup (ADDR_MOD_6 with dest incr=2)
-        // that the kernel's load/swap/store sequence depends on. Using add1 skips
-        // that setup and leaves the output tile holding in0. Mirrors binary_max_tile_init.
+        // binary_max_min uses SFPLOADMACRO templates programmed by its init. Mirrors binary_max_tile_init.
         SFPU_BINARY_INIT_FN(max, binary_max_min_init, (true /* IS_MAX */));
     }
     else if constexpr (BINOP == BinaryOp::MIN)
@@ -1767,8 +1796,8 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         // logaddexp's log1p reads its polynomial coefficients from the program
         // constant registers; the coefficient set differs by destination precision,
-        // so the init is templated on DST_ACCUM_MODE. Baseline (add1) addrmod setup,
-        // like fmod/remainder. Mirrors logaddexp_binary_tile_init().
+        // so the init is templated on DST_ACCUM_MODE. Baseline (add1) init, like
+        // fmod/remainder. Mirrors logaddexp_binary_tile_init().
         SFPU_BINARY_INIT_FN(add1, sfpu::calculate_sfpu_logaddexp_init, (DST_ACCUM_MODE));
     }
     else if constexpr (BINOP == BinaryOp::LOGADDEXP2)
@@ -1821,7 +1850,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::ATAN2)
     {
-        // atan2 has no dedicated SfpuType, so use the baseline add1 addrmod. Its init
+        // atan2 has no dedicated SfpuType, so use the baseline add1 init. Its init
         // just loads the reciprocal polynomial; the is_fp32_dest_acc_en variant selects
         // the fp32 vs bf16 reciprocal (matching the minimax branch in the kernel), so it
         // must match DST_ACCUM_MODE used by the paired call_binary_sfpu_operation().
@@ -1829,12 +1858,11 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::MUL_INT32)
     {
-        // mul_int32 is on the LLK init's ADDR_MOD_6 dest+=2 allow-list, so drive its
-        // addrmod through SfpuType::mul_int32; the init loads the 11-bit chunk masks
+        // The init loads the 11-bit chunk masks
         // and the 2**23 fp32-to-int bias constants into vConst registers.
         SFPU_BINARY_INIT_FN(mul_int32, sfpu::mul_int32_init, (APPROXIMATION_MODE));
     }
-    // Integer relational eq/ne: no extra init function, just the eq_int/ne_int addrmod.
+    // Integer relational eq/ne: no extra init function.
     else if constexpr (BINOP == BinaryOp::EQ_INT)
     {
         SFPU_BINARY_INIT(eq_int);
@@ -1844,7 +1872,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         SFPU_BINARY_INIT(ne_int);
     }
     // Integer max/min: binary_max_min_int32_init programs the SFPLOADMACRO templates
-    // and is keyed on the matching {max,min}_{int32,uint32} SfpuType addrmod allow-list.
+    // keyed on the matching {max,min}_{int32,uint32} SfpuType.
     else if constexpr (BINOP == BinaryOp::MAX_INT32)
     {
         SFPU_BINARY_INIT_FN(max_int32, binary_max_min_int32_init, (true /* IS_MAX */, false /* IS_UNSIGNED */));
@@ -1928,20 +1956,26 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     }
     else if constexpr (BINOP == BinaryOp::COPY_DEST)
     {
-        // copy_dest_value_init is empty. The baseline addrmod setup is enough.
+        // copy_dest_value_init is empty. The baseline init is enough.
         SFPU_BINARY_INIT(add1);
     }
     else if constexpr (BINOP == BinaryOp::LOGSIGMOID)
     {
-        // logsigmoid_tile_init: baseline addrmod setup plus logsigmoid_init, which loads the
+        // logsigmoid_tile_init: baseline init plus logsigmoid_init, which loads the
         // polynomial coefficients the Wormhole kernel keeps in vConstFloatPrgm0..2.
         SFPU_BINARY_INIT_FN(add1, logsigmoid_init, (APPROXIMATION_MODE));
     }
+#ifdef ARCH_BLACKHOLE
+    else if constexpr (BINOP == BinaryOp::SILU_GLU)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init);
+    }
+#endif
     else
     {
-        // BinaryOps without a dedicated SfpuType use the baseline binary addrmod setup.
+        // BinaryOps without a dedicated SfpuType use the baseline binary init.
         // BITWISE_AND/OR/XOR, RSUB_INT32 and MASK(_POSINF) land here: those kernels need
-        // no per-op init beyond the standard binary addrmod configuration.
+        // no per-op init beyond the standard config-reg + counter reset.
         SFPU_BINARY_INIT(add1);
     }
 }
@@ -1995,7 +2029,7 @@ constexpr std::uint32_t ISCLOSE_ATOL_BITS = 0x322bcc77u; // 1e-8f
  * LLK_ASSERTs run against the kernel's actual sync/accumulation mode.
  *
  * DST_ROUNDING is forwarded only on the generic float arm (ADD, SUB, RSUB,
- * XLOGY, POW). The ckernel applies NearestEven only for ADD, SUB, and RSUB
+ * XLOGY). The ckernel applies NearestEven only for ADD, SUB, and RSUB
  * with a 16-bit Dest. DIV, MUL, the integer arms, and fp32 Dest drop it.
  * MUL uses calculate_sfpu_binary_mul, which applies its own RNE and then
  * stores +0 when either input is 0 on a 16-bit Dest.
@@ -2092,7 +2126,22 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
-    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY || BINOP == BinaryOp::POW)
+    else if constexpr (BINOP == BinaryOp::POW)
+    {
+        // The kernel power_binary_tile() dispatches: _sfpu_binary_power_21f_ on a 16-bit Dest,
+        // _sfpu_binary_power_f32_ on fp32 Dest. The generic calculate_sfpu_binary POW arm has no
+        // production caller.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_sfpu_binary_pow,
+            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, DST_ACCUM_MODE),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::XLOGY)
     {
         if constexpr (BINOP == BinaryOp::ADD && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
         {
@@ -2415,7 +2464,7 @@ void call_binary_sfpu_operation(
     {
         // logsigmoid(x) = -softplus(-x), with x = in0 and exp(-x) = in1 (the compute
         // kernel is expected to supply exp(-x) as the second operand; the test bakes
-        // it into the paired stimuli). Init: baseline add1 addrmod + logsigmoid_init.
+        // it into the paired stimuli). Init: baseline add1 init + logsigmoid_init.
         SFPU_BINARY_CALL(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
@@ -2426,6 +2475,14 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
+#ifdef ARCH_BLACKHOLE
+    else if constexpr (BINOP == BinaryOp::SILU_GLU)
+    {
+        // silu_glu(gate, up) with gate = in0 and up = in1; DST_ACCUM_MODE selects the in-kernel BF16 round.
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu_glu, (DST_ACCUM_MODE, PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+#endif
     // Integer relational eq/ne: XOR-based exact compare over Int32 dest bits.
     else if constexpr (BINOP == BinaryOp::EQ_INT || BINOP == BinaryOp::NE_INT)
     {
@@ -2645,7 +2702,7 @@ void call_ternary_sfpu_operation_init()
     }
     else if constexpr (OPERATION == SfpuType::addcmul)
     {
-        // addcmul has no per-op init beyond the shared addrmod setup.
+        // addcmul has no per-op init beyond the shared init.
         SFPU_TERNARY_INIT(addcmul);
     }
     else if constexpr (OPERATION == SfpuType::addcdiv)
@@ -2655,14 +2712,26 @@ void call_ternary_sfpu_operation_init()
     }
     else if constexpr (OPERATION == SfpuType::lerp)
     {
-        // lerp_init programs the dest auto-advance for the Wormhole two-row body (no-op elsewhere).
-        SFPU_TERNARY_INIT_FN(lerp, sfpu::lerp_init, (APPROX_MODE));
+        // lerp_init programs the dest auto-advance of the Blackhole lerp loop (no-op on Wormhole).
+        SFPU_TERNARY_INIT_FN(lerp, sfpu::lerp_init, (APPROX_MODE, LERP_FAST_INTERPOLATE_SELECTED));
     }
     else if constexpr (OPERATION == SfpuType::snake_beta)
     {
         // snake_beta uses sfpu_reciprocal_iter internally; snake_beta_init programs its Newton constant in every mode
         // (BH: Prgm0; WH: Prgm0..2) and, on Blackhole, also programs Prgm1/2 = 1/pi, pi for the range reduction.
         SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROX_MODE));
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init ignores its format argument (is_fp32_dest_acc_en alone picks the Dest layout), and
+        // the init helper has no MATH_FORMAT, so pass the format that Dest mode implies.
+        constexpr DataFormat MAC_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        SFPU_TERNARY_INIT_FN(mac, sfpu::mac_init, (APPROX_MODE, is_fp32_dest_acc_en, MAC_FORMAT));
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile_init: no per-op init beyond the shared init.
+        SFPU_TERNARY_INIT(lgamma);
     }
     else
     {
@@ -2693,9 +2762,9 @@ void call_ternary_sfpu_operation(
     ckernel::VectorMode vector_mode   = ckernel::VectorMode::RC)
 {
 #if defined(ARCH_BLACKHOLE)
-    // Blackhole's where, addcmul, addcdiv and lerp entry points issue a full tile as one 32-row call.
-    constexpr bool one_call =
-        ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv || OPERATION == SfpuType::lerp);
+    // Blackhole's where, addcmul, addcdiv, lerp and mac entry points issue a full tile as one 32-row call.
+    constexpr bool one_call = ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv ||
+                                                  OPERATION == SfpuType::lerp || OPERATION == SfpuType::mac);
     if constexpr (one_call)
     {
         if (vector_mode == ckernel::VectorMode::RC)
@@ -2753,7 +2822,7 @@ void call_ternary_sfpu_operation(
             DST_SYNC_MODE,
             DST_ACCUM_MODE,
             calculate_lerp,
-            (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS, LERP_FAST_INTERPOLATE_SELECTED),
             dst_index_in0,
             dst_index_in1,
             dst_index_in2,
@@ -2767,6 +2836,35 @@ void call_ternary_sfpu_operation(
             DST_ACCUM_MODE,
             calculate_snake_beta,
             (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            dst_index_in0,
+            dst_index_in1,
+            dst_index_in2,
+            dst_index_out,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::mac)
+    {
+        // mac_init bakes tiles (0, 1, 2) -> 0 into its replay body and calculate_mac ignores the
+        // indices, so pin them to the tiles the replay touches whatever the caller passes.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_mac,
+            (APPROX_MODE, is_fp32_dest_acc_en, MATH_FORMAT, ITERATIONS),
+            0 /* dst_index_in0 */,
+            1 /* dst_index_in1 */,
+            2 /* dst_index_in2 */,
+            0 /* dst_index_out */,
+            vector_mode);
+    }
+    else if constexpr (OPERATION == SfpuType::lgamma)
+    {
+        // lgamma_adjusted_tile: in0 = Stirling lgamma, in1 = log|sin(pi * x)|, in2 = x.
+        SFPU_TERNARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_lgamma_adjusted,
+            (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS),
             dst_index_in0,
             dst_index_in1,
             dst_index_in2,

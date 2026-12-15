@@ -17,6 +17,8 @@
 //   IN1_SHARDED               -- in1 arrives in the resident dfb::in1 shard; no tensor binding
 //   IN1_DRAM_WIDTH_SHARDED    -- in1 is read bank-by-bank from DRAM using tensor::in1's base address
 //   IN1_DRAM_HEIGHT_SHARDED   -- ditto, one complete [K, N] matrix per bank
+//   BIAS_READ_BY_PAGE_ID      -- (with IN1_DRAM_WIDTH_SHARDED) the bias is not DRAM-sharded like in1: it is read by
+//                                page id through tensor::bias instead of bank-by-bank
 //   SPARSITY                  -- the sparsity operand (scratch::sparsity + tensor::sparsity) is bound
 //   OUT_SHARDED               -- output stays resident in dfb::out; the writer loop is compiled out
 //
@@ -64,6 +66,9 @@
 
 #ifdef ENABLE_PREFETCHER_PIPE
 #include "ttnn/operations/matmul/device/kernels/dataflow/prefetcher_pipe_in1_window.hpp"
+#endif
+#ifdef BATCH_BROADCAST
+#include "ttnn/operations/matmul/device/kernels/dataflow/batch_broadcast_offset.hpp"
 #endif
 
 // Reads one in1 block (BLOCK_H x BLOCK_W tiles, of which the first block_w_to_read per row exist) from an
@@ -323,8 +328,9 @@ void kernel_main() {
 #ifdef SPARSITY
     if constexpr (use_indices) {
         // Indexed/gather mode: the sparsity operand slot carries the active-group id list instead of
-        // the mask. It is a single ROW_MAJOR stick (validated on the host), so one page-0 read pulls
-        // in the whole list, once, for every outer batch.
+        // the mask. It is a single row (validated on the host): a ROW_MAJOR stick, or a TILE row whose ids
+        // sit at a stick's offsets in face 0. One page-0 read pulls in the whole list, once, for every outer
+        // batch.
         noc.async_read(s_sparsity, sparsity, sparsity_pagesize, {.page_id = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
     }
@@ -339,8 +345,18 @@ void kernel_main() {
     constexpr uint32_t in1_batch_stride_bytes = in1_KtNt_per_batch * in1_single_tile_size_bytes;
 #endif  // IN1_DRAM_HEIGHT_SHARDED
 
+#ifdef BATCH_BROADCAST
+    // Each batch starts at the broadcast offset from this core's batch-0 tile, replacing the KtNt advance.
+    const uint32_t in1_core_start_tile_id = in1_tensor_start_tile_id;
+    constexpr auto batch_dims = get_arg(args::batch_dims);
+    constexpr auto in1_batch_strides = get_arg(args::in1_batch_strides);
+#endif
     for (uint32_t b = 0; b < batch; ++b) {
+#ifdef BATCH_BROADCAST
+        uint32_t in1_batch_tile_id = in1_core_start_tile_id + batch_broadcast_offset(b, batch_dims, in1_batch_strides);
+#else
         uint32_t in1_batch_tile_id = in1_tensor_start_tile_id;
+#endif
 
 #ifdef IN1_DRAM_HEIGHT_SHARDED
         // Compute DRAM bank and offset for this batch
@@ -582,11 +598,11 @@ void kernel_main() {
                             dfb_in3.get_write_ptr();        // copy start address of block, to be used for mcasting
                         uint32_t in3_block_size_bytes = 0;  // can be optimized later, pass it to kernel
 
-#ifdef IN1_DRAM_WIDTH_SHARDED
+#if defined(IN1_DRAM_WIDTH_SHARDED) && !defined(BIAS_READ_BY_PAGE_ID)
                         uint32_t l1_write_addr_in3_offset = 0;
                         uint32_t next_bank_id_and_dram_stride_index = 0;
 
-                        // Bias is read by bank, like in1.
+                        // The bias is DRAM-sharded like in1 (the factory checks it): read it by bank, like in1.
                         const BankView bias_dram_bank(s3);
                         for (uint32_t i = 0; i < num_dram_shards_to_read; ++i) {
                             uint32_t bias_shard_bank_id = get_vararg(next_bank_id_and_dram_stride_index + 1);
@@ -630,7 +646,8 @@ void kernel_main() {
                         }
                         noc.async_read_barrier();
 #else
-                        // Copy in1 block into the buffer, as the default kernel
+                        // By page id: in1 is not DRAM width-sharded, or the bias is not sharded like it
+                        // (BIAS_READ_BY_PAGE_ID).
                         uint32_t in3_tensor_tile_id = in3_tensor_current_w_dim_block_tile_id;
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
                             if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
@@ -647,7 +664,7 @@ void kernel_main() {
                         }
                         // Barrier! make sure the reads are done
                         noc.async_read_barrier();
-#endif  // IN1_DRAM_WIDTH_SHARDED
+#endif  // IN1_DRAM_WIDTH_SHARDED && !BIAS_READ_BY_PAGE_ID
 
                         if constexpr (in1_mcast.active) {
                             sender->send(
@@ -779,7 +796,8 @@ void kernel_main() {
 
 #ifdef IN1_DRAM_WIDTH_SHARDED
     // Restore only NCRISC read_cmd_buf NOC_CTRL VC to firmware default; a full set_async_read_state
-    // would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's async_read_*_with_state fast paths read.
+    // would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's async_read_*_with_state
+    // fast paths read.
     const uint32_t noc_rd_cmd_field =
         NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1);
     NOC_CMD_BUF_WRITE_REG(noc_index, NCRISC_RD_CMD_BUF, NOC_CTRL, noc_rd_cmd_field);

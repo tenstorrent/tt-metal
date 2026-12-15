@@ -5,8 +5,8 @@
 #include <fmt/base.h>
 #include <gtest/gtest.h>
 #include <cstddef>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -19,21 +19,21 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "device_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "hostdevcommon/common_values.hpp"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/test_utils/df/float32.hpp"
 #include "tt_metal/test_utils/stimulus.hpp"
@@ -352,7 +352,7 @@ bool eth_direct_ring_gather_sender_receiver_kernels(
         const auto device_id = device->get_device_ids()[0];
         workloads[device_id].add_program(device_range, std::move(programs[device_id]));
         ths.emplace_back([device, device_id, &workloads] {
-            distributed::EnqueueMeshWorkload(device->mesh_command_queue(), workloads[device_id], false);
+            distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), workloads[device_id], false);
         });
     }
     for (auto& th : ths) {
@@ -435,12 +435,12 @@ bool eth_interleaved_ring_gather_sender_receiver_kernels(
             distributed::ReplicatedBufferConfig{.size = cfg.size_bytes},
             {.page_size = cfg.page_size_bytes, .buffer_type = cfg.input_buffer_type},
             device.get());
-        distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(), input_buffer, inputs[i], true);
+        distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(0), input_buffer, inputs[i], true);
         output_buffers.emplace_back(distributed::MeshBuffer::create(
             distributed::ReplicatedBufferConfig{.size = cfg.size_bytes * sender_receivers.size()},
             {.page_size = cfg.page_size_bytes, .buffer_type = cfg.output_buffer_type},
             device.get()));
-        distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(), output_buffers[i], all_zeros, true);
+        distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(0), output_buffers[i], all_zeros, true);
 
         auto eth_sender_kernel = tt_metal::CreateKernel(
             program,
@@ -519,7 +519,7 @@ bool eth_interleaved_ring_gather_sender_receiver_kernels(
         const auto device_id = device->get_device_ids()[0];
         workloads[device_id].add_program(device_range, std::move(programs[device_id]));
         ths.emplace_back([device, device_id, &workloads] {
-            distributed::EnqueueMeshWorkload(device->mesh_command_queue(), workloads[device_id], false);
+            distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), workloads[device_id], false);
         });
     }
     for (auto& th : ths) {
@@ -529,7 +529,7 @@ bool eth_interleaved_ring_gather_sender_receiver_kernels(
         const auto& device = std::get<0>(sender_receivers[i]);
         const auto& core = std::get<2>(sender_receivers[i]);
         std::vector<uint32_t> readback_vec;
-        distributed::EnqueueReadMeshBuffer(device->mesh_command_queue(), readback_vec, output_buffers[i], true);
+        distributed::EnqueueReadMeshBuffer(device->mesh_command_queue(0), readback_vec, output_buffers[i], true);
         auto a = std::mismatch(full_input.begin(), full_input.end(), readback_vec.begin());
         bool p = (a.first == full_input.end());
         pass &= p;

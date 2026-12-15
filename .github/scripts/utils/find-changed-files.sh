@@ -154,7 +154,7 @@ while IFS= read -r FILE; do
         .github/workflows/llk-*.yaml|.github/workflows/build-quasar-perf.yml|.github/scripts/llk-*.sh|tests/pipeline_reorg/llk_unit_tests.yaml|tests/pipeline_reorg/llk_merge_gate_tests.yaml|tests/pipeline_reorg/llk_pr_gate_tests.yaml|tests/pipeline_reorg/llk_hardware_free_tests.yaml)
             LLK_CI_CHANGED=true
             ;;
-        tt_metal/**/*.@(h|hpp|inl|c|cpp|cc|py))
+        tt_metal/**/*.@(h|hpp|inl|c|cpp|cc|py|S|ld))
             TTMETALIUM_CHANGED=true
             ANY_CODE_CHANGED=true
             ;;
@@ -227,6 +227,14 @@ while IFS= read -r FILE; do
             ;;
     esac
 done <<< "$CHANGED_FILES"
+
+# CHANGED_FILES leaves deletions out, so a PR that only deletes an SFPU accuracy budget table
+# would start no LLK job and skip the SFPU ULP PR check (llk_pr_gate_tests.yaml), which is what
+# fails a table that no longer loads. Route that deletion like any other change to the table.
+if git diff --name-only --diff-filter=D "${MERGE_BASE}..HEAD" -- \
+    'tt_metal/tt-llk/tests/python_tests/helpers/sfpu_accuracy_budget_*.yaml' | grep -q .; then
+    LLK_TESTS_CHANGED=true
+fi
 
 # --- run-clang-tidy inputs: raw snapshot + dedicated re-scans ---------------
 # Snapshot the language-agnostic per-file flags NOW, before the blanket

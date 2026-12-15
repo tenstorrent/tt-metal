@@ -8,9 +8,9 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/distributed.hpp>
-#include "tt_metal/api/tt-metalium/bfloat16.hpp"
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include "tt_metal/api/tt-metalium/data_formats/bfloat16.hpp"
 
 #include "ttnn/tensor/tensor.hpp"
 #include <tt_metal/impl/tensor/spec/layout/tensor_layout_impl.hpp>
@@ -610,10 +610,10 @@ inline void run_program(
         mesh_workload.add_program(
             tt::tt_metal::distributed::MeshCoordinateRange(coord), std::move(mesh_program.program_at(coord)));
 
-        tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+        tt::tt_metal::distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
     }
 
-    tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+    tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 }
 
 }  // namespace tt::tt_metal::experimental::udm_tests
