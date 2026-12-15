@@ -334,12 +334,10 @@ ttnn::Tensor reshape_rm(
         sub_core_grid);
 }
 // With TileReshapeMapMode::RUNTIME_ROWS, a tiled reshape that keeps the last
-// dim runs natively on ReshapeViewTiledRowsProgramFactory. Its kernels take the
-// shapes as runtime args, so they compile once for every shape, and it keeps no
-// page map. Codegen's tile-rows program compiles per shape, so routing leaves
-// these calls to native. reshape_tiled asserts that each of them reaches that
-// factory after the squeeze to rank 3. Without the mode, routing and the native
-// factories are as before the row factory.
+// dim runs natively on ReshapeViewTiledRowsProgramFactory, which compiles once
+// for every shape, where codegen's tile-rows program compiles per shape. reshape_tiled asserts that each of them
+// reaches that factory after the squeeze to rank 3. Without the mode, routing and the native factories are as before
+// the row factory.
 static bool native_takes_row_factory(
     const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape, const bool runtime_rows) {
     const auto dtype = tensor.dtype();

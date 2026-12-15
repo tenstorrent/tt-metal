@@ -532,8 +532,6 @@ class ColParallelLinear(Module):
             else:
                 output = outputs[0]
         else:
-            # K from the weight, since x may still be split over TP here and is
-            # gathered below.
             M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
             core_grid = get_matmul_core_grid(self.mesh_device)
 

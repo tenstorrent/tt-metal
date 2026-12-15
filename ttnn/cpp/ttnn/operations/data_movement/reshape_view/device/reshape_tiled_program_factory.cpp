@@ -637,10 +637,8 @@ tt::tt_metal::ProgramRunArgs reshape_view_tiled_rows_run_args(
 
 }  // namespace
 
-// The program is parallelized over output tiles like the general tiled factory.
-// Each core gets its range of output tiles and the shapes as runtime args; the
-// reader and writer compute every output tile's runs of input rows from them
-// (see device/dataflow/reshape_tiled_rows.hpp).
+// The program is parallelized over output tiles like the general tiled factory:
+// each core gets a range of output tiles.
 ttnn::device_operation::ProgramArtifacts ReshapeViewTiledRowsProgramFactory::create_program_artifacts(
     const ReshapeViewParams& operation_attributes, const ReshapeViewInputs& tensor_args, Tensor& tensor_return_value) {
     using namespace tt::tt_metal;
