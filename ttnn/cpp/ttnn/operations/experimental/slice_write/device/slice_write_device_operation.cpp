@@ -102,10 +102,6 @@ void SliceWriteDeviceOperation::validate_on_program_cache_miss(
             "Slice write expects output start for the second last dimension to be a multiple of tile height, got {}",
             args.slice_start[-2]);
     }
-    // The runtime-shapes factory compiles the output's accessor args, which a
-    // sharded output would tie to its shape.
-    TT_FATAL(
-        !clips || !output_tensor.is_sharded(), "slice_write with runtime_shapes needs an interleaved output tensor");
     TT_FATAL(
         !input_tensor.is_sharded() || input_tensor.layout() != Layout::ROW_MAJOR ||
             output_tensor.layout() == Layout::ROW_MAJOR,
