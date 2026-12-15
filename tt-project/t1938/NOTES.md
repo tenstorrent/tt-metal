@@ -26,3 +26,9 @@ cells: draft-check, charter-actions, section-ends, notes-trim, sizes, reply
 
 ## Slips to report
 - A subagent wrote 3 temp copies of task records under /tmp and removed them.
+
+## State 14:42 PST (after compaction 4)
+- draft-check: DONE, `draft-check.md` (39 whole, 86 all sentences, 78/78 ban sets equal; findings 1-8; old wording kept for B3/B4/B5 and the head line).
+- section-ends: DONE, `section-ends.md` (all 11 ends over; 22 dated sections retire).
+- agent-orders: list done (`agent-orders.md`); exception texts still to write into charter-actions.json.
+- NEXT: (3) notes-trim in `harness/prompts/coordinator.md` lines 304-813 (subagent edit + my token check), commit in harness repo; then charter-actions.json + risk-list.md; `bin/fasth3-limit-cites`; sizes; reply `ttp note --reply a230c7f94061c4ac`; result.json with cells.
