@@ -123,3 +123,16 @@ class TtTokenSampler:
         ttnn.deallocate(flat_values)
         ttnn.deallocate(flat_ids)
         return token
+
+
+class PendingToken:
+    """A drawn token on its way to the host. The read is queued behind the step on command queue 0, so it
+    completes before any later replay overwrites the token; ``result`` waits for it."""
+
+    def __init__(self, token: ttnn.Tensor):
+        self.host = token.cpu(blocking=False, cq_id=0)
+        self.event = ttnn.record_event(token.device(), 0)
+
+    def result(self) -> int:
+        ttnn.event_synchronize(self.event)
+        return int(ttnn.to_torch(self.host).reshape(-1)[0])

@@ -45,7 +45,7 @@ class TtExpertAttention(LightweightModule):
 
     def forward(self, x, cos, sin, mask, cache: TtLayerKVCache):
         """``x`` ``[1, 1, n_waypoints, hidden]``; ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]``; ``mask``
-        ``[1, 1, n_waypoints, cache rows]`` (``host_expert_mask``). Does not consume ``x``."""
+        ``[1, 1, n_waypoints, cache rows]`` (``TtExpertInputs``). Does not consume ``x``."""
         rows = x.shape[-2]
         qkv = ttnn.linear(
             x,

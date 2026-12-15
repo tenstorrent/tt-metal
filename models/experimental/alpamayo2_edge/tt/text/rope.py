@@ -61,12 +61,20 @@ class TtDecodeRope:
         """A rotary position as ``cos_sin`` reads it, on host: repeated over the token's padded rows."""
         return ttnn.from_torch(torch.full((1, DECODE_ROWS), position, dtype=torch.int32), dtype=ttnn.uint32)
 
-    def cos_sin(self, position: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """``cos``, ``sin`` ``[1, 1, DECODE_ROWS, head_dim]`` sharded like the decode heads."""
+    def rows(self, positions: ttnn.Tensor, memory_config=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``cos``, ``sin`` ``[1, 1, n, head_dim]`` of uint32 ``positions`` ``[1, n]``, interleaved."""
 
         def lookup(table):
-            rows = ttnn.embedding(position, table, layout=ttnn.TILE_LAYOUT)
-            rows = ttnn.reshape(rows, (1, 1, DECODE_ROWS, self.head_dim))
-            return ttnn.to_memory_config(rows, decode_heads_memory_config(self.head_dim))
+            rows = ttnn.embedding(positions, table, layout=ttnn.TILE_LAYOUT, memory_config=memory_config)
+            return ttnn.reshape(rows, (1, 1, positions.shape[-1], self.head_dim))
 
         return lookup(self.cos_table), lookup(self.sin_table)
+
+    def cos_sin(self, position: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """``cos``, ``sin`` ``[1, 1, DECODE_ROWS, head_dim]`` of ``host_position``'s layout, sharded like the
+        decode heads."""
+        sharded = []
+        for rows in self.rows(position):
+            sharded.append(ttnn.to_memory_config(rows, decode_heads_memory_config(self.head_dim)))
+            ttnn.deallocate(rows)
+        return tuple(sharded)
