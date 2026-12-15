@@ -44,8 +44,8 @@ constexpr double kWTapsRun = 0.18;
 constexpr double kWDramHart = 1.4;
 constexpr double kWmcPipeMinRatio = 0.55;
 constexpr double kWmcDramBoundRatio = 1.5;
-// NEO_CHANNELS, KSPLIT and PLANES: a pass's fixed work; KSPLIT: an identity product, and its fixed cost against the
-// plan it is ranked against; PADGRID: its fixed cost and one NoC write of its compaction.
+// NEO_CHANNELS, KSPLIT, PLANES and PADGRID's STAIR: a pass's fixed work; KSPLIT: an identity product, and its fixed
+// cost against the plan it is ranked against; PADGRID: its fixed cost and one NoC write of its compaction.
 constexpr double kWFusedPass = 290.0 / 32.0;
 // PLANES: the fixed work of one multicast of the wave (a share, the bias).
 constexpr double kWMulticast = 400.0 / 32.0;
@@ -74,9 +74,11 @@ constexpr i64 kPlanesShareTiles = 24;
 constexpr i64 kPlanesHeadShareTiles = 20;
 constexpr std::array<i64, 3> kPlanesHeadRamp = {3, 4, 5};
 constexpr i64 kPadgridOutDepthUnits = 2;
-// STAIR: what a pass loses at each K tile beyond its products and loads, and the slots' snake's rate, in stair_rate's
-// unit.
-constexpr double kStairKBoundary = 15.0;
+// STAIR, in the unit of the slots' snake's rate kSnakeRate: a product, a load of an unpacker, and what a product of a
+// pass walked by its tables costs beyond them (stair_pass_rate).
+constexpr double kStairProduct = 18.0;
+constexpr double kStairLoad = 32.0;
+constexpr double kStairTableProduct = 2.5;
 constexpr double kSnakeRate = 18.9;
 // The head-first wave: a share in tiles, the injectors of the part reading DRAM at a time (the most shares a group:
 // kHeadMaxShares, conv2d_codegen_plan.hpp).
@@ -308,16 +310,55 @@ std::uint32_t planes_u32(i64 value) {
     return static_cast<std::uint32_t>(value);
 }
 
-// The relative cost of a product of a stair pass of `length` tiles, in kSnakeRate's unit: a K tile is `length`
-// products at 18 each, or the busier unpacker's loads at 32 a tile, whichever is more, plus kStairKBoundary.
-double stair_rate(i64 length) {
-    const i64 loads = length % 2 ? (length + 1) / 2 : length / 2 + 1;
-    return (std::max(18.0 * static_cast<double>(length), 32.0 * static_cast<double>(loads)) + kStairKBoundary) /
-           static_cast<double>(length);
+// STAIR's path over a group of `rows` tile-rows x `n_b` channel tiles (stair_tile in conv2d_padgrid_compute.cpp):
+// strips of two channel tiles, a last strip of one where n_b is odd. Whether the move from position q to q + 1 keeps
+// the tile-row, so that the next product loads a fresh weight only; any other move keeps the channel tile and loads a
+// fresh window only. A strip of two keeps the tile-row after its even positions and where it hands over to the next
+// strip; a strip of one changes its tile-row at every move.
+bool stair_move_keeps_row(i64 q, i64 rows, i64 n_b) {
+    const i64 strip = q / (2 * rows);
+    const i64 within = q - strip * 2 * rows;
+    if (n_b - 2 * strip < 2) {
+        return false;
+    }
+    return within % 2 == 0 || within == 2 * rows - 1;
 }
 
-// A product of a stair pass of `length` tiles in the rule's tile weights.
-double stair_weight(i64 length) { return kWMmSnake * stair_rate(length) / kSnakeRate; }
+// One K tile of the STAIR pass over positions [first, first + count) of that path, in kSnakeRate's unit: its products,
+// or the loads of the busier unpacker, whichever is more. A pass of `length` tiles whose moves alternate is walked at
+// compile time; any other pass by its tables, which costs every product kStairTableProduct more.
+double stair_pass_rate(i64 first, i64 count, i64 length, i64 rows, i64 n_b) {
+    i64 windows = 1;
+    i64 weights = 1;
+    bool alternate = true;
+    for (i64 q = first; q + 1 < first + count; ++q) {
+        const bool keeps_row = stair_move_keeps_row(q, rows, n_b);
+        (keeps_row ? weights : windows) += 1;
+        if (q > first && keeps_row == stair_move_keeps_row(q - 1, rows, n_b)) {
+            alternate = false;
+        }
+    }
+    const bool compiled = count == length && length > 1 && alternate;
+    const double products = static_cast<double>(count);
+    return std::max(kStairProduct * products, kStairLoad * static_cast<double>(std::max(windows, weights))) +
+           (compiled ? 0.0 : kStairTableProduct * products);
+}
+
+// The products of the busiest NEO of a STAIR group of `rows` tile-rows x `n_b` channel tiles x `k_t` K tiles, in the
+// rule's tile weights: the path's passes of `length` tiles are dealt to the NEOs in turn (NEO t's pass u is the path's
+// pass u * compute + t).
+double stair_products_weight(i64 rows, i64 n_b, i64 k_t, i64 length, i64 compute) {
+    const i64 tiles = rows * n_b;
+    double most = 0.0;
+    for (i64 neo = 0; neo < compute; ++neo) {
+        double rate = 0.0;
+        for (i64 first = neo * length; first < tiles; first += compute * length) {
+            rate += stair_pass_rate(first, std::min(length, tiles - first), length, rows, n_b);
+        }
+        most = std::max(most, rate);
+    }
+    return static_cast<double>(k_t) * kWMmSnake * most / kSnakeRate;
+}
 
 // A pass of a base plan that deals tile-rows (Plan::group_rows_dealt) holds rows x columns accumulators in DEST: by
 // pairs, two tile-rows over as many channel tiles as DEST takes, or by rows, as many tile-rows as DEST takes over two
@@ -1334,25 +1375,39 @@ i64 Plan::compact_landing() const {
     return std::max(most, issued);
 }
 
-std::array<i64, 3> Plan::stair_shape(i64 rows) const {
-    const i64 per_neo = ceil_div(rows * n_b(), C());
-    const i64 passes = ceil_div(per_neo, dest_tiles(geo.fp32_dest_acc_en));
-    return {per_neo, passes, ceil_div(per_neo, passes)};
+i64 Plan::stair_len() const {
+    const i64 rows = group_tile_rows();
+    const i64 tiles = rows * n_b();
+    i64 best = 1;
+    double least = 0.0;
+    for (i64 length = dest_tiles(geo.fp32_dest_acc_en); length >= 1; --length) {
+        const i64 passes = ceil_div(ceil_div(tiles, length), C());
+        const double cost =
+            stair_products_weight(rows, n_b(), geo.k_t(), length, C()) + static_cast<double>(passes) * kWFusedPass;
+        if (length == dest_tiles(geo.fp32_dest_acc_en) || cost < least) {
+            best = length;
+            least = cost;
+        }
+    }
+    return best;
 }
+
+i64 Plan::stair_passes() const { return ceil_div(ceil_div(group_tile_rows() * n_b(), stair_len()), C()); }
+
+i64 Plan::stair_last() const {
+    const i64 tiles = group_tile_rows() * n_b();
+    return std::min(stair_len(), tiles - (stair_passes() - 1) * C() * stair_len());
+}
+
+i64 Plan::stair_tiles() const { return (stair_passes() - 1) * stair_len() + stair_last(); }
 
 i64 Plan::stair_group_passes(i64 m) const {
     const i64 rows = group_span(m).second;
-    const i64 per_neo = ceil_div(rows * n_b(), C());
-    return rows ? ceil_div(per_neo, stair_len()) : 0;
+    return ceil_div(ceil_div(rows * n_b(), stair_len()), C());
 }
 
 double Plan::stair_engine_weight() const {
-    const i64 per = stair_tiles();
-    const i64 passes = stair_passes();
-    const i64 length = stair_len();
-    const i64 last = per - (passes - 1) * length;
-    return static_cast<double>(geo.k_t()) * (static_cast<double>((passes - 1) * length) * stair_weight(length) +
-                                             static_cast<double>(last) * stair_weight(last));
+    return stair_products_weight(group_tile_rows(), n_b(), geo.k_t(), stair_len(), C());
 }
 
 double Plan::slot_engine_weight() const {
@@ -1365,10 +1420,7 @@ double Plan::compact_exposed() const {
     if (!stair) {
         return 1.0;
     }
-    const i64 per = stair_tiles();
-    const i64 passes = stair_passes();
-    const i64 length = stair_len();
-    return static_cast<double>(per - (passes - 1) * length) / static_cast<double>(per);
+    return static_cast<double>(stair_last()) / static_cast<double>(stair_tiles());
 }
 
 std::vector<std::pair<i64, i64>> Plan::real_runs_of(i64 m) const {
