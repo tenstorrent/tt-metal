@@ -538,6 +538,12 @@ TANHSHRINK_SPECIAL_VALUES = (
     -math.inf,
 )
 
+# Largest ULP error of fp32 softplus on [-80, 30] (measured 5).
+SOFTPLUS_FP32_MAX_ULP = 16
+
+# fp32 inputs at and past the kernel's 87.5 clamp, where exp(-|t|) is below the fp32 normal range: softplus is 0.
+SOFTPLUS_FP32_FTZ_INPUTS = (-87.5, -100.0, -1000.0)
+
 
 def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
     flat = src_A.flatten().clone()
@@ -742,6 +748,12 @@ def prepare_inputs_for_operation(
             src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
+        if mathop == MathOperation.Softplus and output_format == DataFormat.Float32:
+            flat = src_A.flatten().clone()
+            flat[: len(SOFTPLUS_FP32_FTZ_INPUTS)] = torch.tensor(
+                SOFTPLUS_FP32_FTZ_INPUTS, dtype=torch.float32
+            ).to(flat.dtype)
+            src_A = flat.view(src_A.shape)
         if mathop == MathOperation.Digamma:
             values = _digamma_special_values(src_A.dtype)
             flat = src_A.flatten().clone()
@@ -2665,6 +2677,22 @@ def run_eltwise_unary_sfpu_quasar(
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
         # where the output format's golden is still positive (Float16 underflows below ~-16).
         tail = src_A.to(torch.float32) < -5.0
+        if formats.output_format == DataFormat.Float32:
+            n = len(SOFTPLUS_FP32_FTZ_INPUTS)
+            got = res_tensor.flatten()[:n].to(torch.float32)
+            assert bool(
+                (got == 0).all()
+            ), f"softplus of {list(SOFTPLUS_FP32_FTZ_INPUTS)} is {got.tolist()}, not 0"
+            tail.view(-1)[:n] = False
+            worst = int(
+                ulp_distance(
+                    golden_tensor.flatten()[n:].to(torch.float32),
+                    res_tensor.flatten()[n:].to(torch.float32),
+                ).max()
+            )
+            assert (
+                worst <= SOFTPLUS_FP32_MAX_ULP
+            ), f"fp32 softplus is {worst} ULP from the golden (budget {SOFTPLUS_FP32_MAX_ULP})"
         assert bool(tail.any()), "softplus stimulus never reaches t < -5"
         kept = golden_tensor.to(torch.float32)[tail] > 0
         assert bool(kept.any()), "softplus golden is 0 across the whole negative tail"

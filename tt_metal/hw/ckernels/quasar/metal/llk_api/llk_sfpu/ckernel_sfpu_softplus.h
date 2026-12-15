@@ -8,7 +8,6 @@
 
 #include "ckernel.h"
 #include "ckernel_sfpu_converter.h"
-#include "ckernel_sfpu_exp.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -17,24 +16,57 @@
 
 namespace ckernel::sfpu {
 
-// Softplus via abs(x) symmetry (ported from Blackhole): with f(a) = ln(1+exp(-a)),
-// softplus(t) = t + f(t) for t >= 0 and f(-t) for t < 0. is_fp32_dest_acc_en selects a degree-8 poly on
-// [0,5] + exp Taylor tail (32-bit Dest) vs the bf16 evaluation in u = exp(-a) (16-bit Dest).
+// Softplus via abs(x) symmetry: with f(a) = ln(1+exp(-a)), softplus(t) = t + f(t) for t >= 0 and f(-t) for t < 0.
+// is_fp32_dest_acc_en selects f = e * g(e), e = exp(-a) (32-bit Dest) vs the bf16 evaluation in u = exp(-a)
+// (16-bit Dest, ported from Blackhole).
 // The bf16 path is one vector per iteration: the two-vector ILP interleave Wormhole and
 // Blackhole use has not been applied (or measured) on Quasar.
 
-constexpr float SOFTPLUS_POLY_BOUNDARY = 5.0f;
+// FP32: f(a) = ln(1 + e) = e * g(e), e = exp(-a) = 2^-k * exp(-r), k = round(a * log2(e)), r = a - k * ln2 in
+// [-ln2/2, ln2/2]. exp(-r) is a degree-5 polynomial and g(e) = ln(1 + e) / e on [0, 1] a degree-7 one, both pinned to 1
+// at 0 (relative errors 1.2e-7 and 2.4e-7). r takes two fused multiply-adds: LN2_HI has 8 significant bits, so
+// k * LN2_HI is exact for k <= 126 and the cancellation against a loses nothing. a is clamped to 87.5, so k <= 126 and
+// the biased exponent of e, exexp(p, ExponentMode::Biased) - k, never goes negative: for a > 87.34 it is 0, a denormal
+// the SFPU reads as zero, so f = 0 there. LOG2E, LN2_LO and G1 live in vConstFloatPrgm0/1/2
+// (softplus_init); P4, P5 and G4..G7 are fp16-exact.
+constexpr float SOFTPLUS_FP32_CLAMP = 87.5f;
+constexpr float SOFTPLUS_FP32_LOG2E = 1.442695022e+00f;
+constexpr float SOFTPLUS_FP32_LN2_HI = 6.914062500e-01f;  // bf16
+constexpr float SOFTPLUS_FP32_LN2_LO = 1.740930602e-03f;  // ln2 - LN2_HI
+constexpr float SOFTPLUS_FP32_P2 = 4.999915659e-01f;
+constexpr float SOFTPLUS_FP32_P3 = -1.666711718e-01f;
+constexpr float SOFTPLUS_FP32_P4 = 4.190063477e-02f;
+constexpr float SOFTPLUS_FP32_P5 = -8.316040039e-03f;
+constexpr float SOFTPLUS_FP32_G1 = -4.999823570e-01f;
+constexpr float SOFTPLUS_FP32_G2 = 3.328446448e-01f;
+constexpr float SOFTPLUS_FP32_G3 = -2.453747541e-01f;
+constexpr float SOFTPLUS_FP32_G4 = 1.784667969e-01f;
+constexpr float SOFTPLUS_FP32_G5 = -1.090087891e-01f;
+constexpr float SOFTPLUS_FP32_G6 = 4.498291016e-02f;
+constexpr float SOFTPLUS_FP32_G7 = -8.781433105e-03f;
 
-// FP32 residual polynomial: f(a) = ln(1+exp(-a)) on [0, 5], degree 8
-constexpr float SOFTPLUS_POLY_C0 = 6.9310557842e-01f;
-constexpr float SOFTPLUS_POLY_C1 = -4.9926245213e-01f;
-constexpr float SOFTPLUS_POLY_C2 = 1.2186349183e-01f;
-constexpr float SOFTPLUS_POLY_C3 = 5.6753782555e-03f;
-constexpr float SOFTPLUS_POLY_C4 = -1.0528374463e-02f;
-constexpr float SOFTPLUS_POLY_C5 = 2.7290175203e-03f;
-constexpr float SOFTPLUS_POLY_C6 = -3.4358495031e-04f;
-constexpr float SOFTPLUS_POLY_C7 = 2.1285692128e-05f;
-constexpr float SOFTPLUS_POLY_C8 = -4.8245715334e-07f;
+// f(a) for a >= 0.
+sfpi_inline sfpi::vFloat softplus_fp32_residual(sfpi::vFloat a) {
+    a = sfpi::min(a, SOFTPLUS_FP32_CLAMP);
+    sfpi::vSMag16 k = sfpi::convert<sfpi::vSMag16>(a * sfpi::vConstFloatPrgm0, sfpi::RoundMode::Nearest);
+    sfpi::vFloat kf = sfpi::convert<sfpi::vFloat>(k, sfpi::RoundMode::Nearest);
+    sfpi::vFloat r = kf * -SOFTPLUS_FP32_LN2_HI + a;
+    r = kf * -sfpi::vConstFloatPrgm1 + r;
+    sfpi::vFloat p = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
+        r, 1.0f, -1.0f, SOFTPLUS_FP32_P2, SOFTPLUS_FP32_P3, SOFTPLUS_FP32_P4, SOFTPLUS_FP32_P5);
+    sfpi::vFloat e = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(p) - (sfpi::as<sfpi::vInt>(k) << 23));
+    sfpi::vFloat g = PolynomialEvaluator::eval<PolynomialEvaluator::NoSplit>(
+        e,
+        1.0f,
+        sfpi::vConstFloatPrgm2,
+        SOFTPLUS_FP32_G2,
+        SOFTPLUS_FP32_G3,
+        SOFTPLUS_FP32_G4,
+        SOFTPLUS_FP32_G5,
+        SOFTPLUS_FP32_G6,
+        SOFTPLUS_FP32_G7);
+    return g * e;
+}
 
 // BF16: Wormhole coefficients. Blackhole has its own P2 and a degree-3 h. -1/ln2, P1 and H1 live in the
 // programmable constant registers (loaded by softplus_init); the rest are fp16-exact.
@@ -101,28 +133,8 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
     // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
     v_if(t <= threshold) {
         if constexpr (is_fp32_dest_acc_en) {
-            sfpi::vFloat a = sfpi::setsgn(t, 0);
-            sfpi::vFloat residual = PolynomialEvaluator::eval(
-                a,
-                SOFTPLUS_POLY_C0,
-                SOFTPLUS_POLY_C1,
-                SOFTPLUS_POLY_C2,
-                SOFTPLUS_POLY_C3,
-                SOFTPLUS_POLY_C4,
-                SOFTPLUS_POLY_C5,
-                SOFTPLUS_POLY_C6,
-                SOFTPLUS_POLY_C7,
-                SOFTPLUS_POLY_C8);
-
-            // Tail for a > 5: f(a) ~ exp(-a) via 3-term Taylor ln(1+e) = e*(1 + e*(-1/2 + e/3)).
-            v_if(a > SOFTPLUS_POLY_BOUNDARY) {
-                sfpi::vFloat e = _sfpu_exp_fp32_accurate_(sfpi::setsgn(a, 1));
-                residual = e * (1.0f + e * (-0.5f + e * 0.333333343f));
-            }
-            v_endif;
-
-            t = sfpi::max(t, 0.0f);
-            sfpi::dst_reg[0] = beta_reciprocal * (t + residual);
+            sfpi::vFloat residual = softplus_fp32_residual(sfpi::setsgn(t, 0));
+            sfpi::dst_reg[0] = beta_reciprocal * (residual + sfpi::max(t, 0.0f));
         } else {
             // Tail-preserving bf16 path. Rounding to bf16 is inside the helper.
             sfpi::dst_reg[0] = softplus_bf16_eval(t, beta_reciprocal);
@@ -133,12 +145,16 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
     sfpi::dst_reg++;
 }
 
-// Loads vConstFloatPrgm0/1/2 for the bf16 path. Wired from softplus_tile_init via
-// SFPU_UNARY_INIT_FN, so it runs once per init rather than on every face. The fp32
-// path does not read these registers. Call again after another SFPU init overwrites them.
+// Loads vConstFloatPrgm0/1/2 for either path. Wired from softplus_tile_init via
+// SFPU_UNARY_INIT_FN, so it runs once per init rather than on every face. Call again
+// after another SFPU init overwrites them.
 template <bool is_fp32_dest_acc_en>
 inline void softplus_init() {
-    if constexpr (!is_fp32_dest_acc_en) {
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vConstFloatPrgm0 = SOFTPLUS_FP32_LOG2E;
+        sfpi::vConstFloatPrgm1 = SOFTPLUS_FP32_LN2_LO;
+        sfpi::vConstFloatPrgm2 = SOFTPLUS_FP32_G1;
+    } else {
         sfpi::vConstFloatPrgm0 = SOFTPLUS_BF16_NEG_ONE_LN2;
         sfpi::vConstFloatPrgm1 = SOFTPLUS_BF16_P1;
         sfpi::vConstFloatPrgm2 = SOFTPLUS_BF16_H1;
@@ -150,21 +166,20 @@ inline void softplus_init() {
  *
  * Uses the abs(x) symmetry: with f(a) = ln(1 + exp(-a)) and t = beta * x,
  * softplus(x) = 1/beta * (t + f(t)) for t >= 0 and 1/beta * f(-t) for t < 0. Above `threshold` the op
- * is linear (returns x). is_fp32_dest_acc_en selects a degree-8 polynomial on [0, 5] plus an exp
- * Taylor tail (32-bit Dest) or the bf16 evaluation in u = exp(-|t|) (16-bit Dest), which keeps the
+ * is linear (returns x). is_fp32_dest_acc_en selects f = e * g(e), e = exp(-|t|), with polynomial
+ * exp and g (32-bit Dest) or the bf16 evaluation in u = exp(-|t|) (16-bit Dest), which keeps the
  * negative tail instead of clamping it to 0. APPROXIMATION_MODE is accepted for ABI parity but
  * ignored (softplus is exact).
  *
  * @tparam APPROXIMATION_MODE: Accepted for ABI parity; ignored (softplus has no approximate variant).
- * @tparam is_fp32_dest_acc_en: Select the fp32 (degree-8 + exp tail) vs bf16 (u = exp(-|t|)) path.
+ * @tparam is_fp32_dest_acc_en: Select the fp32 (e * g(e)) vs bf16 (u = exp(-|t|)) path.
  * @tparam ITERATIONS: Number of SFPU loop iterations over the Dest tile.
  * @param beta: Sharpness parameter beta, as an fp32 bit pattern.
  * @param beta_reciprocal: 1/beta, as an fp32 bit pattern.
  * @param threshold: Linear-region threshold on beta*x above which softplus(x) = x, as an fp32 bit pattern.
- * @note The fp32 tail calls @ref _sfpu_exp_fp32_accurate_. The `t <= threshold` compare relies on
- *       vConstNeg1/LREG11 == -1.0, re-established per launch by @ref _init_sfpu_config_reg_. The bf16
- *       path reads vConstFloatPrgm0/1/2 loaded by @ref softplus_init. Call that init first, and again
- *       after another SFPU init overwrites those registers.
+ * @note The `t <= threshold` compare relies on vConstNeg1/LREG11 == -1.0, re-established per launch by
+ *       @ref _init_sfpu_config_reg_. Both paths read vConstFloatPrgm0/1/2, loaded by @ref softplus_init.
+ *       Call that init first, and again after another SFPU init overwrites them.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold) {
