@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     get_cos_sin_matrix,
     has_ssmax,
     lerope_alpha,
+    ssmax_position_table_host,
     ssmax_position_terms_host,
     ssmax_weight_host,
 )
@@ -203,6 +204,19 @@ def test_position_terms_follow_the_sp_shard_and_the_chunk_offset(kv_actual):
     assert (terms[:, 1] == 1).all()
     if kv_actual == 2560:  # chip 2's first row is position 2560 + 2 * 640
         assert terms[2 * 640, 0] == torch.tensor(math.log(3841.0)).to(torch.bfloat16).float()
+
+
+def test_ssmax_table_covers_every_tile_start_in_a_slab():
+    """Advance through one cached slab a tile at a time. Each step consumes 32 rows on just
+    one chip. The next full window, including the padded tail, must equal the eager operand."""
+    sp, chunk = 4, 2560
+    local = chunk // sp
+    shards = ssmax_position_table_host(sp, chunk, chunk).view(sp, 2 * local, 2)
+    consumed = [0] * sp
+    for start in range(0, chunk, 32):
+        window = torch.cat([shard[n : n + local] for shard, n in zip(shards, consumed)])
+        assert torch.equal(window, ssmax_position_terms_host(start, sp, local)[0, 0]), start
+        consumed[start // local] += 32
 
 
 def test_position_term_at_the_last_position_is_ln_2_pow_20_in_bf16():

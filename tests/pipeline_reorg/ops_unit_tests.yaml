@@ -761,7 +761,7 @@
     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_ttnn_dispatch_combine.py $T/test_prefill_dispatch.py $T/test_prefill_combine.py $T/test_masked_bincount.py $T/test_offset_cumsum.py $T/test_zero_padded_kv_cache.py $T/test_deepseek_prefill_update_padded_kv_cache.py -vvv --tb=short -k "4x4 and not perf_no_pcc and (not test_ttnn_dispatch_combine or (tile and random and (kimi_k2_7 or dsv3))) and (not test_prefill_dispatch or (random and (kimi_k2_7 or dsv3))) and (not test_ttnn_combine or random)"
     # read_padded_kv_cache's suite on the tray half. Its device-time gate needs the real-time profiler, so host IOMMU,
     # which this pool lacks: it runs in the GLM-5.4 Galaxy leg of blaze_models_prefill_tests.yaml.
-    models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_round_trip $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_determinism $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_rejects_invalid_call -k "4x4" -vvv --tb=short
+    models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_round_trip $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_determinism $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_rejects_invalid_call models/demos/deepseek_v3_d_p/tests/test_prefill_chunk_traced_vs_eager.py::test_ml4_ssmax_traced_positions -k "4x4" -vvv --tb=short
   skus:
     bh_galaxy:
       timeout: 40

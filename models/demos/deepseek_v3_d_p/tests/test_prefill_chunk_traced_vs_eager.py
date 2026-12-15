@@ -322,10 +322,9 @@ def test_prefill_chunk_traced_matches_eager(
 # ---------------------------------------------------------------------------------------------------------------
 #
 # The same comparison on the model's own serving path: prefill_chunk on a 4x4 tray-half stage (SP on axis 0, the
-# scaled-FP8 KV cache, the weight cache's real layers), against runtime.model.forward on the same runtime. ML4 adds
-# seams a capture must carry: the SSMax position terms (one pre-built buffer per chunk offset, copied in before each
-# replay), the KV-sharing record passed from source to consumer within the stage, the top-k a full indexer layer hands
-# to the shared-indexer layers after it, and the NoPE layers.
+# weight cache's real layers), against runtime.model.forward on the same runtime. ML4 adds seams a capture must
+# carry: the SSMax position terms gathered from the replay's start, the KV-sharing record passed from source to
+# consumer within the stage, full-to-shared indexer top-k handoff and NoPE layers.
 #
 # Rows (one (first layer, layer count) stage each):
 # * L0-3: the first stage's layers: the embedding, dense layer 0, MoE layers 1-3, NoPE layer 3, full indexers.
@@ -337,7 +336,9 @@ def test_prefill_chunk_traced_matches_eager(
 # and the SSMax terms from device buffers, so any difference is a capture or staging fault, not rounding.
 
 ML4_CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
-ML4_CHUNKS = 3  # chunk offsets 0, 2560, 5120: three distinct SSMax tables, and the cache read across chunks
+# A fresh request, then a prefix continuation at a tile boundary inside an SP block. Its second
+# chunk has a 311-token tail like the serving failure. The preceding request populated the prefix.
+ML4_BOUNDS = [(0, 2560), (2560, 5120), (5120, 7680), (3616, 6176), (6176, 6487)]
 # A multiple of the chunk whose 16 TP-deduped stripes start every slot on DRAM bank 0 (check_binding).
 ML4_MAX_SEQ_LEN = 20480
 ML4_NUM_LINKS = 1  # the prefill runtime's default
@@ -380,7 +381,7 @@ def _ml4_layer_slot(cache_slot: torch.Tensor, layer: int) -> torch.Tensor:
     return cache_slot[layer].contiguous().reshape(-1).view(torch.uint8)
 
 
-def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk_inputs: list) -> dict:
+def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk_inputs: list, cache_format) -> dict:
     """Build stage [first, first + n) traced, replay its chunks twice and run them eager twice (each pass into its own
     KV slot), then release it. ``chunk_inputs[c]`` is an input maker returning a fresh device tensor. Returns per slot,
     per chunk, the output activation as a host tensor, and the KVPE / indexer-key cache slots."""
@@ -404,6 +405,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         sp_axis=STAGE_SP_AXIS,
         tp_axis=1 - STAGE_SP_AXIS,
         tp_shard_kv=True,
+        sparse_kv_cache_format=cache_format,
     )
     model = runtime.model
     label = f"[ml4 traced L{first}-{first + n - 1}]"
@@ -419,7 +421,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         for slot in ML4_TRACED_SLOTS:
             outputs[slot] = []
             for c, make_input in enumerate(chunk_inputs):
-                start, end = c * ML4_CHUNK, (c + 1) * ML4_CHUNK
+                start, end = ML4_BOUNDS[c]
                 msg = _packed_metadata_msg(mesh_device, slot, start, end)
                 out = runtime.prefill_chunk(
                     make_input(runtime),
@@ -437,9 +439,8 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
                 outputs[slot].append({"activation": ttnn.from_device(out)})
             logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
         ttnn.synchronize_device(mesh_device)
-        # compile() warms every staging copy prefill_chunk runs (the chunk offset's SSMax terms into the captured
-        # buffer): a program compiled after the capture can land on trace
-        # memory, so no traced call, the first included, may compile one.
+        # A program compiled after capture can land on trace memory. Even a new prefix offset
+        # must replay the same captured SSMax lookup without compiling a program.
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
         logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
         assert first_call_programs == 0, f"{label} {first_call_programs} program(s) compiled by the first traced call"
@@ -452,7 +453,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
         for slot in ML4_EAGER_SLOTS:
             outputs[slot] = []
             for c, make_input in enumerate(chunk_inputs):
-                start, end = c * ML4_CHUNK, (c + 1) * ML4_CHUNK
+                start, end = ML4_BOUNDS[c]
                 x = make_input(runtime)
                 out = model.forward(
                     x,
@@ -521,7 +522,7 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
     return failures
 
 
-@pytest.mark.parametrize(
+ML4_MESH = pytest.mark.parametrize(
     "mesh_device, device_params",
     [
         pytest.param(
@@ -533,19 +534,85 @@ def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]
     ],
     indirect=True,
 )
+
+
+@ML4_MESH
+def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
+    """Expose the exact query-scale operand at the model boundary, using the real compile, capture
+    and chunk staging. Cover both reported offsets and a return to zero after a long request."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import (
+        MistralLarge4Config,
+        mistral_large_4_hf_config,
+    )
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, ssmax_position_terms_host
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MAX_KV_TOKENS
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
+
+    def build_probe(runtime, state_dict):
+        runtime.model = SimpleNamespace(
+            rope_setup=RotarySetup(runtime.hf_config, mesh_device),
+            set_trace_controller=lambda controller: None,
+            forward=lambda *args, metadata, **kwargs: metadata.llama4_scale,
+        )
+        runtime.model_built = True
+
+    monkeypatch.setattr(TtPrefillRuntime, "_build_model", build_probe)
+    config = TtPrefillRuntimeConfig(
+        num_layers=1,
+        mesh_shape=tuple(mesh_device.shape),
+        chunk_size=ML4_CHUNK,
+        max_seq_len=MAX_KV_TOKENS,
+        model_cfg=MistralLarge4Config,
+        use_trace=True,
+        is_last_rank=False,
+    )
+    runtime = TtPrefillRuntime(mesh_device, mistral_large_4_hf_config(max_seq=MAX_KV_TOKENS), {}, config)
+    caches = SimpleNamespace(kvpe=None, index=None)
+    sp, tp = config.sp_factor, config.tp_factor
+    local = ML4_CHUNK // sp
+    try:
+        runtime.compile(caches)
+        runtime.capture_trace(caches)
+        for start, end in [
+            (32, 79),
+            (2560, 5120),
+            (31936, 32247),
+            (32192, 32503),
+            (MAX_KV_TOKENS - ML4_CHUNK - 32, MAX_KV_TOKENS - 33),
+            # A runtime call can also pad beyond the cache, even though the common runner never does.
+            (MAX_KV_TOKENS - 32, MAX_KV_TOKENS),
+            (0, 1),
+        ]:
+            msg = _packed_metadata_msg(mesh_device, 1, start, end)
+            out = runtime.prefill_chunk(
+                runtime.make_chunk_input([0] * ML4_CHUNK), caches, 1, start, end, metadata_msg=msg
+            )
+            ttnn.deallocate(msg)
+            shards = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
+            expected = ssmax_position_terms_host(start, sp, local).view(sp, 1, local, 2)
+            assert torch.equal(shards.view(sp, tp, local, 2), expected.expand(-1, tp, -1, -1)), start
+    finally:
+        runtime.release_trace()
+
+
+@ML4_MESH
 @pytest.mark.parametrize("stages", list(ML4_STAGES), ids=list(ML4_STAGES))
 @pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
 @pytest.mark.timeout(1200)
 def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device_params, stages):
     """Mistral Large 4 stages with real weights: traced prefill_chunk replays == eager, and each twice == itself, byte
-    for byte, over three chunks of the vLLM trace's tokens (see the section comment above)."""
+    for byte, across a fresh request and a partial continuation using the vLLM trace's tokens."""
     import json
 
+    from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
     from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_dense_lm_head import MOCK, TRACE_DIR, _trace
     from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_trace import _cache_path, _to_mesh
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
     from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
     if MOCK:
         pytest.skip("device test")
@@ -560,21 +627,31 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
         if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
             pytest.skip(f"layer {layer} is not in the weight cache {cache}")
 
-    tokens = ML4_CHUNKS * ML4_CHUNK
-    # The trace's prompt and completion: the 8193 rows its KV holds.
-    md = json.loads((TRACE_DIR / "metadata.json").read_text())
-    token_ids = (list(md["token_ids"]) + list(md["completion_token_ids"]))[:tokens]
-    assert len(token_ids) == tokens
-
-    def chunk_rows(c):
-        return slice(c * ML4_CHUNK, (c + 1) * ML4_CHUNK)
-
+    tokens = max(end for _, end in ML4_BOUNDS)
     if first == 0:
-        chunk_inputs = [lambda rt, c=c: rt.make_chunk_input(token_ids[chunk_rows(c)]) for c in range(ML4_CHUNKS)]
+        md = json.loads((TRACE_DIR / "metadata.json").read_text())
+        token_ids = (list(md["token_ids"]) + list(md["completion_token_ids"]))[:tokens]
+        assert len(token_ids) == tokens
     else:
         hidden = _trace().get_decoder_input(first, rows=slice(0, tokens)).float()
-        chunk_inputs = [lambda rt, c=c: _to_mesh(mesh_device, hidden[chunk_rows(c)]) for c in range(ML4_CHUNKS)]
 
-    result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs)
-    failures = _ml4_check_stage(first, n, result, mesh_device)
-    assert not failures, f"{len(failures)} mismatch(es):\n" + "\n".join(failures)
+    # Rotate both token ids and downstream activations as the runner does. Invalid rows are zero.
+    sp = mesh_device.shape[mistral_large_4.STAGE_SP_AXIS]
+    chunk_inputs = []
+    for start, end in ML4_BOUNDS:
+        positions = torch.tensor(rotated_chunk_positions(start, sp, ML4_CHUNK // sp)).flatten()
+        if first == 0:
+            ids = [token_ids[p] if p < end else 0 for p in positions.tolist()]
+            chunk_inputs.append(lambda rt, ids=ids: rt.make_chunk_input(ids))
+        else:
+            rows = torch.zeros(ML4_CHUNK, hidden.shape[-1])
+            rows[positions < end] = hidden[positions[positions < end]]
+            chunk_inputs.append(lambda rt, rows=rows: _to_mesh(mesh_device, rows))
+
+    formats = [MlaKvCacheFormat.SCALED_FP8]
+    if first == 0:
+        formats.append(MlaKvCacheFormat.BF16_RM)  # prefix reuse in the serving report
+    for cache_format in formats:
+        result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs, cache_format)
+        failures = _ml4_check_stage(first, n, result, mesh_device)
+        assert not failures, f"{cache_format}: {len(failures)} mismatch(es):\n" + "\n".join(failures)

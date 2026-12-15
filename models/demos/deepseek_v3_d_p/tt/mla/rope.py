@@ -154,10 +154,11 @@ class ChunkMetadata(NamedTuple):
     plain 3-tuple is still a valid metadata argument and every non-Mistral variant keeps passing one.
 
     ``llama4_scale`` is the model's per-position query-scale buffer, here because it shares that lifetime --
-    allocated once, refreshed per chunk, read by a replay at a captured address. It holds Mistral Small 4's
+    read by a replay at a captured address. It holds Mistral Small 4's
     query temperature, or for an SSMax model (Mistral Large 4) the position terms ``[ln(pos + 1), 1]`` that each
-    layer combines with its own per-head scale and bias (the field keeps its first user's name). Advance all of
-    it with write_chunk_metadata. Field 3 is persistent while 0-2 are per-chunk, so iterating or
+    layer combines with its own per-head scale and bias (the field keeps its first user's name). The traced
+    runtime gathers SSMax terms inside the forward. For externally populated buffers, advance all fields
+    with write_chunk_metadata. Field 3 then persists while 0-2 are per-chunk, so iterating or
     deallocating the whole tuple frees a buffer every later chunk still reads: reach for
     ``.scalars`` whenever you mean "the per-chunk state".
     """
@@ -227,8 +228,64 @@ def ssmax_position_terms_host(kv_actual_isl: int, sp: int, chunk_local: int) -> 
     """
     positions = rotated_chip_positions(kv_actual_isl, sp, chunk_local)
     flat = torch.tensor([positions[c][r] for c in range(sp) for r in range(chunk_local)], dtype=torch.int64)
-    log_pos = (flat + 1).to(torch.float32).log()
+    return _ssmax_position_terms(flat)
+
+
+def _ssmax_position_terms(positions: torch.Tensor) -> torch.Tensor:
+    log_pos = (positions + 1).to(torch.float32).log()
     return torch.stack((log_pos, torch.ones_like(log_pos)), dim=-1).to(torch.bfloat16).view(1, 1, -1, 2)
+
+
+def ssmax_position_table_host(sp: int, chunk_size: int, max_seq_len: int) -> torch.Tensor:
+    """Table in KV-cache order plus one slab for a partial chunk padding past the cache end."""
+    terms = _ssmax_position_terms(torch.arange(max_seq_len + chunk_size))
+    return block_cyclic_reorder(terms, chunk_size // sp, sp)
+
+
+class SSMaxPositionTable:
+    """One block-cyclic table shared by every attention and indexer layer of a traced forward.
+
+    Each SP chip stores its own rows in KV-cache order, replicated over TP. Reading them with the
+    KV writer's offset math handles a prefix ending anywhere on the 32-token grid, including a
+    split inside one chip's block. Only the start matters: padded queries use the same positions
+    as a full chunk, and the downstream masks and KV writes consume the real end.
+    """
+
+    def __init__(self, mesh_device: ttnn.MeshDevice, sp_axis: int, chunk_size: int, max_seq_len: int):
+        self.sp_axis = sp_axis
+        self.chunk_size = chunk_size
+        sp = mesh_device.shape[sp_axis]
+        shard_dims = [None, None]
+        shard_dims[sp_axis] = 2
+        self._table = ttnn.from_torch(
+            ssmax_position_table_host(sp, chunk_size, max_seq_len),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
+        )
+        # Every request reads the same single table, regardless of its KV slot.
+        self._slot = ttnn.from_torch(
+            torch.zeros((1, 1, 1, 1), dtype=torch.int64),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    def for_chunk(self, actual_start: ttnn.Tensor) -> ttnn.Tensor:
+        """Read this replay's [1, 1, chunk_local, 2] bf16 matmul operand on device."""
+        rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
+            self._table,
+            self._slot,
+            actual_start,
+            first_layer=0,
+            num_read_layers=1,
+            num_layers=1,
+            chunk_size_global=self.chunk_size,
+            cluster_axis=self.sp_axis,
+        )
+        return ttnn.to_layout(rows, ttnn.TILE_LAYOUT)
 
 
 def ssmax_weight_host(scale: torch.Tensor, bias: torch.Tensor, head_dim: int) -> torch.Tensor:
