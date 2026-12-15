@@ -261,7 +261,7 @@ def test_quasar_conv2d(
         pytest.xfail(
             "WH fused conv_bmm_tilize fast_tilize->matmul cadence race (kRaceGuardSpin family; MATH in "
             "matmul_block, PACK in program_packer_destination) on the non-1x1 (7x7 stem / 3x3 conv2) fused convs. "
-            "Not the WH model path (model uses the split path)."
+            "Not the WH model path (model uses the split path). (#69464)"
         )
     # Emulator guard: conv2d auto-sizes its shard grid, so on a small grid (the 2-core emulator) a
     # large-spatial conv gets a huge per-core activation shard (activation + halo + weights + interm CBs)
