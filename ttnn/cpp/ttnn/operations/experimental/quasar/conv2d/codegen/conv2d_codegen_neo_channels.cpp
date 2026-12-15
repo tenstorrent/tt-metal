@@ -178,7 +178,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     const auto clusters = cg::cluster_cores(plan, grid);
     tt::tt_metal::CoreRangeSet core_set = clusters.core_set;
     const std::vector<CoreCoord>& cores = clusters.cores;
-    // The idle cores that close the group into one rectangle join the program: no row-pairs, the same rings,
+    // The idle cores that close the group into one rectangle join the program: no tile-rows, the same rings,
     // receivers of the wave.
     const std::map<i64, std::vector<CoreCoord>> pads = cg::wmc_pad_groups(plan, cores);
     std::vector<CoreCoord> pad_cores;
@@ -237,8 +237,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     const std::vector<std::pair<std::string, i64>> channel_ct = {
         {"n_tiles", geo.n_t()}, {"n_block_tiles", plan.n_b()}, {"n_subblock_tiles", plan.n_sub()}};
 
-    // The band reader: the cluster's input sticks into cb_band, row-pair by row-pair.
-    TT_FATAL(plan.band_entries() % plan.band_unit_entries() == 0, "NEO_CHANNELS: a band is whole row-pairs");
+    // The band reader: the cluster's input sticks into cb_band, row-pair by row-pair (a last tile-row alone where the
+    // cluster has an odd count).
+    TT_FATAL(
+        plan.band_entries() == plan.rounds_per_group * plan.m_b * geo.c_in_t(),
+        "NEO_CHANNELS: a band of {} entries is not a cluster's {} tile-rows of {} entries",
+        plan.band_entries(),
+        plan.rounds_per_group * plan.m_b,
+        geo.c_in_t());
     KernelSpec band_reader{
         .unique_id = KernelSpecName{"band_reader"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_neo_channels_band_reader.cpp",
@@ -256,13 +262,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
          {"in_shard_rows", geo.in_shard_rows},
          {"read_bytes", cg::kBandReadBytes},
          {"band_entries", plan.band_entries()},
-         {"unit_sticks", plan.m_b * cg::kTile},
+         {"unit_sticks", plan.band_unit_sticks()},
          {"unit_entries", plan.band_unit_entries()},
          {"units_ahead", std::min(kNeoChannelsBandAhead, kNeoChannelsBandAheadMost)}});
     band_reader.runtime_arg_schema.runtime_arg_names = {"band_lo", "band_count"};
 
     // The weight reader: the op's kernel and its arguments, with the slice's slots pass-major (CONV2D_WSLOT) where a
-    // row-pair is several passes.
+    // NEO's channel tiles take several passes.
     cg::CoreValues wmc_values = cg::wmc_runtime_args(wave_plan, *device, cores, static_cast<i64>(grid.x), pads);
     auto any_set = [&](const std::string& name) {
         const auto it = wmc_values.find(name);
@@ -382,8 +388,20 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         weight_reader.runtime_arg_schema.runtime_arg_names.push_back(name);
     }
 
-    // The NEOs: every one on the cluster's row-pairs, NEO t on its own N_neo channel tiles, the window unpacked in
-    // place from cb_band, the output packed in place into the cluster's shard.
+    // The NEOs: every one on the cluster's tile-rows, NEO t on its own N_neo channel tiles, the window unpacked in
+    // place from cb_band, the output packed in place into the cluster's shard. A pass's snake alternates along a side
+    // of two: the pass is one row-pair, or more tile-rows of two channel tiles, which is what single tile-rows are
+    // dealt to.
+    TT_FATAL(
+        plan.pass_rows() == 2 || (plan.pass_rows() > 2 && plan.n_sub() == 2),
+        "NEO_CHANNELS: a pass of {} tile-rows x {} channel tiles has no side of two",
+        plan.pass_rows(),
+        plan.n_sub());
+    TT_FATAL(
+        plan.m_b == 2 || plan.pass_rows() > 2,
+        "NEO_CHANNELS: units of {} tile-rows cannot go to passes of {} tile-rows",
+        plan.m_b,
+        plan.pass_rows());
     KernelSpec compute{
         .unique_id = KernelSpecName{"compute"},
         .source = std::string(kNeoChannelsKernelDir) + "conv2d_neo_channels_compute.cpp",
@@ -475,7 +493,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
             .target_nodes = core_set}},
     };
 
-    // Cluster m: its M group's row-pairs, tile-rows, first tile-row and band; a pad has none.
+    // Cluster m: its M group's units (row-pairs, or single tile-rows), tile-rows, first tile-row and band; a pad has
+    // none.
     std::map<CoreCoord, std::uint32_t> num_units, tile_rows, row_start, col_start, band_lo, band_count;
     for (i64 m = 0; m < plan.g_m; ++m) {
         const CoreCoord& core = cores[m];

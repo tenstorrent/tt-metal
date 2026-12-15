@@ -21,9 +21,9 @@
 //
 // Explicit sync on cb_band (the host lists it in disable_dfb_implicit_sync_for): one reserve of the whole ring, a push
 // a row-pair (a read's place in the ring is counted from the ring's write pointer, which the pushes move), and one
-// last push of what is left of the ring: the zeros, a last partial row-pair, and the row-pairs this cluster does not
-// have (a pad of the wave has none). Every NoC read carries a user id 1 .. 7 (the weight reader's are id 0), handed
-// back as 0 at the end.
+// last push of what is left of the ring: the zeros, a last partial row-pair (the last tile-row of a cluster with an
+// odd count of them, or one the input ends in), and the row-pairs this cluster does not have (a pad of the wave has
+// none). Every NoC read carries a user id 1 .. 7 (the weight reader's are id 0), handed back as 0 at the end.
 
 #include <cstdint>
 
