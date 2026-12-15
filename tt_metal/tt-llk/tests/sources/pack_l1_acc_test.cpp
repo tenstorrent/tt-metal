@@ -23,6 +23,9 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #include "llk_unpack_A.h"
 #include "llk_unpack_common.h"
 
+// Set at init: rebuilding it from the runtime num_faces on every tile-loop pass costs ~5 cycles a pass on Blackhole.
+ckernel::TensorShape tilize_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE;
+
 void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces, std::uint32_t block_ct_dim)
 {
     if constexpr (!tilize_en)
@@ -36,8 +39,8 @@ void unpack_dest_bank_init(const FormatConfig& formats, std::uint32_t num_faces,
     }
     else
     {
-        _llk_unpack_tilize_init_wrapper_(
-            formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
+        tilize_tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
+        _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape);
     }
 }
 
@@ -45,7 +48,7 @@ void unpack_dest_bank_tiles(
     const Operand& buffer_A,
     const FormatConfig& formats,
     std::uint32_t num_tiles,
-    std::uint32_t num_faces,
+    [[maybe_unused]] std::uint32_t num_faces,
     std::uint32_t block_rt_dim,
     std::uint32_t block_ct_dim)
 {
@@ -59,13 +62,13 @@ void unpack_dest_bank_tiles(
     }
     else
     {
-        const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
         for (std::uint32_t row = 0; row < block_rt_dim; ++row)
         {
             const std::uint32_t read_offset = row * block_ct_dim;
             for (std::uint32_t column = 0; column < block_ct_dim; ++column)
             {
-                _llk_unpack_tilize_wrapper_(L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tensor_shape);
+                _llk_unpack_tilize_wrapper_(
+                    L1_ADDRESS(buffer_A[read_offset]), column, formats.unpack_A_src, formats.unpack_A_dst, block_ct_dim, tilize_tensor_shape);
             }
         }
     }
