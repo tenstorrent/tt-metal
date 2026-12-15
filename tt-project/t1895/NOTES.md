@@ -496,3 +496,25 @@ Next wake:
    then per case `case CASE D.yuv A.yuv D.mp4 A.mp4 $K/author/CASE/R/frames $K/author/CASE/R/authors-export.mp4 OUT.json $K/RULE-v2-author.json`
    (A = the same name with `-d0`).
 5. Nothing new on yyz2-c31u02, yyz2-d26u08, yyz2-d35u02; no device job is needed.
+
+## State at 05:30 PST 12-15 (run 7658; this section wins)
+
+- Woken by the probe: both ex2 render jobs on yyz2-d30u08 dead. Cause: the box restarted (`uptime -s` 13:16:38 UTC =
+  05:16:38 PST 12-15; last render log line 04:59 PST; the watch log shows the route refused, then "System is booting
+  up"). Not our reset; cause not established (a tray reliability job of t15904-broker, another project's, ran there
+  right after the boot: an observation, not a cause).
+- ex2 s45 and s46 started again 05:21 PST from saved forward 3 (forward00-02.pt read back; log: "saved forwards: 3"),
+  same cores as before: detach `ref-ex2-s45s` (`CPUS=4-17 THREADS=14`) and `ref-ex2-s46s` (`CPUS=18-31 THREADS=14`),
+  run 7658, ledger entry 10798. About 67 min of forward 4 lost each. `ttp detach --remote` jobs do not start again by
+  themselves after a reboot (the `.boot` file is only the boot id for the check).
+- Probe list now names the `s` jobs (run 7658). `calib-watch3` and `final-wait` (run 7653) are alive; the watch also
+  records o937 progress about every 2 h. No FINAL.txt, no freeze, no A-R figure.
+- Others at 05:19 PST: ex4 s45 done (calibrated); ex4 s46 forward 2 block 44/50, swap job `ref-ex4-s46d` waits for
+  the boundary (about 05:55 PST), then 30 threads; ex5 pair forward 5 block 36/50 on yyz2-c31u02.
+- Dates told 05:25 PST (project note; reply d231a197b12175ef to ltx-rt-mac): ex5 pair 10:30-13:00; ex4 s46
+  14:30-19:30; ex2 pair 16:45-19:15; all six 17:00-20:00 PST 12-15; freeze and A-R rows within about 1 h of the
+  sixth. o937 progress recorded 05:25 PST.
+- Next wake: as the "Next wake" list of the 05:05 PST section. A dead render: start it again from its saved forward
+  with a new detach name (`...t`), put the name and this run's number in the probe list, ledger entry, new dates.
+  When `rows/final/FINAL.txt` exists: the `ROWS a-fl acceptance author:` note, its copy to ltx-rt-mac
+  (`--reply ea34e6db1dfd6bb1`), `ttp obligation receipt o937`, hand-off done with all seven cells.

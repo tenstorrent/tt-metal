@@ -26,8 +26,8 @@ while read -r box run name case; do
   [ $? -eq 4 ] && dead="$dead $name@$box"
 done <<'LIST'
 yyz2-c21u08 7653 ref-ex4-s46d ex4-s46
-yyz2-d30u08 7526 ref-ex2-s45r ex2-s45
-yyz2-d30u08 7526 ref-ex2-s46r ex2-s46
+yyz2-d30u08 7658 ref-ex2-s45s ex2-s45
+yyz2-d30u08 7658 ref-ex2-s46s ex2-s46
 yyz2-c31u02 7447 ref-ex5-s45b ex5-s45
 yyz2-c31u02 7447 ref-ex5-s46b ex5-s46
 LIST
