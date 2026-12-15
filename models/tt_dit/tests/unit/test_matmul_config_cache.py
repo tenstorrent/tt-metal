@@ -59,9 +59,8 @@ def test_register_fused_mmrs_configs_clears_the_cache_only_on_a_change(untabled_
         matmul.register_fused_mmrs_configs({grid: {untabled_shape: second}})
         assert matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False) == second
         cached = matmul._resolve_fused_mmrs_config.cache_info().currsize
-        matmul.register_fused_mmrs_configs(
-            {grid: {untabled_shape: second}}
-        )  # as MiniMax-H3 does before each fused call
+        # MiniMax-H3 registers before each fused call.
+        matmul.register_fused_mmrs_configs({grid: {untabled_shape: second}})
         assert matmul._resolve_fused_mmrs_config.cache_info().currsize == cached
     finally:
         matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
