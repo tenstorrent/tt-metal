@@ -27,8 +27,9 @@ the roles (t2va has no condition slot) selects only its own roles' rows.
 
 Lifetime (#59645). A trace replay writes wherever its capture-time intermediates lived, so a long-lived
 buffer allocated after any live capture can be overwritten silently. The tables are allocated once, while
-no trace is live on the device (the first denoise, before warmup's captures), and never reallocated: a new
-schedule's rows are written in place (`ttnn.copy`), which allocates nothing that outlives the call, and
+no trace is live on the device (at the build; at the first denoise for a transformer swapped in later), and
+never reallocated: a new schedule's rows are written in place (`ttnn.copy`), which allocates nothing that
+outlives the call, and
 through ops whose shapes do not depend on the schedule (`WRITE_SLOTS` `temb` slots at a time, placed by a one-hot
 matmul instead of a concat), so it compiles no program while a trace is live either (a program first compiled
 under a live trace can be overwritten by its replay in the same way). The other resident schedules stay as they

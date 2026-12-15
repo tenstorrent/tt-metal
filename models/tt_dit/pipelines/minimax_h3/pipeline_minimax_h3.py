@@ -1378,7 +1378,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._register_residency()
 
         if self.coresident:
-            self._prepare_transformer()
+            transformer = self._prepare_transformer()
+            # At the build, ahead of every trace capture: a worker that captures its audio decode traces before its
+            # first forward gets its tables too (none can be allocated under a live trace).
+            if self._adaln_precompute:
+                self._allocate_adaln_tables(transformer)
         self._prepare_text_encoder()
         self._prepare_audio_decoder()
         if self.coresident:
@@ -4345,6 +4349,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         endpoint_value = None if endpoint_rows is None else endpoint_rows.reshape(1, 1, *endpoint_rows.shape)
         return timestep_rows.reshape(1, 1, *timestep_rows.shape), endpoint_value
 
+    def _allocate_adaln_tables(self, transformer: MiniMaxH3Transformer3DModel) -> bool:
+        """Allocate `transformer`'s resident AdaLN tables and start their row plan. False, with nothing allocated,
+        while a trace is live: its replay may overwrite a buffer allocated after its capture (#59645)."""
+        if Tracer._traces_live.get(self.mesh_device.id(), 0):
+            return False
+        capacity = adaln_capacity_rows()
+        transformer.allocate_adaln_tables(capacity)
+        self._adaln_plan = AdalnRowPlan(capacity, self.adaln_slot_roles)
+        self._adaln_plan_owner = transformer
+        return True
+
     def _adaln_segment(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -4355,25 +4370,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         None keeps the request on the on-device projection: `MINIMAX_H3_ADALN_PRECOMPUTE=0`, a non-coresident
         preset (the tables would outlive the DiT's eviction), tables that could not be allocated before a trace
-        was captured, or a schedule larger than the tables. The tables are allocated once, only while no trace
-        is live (#59645); a new schedule's rows are written in place beside the resident ones.
+        was captured, or a schedule larger than the tables. The build allocates the tables of the transformer it
+        loads; one swapped in later gets its own here, only while no trace is live. A new schedule's rows are
+        written in place beside the resident ones.
         """
         if not (self._adaln_precompute and self.coresident):
             return None
         if self._adaln_plan_owner is not transformer:
             if transformer.adaln_tables_allocated:
                 raise RuntimeError("this transformer's AdaLN tables belong to another row plan")
-            if Tracer._traces_live.get(self.mesh_device.id(), 0):
+            if not self._allocate_adaln_tables(transformer):
                 self._host_log(
                     "adaLN tables not allocated: a trace is already live, and a buffer allocated after its capture "
                     f"can be overwritten by its replay; AdaLN stays on device (set {ADALN_PRECOMPUTE_ENV}=0 to silence)"
                 )
                 self._adaln_precompute = False
                 return None
-            capacity = adaln_capacity_rows()
-            transformer.allocate_adaln_tables(capacity)
-            self._adaln_plan = AdalnRowPlan(capacity, self.adaln_slot_roles)
-            self._adaln_plan_owner = transformer
         plan = self._adaln_plan
         full = self.adaln_slot_roles
         if tuple(slot_roles) != full:
@@ -5410,10 +5422,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             pdd_steps = self._pdd_device_heads(transformer, *self._pdd_active)
             if len(pdd_steps) != len(timesteps):
                 raise RuntimeError(f"PDD plan has {len(pdd_steps)} steps but the schedule has {len(timesteps)}")
-        # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
-        # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
-        # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
-        # prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
+        # Every step's adaLN tables projected before the denoise, a tile row a call (with FSDP each call gathers the
+        # block's weight); each forward then picks its step's rows by an embedding lookup. The stacked rows are
+        # padded to ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them).
+        # The prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
         # config projects once a step on every request, its untraced first one included.
         precompute_adaln_modulation = (
             not self.trace_denoise

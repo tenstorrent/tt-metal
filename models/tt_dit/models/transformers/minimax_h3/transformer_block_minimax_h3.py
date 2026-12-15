@@ -319,11 +319,14 @@ class MiniMaxH3TransformerBlock(Module):
         # A tile row a call, as a forward and the resident-table write (`WRITE_SLOTS`) project theirs: the linear
         # picks its matmul op by the row count, and the two ops round a few cells one bf16 step apart, which a
         # few-step denoise grows into another clip. So a step's rows have the same bytes on every path.
-        tile = ttnn.TILE_SIZE
+        from .adaln_schedule_minimax_h3 import WRITE_SLOTS  # that module imports this one
+
         rows, width = temb_steps.shape[2], temb_steps.shape[3]
         parts = [
-            self._compute_adaln_projection(ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + tile, rows), width]))
-            for r in range(0, rows, tile)
+            self._compute_adaln_projection(
+                ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + WRITE_SLOTS, rows), width])
+            )
+            for r in range(0, rows, WRITE_SLOTS)
         ]
         projected = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
         self._precomputed_adaln_projections = ttnn.reshape(projected, (projected.shape[2], projected.shape[3]))

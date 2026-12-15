@@ -290,6 +290,7 @@ def _fake_pipeline(monkeypatch, *, coresident=True, enabled=True):
     )
     fake._timestep_inputs = lambda levels: pm.MiniMaxH3Pipeline._timestep_inputs(fake, levels)
     fake._timestep_rows = lambda timestep, endpoint: pm.MiniMaxH3Pipeline._timestep_rows(fake, timestep, endpoint)
+    fake._allocate_adaln_tables = lambda transformer: pm.MiniMaxH3Pipeline._allocate_adaln_tables(fake, transformer)
     return fake, logs
 
 
@@ -368,6 +369,19 @@ def test_pipeline_stays_on_device_when_tables_cannot_be_used(monkeypatch):
     transformer = _CountingTransformer()
     assert pm.MiniMaxH3Pipeline._adaln_segment(fake, transformer, ROLES, _levels([[0.9] * 3] * 4)) is None
     assert transformer.writes == [] and "more rows" in logs[-1]
+
+
+def test_tables_allocated_ahead_of_a_trace_serve_the_first_request_under_it(monkeypatch):
+    """What the build's `_allocate_adaln_tables` call gives a worker that captures its audio decode traces before
+    its first forward: that first request finds the tables and does not fall back to the per-job projection."""
+    monkeypatch.setattr(Tracer, "_traces_live", {})
+    fake, _ = _fake_pipeline(monkeypatch)
+    transformer = _CountingTransformer()
+    assert fake._allocate_adaln_tables(transformer)
+    monkeypatch.setattr(Tracer, "_traces_live", {7: 1})
+    assert pm.MiniMaxH3Pipeline._adaln_segment(fake, transformer, ROLES, _levels([[0.9] * 3] * 4)) is not None
+    assert transformer.allocated == [schedule_module.DEFAULT_CAPACITY_ROWS] and transformer.writes == [1]
+    assert fake._adaln_precompute is True
 
 
 def test_pipeline_routes_a_slot_subset_onto_the_full_roles(monkeypatch):
