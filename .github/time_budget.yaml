@@ -204,8 +204,8 @@ shield:
     bh_sc4: 380
     bh_sc1: 120
     # SC1 model perf jobs: GLM-5.3 MTP 2x[4,4] (100) + Kimi-K3 L24 (60) + Kimi-K3.1 L24 (70)
-    # + GLM-5.4 SC1 1M@5k (62) + GLM-5.4 two-bank perf (30) = 322.
-    bh_sc1_high_power: 322
+    # + GLM-5.4 SC1 1M@5k (62) + GLM-5.4 two-bank perf (20) = 312.
+    bh_sc1_high_power: 312
 
 scaleout:
   merge_gate:

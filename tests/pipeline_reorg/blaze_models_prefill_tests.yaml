@@ -1092,7 +1092,7 @@
   test_group: module
   skus:
     bh_sc1_high_power:
-      timeout: 30
+      timeout: 20
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
