@@ -74,11 +74,10 @@ def selector_lockstep(ranks, hid, anchors, k, read=True):
     vals_all, ids_all = [], []
     for r in ranks:
         v, i = ttnn.topk(r.mm(rows, r.head), k=cfg.topk, dim=-1, largest=True, sorted=True)
-        vals_all.append(ttnn.to_torch(v).reshape(n, cfg.topk).float())
-        ids_all.append(ttnn.to_torch(i).reshape(n, cfg.topk).to(torch.int64) + r.s.vocab_lo)
+        vals_all.append(r.place.read(v).reshape(n, cfg.topk).float())
+        ids_all.append(r.place.read(i).reshape(n, cfg.topk).to(torch.int64) + r.s.vocab_lo)
     cand, val = merge_candidates(torch.cat(vals_all, 1), torch.cat(ids_all, 1), cfg.topk)
-    dev = r0.dev
-    cand_t = ttnn.from_torch(cand.to(torch.int32), dtype=ttnn.uint32, layout=RM, device=dev, memory_config=DRAM)
+    cand_t = r0.place.put(cand.to(torch.int32), ttnn.uint32, RM)
     vals_t = r0.up(val.reshape(1, 1, n, cfg.topk).to(torch.bfloat16))
     pred = pred_ids(anchors, cand, B, k, cfg.topk)
 
@@ -108,7 +107,7 @@ class Compare:
         self._cap = dict(dev=[], ref=[])
         n, h = ranks[0].n, ranks[0].cfg.hidden
         for tag, rk in (("dev", ranks[0]), ("ref", refs[0])):
-            rk.dbg = lambda l, r, tag=tag: self._cap[tag].append(ttnn.to_torch(r).reshape(n, h).float())
+            rk.dbg = lambda l, r, tag=tag, rd=rk.place.read: self._cap[tag].append(rd(r).reshape(n, h).float())
         self.layer_pcc, self.layer_rel, self.final_pcc = [], [], []
 
     def block(self, ids, T):
@@ -118,7 +117,7 @@ class Compare:
         assert len(a) == len(b) == self.ranks[0].run_layers, (len(a), len(b))
         self.layer_pcc.append([_pcc(x, y) for x, y in zip(a, b)])
         self.layer_rel.append([float((x - y).norm() / y.norm()) for x, y in zip(a, b)])
-        self.final_pcc.append(_pcc(ttnn.to_torch(hid).float(), ttnn.to_torch(hid_r).float()))
+        self.final_pcc.append(_pcc(self.ranks[0].place.read(hid).float(), self.refs[0].place.read(hid_r).float()))
         a.clear(), b.clear()
         return hid, hid_r
 

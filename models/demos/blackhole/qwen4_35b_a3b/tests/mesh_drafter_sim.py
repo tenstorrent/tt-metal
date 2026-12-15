@@ -43,6 +43,11 @@ def main(argv=None):
         action="store_true",
         help="MeshDrafter(trace=True): the sim refuses the capture, the stages must fall back to eager and say so",
     )
+    ap.add_argument(
+        "--mock",
+        action="store_true",
+        help="MOCK 1 x 4 cluster (TT_METAL_MOCK_CLUSTER_DESC_PATH = blackhole_4xP150.yaml, no chip): nothing executes and every read is zeros, so only the host API is exercised (reads, uploads, SPMD op construction, all-reduce, carry); numerics not compared",
+    )
     a = ap.parse_args(argv)
     B, n = 4, 400
     tp = 1 if a.mode == "spmd1" else 4
@@ -120,7 +125,9 @@ def main(argv=None):
         r_out, m_out = ref.step(tap_dev, rin, k), mesh.step(tap_dev, rin, k)
         (dr_, nv_r), (dm_, nv_m) = r_out.read(), m_out.read()
         h_r, h_m = ref.ranks[0].place.read(ref.last_hid), mesh.ranks[0].place.read(mesh.last_hid)
-        if a.mode == "mesh4":  # not bit-equal: another reduction order
+        if a.mock:  # mock device: reads are zeros, nothing to compare (the host API ran: that was the point)
+            eq = hid_eq = True
+        elif a.mode == "mesh4":  # not bit-equal: another reduction order
             eq = float((dr_[live] == dm_[live]).mean()) >= 0.9
             hid_eq = float(torch.corrcoef(torch.stack([h_r.float().flatten(), h_m.float().flatten()]))[0, 1]) >= 0.999
         else:
