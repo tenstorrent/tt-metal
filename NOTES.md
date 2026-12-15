@@ -231,3 +231,17 @@ libraries on the box first, `fasth3-build --key`). If the serve line cannot be m
   part of either design); tabfirst as a follow-up with its own memory proof on serving's set.
 - Push: from the land branch in this worktree; the worktree stays on the land branch until the push ends (ttp push works in the
   live worktree). Switch back to the task branch afterwards: `git switch ttp/t1916-set-up-dependence-fix-the-adaln-table-a-`.
+
+## Run 7549, 16:35 PST 12-14: LANDED, task finished
+- `ttp push` from the land branch landed 03e0006307791770c9ed5fbb8840a6245a6f4fcd on ltx-rt at 16:27:37 PST (no
+  rebase; push marker tt-project/state/pushes/t1916-20261215-002518-3453182.json). The 16:26 PST update: push without
+  waiting for task 1891; +0.11 s a clip accepted; tabfirst seconds go in the notes as the other arm, no second change.
+- Serve line (line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) moved 16:28 PST to the landed commit;
+  before it c1386094baad.
+- Notes sent: `landed:`; `ROWS serve line:`; serving, thread 2b6c5549fcdfea25, filed as aea0d9783e2bfa0c;
+  `ROWS set-up fix:` (8 cells with job and build, seconds of jobs 369 and 381); ltx-rt-mac telling f41bfe5cfda69205
+  (before the push). Receipts o939 and o942 recorded.
+- Open, as follow-ups in result.json: tabfirst (12.23-12.30 s against 12.40-12.42 s, same clip; needs an order and a
+  memory proof on serving's set); review notes (b) comment at pipeline_minimax_h3.py:5396 and (c) TILE_SIZE against
+  WRITE_SLOTS; the dit_fsdp weight gathers of the prepare are unmeasured.
+- Nothing of this task runs on yyz2-d30u08 (last job 381 ended; box hours recorded).
