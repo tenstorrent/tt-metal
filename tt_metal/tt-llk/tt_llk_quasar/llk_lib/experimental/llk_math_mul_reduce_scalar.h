@@ -19,8 +19,9 @@
 /**
  * @brief Format SrcA and SrcB hold during the pools.
  *
- * A 32-bit DEST datum moves to a source register with 10 mantissa bits, so the init programs Tf32 for
- * both and the fidelity schedule covers those bits. A 16-bit DEST keeps the unpacked formats.
+ * With 32-bit DEST the moves read DEST in a format that follows SrcA. A Float16_b SrcA reads only
+ * the top 16 bits of each datum, so the init programs Tf32 for both, which brings 10 mantissa bits,
+ * and the fidelity schedule covers them. A 16-bit DEST keeps the unpacked formats.
  *
  * @tparam EN_32BIT_DEST: Set when DEST holds 32-bit datums.
  * @param unpacked_format: Format the unpacker programmed for the source register.
