@@ -175,3 +175,42 @@ device-lint; launch chain detached; 4. measures + sheet; ROWS notes.
    with render date, box, commit; not written yet); teeth look at 3x on c/*-teeth.png for rule item 2.
 4. An arm that passes, and refine3: one blx04 job with base and the arm for device seconds with the 1-minute load;
    `fasth3-score --device` first read; keys to sulphur; `ttp obligation receipt o948` when the deliverable is checked.
+
+## Run 7688 (started 12:20 PST 12-15), state at 12:40 PST
+
+Updates taken:
+- 12:15 PST (guest box): blx04 is stream-held; if still held at 12:45 PST the arms go to a guest box as preemptable
+  broker jobs of at most 600 s (body 570 s), base first on that box, every arm against base of the same box and seed.
+  Order when short of time: the two sampler-per-pass arms and the two noise arms before the rest.
+- 12:31 PST (message id 6323): the rule's figures are read with the owner's agent's shim.py
+  (/home/smarton/relayer-momo/tools/shim.py sha256 68b492605dbc37f1ab36d5637a46e727e05c21121fe4fb0535182e32de3ecd12,
+  regflick.py sha256 0b846cede250dc296cbefe6c7914e5119e1ad3206c2550c77aad677dcbeea214; read-only). Run:
+  `tt-project/harness/bin/fasth3-cpu env PATH="$PATH" /home/smarton/sulphur/ltx-server/.venv/bin/python -I -B
+  /home/smarton/relayer-momo/tools/shim.py <clip.mp4>...` (columns: sweater end/all, mouth end/all, wall end/all,
+  hair end/all; end = frames 215-242).
+  Windows (x, y, w, h): sweater 400,470,200,130; mouth 590,250,180,120; wall 980,120,200,130; hair 470,330,110,130.
+  S = mean |x[t-1] - 2x[t] + x[t+1]| / 2 of (luma minus 5x5 box blur).
+- Proof of scale (12:34 PST), /home/smarton/relayer-momo/em2/erosmax_fast_s42.mp4: sweater 0.962 / 1.450, mouth
+  0.374 / 1.133, wall 0.098 / 0.078, hair 0.591 / 0.824 (end / all): equal to the owner's agent's 0.962 / 0.374 / 0.098.
+- RULE.txt: one dated line added before any arm clip existed (tp-commit 799b75be19cf). Case for the ROWS note: no
+  arm clip had been opened, the line was added.
+- ROWS note sent 12:30 PST: f302 is the open box, first rows about 15:00 PST. Obligation o948 progress 12:30 PST.
+
+Boxes at 12:38 PST: blx04 stream-held (chain1936 of run 7679 still waits, nothing submitted); f201, f202 held;
+om-f3-gbh02 (f302) free.
+
+f302 route (design; files to write in tt-project/t1936/):
+- Lane /mnt/sulphur/fasth3, jobs only by `SEND1599_PLAN=<tokens> tt-project/t1599/send1599.sh submit <tag> 570 <label>
+  <file under tasks/>` (returns at once, runs warm-cover itself, 75 = not now); `send1599.sh wait` is the probe.
+  Tree there: tree-ba296b215de6 with build-f1d42f712847. Weights read in place: /mnt/sulphur/models/v1/v1t.safetensors
+  (sha256 equals ours) and upscaler.safetensors. Our ErosMax tt_dit leaf must be built there (own job, T1588_BUILD=1).
+- box/drive_flash1936.py: lane driver (# READY1205, _stop_gate, test_t1205; env T1205_ROOT/DEADLINE/PLAN/JOB/STOP_FILE),
+  stop path and leaf writer copied from tt-project/t1598/drive_flash1598.py, clip loop from box/drive1936.py; plan
+  tokens build | warm | arm names; after each clip the frames npy stays in the lane and box/post1936.py writes
+  <name>-u00.mp4, <name>-k25.mp4 (export of today) and <name>-rawwin.mp4 (lossless, only the measure windows kept,
+  so shim.py and my windows on raw are bit-exact at about 15-20 MB).
+- chain302.sh: build -> warm -> base -> samp-euler-lcm,samp-lcm-euler -> noise-lo,noise-hi -> upscale-plain,refine3 ->
+  speed-off; fetch k25 + rawwin + rows.jsonl; box-hours after each job; stops chain1936 (own pid) before its first arm
+  job so no arm runs twice; ledger entry for om-f3-gbh02 with an end date.
+Next step: write those files, test post1936.py locally, stage, ledger, start the chain detached, ROWS note, hand off
+`waiting` by 13:50 PST.
