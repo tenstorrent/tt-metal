@@ -94,6 +94,11 @@ def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, maske
 
     lm = _reference_lm(weights)
     cfg = lm.config
+    if weights == "random":  # init leaves the q / k norm weights at 1, which any head_dim permutation keeps
+        with torch.no_grad():
+            for name, param in lm.named_parameters():
+                if name.endswith(("q_norm.weight", "k_norm.weight")):
+                    param.uniform_(0.5, 1.5)
 
     ids = torch.randint(0, cfg.vocab_size, (1, seq_len))
     with capture_layer_outputs(lm, QWEN3_VL_ACTIVATION_LAYERS) as caps:

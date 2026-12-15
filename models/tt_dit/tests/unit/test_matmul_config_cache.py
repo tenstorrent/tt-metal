@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import pytest
 
 import ttnn
@@ -147,3 +149,18 @@ def test_exact_agmm_row_of_a_tall_output_keeps_the_grid_untransposed(exact_shape
     finally:
         del matmul.agmm_shape_configs[(N, K, M, 4)]
     assert ((grid.x, grid.y), _blocks(config), workers) == ((8, 5), (2, 3, 4, 1, 2), 3)
+
+
+@pytest.mark.parametrize(("num_links", "row_used"), [(2, True), (4, False)])
+def test_exact_agmm_row_applies_only_at_link_counts_its_senders_split_into(exact_shape, num_links, row_used) -> None:
+    # 9 sender rows split into 2 groups of 5, but 4 links would get 3 groups of 3: the call resolves its own grid then.
+    M, K, N = exact_shape
+    try:
+        matmul.register_shape_configs(agmm={(N, K, M, 4): ((7, 9), (2, 3, 4, (1, 2)), 7)})
+        grid, _, workers = matmul.get_agmm_config(
+            N, K, M, full_grid=ttnn.CoreCoord(8, 9), cluster_size=4, num_links=num_links, force_transpose=False
+        )
+    finally:
+        del matmul.agmm_shape_configs[(N, K, M, 4)]
+    assert ((grid.x, grid.y) == (7, 9)) == row_used
+    assert math.ceil(grid.y / workers) == num_links

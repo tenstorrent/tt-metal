@@ -862,7 +862,7 @@ def get_agmm_config(
 
     Precedence -- anything measured or explicit wins, bit-for-bit identical to the legacy path:
       0. An exact-shape entry (`agmm_shape_configs`, keyed `(M, K, N, cluster_size)`): it overrides an
-         explicit `core_grid` too.
+         explicit `core_grid` too, at the link counts its sender axis splits into evenly.
       1. An explicit `core_grid` or `default_block_size` from the caller.
       2. A swept `(M, K, N)` table entry for the legacy grid (`_grid_config_lookup`, i.e.
          `grid_12_9_configs` and entries added via `register_matmul_configs`).
@@ -918,8 +918,12 @@ def _resolve_agmm_config(
     # The op transposes when the caller forces it or the output is wide, and places its in0 muxes
     # on the axis the worker grid leaves free -- reserve a row when transposed, a column when not.
     transpose_core_grid = force_transpose or M > N
-    if (M, K, N, cluster_size) in agmm_shape_configs:
-        (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), _ = agmm_shape_configs[(M, K, N, cluster_size)]
+    row = agmm_shape_configs.get((M, K, N, cluster_size))
+    senders = row[0][0 if transpose_core_grid else 1] if row else 0
+    # A row is used only at the link counts its sender axis splits into evenly (the op's
+    # `ceil(axis / workers) == num_links`); at any other count the resolution below picks the grid.
+    if senders and math.ceil(senders / math.ceil(senders / num_links)) == num_links:
+        (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), _ = row
         config = ttnn.MinimalMatmulConfig(
             M_block_size=m_blk,
             K_block_size=k_blk,
@@ -931,7 +935,7 @@ def _resolve_agmm_config(
         return (
             config.compute_with_storage_grid_size,
             config,
-            math.ceil((grid_x if transpose_core_grid else grid_y) / num_links),
+            math.ceil(senders / num_links),
         )
     legacy_grid = core_grid or agmm_worker_grid(full_grid, transpose_core_grid, num_links)
     # in0 senders group along the M-parallel axis (grid.x transposed, grid.y not); split it into
