@@ -1455,7 +1455,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         }
         patch_framework_rtas(*kernel, kernel_name.get());
 
-        // Assemble the kernel's per-enqueue CRTA buffer in four structurally-separate sections:
+        // Assemble the kernel's per-enqueue CRTA buffer in six structurally-separate sections:
         //   1. User-named CRTAs: the scalars, in schema order, sourced from common_runtime_arg_values;
         //      then the arrays, at their schema slots, sourced from common_runtime_array_arg_values.
         //   2. TensorBinding section, in binding-handle order, sourced from TensorArgument via the

@@ -300,12 +300,12 @@ struct KernelAdvancedOptions {
     Group<FabricConnectionBinding> fabric_connection_bindings;
 
     ////////////////////////////////////////////////////////////////////////////////
-    // MeshSocket bindings (experimental, data-movement kernels only)
+    // MeshSocket bindings (experimental, single-threaded data-movement kernels only)
     ////////////////////////////////////////////////////////////////////////////////
 
     // Declares that this kernel uses the endpoint of a MeshSocketParameter (declared in
     // ProgramAdvancedOptions::mesh_socket_parameters) on each of its nodes.
-    // At most one kernel may bind a given parameter on a given node.
+    // At most one kernel may bind a given parameter on a given node, and that kernel has one thread.
     // The kernel builds the socket interface from the binding token:
     //   create_sender_socket_interface(mesh_socket::<accessor_name>)
     //   create_receiver_socket_interface(mesh_socket::<accessor_name>)

@@ -21,6 +21,12 @@ void ValidateMeshSocketBindings(const KernelSpec& kernel) {
         kernel.is_data_movement_kernel(),
         "Kernel '{}' binds a MeshSocket, but only data-movement kernels can bind a MeshSocket",
         kernel.unique_id);
+    // The socket state on an endpoint core belongs to one thread.
+    TT_FATAL(
+        kernel.num_threads == 1,
+        "Kernel '{}' binds a MeshSocket with {} threads, but only single-threaded kernels can bind a MeshSocket",
+        kernel.unique_id,
+        kernel.num_threads);
 
     std::unordered_set<std::string> accessor_names;
     std::unordered_set<experimental::MeshSocketParamName> parameter_names;

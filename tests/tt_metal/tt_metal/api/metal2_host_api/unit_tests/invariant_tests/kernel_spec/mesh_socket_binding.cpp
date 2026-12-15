@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Invariants of ProgramAdvancedOptions::mesh_socket_parameters and KernelAdvancedOptions::mesh_socket_bindings:
-// references, accessor names, kernel type, one binding kernel per node, and every parameter being bound.
+// references, accessor names, kernel type and thread count, one binding kernel per node, and every parameter being
+// bound.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -22,8 +23,10 @@ namespace CMAKE_UNIQUE_NAMESPACE {
 
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalGen1ValidProgramSpec;
+using test_helpers::MakeMinimalValidProgramSpec;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::ProgramSpecTestGen1;
+using test_helpers::ProgramSpecTestQuasar;
 
 constexpr size_t kDmKernel = 0;
 constexpr size_t kComputeKernel = 1;
@@ -160,6 +163,18 @@ TEST_F(ProgramSpecTestGen1, CPU_InvalidMeshSocketAccessorNameFails) {
     EXPECT_THAT(
         [&] { Program(*mesh_device_, spec); },
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("must be a valid C++ identifier")));
+}
+
+TEST_F(ProgramSpecTestQuasar, CPU_MeshSocketBindingOnMultiThreadedKernelFails) {
+    // A kernel with more than one thread cannot bind a socket, because its threads would share one socket.
+    ProgramSpec spec = MakeMinimalValidProgramSpec();
+    spec.kernels[kDmKernel].num_threads = 2;
+    spec.advanced_options.mesh_socket_parameters = {MakeParameterForTest("out")};
+    spec.kernels[kDmKernel].advanced_options.mesh_socket_bindings = {MakeBindingForTest("out", "out")};
+    EXPECT_THAT(
+        [&] { Program(*mesh_device_, spec); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("only single-threaded kernels can bind a MeshSocket")));
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE

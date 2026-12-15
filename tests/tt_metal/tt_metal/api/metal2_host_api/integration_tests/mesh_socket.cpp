@@ -153,7 +153,7 @@ struct TransferBuffersForTest {
     std::shared_ptr<MeshBuffer> dst;
 };
 
-TransferBuffersForTest MakeTransferBuffersForTest(MeshDevice& device) {
+TransferBuffersForTest MakeTransferBuffersWithPatternForTest(MeshDevice& device) {
     return TransferBuffersForTest{
         .src = MakeSourceBufferForTest(device), .dst = MakeL1BufferOnCoreForTest(device, kReceiver)};
 }
@@ -245,7 +245,7 @@ TEST_F(MeshSocketMetal2Test, KernelsMoveDataThroughSocketsFromRunArgs) {
     // Kernels that get their socket ends from the run args move every page from the source to the destination.
     std::shared_ptr<MeshDevice> device = devices_.at(0);
     auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
-    TransferBuffersForTest buffers = MakeTransferBuffersForTest(*device);
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
     ProgramRunArgs run_args = MakeKernelRunArgsForTest(buffers);
     run_args.advanced_options.mesh_socket_args = {
         {MeshSocketParamName{"send"}, std::cref(sender_socket)},
@@ -261,7 +261,7 @@ TEST_F(MeshSocketMetal2Test, UpdateProgramRunArgsSwitchesToAnotherSocket) {
     std::shared_ptr<MeshDevice> device = devices_.at(0);
     auto [first_sender, first_receiver] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
     auto [second_sender, second_receiver] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
-    TransferBuffersForTest buffers = MakeTransferBuffersForTest(*device);
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
     MeshWorkload workload = MakeWorkloadAndRunItOnceForTest(*device, buffers, first_sender, first_receiver);
     ProgramRunArgs update;
     update.advanced_options.mesh_socket_args = {
@@ -277,7 +277,7 @@ TEST_F(MeshSocketMetal2Test, SetProgramRunArgsWithoutEverySocketFails) {
     // set_program_run_args rejects run args that leave a MeshSocketParameter without a socket.
     std::shared_ptr<MeshDevice> device = devices_.at(0);
     auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
-    TransferBuffersForTest buffers = MakeTransferBuffersForTest(*device);
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
     ProgramRunArgs run_args = MakeKernelRunArgsForTest(buffers);
     run_args.advanced_options.mesh_socket_args = {{MeshSocketParamName{"send"}, std::cref(sender_socket)}};
     MeshWorkload workload(*device, MakeSendRecvSpecForTest());
@@ -292,7 +292,7 @@ TEST_F(MeshSocketMetal2Test, SocketWhoseEndpointIsNotOnTheKernelNodeFails) {
     std::shared_ptr<MeshDevice> device = devices_.at(0);
     auto [sender_socket, receiver_socket] =
         MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest(/*sender_core=*/CoreCoord{1, 0}));
-    TransferBuffersForTest buffers = MakeTransferBuffersForTest(*device);
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
     ProgramRunArgs run_args = MakeKernelRunArgsForTest(buffers);
     run_args.advanced_options.mesh_socket_args = {
         {MeshSocketParamName{"send"}, std::cref(sender_socket)},
@@ -301,6 +301,61 @@ TEST_F(MeshSocketMetal2Test, SocketWhoseEndpointIsNotOnTheKernelNodeFails) {
     EXPECT_THAT(
         [&] { OnlyProgramForTest(workload).set_program_run_args(run_args); },
         ThrowsMessage<std::runtime_error>(HasSubstr("is not an endpoint core of the supplied MeshSocket")));
+}
+
+TEST_F(MeshSocketMetal2Test, PerDeviceRunArgsWithSocketFail) {
+    // Per-device run args reject a socket: a socket is supplied for the whole Program, not for one device.
+    std::shared_ptr<MeshDevice> device = devices_.at(0);
+    auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
+    MeshWorkload workload(*device, MakeSendRecvSpecForTest());
+    ProgramRunArgs per_device_args;
+    per_device_args.advanced_options.mesh_socket_args = {{MeshSocketParamName{"send"}, std::cref(sender_socket)}};
+    const distributed::MeshCoordinateRange& range = workload.get_programs().begin()->first;
+    EXPECT_THAT(
+        [&] { workload.update_program_run_args_for_device(range, range.start_coord(), per_device_args); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("hold named kernel run args only")));
+}
+
+TEST_F(MeshSocketMetal2Test, UpdateProgramRunArgsWithoutSocketsKeepsTheLastSockets) {
+    // An update_program_run_args call that supplies no socket keeps the Program on the sockets it already has.
+    std::shared_ptr<MeshDevice> device = devices_.at(0);
+    auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
+    MeshWorkload workload = MakeWorkloadAndRunItOnceForTest(*device, buffers, sender_socket, receiver_socket);
+    OnlyProgramForTest(workload).update_program_run_args(ProgramRunArgs{});
+    distributed::EnqueueMeshWorkload(device->mesh_command_queue(0), workload, /*blocking=*/true);
+    EXPECT_EQ(ReadBytesSentForTest(*device, sender_socket), 2 * kDataSize);
+}
+
+TEST_F(MeshSocketMetal2Test, UpdateProgramRunArgsWithSocketNotOnTheKernelNodeFails) {
+    // update_program_run_args rejects a socket whose endpoint core is not a node of the kernel that binds it.
+    std::shared_ptr<MeshDevice> device = devices_.at(0);
+    auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
+    auto [misplaced_sender, misplaced_receiver] =
+        MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest(/*sender_core=*/CoreCoord{1, 0}));
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
+    MeshWorkload workload = MakeWorkloadAndRunItOnceForTest(*device, buffers, sender_socket, receiver_socket);
+    ProgramRunArgs update;
+    update.advanced_options.mesh_socket_args = {{MeshSocketParamName{"send"}, std::cref(misplaced_sender)}};
+    EXPECT_THAT(
+        [&] { OnlyProgramForTest(workload).update_program_run_args(update); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("is not an endpoint core of the supplied MeshSocket")));
+}
+
+TEST_F(MeshSocketMetal2Test, SocketForUnknownParameterFails) {
+    // set_program_run_args rejects a socket supplied under a name that no MeshSocketParameter declares.
+    std::shared_ptr<MeshDevice> device = devices_.at(0);
+    auto [sender_socket, receiver_socket] = MeshSocket::create_socket_pair(device, device, MakeSocketConfigForTest());
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*device);
+    ProgramRunArgs run_args = MakeKernelRunArgsForTest(buffers);
+    run_args.advanced_options.mesh_socket_args = {
+        {MeshSocketParamName{"send"}, std::cref(sender_socket)},
+        {MeshSocketParamName{"recv"}, std::cref(receiver_socket)},
+        {MeshSocketParamName{"other"}, std::cref(sender_socket)}};
+    MeshWorkload workload(*device, MakeSendRecvSpecForTest());
+    EXPECT_THAT(
+        [&] { OnlyProgramForTest(workload).set_program_run_args(run_args); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("references unknown MeshSocketParameter 'other'")));
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE

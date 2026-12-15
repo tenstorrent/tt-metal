@@ -166,6 +166,11 @@ tt::tt_metal::distributed::SocketConfig MakeSocketConfigForTest() {
         {connection}, tt::tt_metal::distributed::SocketMemoryConfig(tt::tt_metal::BufferType::L1, kFifoSize));
 }
 
+// Not a public API: a socket pair with MakeSocketConfigForTest(), from the sender's chip to the receiver's chip.
+std::pair<MeshSocket, MeshSocket> MakeSocketPairForTest(const NeighbourPairForTest& pair) {
+    return MeshSocket::create_socket_pair(pair.src_device, pair.dst_device, MakeSocketConfigForTest());
+}
+
 std::vector<uint32_t> PatternForTest() {
     std::vector<uint32_t> pattern(kDataSize / sizeof(uint32_t));
     std::iota(pattern.begin(), pattern.end(), 0u);
@@ -187,6 +192,17 @@ std::shared_ptr<MeshBuffer> MakeL1BufferForTest(MeshDevice& device, std::vector<
         distributed::WriteShard(device.mesh_command_queue(0), buffer, contents, MeshCoordinate(0, 0), true);
     }
     return buffer;
+}
+
+// The source (on the sender's chip, holding PatternForTest()) and destination (on the receiver's chip) buffers.
+struct TransferBuffersForTest {
+    std::shared_ptr<MeshBuffer> src;
+    std::shared_ptr<MeshBuffer> dst;
+};
+
+TransferBuffersForTest MakeTransferBuffersWithPatternForTest(const NeighbourPairForTest& pair) {
+    return TransferBuffersForTest{
+        .src = MakeL1BufferForTest(*pair.src_device, PatternForTest()), .dst = MakeL1BufferForTest(*pair.dst_device)};
 }
 
 std::vector<uint32_t> ReadBufferForTest(MeshDevice& device, const std::shared_ptr<MeshBuffer>& buffer) {
@@ -249,9 +265,11 @@ ProgramSpec MakeSenderSpecForTest(RoutingDirection direction) {
     return MakeEndpointSpecForTest("sender", kSenderSource, "out", "to_receiver", direction);
 }
 
-// A receiver endpoint spec: mesh_socket::in, with a fabric connection toward `direction` as fabric::to_sender.
-ProgramSpec MakeReceiverSpecForTest(RoutingDirection direction) {
-    return MakeEndpointSpecForTest("receiver", kReceiverSource, "in", "to_sender", direction);
+// A receiver endpoint spec: mesh_socket::in, with a fabric connection back toward the sender as fabric::to_sender.
+// `sender_direction` is the direction from the sender's chip to the receiver's chip.
+ProgramSpec MakeReceiverSpecForTest(RoutingDirection sender_direction) {
+    return MakeEndpointSpecForTest(
+        "receiver", kReceiverSource, "in", "to_sender", OppositeDirectionForTest(sender_direction));
 }
 
 MeshWorkload MakeWorkloadForTest(MeshDevice& device, const ProgramSpec& spec, const ProgramRunArgs& run_args) {
@@ -274,19 +292,17 @@ TEST_F(Fabric1DFixture, Metal2MeshSocketMovesDataToNeighbourChip) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    auto [sender_socket, receiver_socket] =
-        MeshSocket::create_socket_pair(pair->src_device, pair->dst_device, MakeSocketConfigForTest());
-    std::shared_ptr<MeshBuffer> src = MakeL1BufferForTest(*pair->src_device, PatternForTest());
-    std::shared_ptr<MeshBuffer> dst = MakeL1BufferForTest(*pair->dst_device);
-    ProgramRunArgs sender_args = MakeKernelRunArgsForTest("sender", *src);
+    auto [sender_socket, receiver_socket] = MakeSocketPairForTest(*pair);
+    TransferBuffersForTest buffers = MakeTransferBuffersWithPatternForTest(*pair);
+    ProgramRunArgs sender_args = MakeKernelRunArgsForTest("sender", *buffers.src);
     sender_args.advanced_options.mesh_socket_args = {{MeshSocketParamName{"socket"}, std::cref(sender_socket)}};
-    ProgramRunArgs receiver_args = MakeKernelRunArgsForTest("receiver", *dst);
+    ProgramRunArgs receiver_args = MakeKernelRunArgsForTest("receiver", *buffers.dst);
     receiver_args.advanced_options.mesh_socket_args = {{MeshSocketParamName{"socket"}, std::cref(receiver_socket)}};
     MeshWorkload sender = MakeWorkloadForTest(*pair->src_device, MakeSenderSpecForTest(pair->direction), sender_args);
-    MeshWorkload receiver = MakeWorkloadForTest(
-        *pair->dst_device, MakeReceiverSpecForTest(OppositeDirectionForTest(pair->direction)), receiver_args);
+    MeshWorkload receiver =
+        MakeWorkloadForTest(*pair->dst_device, MakeReceiverSpecForTest(pair->direction), receiver_args);
     RunReceiverThenSenderForTest(*pair, receiver, sender);
-    EXPECT_EQ(ReadBufferForTest(*pair->dst_device, dst), PatternForTest());
+    EXPECT_EQ(ReadBufferForTest(*pair->dst_device, buffers.dst), PatternForTest());
 }
 
 TEST_F(Fabric1DFixture, Metal2MeshSocketOnAnotherMeshDeviceFails) {
@@ -295,8 +311,7 @@ TEST_F(Fabric1DFixture, Metal2MeshSocketOnAnotherMeshDeviceFails) {
     if (!pair.has_value()) {
         GTEST_SKIP() << "No pair of neighbouring chips found";
     }
-    auto [sender_socket, receiver_socket] =
-        MeshSocket::create_socket_pair(pair->src_device, pair->dst_device, MakeSocketConfigForTest());
+    auto [sender_socket, receiver_socket] = MakeSocketPairForTest(*pair);
     std::shared_ptr<MeshBuffer> src = MakeL1BufferForTest(*pair->src_device, PatternForTest());
     ProgramRunArgs sender_args = MakeKernelRunArgsForTest("sender", *src);
     sender_args.advanced_options.mesh_socket_args = {{MeshSocketParamName{"socket"}, std::cref(receiver_socket)}};
