@@ -65,7 +65,7 @@ holds them.
 
 ### Test cases
 
-Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`). `RelayingPlanes` skips unless one of its
+Set `TEST` to a pattern under `InterDomain.` (default `Sanity`) or one fully qualified recovery or cleanup case. `RelayingPlanes` skips unless one of its
 knobs below is set.
 
 | Case | What it checks |
@@ -111,16 +111,44 @@ For all ordinary traffic cases each rank stops connecting its local ports at the
 return, `Connected` combines every rank's result across both domains before admitting traffic. The event deadline
 allows an additional 35 seconds per selected cable for a peer's connect and abort calls. The job timeout still applies.
 
+### Cleanup tests
+
+Run one `InterDomainCleanup` case per job. These cases pause routers, inject requests or alter counters, so
+`TEST='*'` under `InterDomain` excludes them. Check that the board is ready for use before each case.
+Each domain requires one rank. Both ranks must select the same failed domain with `TT_INTER_DOMAIN_FAILED_ID`
+(`0` or `1`, default `1`). The launcher defaults to a 300-second peer deadline for cleanup tests.
+
+```bash
+launcher=./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh
+TEST=InterDomainCleanup.CleanupIdle "$launcher" 0 1
+TT_INTER_DOMAIN_FAILED_ID=0 TEST=InterDomainCleanup.CleanupAfterReceiverHang \
+    "$launcher" 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+```
+
+| Layout | Cases |
+| --- | --- |
+| One or two chips per domain | `CleanupIdle`, `CleanupUnknownPeer`, `CleanupAfterHealthyDisconnect`, `CleanupAfterHealthyDisconnectTimesOut`, `CleanupRecoversARouterLeftConnecting`, `ConnectTimeoutRestoresThePeer`, `RequestsAreNumberedAndFinished`, `DisconnectInDrainLeavesThePortConnectable`, `DisconnectIgnoresAnOldSessionMarker`, `WorkerSenderIgnoresLowerCreditCount`, `WorkerSenderIgnoresHigherCreditCount` |
+| At least two healthy chips | `CleanupAfterReceiverHang`, `ReconnectAfterStaleCredit`, `SenderIgnoresLowerCreditCount`, `SenderIgnoresHigherCreditCount`, `CleanupWaveTimeout` |
+| At least two healthy chips and two cables | `CleanupStopsAtAStuckRouter`, `CleanupConfirmsSomeWaves` |
+| At least two chips on the failed side | `CleanupCountsPacketsFromTheFailedDomain` |
+| At least two chips on each side | `ReconnectWhileThePeerStillSends` |
+
+The MPI hosts stay alive. A host can park routers with `PAUSE` while the peer exercises cleanup. Multi-chip
+wave tests supply marker counts from the host unless the case explicitly delays or withholds them.
+Backpressure uses 64 packets per sender. `CleanupAfterReceiverHang` checks that the healthy senders stall,
+finish after cleanup, and that a transfer inside the healthy domain completes before the peer resumes.
+Packet counts describe observed worker payloads and router drops. A confirmed wave alone cannot establish worker delivery.
+
 ### Environment
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `TEST` | `Sanity` | gtest filter suffix. |
+| `TEST` | `Sanity` | gtest filter suffix or one `InterDomainRecovery.` or `InterDomainCleanup.` test name. |
 | `OUT` | `mktemp -d` | Log directory. |
 | `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
 | `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
-| `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
+| `TT_INTER_DOMAIN_DEADLINE_S` | `30` (recovery and cleanup `300`) | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
@@ -186,8 +214,9 @@ A graceful disconnect throws on a missing marker. Only explicit peer cleanup may
 A run passes only if all of these hold:
 
 1. The script exits 0 and prints `domain 0 (...), domain 1 (...) rc=0, logs in <OUT>`.
-2. Every `<OUT>/r<rank>.log` has `[  PASSED  ]` for each selected case and no `[  FAILED  ]` or `[  SKIPPED ]`.
-3. Each round logs `domain <d> mesh <m> round <r>: checked <n> sends` with `n > 0` on every rank.
+2. Every rank log has a matching `[       OK ]` for every selected case. The launcher rejects missing results,
+   failures and unexpected skips. With `TEST='*'`, `RelayingPlanes` may skip when its prerequisites are absent.
+3. Each ordinary or lifecycle traffic round logs `domain <d> mesh <m> round <r>: checked <n> sends` with `n > 0` on every rank.
 4. For `AllAtOnce` on a domain of more than one chip, each round logs `... <n> links match VC2's routes ...` with
    `n > 0`.
 5. For `TEST=PeerRestart`, each domain 0 rank logs mesh epochs 1 and 2. Domain 1 stays at epoch 1. Both domains

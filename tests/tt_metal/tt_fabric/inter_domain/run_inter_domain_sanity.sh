@@ -51,8 +51,17 @@ BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
 filter="InterDomain.$TEST"
-if [[ $TEST == InterDomainRecovery.* ]]; then
+deadline=30
+if [[ $TEST == InterDomainRecovery.* || $TEST == InterDomainCleanup.* ]]; then
+    if [[ ! $TEST =~ ^InterDomain(Recovery|Cleanup)\.[[:alnum:]_]+$ ]]; then
+        echo "select one recovery or cleanup case per job" >&2
+        exit 2
+    fi
     filter=$TEST
+    deadline=300
+elif [[ $TEST == *:*InterDomainCleanup.* || $TEST == *:*InterDomainRecovery.* ]]; then
+    echo "run fault cases separately" >&2
+    exit 2
 fi
 # AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
 if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
@@ -63,7 +72,7 @@ export TT_METAL_FABRIC_GRAPH_BUILDER=1
 export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D}
 export TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2}
-export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-30}
+export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-$deadline}
 # a JIT cache per rank: two processes building into one race on its generated files
 CACHE_ROOT=${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}
 
@@ -236,17 +245,48 @@ match($0, /^\[[0-9]+,[0-9]+\]<std(out|err)>:/) {
 { print $0 }
 ' "$OUT/ttrun.log")
 
+declare -A seen_failed=()
+while IFS= read -r r; do
+    [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
+done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
+for r in "${!world_dom[@]}"; do
+    if ! cases=$(awk -v filter="$filter" '
+        { gsub(/\033\[[0-9;]*m/, "") }
+        /\[ *FAILED *\]/ { failed = 1 }
+        /\[ *(RUN|OK|SKIPPED) *\] InterDomain/ {
+            sub(/^.*\[/, "")
+            split($0, fields, "] ")
+            result = fields[1]
+            gsub(/ /, "", result)
+            split(fields[2], name, " ")
+            if (result == "RUN") {
+                if (pending || (filter ~ /^[[:alnum:]_.]+$/ && name[1] != filter)) failed = 1
+                pending = name[1]
+            } else if (result == "SKIPPED" && filter == "InterDomain.*" && name[1] == "InterDomain.RelayingPlanes") {
+                if (pending == name[1]) pending = ""
+            } else if (result == "OK" && pending == name[1]) {
+                print pending
+                passed++
+                pending = ""
+            } else {
+                failed = 1
+            }
+        }
+        END { exit (failed || !passed || pending != "") }
+    ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
+        echo "rank $r missing a passing result for $filter" >&2
+        seen_failed[$r]=1
+        if (( rc == 0 )); then
+            rc=1
+        fi
+    fi
+    if (( r == 0 )); then
+        first_cases=$cases
+    fi
+done
+
 echo "domain 0 ($A), domain 1 ($B) rc=$rc, logs in $OUT"
 if (( rc != 0 )); then
-    declare -A seen_failed=()
-    while IFS= read -r r; do
-        [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
-    done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
-    for r in "${!world_dom[@]}"; do
-        if grep -q '\[  FAILED  \]' "$OUT/r$r.log" 2>/dev/null; then
-            seen_failed[$r]=1
-        fi
-    done
     for r in "${!world_dom[@]}"; do
         if [[ -n ${seen_failed[$r]:-} ]]; then
             echo "failed rank $r: domain ${world_dom[$r]} mesh ${world_mesh[$r]} (host rank ${world_hrank[$r]}, devices ${world_devs[$r]}${world_host[$r]:+, host ${world_host[$r]}})"

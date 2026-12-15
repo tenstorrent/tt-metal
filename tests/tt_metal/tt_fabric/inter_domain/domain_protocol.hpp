@@ -29,9 +29,35 @@ using tt_metal::distributed::multihost::Rank;
 using tt_metal::distributed::multihost::RequestPtr;
 using tt_metal::distributed::multihost::Tag;
 
-enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected, Down, Resume, Cleaned };
+enum class Lifecycle : int {
+    Up = 100,
+    Connected,
+    Finished,
+    Drained,
+    Leaving,
+    Disconnected,
+    Down,
+    Resume,
+    Cleaned,
+    BothClean,
+    Checked,
+    Cleared,
+    Connecting,
+    Disconnecting,
+    Done,
+    Forced,
+    Hung,
+    Parked,
+    Received,
+    Reconfirmed,
+    Resumed,
+    Sent,
+    Stale,
+    TimedOut,
+    Written
+};
 enum class Reply { Required, None };
-enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned };
+enum class RecordKind : uint32_t { Ports, Receivers, Sent, RoutedPorts, Streams, Planned, FailedDomain, PacketCount };
 
 // All-gathers variable-length record spans across `world`, returning one vector per world rank.
 // Collective: every rank of `world` calls it in the same order with the same T (no padding bytes).
