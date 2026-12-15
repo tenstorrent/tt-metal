@@ -226,6 +226,10 @@ def start(d: Path, spec_path: str, wait: float = 900.0, echo=print) -> dict:
         cwd=REPO, env=dict(os.environ, PYTHONPATH=str(REPO)), stdout=log, stderr=subprocess.STDOUT,
         start_new_session=True,
     )  # fmt: skip
+    # F363 (DeepSeek-V4.1 LD.1, 2026-12-15): until the supervisor writes supervisor.json, "starting" without a pid read
+    # as a dead runner (info: a live phase, no supervisor, no live pid), so the wait below ended at once ("dead after
+    # 0 s") and the gate refused its unit while the runner came up 45 s later. The supervisor's pid makes it alive.
+    _write(d / "status.json", {"phase": "starting", "t": time.time(), "pid": p.pid})
     echo(f"resident: started (supervisor {p.pid}); state {d}")
     t0 = time.time()
     while wait and time.time() - t0 < wait:

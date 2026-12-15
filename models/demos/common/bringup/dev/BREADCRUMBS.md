@@ -3576,3 +3576,18 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - One load for mixed model sizes: LF.1's off-vs-on unit (1M tables) was refused in the shared process sized for the
   51k units ("needs another model") and ran in a second load. A gate whose units need different max seqs should
   size its one load for the largest.
+
+## F363: a runner just started read as dead; the gate refused its unit (2026-12-15, DeepSeek-V4.1 LD.1)
+- resident.start wrote status {"phase": "starting"} with no pid, then launched the supervisor; until the supervisor
+  wrote supervisor.json, info() saw a live phase with no supervisor and no live pid and called it dead (the F338
+  rule), so the wait ended at once ("resident: dead after 0 s") and for_env refused the gate's skip-positions unit
+  while the runner came up 45 s later. start() now records the supervisor's pid in the starting status. Selftest:
+  test_resident_gate.py::test_a_runner_just_started_reads_starting_not_dead.
+
+## Open (2026-12-15 evening)
+- F364: a deliberate repeat measurement (LD.2, the owner's noise check) was reused from LD.1's stamp in seconds; a
+  task needs a way to say "measure again" (e.g. `measure: fresh`) that the stamp reuse respects.
+- F362: `orchestrator resume` without --until started an old fix job (FIX.13) instead of the queued tasks; a resume
+  should run the queued tasks the overseer added and list stale fix jobs instead of starting them.
+- F360: an agent whose stream reported its result lived on while a leftover background loop ran; end the agent's
+  process group a short grace after its result.

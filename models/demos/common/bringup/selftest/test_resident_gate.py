@@ -494,3 +494,20 @@ def test_a_zombie_runner_is_not_alive():
     assert not resident.alive(p.pid)
     p.wait()
     assert resident.alive(os.getpid())
+
+
+def test_a_runner_just_started_reads_starting_not_dead(tmp_path, monkeypatch):
+    """F363: right after start() launches the supervisor (before it writes supervisor.json) the runner is starting,
+    never dead: the wait does not end at once and the gate does not refuse its unit."""
+    import subprocess as sp
+
+    d = tmp_path / "res"
+    child = sp.Popen(["sleep", "30"])
+    try:
+        monkeypatch.setattr(resident.subprocess, "Popen", lambda *a, **k: child)
+        seen = []
+        resident.start(d, "s.yaml", wait=0.0, echo=seen.append)
+        assert resident.info(d)["phase"] == "starting", resident.info(d)
+        assert not any("dead" in s for s in seen), seen
+    finally:
+        child.kill()
