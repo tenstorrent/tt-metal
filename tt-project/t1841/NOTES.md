@@ -732,3 +732,25 @@ the saved forwards in `.../full`.
   the steps of the section above, then look at `state/runs/7614/free1841.log` and the two markers before the
   hand-off (the free note is this task's until one of them exists).
 
+
+### Added 00:42 PST 12-15 (run 7625): the wait passes only on the forward-6 save or an error
+
+The coordinator's update of 00:37 PST: the run cap of 10 was reached, so the 00:30 PST clock check-in could not start
+a run; the task was requeued. Order: no clock check-in before the save, at most one wake before it.
+
+- State at 00:38 PST: the render on yyz2-d26u08 (pid 2620952) alive, 5 forwards saved, forward 6 at block 32 of 50
+  (7385.6 s into the forward at 00:23 PST), the last 4 blocks at 256 s a block: the save about 01:32 to 01:40 PST
+  (02:27 PST at the slowest pace seen, 414 s a block), then the render's own decode and the DONE row. Host load 26.6.
+  No ref1917.py of ours on the box. The waiter `free1841` (run 7614) is alive; no `free.sent` / `free.held` yet.
+- Progress lines on o893 and o900 written 00:40 PST (`pass1841.sh` by hand, nothing new saved).
+- Wait of this hand-off: `retry_when` `bash .../beat1841.sh next 1797331500` (passes when forward 6 is saved, the job
+  ended or is gone, or at 02:45 PST 12-15), `on_pass_cmd` `bash .../pass1841.sh` (the forward-6 early row and its ROWS
+  note, then exit 10: the wake). `snd-early/wake-by` is 1797331500 (02:45 PST): at the fallback the pass exits 11.
+- At the wake (exit 10): read `snd-early/pass.log`, the forward-6 rows in `snd-early/span.jsonl`; if the DONE row is
+  there (`bash tt-project/t1841/probe1841.sh c 7`), run `finish1841.sh` detached (5-8 min) and go on with steps 3-6 of
+  "Next steps (run after 7320)". If DONE is not there yet: one more wait on `probe1841.sh c 7` alone (no
+  `on_pass_cmd`; move `wake-by` away first), then the same.
+- At exit 11 (02:45 PST, forward 6 not saved, job alive): one `ROWS flash voice authors, times:` note with the block
+  and pace, a new `wake-by`, the same wait again. Start nothing.
+- At exit 4 / 5: the box does not answer or the job is gone: the restart rule (from the last saved forward with
+  `upd26-1841.sh` on the box, only after Quad's window; never beside a live render).
