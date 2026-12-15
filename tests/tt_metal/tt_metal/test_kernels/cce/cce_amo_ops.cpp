@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// RISC-V AMOs (Zaamo) and LR/SC (Zalrsc) on cached words of the hart's own TL1. Flags and the status line go through
+// RISC-V AMOs (Zaamo) on cached words of the hart's own TL1. Flags and the status line go through
 // the uncached alias, except kModeOrdering's flag and ack words, which are cached AMO targets. No iDMA or ITN write
 // targets this TL1 while they are stored: a hart's uncached store or AMO into TL1 can be corrupted when an iDMA or ITN
 // write to the same TL1 arrives at the same time. Sub-word AMOs and amocas are not in the toolchain (no Zabha, no
-// Zacas), so no mode issues them.
+// Zacas). LR/SC is also absent from the target since sfpi 8.5.0, so no mode issues it.
 
 #include "cce_amo_ops_abi.h"
 #include "cce_test_common.h"
 #include "risc_common.h"
 
-#if !defined(__riscv_zaamo) || !defined(__riscv_zalrsc)
-#error "cce_amo_ops needs the Zaamo and Zalrsc extensions"
+#if !defined(__riscv_zaamo)
+#error "cce_amo_ops needs Zaamo"
 #endif
 
 namespace abi = cce_amo_ops_abi;
@@ -30,26 +30,8 @@ static inline __attribute__((always_inline)) uint32_t amoadd_w(volatile uint32_t
     return previous;
 }
 
-// One LR/SC increment. Returns whether it stored within kMaxScRetries attempts; `attempts` counts them.
-static inline __attribute__((always_inline)) bool lrsc_add_w(
-    volatile uint32_t* word, uint32_t value, uint32_t& previous, uint32_t& attempts) {
-    for (attempts = 1; attempts <= abi::kMaxScRetries; ++attempts) {
-        uint32_t loaded;
-        uint32_t failed;
-        asm volatile(
-            "lr.w %0, (%2)\n"
-            "add %1, %0, %3\n"
-            "sc.w %1, %1, (%2)\n"
-            : "=&r"(loaded), "=&r"(failed)
-            : "r"(word), "r"(value)
-            : "memory");
-        if (failed == 0) {
-            previous = loaded;
-            return true;
-        }
-    }
-    attempts = abi::kMaxScRetries;
-    return false;
+static void release_swap_w(uintptr_t address, uint32_t value) {
+    asm volatile("amoswap.w.rl zero, %1, (%0)" ::"r"(address), "r"(value) : "memory");
 }
 
 static uint32_t flag_line(uint32_t flag_offset, uint32_t index) { return flag_offset + index * abi::kLineBytes; }
@@ -112,170 +94,71 @@ static uint64_t amo(uint32_t op, uintptr_t address, uint64_t operand) {
 
 static bool is_amo_op(uint32_t op) { return op <= abi::kOpAmoMaxuD || (op >= abi::kOpAmoAddWAq && op < abi::kNumOps); }
 
-// Outcome of one LR/SC or CAS operation. Done: it stored. CompareFailed: the CAS compare did not match (nothing
-// stored). ScRetriesExhausted: sc failed kMaxScRetries times. BudgetExpired: the launch's budget ran out first.
-enum class OpResult : uint32_t { Done, CompareFailed, ScRetriesExhausted, BudgetExpired };
+struct LockStats {
+    uint32_t acquire_spins = 0;
+    uint32_t max_acquire_spins = 0;
+    uint32_t lock_breaches = 0;
 
-static uint32_t failure_code(OpResult result) {
-    return result == OpResult::BudgetExpired ? abi::kCodeBudgetExpired : abi::kCodeScRetriesExhausted;
-}
-
-// lr, compare with `expected`, sc of `desired`; any nonzero sc result is retried, up to kMaxScRetries attempts or the
-// budget. `previous` is the value lr loaded last.
-static OpResult lrsc_cas(
-    bool doubleword,
-    uintptr_t address,
-    uint64_t expected,
-    uint64_t desired,
-    const WaitDeadline& deadline,
-    uint64_t& previous,
-    uint32_t& attempts) {
-    // lr.w sign-extends, so the compare uses the sign-extended expected word.
-    const uint64_t compare =
-        doubleword ? expected : static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(expected)));
-    for (attempts = 1; attempts <= abi::kMaxScRetries; ++attempts) {
-        if (deadline.expired()) {
-            attempts -= 1;
-            return OpResult::BudgetExpired;
-        }
-        uint64_t loaded;
-        uint64_t sc_result;
-        uint64_t mismatched;
-        if (doubleword) {
-            asm volatile(
-                "li %1, 0\n"
-                "li %2, 0\n"
-                "lr.d %0, (%3)\n"
-                "bne %0, %4, 1f\n"
-                "sc.d %1, %5, (%3)\n"
-                "j 2f\n"
-                "1: li %2, 1\n"
-                "2:\n"
-                : "=&r"(loaded), "=&r"(sc_result), "=&r"(mismatched)
-                : "r"(address), "r"(compare), "r"(desired)
-                : "memory");
-        } else {
-            asm volatile(
-                "li %1, 0\n"
-                "li %2, 0\n"
-                "lr.w %0, (%3)\n"
-                "bne %0, %4, 1f\n"
-                "sc.w %1, %5, (%3)\n"
-                "j 2f\n"
-                "1: li %2, 1\n"
-                "2:\n"
-                : "=&r"(loaded), "=&r"(sc_result), "=&r"(mismatched)
-                : "r"(address), "r"(compare), "r"(desired)
-                : "memory");
-        }
-        previous = low_bits(doubleword, loaded);
-        if (mismatched != 0) {
-            return OpResult::CompareFailed;
-        }
-        if (sc_result == 0) {
-            return OpResult::Done;
+    void record_spins(uint32_t spins) {
+        acquire_spins += spins;
+        if (spins > max_acquire_spins) {
+            max_acquire_spins = spins;
         }
     }
-    attempts = abi::kMaxScRetries;
-    return OpResult::ScRetriesExhausted;
+};
+
+static void release_lock(volatile uint32_t* lock, bool swap_release) {
+    if (swap_release) {
+        release_swap_w(reinterpret_cast<uintptr_t>(lock), 0);
+    } else {
+        __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
+    }
 }
 
-static OpResult lrsc_add(
-    bool doubleword,
-    uintptr_t address,
+// A single atomic add would hide a broken lock. Keep the read and write separate.
+template <typename T>
+static bool lock_add(
+    volatile T* word,
+    volatile uint32_t* lock,
+    bool amo_only,
     uint64_t value,
     const WaitDeadline& deadline,
     uint64_t& previous,
-    uint32_t& attempts) {
-    for (attempts = 1; attempts <= abi::kMaxScRetries; ++attempts) {
-        if (deadline.expired()) {
-            attempts -= 1;
-            return OpResult::BudgetExpired;
+    LockStats& stats) {
+    uint32_t spins = 0;
+    while (!deadline.expired()) {
+        if (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE) == 0) {
+            const T read = amo_only ? __atomic_fetch_add(word, 0, __ATOMIC_RELAXED) : *word;
+            const T displaced = __atomic_exchange_n(word, static_cast<T>(read + value), __ATOMIC_RELAXED);
+            release_lock(lock, amo_only);
+            previous = read;
+            stats.lock_breaches += displaced != read;
+            stats.record_spins(spins);
+            return true;
         }
-        uint64_t loaded;
-        uint64_t failed;
-        if (doubleword) {
-            asm volatile(
-                "lr.d %0, (%2)\n"
-                "add %1, %0, %3\n"
-                "sc.d %1, %1, (%2)\n"
-                : "=&r"(loaded), "=&r"(failed)
-                : "r"(address), "r"(value)
-                : "memory");
-        } else {
-            asm volatile(
-                "lr.w %0, (%2)\n"
-                "add %1, %0, %3\n"
-                "sc.w %1, %1, (%2)\n"
-                : "=&r"(loaded), "=&r"(failed)
-                : "r"(address), "r"(value)
-                : "memory");
-        }
-        if (failed == 0) {
-            previous = low_bits(doubleword, loaded);
-            return OpResult::Done;
-        }
+        ++spins;
     }
-    attempts = abi::kMaxScRetries;
-    return OpResult::ScRetriesExhausted;
+    stats.record_spins(spins);
+    return false;
 }
 
-static uint64_t plain_load(bool doubleword, uintptr_t address) {
-    return doubleword ? *reinterpret_cast<volatile uint64_t*>(address) : *reinterpret_cast<volatile uint32_t*>(address);
-}
-
-// Increment by CAS: start from a plain cached load and retry with the value the failed compare saw, until the budget
-// runs out or kMaxCasTries. `failures` counts failed compares and failed sc; `attempts` counts every LR/SC attempt and
-// `tries` the CAS tries.
-static OpResult cas_add(
-    bool doubleword,
-    uintptr_t address,
-    uint64_t value,
-    const WaitDeadline& deadline,
-    uint64_t& previous,
-    uint32_t& attempts,
-    uint32_t& failures,
-    uint32_t& tries) {
-    uint64_t expected = plain_load(doubleword, address);
-    attempts = 0;
-    for (tries = 1; tries <= abi::kMaxCasTries; ++tries) {
-        uint32_t cas_attempts = 0;
-        const OpResult result = lrsc_cas(
-            doubleword, address, expected, low_bits(doubleword, expected + value), deadline, previous, cas_attempts);
-        attempts += cas_attempts;
-        failures += cas_attempts - (result == OpResult::Done ? 1 : 0);
-        if (result != OpResult::CompareFailed) {
-            return result;
-        }
-        expected = previous;
-    }
-    tries = abi::kMaxCasTries;
-    return OpResult::ScRetriesExhausted;
-}
-
-// One increment of kOp*Add*. `failures` counts failed sc and compares; `cas_tries` is the CAS tries (0 unless CAS).
-static OpResult increment(
+static bool increment(
     uint32_t op,
     uintptr_t address,
+    volatile uint32_t* lock,
     uint64_t value,
     const WaitDeadline& deadline,
     uint64_t& previous,
-    uint32_t& attempts,
-    uint32_t& failures,
-    uint32_t& cas_tries) {
-    const bool doubleword = abi::is_doubleword_op(op);
-    cas_tries = 0;
+    LockStats& stats) {
     if (op == abi::kOpAmoAddW || op == abi::kOpAmoAddD) {
         previous = amo(op, address, value);
-        attempts = 1;
-        return OpResult::Done;
+        return true;
     }
-    if (op == abi::kOpLrScAddW || op == abi::kOpLrScAddD) {
-        const OpResult result = lrsc_add(doubleword, address, value, deadline, previous, attempts);
-        failures += result == OpResult::Done ? attempts - 1 : attempts;
-        return result;
+    const bool amo_only = op == abi::kOpLockAmoAddW || op == abi::kOpLockAmoAddD;
+    if (abi::is_doubleword_op(op)) {
+        return lock_add(cached_tl1_words<uint64_t>(address), lock, amo_only, value, deadline, previous, stats);
     }
-    return cas_add(doubleword, address, value, deadline, previous, attempts, failures, cas_tries);
+    return lock_add(cached_tl1_words(address), lock, amo_only, value, deadline, previous, stats);
 }
 
 static bool flags_reach(uint32_t flag_offset, uint32_t first_index, uint32_t count, uint32_t value, uint32_t& seen) {
@@ -383,7 +266,10 @@ static bool args_valid(const Args& args) {
     const uint64_t num_participants = args.num_participants;
     switch (args.mode) {
         case abi::kModeTwoHartIncrement:
-            return count_valid && participants_valid(args) && region_valid(args.target_offset, lines(2));
+            return count_valid && participants_valid(args) && region_valid(args.target_offset, lines(3));
+        case abi::kModeAcquireRound:
+            return count_valid && args.count <= abi::kAcquireRounds && args.leg <= abi::kLegSwapRelease &&
+                   participants_valid(args) && region_valid(args.target_offset, lines(1));
         case abi::kModeOpMatrix:
             return args.num_participants == 1 && args.participant == 0 && args.num_points != 0 &&
                    args.num_points <= abi::kMaxOpEntries && region_valid(args.target_offset, lines(num_points)) &&
@@ -391,6 +277,7 @@ static bool args_valid(const Args& args) {
         case abi::kModeSweep:
             return participants_valid(args) && args.num_points != 0 && args.num_points <= abi::kMaxSweepPoints &&
                    abi::is_increment_op(args.operation) &&
+                   (!abi::is_lock_op(args.operation) || args.stride_bytes == 0) &&
                    args.stride_bytes % (abi::is_doubleword_op(args.operation) ? 8 : 4) == 0 &&
                    static_cast<uint64_t>(args.stride_bytes) * num_participants <= abi::kSweepPointBytes &&
                    region_valid(args.target_offset, num_points * abi::kSweepPointBytes) &&
@@ -418,12 +305,12 @@ static bool args_valid(const Args& args) {
 
 static void run_two_hart_increment(const Args& args, Status& status) {
     volatile uint32_t* amo_word = cached_tl1_words(args.target_offset);
-    volatile uint32_t* lrsc_word = cached_tl1_words(args.target_offset + abi::kLineBytes);
+    volatile uint32_t* lock_add_word = cached_tl1_words(args.target_offset + abi::kLineBytes);
+    volatile uint32_t* lock = cached_tl1_words(args.target_offset + 2 * abi::kLineBytes);
     // The host wrote the initial words to TL1; drop any copy an earlier launch left cached.
-    invalidate_l1_dcache(args.target_offset);
-    invalidate_l1_dcache(args.target_offset + abi::kLineBytes);
+    cce_test::invalidate_l1_lines(args.target_offset, 3 * abi::kLineBytes);
     if (args.participant == 0) {
-        invalidate_l2_cache_range(args.target_offset, 2 * abi::kLineBytes);
+        invalidate_l2_cache_range(args.target_offset, 3 * abi::kLineBytes);
     }
     *own_tl1_words(flag_line(args.flag_offset, args.participant)) = 1;
     if (!wait_for_flags(
@@ -431,24 +318,24 @@ static void run_two_hart_increment(const Args& args, Status& status) {
         status.fail(abi::kCodePeerTimeout);
         return;
     }
+    // Started after the ready wait, so launch skew cannot use up the lock budget.
+    const WaitDeadline deadline(args.budget_cycles);
     const uint64_t start = get_timestamp();
     for (uint32_t iteration = 0; iteration < args.count; ++iteration) {
         status.words[abi::kStatusAmoReturnSum] += amoadd_w(amo_word, args.value);
     }
+    LockStats stats;
     for (uint32_t iteration = 0; iteration < args.count; ++iteration) {
-        uint32_t previous = 0;
-        uint32_t attempts = 0;
-        const bool stored = lrsc_add_w(lrsc_word, args.value, previous, attempts);
-        status.words[abi::kStatusScFailures] += stored ? attempts - 1 : attempts;
-        if (attempts > status.words[abi::kStatusMaxRetries]) {
-            status.words[abi::kStatusMaxRetries] = attempts;
-        }
-        if (!stored) {
-            status.fail(abi::kCodeScRetriesExhausted);
+        uint64_t previous = 0;
+        if (!lock_add(lock_add_word, lock, true, args.value, deadline, previous, stats)) {
+            status.fail(abi::kCodeBudgetExpired);
             break;
         }
-        status.words[abi::kStatusLrScReturnSum] += previous;
+        status.words[abi::kStatusLockReturnSum] += static_cast<uint32_t>(previous);
     }
+    status.words[abi::kStatusAcquireSpins] = stats.acquire_spins;
+    status.words[abi::kStatusMaxAcquireSpins] = stats.max_acquire_spins;
+    status.words[abi::kStatusMismatches] = stats.lock_breaches;
     status.words[abi::kStatusCycles] = static_cast<uint32_t>(get_timestamp() - start);
     flush_l1_dcache(0);
     asm volatile("fence rw, w" ::: "memory");
@@ -464,9 +351,9 @@ static void run_two_hart_increment(const Args& args, Status& status) {
         }
         asm volatile("fence r, rw" ::: "memory");
         status.words[abi::kStatusAmoFinal] = amoadd_w(amo_word, 0);
-        status.words[abi::kStatusLrScFinal] = amoadd_w(lrsc_word, 0);
+        status.words[abi::kStatusLockFinal] = amoadd_w(lock_add_word, 0);
         flush_l1_dcache(0);
-        flush_l2_cache_range(args.target_offset, 2 * abi::kLineBytes);
+        flush_l2_cache_range(args.target_offset, 3 * abi::kLineBytes);
     }
 }
 
@@ -484,25 +371,15 @@ static void run_op_matrix(const Args& args, const WaitDeadline& deadline, Status
         const uint32_t op = words[abi::kOpEntryOperation];
         const uint64_t operand =
             (static_cast<uint64_t>(words[abi::kOpEntryOperandHi]) << 32) | words[abi::kOpEntryOperandLo];
-        const uint64_t compare =
-            (static_cast<uint64_t>(words[abi::kOpEntryCompareHi]) << 32) | words[abi::kOpEntryCompareLo];
         const uintptr_t address = args.target_offset + entry * abi::kLineBytes;
-        const bool doubleword = abi::is_doubleword_op(op);
         uint64_t previous = 0;
-        uint32_t attempts = 1;
+        LockStats stats;
         if (is_amo_op(op)) {
             previous = amo(op, address, operand);
-        } else if (op == abi::kOpLrScCasW || op == abi::kOpLrScCasD) {
-            const OpResult result = lrsc_cas(doubleword, address, compare, operand, deadline, previous, attempts);
-            if (result == OpResult::ScRetriesExhausted || result == OpResult::BudgetExpired) {
-                status.fail(failure_code(result));
-            }
-        } else if (abi::is_increment_op(op)) {
-            uint32_t failures = 0;
-            uint32_t cas_tries = 0;
-            const OpResult result = increment(op, address, operand, deadline, previous, attempts, failures, cas_tries);
-            if (result != OpResult::Done) {
-                status.fail(failure_code(result));
+        } else if (abi::is_lock_op(op)) {
+            volatile uint32_t* lock = cached_tl1_words(address + abi::kOpLockOffset);
+            if (!increment(op, address, lock, operand, deadline, previous, stats)) {
+                status.fail(abi::kCodeBudgetExpired);
             }
         } else {
             status.fail(abi::kCodeBadArgs);
@@ -510,7 +387,7 @@ static void run_op_matrix(const Args& args, const WaitDeadline& deadline, Status
         }
         words[abi::kOpEntryReturnedLo] = static_cast<uint32_t>(previous);
         words[abi::kOpEntryReturnedHi] = static_cast<uint32_t>(previous >> 32);
-        words[abi::kOpEntryAttempts] = attempts;
+        words[abi::kOpEntryLockBreaches] = stats.lock_breaches;
     }
     status.words[abi::kStatusCycles] = static_cast<uint32_t>(get_timestamp() - start);
     flush_l1_dcache(0);
@@ -545,6 +422,55 @@ static void discard_participant_range(const Args& args, uint32_t num_bytes) {
     }
 }
 
+static void run_acquire_round(const Args& args, const WaitDeadline& deadline, Status& status) {
+    discard_participant_range(args, abi::kLineBytes);
+    volatile uint32_t* lock = cached_tl1_words(args.target_offset);
+    uint32_t generation = 0;
+    const auto synchronize = [&] {
+        return barrier(
+            args.flag_offset,
+            args.participant,
+            args.num_participants,
+            ++generation,
+            deadline,
+            status.words[abi::kStatusPeersSeen]);
+    };
+    uint64_t wins = 0;
+    const uint64_t start = get_timestamp();
+    if (!synchronize()) {
+        status.fail(abi::kCodePeerTimeout);
+        return;
+    }
+    for (uint32_t round = 0; round < args.count; ++round) {
+        asm volatile("fence r, rw" ::: "memory");
+        const uint32_t previous = __atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE);
+        status.words[abi::kStatusMismatches] += previous > 1;
+        if (previous == 0) {
+            wins |= 1ull << round;
+        }
+        // A late exchange after the release would look like a double grant.
+        asm volatile("fence rw, w" ::: "memory");
+        const bool all_tried = synchronize();
+        if (previous == 0) {
+            release_lock(lock, args.leg == abi::kLegSwapRelease);
+            asm volatile("fence rw, w" ::: "memory");
+        }
+        if (!all_tried || !synchronize()) {
+            status.fail(abi::kCodePeerTimeout);
+            break;
+        }
+    }
+    status.words[abi::kStatusCycles] = static_cast<uint32_t>(get_timestamp() - start);
+    status.words[abi::kStatusReturnedLo] = static_cast<uint32_t>(wins);
+    status.words[abi::kStatusReturnedHi] = static_cast<uint32_t>(wins >> 32);
+    if (args.participant == 0) {
+        asm volatile("fence r, rw" ::: "memory");
+        status.words[abi::kStatusLockFinal] = amoadd_w(lock, 0);
+    }
+    // The next launch may reuse this line with fewer harts, which then cannot discard a copy left here.
+    finish_participants(args, abi::kLineBytes, deadline, status);
+}
+
 static void run_sweep(const Args& args, const WaitDeadline& deadline, Status& status) {
     const uint32_t num_bytes = args.num_points * abi::kSweepPointBytes;
     discard_participant_range(args, num_bytes);
@@ -563,12 +489,11 @@ static void run_sweep(const Args& args, const WaitDeadline& deadline, Status& st
             status.fail(abi::kCodePeerTimeout);
             return;
         }
-        const uintptr_t address =
-            args.target_offset + point * abi::kSweepPointBytes + args.participant * args.stride_bytes;
+        const uintptr_t base = args.target_offset + point * abi::kSweepPointBytes;
+        const uintptr_t address = base + args.participant * args.stride_bytes;
+        volatile uint32_t* lock = cached_tl1_words(base + abi::kLineBytes);
         uint64_t return_sum = 0;
-        uint32_t failures = 0;
-        uint32_t max_attempts = 0;
-        uint32_t max_cas_tries = 0;
+        LockStats stats;
         uint32_t interleaved = 0;
         uint64_t last = 0;
         const bool doubleword = abi::is_doubleword_op(args.operation);
@@ -580,15 +505,9 @@ static void run_sweep(const Args& args, const WaitDeadline& deadline, Status& st
                 break;
             }
             uint64_t previous = 0;
-            uint32_t attempts = 0;
-            uint32_t cas_tries = 0;
-            const OpResult result =
-                increment(args.operation, address, value, deadline, previous, attempts, failures, cas_tries);
-            max_attempts = attempts > max_attempts ? attempts : max_attempts;
-            max_cas_tries = cas_tries > max_cas_tries ? cas_tries : max_cas_tries;
-            if (result != OpResult::Done) {
-                expired = result == OpResult::BudgetExpired;
-                status.fail(failure_code(result));
+            if (!increment(args.operation, address, lock, value, deadline, previous, stats)) {
+                expired = true;
+                status.fail(abi::kCodeBudgetExpired);
                 break;
             }
             interleaved += iteration != 0 && previous != low_bits(doubleword, last + value) ? 1 : 0;
@@ -600,11 +519,11 @@ static void run_sweep(const Args& args, const WaitDeadline& deadline, Status& st
             own_tl1_words(args.result_offset + (args.participant * args.num_points + point) * abi::kSweepResultBytes);
         result[abi::kSweepResultReturnSumLo] = static_cast<uint32_t>(return_sum);
         result[abi::kSweepResultReturnSumHi] = static_cast<uint32_t>(return_sum >> 32);
-        result[abi::kSweepResultFailures] = failures;
-        result[abi::kSweepResultMaxAttempts] = max_attempts;
+        result[abi::kSweepResultAcquireSpins] = stats.acquire_spins;
+        result[abi::kSweepResultMaxAcquireSpins] = stats.max_acquire_spins;
         result[abi::kSweepResultCycles] = cycles;
         result[abi::kSweepResultInterleaved] = interleaved;
-        result[abi::kSweepResultMaxCasTries] = max_cas_tries;
+        result[abi::kSweepResultLockBreaches] = stats.lock_breaches;
     }
     finish_participants(args, num_bytes, deadline, status);
 }
@@ -657,10 +576,6 @@ static uint32_t acquire_read_w(uintptr_t address) {
     uint32_t value;
     asm volatile("amoadd.w.aq %0, zero, (%1)" : "=r"(value) : "r"(address) : "memory");
     return value;
-}
-
-static void release_swap_w(uintptr_t address, uint32_t value) {
-    asm volatile("amoswap.w.rl zero, %1, (%0)" ::"r"(address), "r"(value) : "memory");
 }
 
 static bool wait_acquire(uintptr_t address, uint32_t value, const WaitDeadline& deadline) {
@@ -780,15 +695,13 @@ static void run_storm(const Args& args, const WaitDeadline& deadline, Status& st
     uint32_t state = abi::storm_state(args.seed, args.participant);
     uint32_t schedule = abi::soak_schedule_state(args.seed);
     uint64_t last_add[2 * abi::kStormSlots] = {};
-    uint64_t last_cas[2 * abi::kStormSlots] = {};
+    uint64_t last_lock_add[2 * abi::kStormSlots] = {};
     uint32_t add_seen = 0;
-    uint32_t cas_seen = 0;
+    uint32_t lock_add_seen = 0;
     uint32_t add_violations = 0;
-    uint32_t cas_violations = 0;
+    uint32_t lock_add_violations = 0;
     uint32_t interleaved = 0;
-    uint32_t cas_failures = 0;
-    uint32_t max_attempts = 0;
-    uint32_t max_cas_tries = 0;
+    LockStats stats;
     uint64_t swap_xor = 0;
     uint64_t swap_sum = 0;
     uint32_t barriers = 0;
@@ -831,22 +744,21 @@ static void run_storm(const Args& args, const WaitDeadline& deadline, Status& st
                     swap_xor ^= previous;
                     swap_sum += previous;
                     break;
-                case abi::kStormCas: {
-                    uint32_t attempts = 0;
-                    uint32_t tries = 0;
-                    const OpResult result = cas_add(
-                        draw.doubleword, address, draw.operand, deadline, previous, attempts, cas_failures, tries);
-                    max_attempts = attempts > max_attempts ? attempts : max_attempts;
-                    max_cas_tries = tries > max_cas_tries ? tries : max_cas_tries;
-                    if (result != OpResult::Done) {
-                        expired = result == OpResult::BudgetExpired;
-                        status.fail(failure_code(result));
+                case abi::kStormLockAdd: {
+                    volatile uint32_t* lock =
+                        cached_tl1_words(set_offset + abi::kStormClasses * abi::kLineBytes) + history;
+                    const uint32_t op = draw.doubleword ? abi::kOpLockAmoAddD : abi::kOpLockAmoAddW;
+                    if (!increment(op, address, lock, draw.operand, deadline, previous, stats)) {
+                        expired = true;
+                        status.fail(abi::kCodeBudgetExpired);
                         break;
                     }
-                    cas_violations += (cas_seen >> history & 1u) != 0 && previous <= last_cas[history] ? 1 : 0;
-                    interleaved += (cas_seen >> history & 1u) != 0 && previous > last_cas[history] + 1 ? 1 : 0;
-                    last_cas[history] = previous;
-                    cas_seen |= 1u << history;
+                    lock_add_violations +=
+                        (lock_add_seen >> history & 1u) != 0 && previous <= last_lock_add[history] ? 1 : 0;
+                    interleaved +=
+                        (lock_add_seen >> history & 1u) != 0 && previous > last_lock_add[history] + 1 ? 1 : 0;
+                    last_lock_add[history] = previous;
+                    lock_add_seen |= 1u << history;
                     break;
                 }
                 case abi::kStormXor: amo(abi::kOpAmoXorW + width_offset, address, draw.operand); break;
@@ -882,9 +794,9 @@ static void run_storm(const Args& args, const WaitDeadline& deadline, Status& st
     }
     result[abi::kStormResultProgress] = done;
     result[abi::kStormResultAddViolations] = add_violations;
-    result[abi::kStormResultCasViolations] = cas_violations;
-    result[abi::kStormResultCasFailures] = cas_failures;
-    result[abi::kStormResultMaxAttempts] = max_attempts;
+    result[abi::kStormResultLockAddViolations] = lock_add_violations;
+    result[abi::kStormResultAcquireSpins] = stats.acquire_spins;
+    result[abi::kStormResultMaxAcquireSpins] = stats.max_acquire_spins;
     result[abi::kStormResultSwapXorLo] = static_cast<uint32_t>(swap_xor);
     result[abi::kStormResultSwapXorHi] = static_cast<uint32_t>(swap_xor >> 32);
     result[abi::kStormResultSwapSumLo] = static_cast<uint32_t>(swap_sum);
@@ -893,7 +805,7 @@ static void run_storm(const Args& args, const WaitDeadline& deadline, Status& st
     result[abi::kStormResultMaxBarrierCycles] = max_barrier_cycles;
     result[abi::kStormResultCycles] = static_cast<uint32_t>(get_timestamp() - start);
     result[abi::kStormResultInterleaved] = interleaved;
-    result[abi::kStormResultMaxCasTries] = max_cas_tries;
+    result[abi::kStormResultLockBreaches] = stats.lock_breaches;
     finish_participants(args, num_bytes, deadline, status);
 }
 
@@ -970,6 +882,7 @@ void kernel_main() {
     } else {
         switch (args.mode) {
             case abi::kModeTwoHartIncrement: run_two_hart_increment(args, status); break;
+            case abi::kModeAcquireRound: run_acquire_round(args, deadline, status); break;
             case abi::kModeOpMatrix: run_op_matrix(args, deadline, status); break;
             case abi::kModeSweep: run_sweep(args, deadline, status); break;
             case abi::kModeLineState: run_line_state(args, status); break;

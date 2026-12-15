@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Atomics on CCE harts, in two classes. Hart AMOs: RISC-V AMO (Zaamo) and LR/SC (Zalrsc) by a hart on cached words of
+// Atomics on CCE harts, in two classes. Hart AMOs: RISC-V AMOs (Zaamo) and locked adds by a hart on cached words of
 // its own TL1; AMOs on the uncached alias or above 4 MiB are illegal. No AMO runs while an iDMA or ITN write may target
 // that TL1: a hart's uncached store or AMO into TL1 can be corrupted when such a write arrives at the same time. iDMA
 // accumulate: iDMA L1 accumulate into the issuing CCE's own TL1 (cce_idma_copy kModeAccumulate), checked against a host
@@ -71,7 +71,6 @@ std::string code_name(uint32_t code) {
         case abi::kCodeDone: return "done";
         case abi::kCodeBadArgs: return "bad_args";
         case abi::kCodePeerTimeout: return "peer_timeout";
-        case abi::kCodeScRetriesExhausted: return "sc_retries_exhausted";
         case abi::kCodeReadBackTimeout: return "read_back_timeout";
         case abi::kCodeBudgetExpired: return "budget_expired";
     }
@@ -80,18 +79,19 @@ std::string code_name(uint32_t code) {
 
 std::string status_detail(const std::vector<uint32_t>& status) {
     return fmt::format(
-        "kernel code {}, amo final 0x{:08x}, lr/sc final 0x{:08x}, amo return sum 0x{:08x}, lr/sc return sum "
-        "0x{:08x}, sc failures {}, max attempts {}, peers seen {}, {} cycles, returned 0x{:08x}, observed "
+        "kernel code {}, amo final 0x{:08x}, lock final 0x{:08x}, amo return sum 0x{:08x}, lock return sum "
+        "0x{:08x}, acquire spins {}, max {}, peers seen {}, {} cycles, returned 0x{:08x}{:08x}, observed "
         "0x{:08x} / 0x{:08x}, mismatches {} (first {})",
         code_name(status[abi::kStatusCode]),
         status[abi::kStatusAmoFinal],
-        status[abi::kStatusLrScFinal],
+        status[abi::kStatusLockFinal],
         status[abi::kStatusAmoReturnSum],
-        status[abi::kStatusLrScReturnSum],
-        status[abi::kStatusScFailures],
-        status[abi::kStatusMaxRetries],
+        status[abi::kStatusLockReturnSum],
+        status[abi::kStatusAcquireSpins],
+        status[abi::kStatusMaxAcquireSpins],
         status[abi::kStatusPeersSeen],
         status[abi::kStatusCycles],
+        status[abi::kStatusReturnedHi],
         status[abi::kStatusReturnedLo],
         status[abi::kStatusObservedFirst],
         status[abi::kStatusObservedSecond],
@@ -147,10 +147,10 @@ uint64_t expected_wide_return_sum(uint64_t initial, uint64_t value, uint32_t num
 
 std::string op_name(uint32_t op) {
     static const char* const kNames[abi::kNumOps] = {
-        "amoswap.w",     "amoadd.w",  "amoxor.w",  "amoand.w",    "amoor.w",       "amomin.w",      "amomax.w",
-        "amominu.w",     "amomaxu.w", "amoswap.d", "amoadd.d",    "amoxor.d",      "amoand.d",      "amoor.d",
-        "amomin.d",      "amomax.d",  "amominu.d", "amomaxu.d",   "lr.w/sc.w cas", "lr.d/sc.d cas", "lr.w/sc.w add",
-        "lr.d/sc.d add", "cas add.w", "cas add.d", "amoadd.w.aq", "amoadd.w.rl",   "amoadd.w.aqrl", "amoadd.d.aqrl"};
+        "amoswap.w",  "amoadd.w",    "amoxor.w",    "amoand.w",      "amoor.w",      "amomin.w", "amomax.w",
+        "amominu.w",  "amomaxu.w",   "amoswap.d",   "amoadd.d",      "amoxor.d",     "amoand.d", "amoor.d",
+        "amomin.d",   "amomax.d",    "amominu.d",   "amomaxu.d",     "lock_w",       "lock_d",   "lock_amo_w",
+        "lock_amo_d", "amoadd.w.aq", "amoadd.w.rl", "amoadd.w.aqrl", "amoadd.d.aqrl"};
     return op < abi::kNumOps ? kNames[op] : fmt::format("op_{}", op);
 }
 
@@ -161,11 +161,11 @@ std::string op_order(uint32_t op) {
         case abi::kOpAmoAddWAqRl:
         case abi::kOpAmoAddDAqRl: return "aqrl";
     }
-    return op >= abi::kOpLrScCasW && op <= abi::kOpCasAddD ? "lr/sc, no aq/rl" : "none";
+    return abi::is_lock_op(op) ? "lock acquire/release" : "none";
 }
 
 // The value an operation leaves in the word (or doubleword) that held `old`.
-uint64_t op_result(uint32_t op, uint64_t old, uint64_t operand, uint64_t compare) {
+uint64_t op_result(uint32_t op, uint64_t old, uint64_t operand) {
     const bool doubleword = abi::is_doubleword_op(op);
     const uint64_t mask = width_mask(doubleword);
     old &= mask;
@@ -189,8 +189,6 @@ uint64_t op_result(uint32_t op, uint64_t old, uint64_t operand, uint64_t compare
         case abi::kOpAmoMinuD: return std::min(old, operand);
         case abi::kOpAmoMaxuW:
         case abi::kOpAmoMaxuD: return std::max(old, operand);
-        case abi::kOpLrScCasW:
-        case abi::kOpLrScCasD: return old == (compare & mask) ? operand : old;
         default: return (old + operand) & mask;
     }
 }
@@ -579,8 +577,8 @@ protected:
 
 class MimirAtomicProbe : public MimirAtomicCceTest {};
 
-// Harts 0 and 1 each do kCount amoadd.w and kCount LR/SC increments on two cached words; the totals and the sums of
-// the returned values must show no lost or duplicated update.
+// Harts 0 and 1 each do kCount amoadd.w and kCount locked adds on two cached words; the totals and the sums of the
+// returned values must show no lost or duplicated update.
 TEST_P(MimirAtomicProbe, TwoHartAmo) {
     constexpr uint32_t kNumHarts = 2;
     constexpr uint32_t kCount = 64;
@@ -592,10 +590,10 @@ TEST_P(MimirAtomicProbe, TwoHartAmo) {
     const uint64_t flag_offset = target_offset + kFlagOffsetFromTarget;
     const uint32_t seed = mimir_test_seed();
     const uint32_t amo_initial = seed * 0x9E3779B9u;
-    const uint32_t lrsc_initial = amo_initial ^ 0x5A5A5A5Au;
-    std::vector<uint32_t> target_lines(2 * abi::kLineBytes / sizeof(uint32_t), 0);
+    const uint32_t lock_initial = amo_initial ^ 0x5A5A5A5Au;
+    std::vector<uint32_t> target_lines(3 * abi::kLineBytes / sizeof(uint32_t), 0);
     target_lines[0] = amo_initial;
-    target_lines[abi::kLineBytes / sizeof(uint32_t)] = lrsc_initial;
+    target_lines[abi::kLineBytes / sizeof(uint32_t)] = lock_initial;
     write_cce_tl1(device, cce_index, target_offset, target_lines);
     write_cce_tl1(
         device,
@@ -604,7 +602,8 @@ TEST_P(MimirAtomicProbe, TwoHartAmo) {
         std::vector<uint32_t>(2 * abi::kMaxParticipants * abi::kLineBytes / sizeof(uint32_t), 0));
     RecordProperty("seed", fmt::format("0x{:08x}", seed));
     RecordProperty(
-        "operation", fmt::format("amoadd.w and LR/SC add, value {}, {} per hart, {} harts", kValue, kCount, kNumHarts));
+        "operation",
+        fmt::format("amoadd.w and lock_amo_w, value {}, {} per hart, {} harts", kValue, kCount, kNumHarts));
     RecordProperty("target", fmt::format("CCE{} TL1 0x{:x} (cached, 64 B aligned)", cce_index, target_offset));
 
     std::vector<CceKernelLaunch> launches;
@@ -628,7 +627,7 @@ TEST_P(MimirAtomicProbe, TwoHartAmo) {
              .status_line = kAmoStatusLine});
     }
     const std::string label = fmt::format(
-        "TwoHartAmo on CCE{}: harts 0-{}, {} amoadd.w and {} LR/SC adds of {} each, seed 0x{:08x}",
+        "TwoHartAmo on CCE{}: harts 0-{}, {} amoadd.w and {} lock_amo_w of {} each, seed 0x{:08x}",
         cce_index,
         kNumHarts - 1,
         kCount,
@@ -641,30 +640,32 @@ TEST_P(MimirAtomicProbe, TwoHartAmo) {
     ASSERT_TRUE(statuses.has_value()) << label << ": " << statuses.no_status();
 
     uint32_t amo_return_sum = 0;
-    uint32_t lrsc_return_sum = 0;
+    uint32_t lock_return_sum = 0;
     for (uint32_t hart = 0; hart < kNumHarts; ++hart) {
         const std::vector<uint32_t>& status = (*statuses)[hart];
         log_info(tt::LogTest, "atomics {}: hart {} {}", label, hart, status_detail(status));
         RecordProperty(fmt::format("hart{}_status", hart), status_detail(status));
         EXPECT_EQ(status[abi::kStatusCode], abi::kCodeDone)
             << label << ": hart " << hart << " " << status_detail(status);
+        EXPECT_EQ(status[abi::kStatusMismatches], 0u) << label << ": hart " << hart << " lock breaches";
         amo_return_sum += status[abi::kStatusAmoReturnSum];
-        lrsc_return_sum += status[abi::kStatusLrScReturnSum];
+        lock_return_sum += status[abi::kStatusLockReturnSum];
     }
     const uint32_t num_updates = kNumHarts * kCount;
     const uint32_t amo_expected = amo_initial + num_updates * kValue;
-    const uint32_t lrsc_expected = lrsc_initial + num_updates * kValue;
+    const uint32_t lock_expected = lock_initial + num_updates * kValue;
     const std::vector<uint32_t>& first = statuses->front();
     EXPECT_EQ(first[abi::kStatusAmoFinal], amo_expected) << label << ": amoadd.w total (lost or duplicated update)";
-    EXPECT_EQ(first[abi::kStatusLrScFinal], lrsc_expected) << label << ": LR/SC total (lost or duplicated update)";
+    EXPECT_EQ(first[abi::kStatusLockFinal], lock_expected) << label << ": lock_amo_w total (lost or duplicated update)";
     EXPECT_EQ(amo_return_sum, expected_return_sum(amo_initial, kValue, num_updates))
         << label << ": amoadd.w returned values are not each prior total exactly once";
-    EXPECT_EQ(lrsc_return_sum, expected_return_sum(lrsc_initial, kValue, num_updates))
-        << label << ": LR/SC returned values are not each prior total exactly once";
-    const std::vector<uint32_t> host_view = read_cce_tl1(device, cce_index, target_offset, 2 * abi::kLineBytes);
+    EXPECT_EQ(lock_return_sum, expected_return_sum(lock_initial, kValue, num_updates))
+        << label << ": lock_amo_w return sum";
+    const std::vector<uint32_t> host_view = read_cce_tl1(device, cce_index, target_offset, 3 * abi::kLineBytes);
     EXPECT_EQ(host_view[0], amo_expected) << label << ": host view of the amoadd.w word after the flush";
-    EXPECT_EQ(host_view[abi::kLineBytes / sizeof(uint32_t)], lrsc_expected)
-        << label << ": host view of the LR/SC word after the flush";
+    EXPECT_EQ(host_view[abi::kLineBytes / sizeof(uint32_t)], lock_expected)
+        << label << ": host view of the lock_amo_w word after the flush";
+    EXPECT_EQ(host_view[2 * abi::kLineBytes / sizeof(uint32_t)], 0u) << label << ": lock still held";
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -714,6 +715,11 @@ void run_sweep_leg(IDevice* device, uint32_t cce_index, const SweepLeg& leg, uin
         const SweepPoint& sweep_point = leg.points[point];
         table.push_back(sweep_point.value);
         table.push_back(sweep_point.count);
+        if (abi::is_lock_op(leg.operation)) {
+            const uint32_t lock_offset = point * abi::kSweepPointBytes + abi::kLineBytes;
+            set_slot(region, lock_offset, false, 0);
+            set_slot(expected_region, lock_offset, false, 0);
+        }
         const uint32_t updates_per_word = sweep_point.count * (num_words == 1 ? leg.num_participants : 1);
         for (uint32_t word = 0; word < num_words; ++word) {
             const uint64_t byte_offset = static_cast<uint64_t>(point) * abi::kSweepPointBytes + word * leg.stride_bytes;
@@ -744,30 +750,30 @@ void run_sweep_leg(IDevice* device, uint32_t cce_index, const SweepLeg& leg, uin
     expect_codes_done(*statuses, launches, label);
     const std::vector<uint32_t> results =
         read_cce_tl1(device, cce_index, layout.results, result_words * sizeof(uint32_t));
-    uint32_t failures = 0;
+    uint64_t acquire_spins = 0;
     uint32_t interleaved = 0;
-    uint32_t max_cas_tries = 0;
+    uint64_t lock_breaches = 0;
     for (uint32_t point = 0; point < num_points; ++point) {
         const SweepPoint& sweep_point = leg.points[point];
         uint64_t shared_return_sum = 0;
         std::string cycles;
-        uint32_t point_failures = 0;
+        uint64_t point_acquire_spins = 0;
         uint32_t point_interleaved = 0;
         for (uint32_t participant = 0; participant < leg.num_participants; ++participant) {
             const uint32_t* result = &results[(participant * num_points + point) * abi::kSweepResultWords];
             const uint64_t return_sum = (static_cast<uint64_t>(result[abi::kSweepResultReturnSumHi]) << 32) |
                                         result[abi::kSweepResultReturnSumLo];
             cycles += fmt::format(
-                "{}p{}: {} cycles, {} failures, max {} attempts, max {} CAS tries, {} interleaved returns",
+                "{}p{}: {} cycles, {} acquire spins, max {} per add, {} lock breaches, {} interleaved returns",
                 participant == 0 ? "" : "; ",
                 participant,
                 result[abi::kSweepResultCycles],
-                result[abi::kSweepResultFailures],
-                result[abi::kSweepResultMaxAttempts],
-                result[abi::kSweepResultMaxCasTries],
+                result[abi::kSweepResultAcquireSpins],
+                result[abi::kSweepResultMaxAcquireSpins],
+                result[abi::kSweepResultLockBreaches],
                 result[abi::kSweepResultInterleaved]);
-            max_cas_tries = std::max(max_cas_tries, result[abi::kSweepResultMaxCasTries]);
-            point_failures += result[abi::kSweepResultFailures];
+            lock_breaches += result[abi::kSweepResultLockBreaches];
+            point_acquire_spins += result[abi::kSweepResultAcquireSpins];
             point_interleaved += result[abi::kSweepResultInterleaved];
             if (num_words == 1) {
                 shared_return_sum += return_sum;
@@ -792,21 +798,21 @@ void run_sweep_leg(IDevice* device, uint32_t cce_index, const SweepLeg& leg, uin
             leg.name,
             fmt::format("point{}", point),
             fmt::format("value {} count {}: {}", sweep_point.value, sweep_point.count, cycles));
-        failures += point_failures;
+        acquire_spins += point_acquire_spins;
         interleaved += point_interleaved;
     }
     // Interleaved returns on a shared word show the participants overlapped; with none, contention was not exercised.
-    // The most CAS tries one CAS increment needed is the starvation measure.
     const std::string contention = fmt::format(
-        "{} SC or compare failures, max {} CAS tries for one increment, {} interleaved returns{}",
-        failures,
-        max_cas_tries,
+        "{} acquire spins, {} lock breaches, {} interleaved returns{}",
+        acquire_spins,
+        lock_breaches,
         interleaved,
         leg.num_participants == 1 || num_words > 1 ? ""
         : interleaved == 0                         ? ": no overlap seen, contention not exercised"
                                                    : ": participants overlapped");
     record_leg(leg.name, "contention", contention);
     log_info(tt::LogTest, "atomics {}: {}", label, contention);
+    EXPECT_EQ(lock_breaches, 0u) << label << ": " << contention;
     EXPECT_TRUE(compare_words(
         label + " totals (lost or duplicated update) and untouched words",
         expected_region,
@@ -815,8 +821,8 @@ void run_sweep_leg(IDevice* device, uint32_t cce_index, const SweepLeg& leg, uin
 
 class MimirAtomicLocal : public MimirAtomicCceTest {};
 
-// Every Zaamo op at both widths, the aq/rl orderings of amoadd, and LR/SC CAS (matching and failing compare) and
-// increments, each once on its own line from one hart: returned value, final value and the line's other words.
+// Every Zaamo op at both widths, the aq/rl orderings of amoadd and the locked adds, each once on its own line from
+// one hart: returned value, final value and the line's other words.
 TEST_P(MimirAtomicLocal, OpMatrix) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
@@ -825,55 +831,34 @@ TEST_P(MimirAtomicLocal, OpMatrix) {
         "sub-word AMO (amo*.b/.h, Zabha) and amocas.w/.d/.q (Zacas): not in the toolchain (__riscv_zabha / "
         "__riscv_zacas undefined), not executed; partial write: the only CCE partial-write store is the uncached "
         "partial store, which a concurrent ITN write to the same TL1 can corrupt, not executed; AMO on the uncached "
-        "alias or above 4 MiB: illegal, not executed; misaligned AMO: not executed");
+        "alias or above 4 MiB: illegal, not executed; misaligned AMO: not executed; LR/SC and compare-and-swap "
+        "built from it: not in the target since sfpi 8.5.0 (__riscv_zalrsc undefined; tt-metal #67807 concerns "
+        "Quasar DM cores), not executed");
 
-    struct Entry {
-        uint32_t op = 0;
-        bool compare_matches = true;
-    };
-    std::vector<Entry> entries;
-    for (uint32_t op = abi::kOpAmoSwapW; op <= abi::kOpAmoMaxuD; ++op) {
-        entries.push_back({op});
-    }
-    for (const uint32_t op : {abi::kOpLrScCasW, abi::kOpLrScCasD}) {
-        entries.push_back({op, true});
-        entries.push_back({op, false});
-    }
-    for (const uint32_t op :
-         {abi::kOpLrScAddW,
-          abi::kOpLrScAddD,
-          abi::kOpCasAddW,
-          abi::kOpCasAddD,
-          abi::kOpAmoAddWAq,
-          abi::kOpAmoAddWRl,
-          abi::kOpAmoAddWAqRl,
-          abi::kOpAmoAddDAqRl}) {
-        entries.push_back({op});
-    }
-    ASSERT_LE(entries.size(), abi::kMaxOpEntries);
-    const uint32_t num_entries = static_cast<uint32_t>(entries.size());
+    constexpr uint32_t num_entries = abi::kNumOps;
+    ASSERT_LE(num_entries, abi::kMaxOpEntries);
 
     const AmoLayout layout = amo_layout();
     const uint32_t seed = leg_seed(1);
     RecordProperty("seed", fmt::format("0x{:08x}", seed));
-    const std::vector<uint32_t> lines = seeded_words(num_entries * abi::kLineBytes / sizeof(uint32_t), seed);
+    std::vector<uint32_t> lines = seeded_words(num_entries * abi::kLineBytes / sizeof(uint32_t), seed);
     const std::vector<uint32_t> operands = seeded_words(2 * num_entries, seed ^ 0x0BE7A2D5u);
     std::vector<uint32_t> table(num_entries * abi::kOpEntryWords, abi::kStatusPoison);
     std::vector<uint32_t> expected_lines = lines;
-    for (uint32_t index = 0; index < num_entries; ++index) {
-        const Entry& entry = entries[index];
-        const bool doubleword = abi::is_doubleword_op(entry.op);
-        const uint64_t line_byte = static_cast<uint64_t>(index) * abi::kLineBytes;
+    for (uint32_t op = 0; op < num_entries; ++op) {
+        const bool doubleword = abi::is_doubleword_op(op);
+        const uint64_t line_byte = static_cast<uint64_t>(op) * abi::kLineBytes;
         const uint64_t old = get_slot(lines, line_byte, doubleword);
-        const uint64_t operand = (static_cast<uint64_t>(operands[2 * index + 1]) << 32) | operands[2 * index];
-        const uint64_t compare = entry.compare_matches ? old : old ^ 1;
-        uint32_t* words = &table[index * abi::kOpEntryWords];
-        words[abi::kOpEntryOperation] = entry.op;
+        const uint64_t operand = (static_cast<uint64_t>(operands[2 * op + 1]) << 32) | operands[2 * op];
+        if (abi::is_lock_op(op)) {
+            set_slot(lines, line_byte + abi::kOpLockOffset, false, 0);
+            set_slot(expected_lines, line_byte + abi::kOpLockOffset, false, 0);
+        }
+        uint32_t* words = &table[op * abi::kOpEntryWords];
+        words[abi::kOpEntryOperation] = op;
         words[abi::kOpEntryOperandLo] = static_cast<uint32_t>(operand);
         words[abi::kOpEntryOperandHi] = static_cast<uint32_t>(operand >> 32);
-        words[abi::kOpEntryCompareLo] = static_cast<uint32_t>(compare);
-        words[abi::kOpEntryCompareHi] = static_cast<uint32_t>(compare >> 32);
-        set_slot(expected_lines, line_byte, doubleword, op_result(entry.op, old, operand, compare));
+        set_slot(expected_lines, line_byte, doubleword, op_result(op, old, operand));
     }
     write_cce_tl1(device, cce_index, layout.target, lines);
     write_cce_tl1(device, cce_index, layout.table, table);
@@ -890,31 +875,28 @@ TEST_P(MimirAtomicLocal, OpMatrix) {
         read_cce_tl1(device, cce_index, layout.table, static_cast<uint32_t>(table.size() * sizeof(uint32_t)));
     const std::vector<uint32_t> host_lines =
         read_cce_tl1(device, cce_index, layout.target, static_cast<uint32_t>(lines.size() * sizeof(uint32_t)));
-    for (uint32_t index = 0; index < num_entries; ++index) {
-        const Entry& entry = entries[index];
-        const bool doubleword = abi::is_doubleword_op(entry.op);
-        const uint64_t line_byte = static_cast<uint64_t>(index) * abi::kLineBytes;
-        const uint32_t* words = &results[index * abi::kOpEntryWords];
+    for (uint32_t op = 0; op < num_entries; ++op) {
+        const bool doubleword = abi::is_doubleword_op(op);
+        const uint64_t line_byte = static_cast<uint64_t>(op) * abi::kLineBytes;
+        const uint32_t* words = &results[op * abi::kOpEntryWords];
         const uint64_t returned =
             (static_cast<uint64_t>(words[abi::kOpEntryReturnedHi]) << 32) | words[abi::kOpEntryReturnedLo];
         const uint64_t old = get_slot(lines, line_byte, doubleword);
         const uint64_t final_value = get_slot(host_lines, line_byte, doubleword);
-        const std::string name =
-            op_name(entry.op) + (entry.op == abi::kOpLrScCasW || entry.op == abi::kOpLrScCasD
-                                     ? (entry.compare_matches ? " (compare matches)" : " (compare fails)")
-                                     : "");
+        const std::string name = op_name(op);
         RecordProperty(
-            fmt::format("op{:02}", index),
+            fmt::format("op{:02}", op),
             fmt::format(
                 "{}: width {} B, order {}, alignment natural (line start), old 0x{:x}, returned 0x{:x}, final 0x{:x}, "
-                "{} LR/SC attempts",
+                "{} lock breaches",
                 name,
                 doubleword ? 8 : 4,
-                op_order(entry.op),
+                op_order(op),
                 old,
                 returned,
                 final_value,
-                words[abi::kOpEntryAttempts]));
+                words[abi::kOpEntryLockBreaches]));
+        EXPECT_EQ(words[abi::kOpEntryLockBreaches], 0u) << label << ": " << name << " lock breaches";
         EXPECT_EQ(returned, old) << label << ": " << name << " returned value";
         EXPECT_EQ(final_value, get_slot(expected_lines, line_byte, doubleword)) << label << ": " << name << " result";
     }
@@ -985,25 +967,65 @@ TEST_P(MimirAtomicLocal, Distributed) {
         3);
 }
 
-// Increments built from LR/SC and from CAS (LR, compare, SC) on one shared word, at both widths; one hart, then every
-// hart. SC and compare failures and the most attempts one increment took are recorded.
-TEST_P(MimirAtomicLocal, LrScCas) {
+// Two grants can leave both totals correct if the critical sections never overlap.
+void run_acquire_leg(IDevice* device, uint32_t cce_index, uint32_t leg) {
+    const AmoLayout layout = amo_layout();
+    const std::string name = leg == abi::kLegStoreRelease ? "acquire_store_release" : "acquire_swap_release";
+    const std::string label =
+        fmt::format("{} on CCE{}: {} harts, {} rounds", name, cce_index, abi::kMaxParticipants, abi::kAcquireRounds);
+    write_cce_tl1(device, cce_index, layout.target, std::vector<uint32_t>(abi::kLineBytes / sizeof(uint32_t), 0));
+    std::vector<AmoLaunch> launches =
+        participant_launches(cce_index, abi::kModeAcquireRound, abi::kMaxParticipants, layout);
+    for (AmoLaunch& launch : launches) {
+        launch.count = abi::kAcquireRounds;
+        launch.leg = leg;
+        launch.budget_cycles = kLongBudgetCycles;
+    }
+    const CceStatuses statuses = run_amo(device, launches, label);
+    if (!statuses.has_value()) {
+        return;
+    }
+    expect_codes_done(*statuses, launches, label);
+    uint32_t winners[abi::kAcquireRounds] = {};
+    for (uint32_t hart = 0; hart < abi::kMaxParticipants; ++hart) {
+        const std::vector<uint32_t>& status = (*statuses)[hart];
+        EXPECT_EQ(status[abi::kStatusMismatches], 0u) << label << ": hart " << hart << " nonbinary lock returns";
+        const uint64_t wins =
+            (static_cast<uint64_t>(status[abi::kStatusReturnedHi]) << 32) | status[abi::kStatusReturnedLo];
+        uint32_t count = 0;
+        for (uint32_t round = 0; round < abi::kAcquireRounds; ++round) {
+            if ((wins >> round) & 1u) {
+                ++winners[round];
+                ++count;
+            }
+        }
+        record_leg(name, fmt::format("hart{}", hart), fmt::format("{} wins, bitmap 0x{:016x}", count, wins));
+    }
+    // A missed release can leave every later round without a winner.
+    for (uint32_t round = 0; round < abi::kAcquireRounds; ++round) {
+        if (winners[round] != 1) {
+            ADD_FAILURE() << label << ": round " << round << " had " << winners[round] << " winners, expected 1";
+            break;
+        }
+    }
+    EXPECT_EQ(statuses->front()[abi::kStatusLockFinal], 0u) << label << ": lock still held";
+}
+
+// Acquire rounds (one winner per round, released by a store and by a swap), then adds under an amoswap lock on one
+// shared word: both variants at both widths; one hart, then every hart. Acquire spins are recorded.
+TEST_P(MimirAtomicLocal, LockedAdd) {
     const uint32_t cce_index = GetParam();
     IDevice* device = open_device();
+    run_acquire_leg(device, cce_index, abi::kLegStoreRelease);
+    run_acquire_leg(device, cce_index, abi::kLegSwapRelease);
     uint32_t tag = 1;
     for (const uint32_t harts : {1u, abi::kMaxParticipants}) {
-        for (const uint32_t op : {abi::kOpLrScAddW, abi::kOpLrScAddD, abi::kOpCasAddW, abi::kOpCasAddD}) {
+        for (const uint32_t op : {abi::kOpLockAddW, abi::kOpLockAddD, abi::kOpLockAmoAddW, abi::kOpLockAmoAddD}) {
             run_sweep_leg(
                 device,
                 cce_index,
                 SweepLeg{
-                    .name = fmt::format(
-                        "{}_harts{}",
-                        op == abi::kOpLrScAddW   ? "lrsc_w"
-                        : op == abi::kOpLrScAddD ? "lrsc_d"
-                        : op == abi::kOpCasAddW  ? "cas_w"
-                                                 : "cas_d",
-                        harts),
+                    .name = fmt::format("{}_harts{}", op_name(op), harts),
                     .operation = op,
                     .num_participants = harts,
                     .points = {{1, 512}}},
@@ -1018,7 +1040,7 @@ TEST_P(MimirAtomicLocal, Wrap) {
     IDevice* device = open_device();
     uint32_t tag = 1;
     for (const uint32_t harts : {1u, abi::kMaxParticipants}) {
-        for (const uint32_t op : {abi::kOpAmoAddW, abi::kOpAmoAddD, abi::kOpLrScAddW, abi::kOpCasAddD}) {
+        for (const uint32_t op : {abi::kOpAmoAddW, abi::kOpAmoAddD, abi::kOpLockAmoAddW, abi::kOpLockAmoAddD}) {
             run_sweep_leg(
                 device,
                 cce_index,
@@ -1279,7 +1301,7 @@ StormModel model_storm(
             switch (draw.op) {
                 case abi::kStormAddDiscard:
                 case abi::kStormAddReturn:
-                case abi::kStormCas: next = (old + operand) & mask; break;
+                case abi::kStormLockAdd: next = (old + operand) & mask; break;
                 case abi::kStormSwap:
                     model.swap_values[offset / sizeof(uint32_t)].insert(operand);
                     model.swap_token_xor ^= operand;
@@ -1302,7 +1324,7 @@ StormModel model_storm(
 
 // Runs one kModeStorm or kModeSoak launch and checks it against the replayed model: every commutative slot's final
 // value, each swap slot's final value is its initial value or a token swapped into it, the XOR and sum of every
-// swapped-in and swapped-out value balance, add and CAS returns strictly increase per participant and slot, and the
+// swapped-in and swapped-out value balance, both add classes return increasing values per participant and slot, and the
 // untouched bytes of every line are intact.
 void run_storm_leg(
     IDevice* device,
@@ -1330,10 +1352,12 @@ void run_storm_leg(
     record_leg(leg_name, "config", label);
 
     std::vector<uint32_t> initial = seeded_words(num_sets * abi::kStormSetBytes / sizeof(uint32_t), seed);
-    // Add and CAS slots start low enough that no increment wraps, so the returned values strictly increase.
+    // Wrap would look like a return-order violation.
     for (uint32_t set = 0; set < num_sets; ++set) {
+        const uint32_t lock_line = set * abi::kStormSetBytes + abi::kStormClasses * abi::kLineBytes;
+        std::fill_n(initial.begin() + lock_line / sizeof(uint32_t), 2 * abi::kStormSlots, 0u);
         for (const uint32_t storm_class :
-             {abi::storm_class_of(abi::kStormAddReturn), abi::storm_class_of(abi::kStormCas)}) {
+             {abi::storm_class_of(abi::kStormAddReturn), abi::storm_class_of(abi::kStormLockAdd)}) {
             const uint64_t line = static_cast<uint64_t>(set) * abi::kStormSetBytes + storm_class * abi::kLineBytes;
             for (uint32_t slot = 0; slot < abi::kStormSlots; ++slot) {
                 const uint64_t word_offset = line + abi::kStormWordSlotBytes + slot * 4;
@@ -1371,9 +1395,9 @@ void run_storm_leg(
     uint64_t returned_xor = 0;
     uint64_t returned_sum = 0;
     std::vector<uint32_t> barrier_counts;
-    uint32_t cas_failures = 0;
+    uint64_t acquire_spins = 0;
     uint32_t interleaved = 0;
-    uint32_t max_cas_tries = 0;
+    uint64_t lock_breaches = 0;
     for (uint32_t participant = 0; participant < num_participants; ++participant) {
         const uint32_t* result = &results[participant * abi::kLineBytes / sizeof(uint32_t)];
         returned_xor ^=
@@ -1381,18 +1405,19 @@ void run_storm_leg(
         returned_sum +=
             (static_cast<uint64_t>(result[abi::kStormResultSwapSumHi]) << 32) | result[abi::kStormResultSwapSumLo];
         barrier_counts.push_back(result[abi::kStormResultBarriers]);
-        cas_failures += result[abi::kStormResultCasFailures];
+        acquire_spins += result[abi::kStormResultAcquireSpins];
         interleaved += result[abi::kStormResultInterleaved];
-        max_cas_tries = std::max(max_cas_tries, result[abi::kStormResultMaxCasTries]);
+        lock_breaches += result[abi::kStormResultLockBreaches];
         const std::string detail = fmt::format(
-            "progress {}, add violations {}, CAS violations {}, CAS failures {}, max attempts {}, max CAS tries {}, "
+            "progress {}, add violations {}, lock add violations {}, acquire spins {}, max {} per add, lock breaches "
+            "{}, "
             "interleaved returns {}, barriers {} (max wait {} cycles), {} cycles",
             result[abi::kStormResultProgress],
             result[abi::kStormResultAddViolations],
-            result[abi::kStormResultCasViolations],
-            result[abi::kStormResultCasFailures],
-            result[abi::kStormResultMaxAttempts],
-            result[abi::kStormResultMaxCasTries],
+            result[abi::kStormResultLockAddViolations],
+            result[abi::kStormResultAcquireSpins],
+            result[abi::kStormResultMaxAcquireSpins],
+            result[abi::kStormResultLockBreaches],
             result[abi::kStormResultInterleaved],
             result[abi::kStormResultBarriers],
             result[abi::kStormResultMaxBarrierCycles],
@@ -1403,19 +1428,20 @@ void run_storm_leg(
         EXPECT_EQ(result[abi::kStormResultAddViolations], 0u)
             << label << ": participant " << participant << " add returns did not strictly increase (duplicate or lost "
             << "update) " << detail;
-        EXPECT_EQ(result[abi::kStormResultCasViolations], 0u)
-            << label << ": participant " << participant << " CAS returns did not strictly increase " << detail;
+        EXPECT_EQ(result[abi::kStormResultLockAddViolations], 0u)
+            << label << ": participant " << participant << " lock add returns did not strictly increase " << detail;
     }
     const std::string contention = fmt::format(
-        "{} CAS failures, max {} CAS tries for one increment, {} interleaved add/CAS returns{}",
-        cas_failures,
-        max_cas_tries,
+        "{} acquire spins, {} lock breaches, {} interleaved add returns{}",
+        acquire_spins,
+        lock_breaches,
         interleaved,
         disjoint           ? ""
         : interleaved == 0 ? ": no overlap seen, contention not exercised"
                            : ": participants overlapped");
     record_leg(leg_name, "contention", contention);
     log_info(tt::LogTest, "atomics {}: {}", label, contention);
+    EXPECT_EQ(lock_breaches, 0u) << label << ": " << contention;
     if (soak) {
         EXPECT_TRUE(std::all_of(
             barrier_counts.begin(),
@@ -1457,7 +1483,7 @@ void run_storm_leg(
     EXPECT_TRUE(compare_words(label + " final words against the model", expected, actual));
 }
 
-// Mixed AMO storm: increment (result discarded), read-and-increment, swap, CAS increment, xor, or, and, min, max,
+// Mixed AMO storm: increment (result discarded), read-and-increment, swap, locked add, xor, or, and, min, max,
 // minu and maxu at both widths, drawn per operation, on shared words and on each hart's own words.
 TEST_P(MimirAtomicLocal, Storm) {
     constexpr uint32_t kCount = abi::kMaxCount;
