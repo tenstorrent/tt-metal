@@ -4293,13 +4293,8 @@ class EltwiseBinaryGolden(FidelityMasking):
         # Compute in float32 to match the SFPU divide path, with the final cast modelling the
         # rounding on store to Dest. IEEE 754 division already produces the special-case
         # results the SFPU helper branches on (0/0 -> NaN, x/0 -> +/-inf, x/x -> 1.0).
-        #
-        # A subnormal operand is flushed to a sign-preserving zero first. The SFPU reaches the
-        # quotient through a multiply, which reads a subnormal as zero, so the hardware answers
-        # a subnormal dividend over a zero divisor with NaN rather than the infinity IEEE asks
-        # for on the unflushed value. That is the contract the ttnn suite asserts too, in
-        # test_div_fp32_special_values; without the flush here this golden claims an answer the
-        # divide has never given.
+        # The SFPU divides through a multiply that reads a subnormal as zero, so flush
+        # subnormal operands to a signed zero: a subnormal over a zero divisor gives NaN.
         tiny = torch.finfo(torch.float32).tiny
 
         def flush(t):

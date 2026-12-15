@@ -1097,9 +1097,8 @@ def test_eltwise_binary_sfpu_div(formats, dest_acc, **run_kwargs):
     )
 
 
-# Every dividend class over both signed zeros. The random sweep never draws an exact zero
-# divisor, and the nightly edge sweep drives only +0 against +/-1, +/-2 and +0, so neither
-# reaches -0 / +0 (NaN), NaN / +0 (NaN) or a subnormal dividend over -0 (an infinity).
+# Every dividend class over both signed zeros; the random and nightly edge sweeps never
+# divide by -0. The golden flushes a subnormal dividend, so it gives NaN like 0 / 0.
 _DIV_BY_SIGNED_ZERO_PAIRS = [
     (a, b)
     for a in (0.0, -0.0, 1.5, -1.5, 1e-40, -1e-40, math.inf, -math.inf, math.nan)
@@ -1107,8 +1106,7 @@ _DIV_BY_SIGNED_ZERO_PAIRS = [
 ]
 
 
-# Float32 with a 32-bit Dest is the pipeline that delivers -0.0 and subnormal operands to the
-# SFPU intact.
+# Float32 with a 32-bit Dest delivers -0.0 and subnormal operands to the SFPU intact.
 @parametrize(
     formats=input_output_formats([DataFormat.Float32]),
     dest_acc=[DestAccumulation.Yes],
