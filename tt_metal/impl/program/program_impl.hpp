@@ -341,7 +341,10 @@ public:
     std::shared_ptr<Kernel> get_kernel(KernelHandle kernel_id) const;
     ProgramConfig& get_program_config(uint32_t programmable_core_type_index);
     const ProgramConfig& get_program_config(uint32_t programmable_core_type_index) const;
+    // The sub-devices whose cores hold the program's kernels, or objects that fast dispatch writes to their cores.
     const std::vector<SubDeviceId>& determine_sub_device_ids(const IDevice* device);
+    // What puts the program on a sub-device, for an error message. Empty if nothing does.
+    std::string describe_on_sub_device(const IDevice* device, SubDeviceId sub_device_id);
 
     void generate_trace_dispatch_commands(distributed::MeshDevice* mesh_device, bool use_prefetcher_cache);
     std::unordered_map<uint64_t, ProgramCommandSequence>& get_trace_cached_program_command_sequences() noexcept;

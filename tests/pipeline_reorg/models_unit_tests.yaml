@@ -985,7 +985,9 @@
       tier: 2
     # Blackhole
     bh_p150:
-      timeout: 10
+      # 436 s on 2026-12-07 (run 47819391442) before the one-copy prefill tests (stream_prefill_linear, routed padded
+      # rows, tp_route: +~2.5 min); with them the suite passed 10 min (run 47819398513).
+      timeout: 15
       tier: 2
     bh_quietbox_2:
       # The suite takes ~10 min here (586 s on 2026-11-24): 10 left no margin.
@@ -1846,7 +1848,6 @@
 - name: TT-DiT Wan2.2-T2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    unset HF_HUB_OFFLINE
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_rope.py
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_attention_wan.py
@@ -1870,7 +1871,6 @@
 - name: TT-DiT Wan2.2-I2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=45
-    unset HF_HUB_OFFLINE
     # The VBench gate is off: the device scorer is not ported to Wormhole.
     export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"

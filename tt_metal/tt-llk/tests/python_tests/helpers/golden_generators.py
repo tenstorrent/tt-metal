@@ -66,7 +66,7 @@ from helpers.sfpu_dispatch_constants import (
     UNARY_MAX_MIN_VALUE,
 )
 from helpers.sfpu_domains import dest_truncation_mask, nan_survives_to_l1
-from helpers.tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
+from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.unpack import (
     unpack_mxfp4,
@@ -91,6 +91,8 @@ ELEMENTS_PER_TILE = 1024  # 4 faces × 256 elements
 TILE_SIZE = 32
 TILE_DIM = 32
 TILE_DIMENSIONS = (32, 32)  # Tile dimensions as tuple
+# Columns the Quasar SFPU reduce folds at once: REDUCE_SFPU_COLUMNS in ckernel_sfpu_reduce.h.
+QUASAR_REDUCE_SFPU_COLUMNS = 8
 
 # Destination register capacity (in tiles)
 MAX_TILES_16_BIT_DEST = 8
@@ -1053,7 +1055,16 @@ class FidelityMasking:
         operand_a: torch.Tensor,
         operand_b: torch.Tensor,
         fidelity_iteration: int,
+        data_format_b: DataFormat | None = None,
     ):
+        """Mask each operand's source-register mantissa down to one fidelity phase's bits.
+
+        *data_format* is SrcA's format and *data_format_b* SrcB's (default: the same). Each
+        operand is converted and rebuilt in its own format, so a Float32 SrcB next to a
+        Float16_b SrcA keeps its (truncated) TF32 bits instead of being rounded to bf16.
+        """
+        if data_format_b is None:
+            data_format_b = data_format
         if (fidelity_iteration < 0) or (fidelity_iteration > 3):
             raise ValueError(f"Invalid fidelity iteration: {fidelity_iteration}")
 
@@ -1073,7 +1084,7 @@ class FidelityMasking:
             ]
 
         sign_a, exp_a, mant_a = SrcFormatModel.to_src_format(data_format, operand_a)
-        sign_b, exp_b, mant_b = SrcFormatModel.to_src_format(data_format, operand_b)
+        sign_b, exp_b, mant_b = SrcFormatModel.to_src_format(data_format_b, operand_b)
 
         fidelity_mask_a, fidelity_mask_b = FP_FIDELITY_ITER_MASK[fidelity_iteration]
 
@@ -1081,7 +1092,9 @@ class FidelityMasking:
         mant_b = mant_b & fidelity_mask_b
 
         repack_a = SrcFormatModel.from_src_format(data_format, (sign_a, exp_a, mant_a))
-        repack_b = SrcFormatModel.from_src_format(data_format, (sign_b, exp_b, mant_b))
+        repack_b = SrcFormatModel.from_src_format(
+            data_format_b, (sign_b, exp_b, mant_b)
+        )
 
         return repack_a, repack_b
 
@@ -3886,6 +3899,13 @@ class UnarySFPUGolden:
         the cast, then substitute a signed infinity wherever the packer cannot write a NaN
         through this pipeline. Only the float axis is modelled; integer reduce operands never
         reach here.
+
+        The Quasar packer has no NaN-to-infinity substitution, so the last step is
+        Wormhole/Blackhole only. That was measured on the Quasar simulator for the Float16_b and
+        Float32 same-format reduce specials only: there a NaN reaches L1 as a quiet NaN of its
+        sign. Other formats are assumed to behave the same until measured, and the element-wise
+        and binary pack models in this file still apply the Wormhole/Blackhole substitution on
+        Quasar. Silicon confirmation is pending (#69552).
         """
         if input_format.is_integer() or output_format.is_integer():
             return reduced
@@ -3905,7 +3925,10 @@ class UnarySFPUGolden:
         result = cast_to_dest_dtype(
             reduced.to(torch.float32), format_dict[dst_format]
         ).float()
-        if not nan_survives_to_l1(input_format, output_format, dest_acc):
+        if (
+            get_chip_architecture() != ChipArchitecture.QUASAR
+            and not nan_survives_to_l1(input_format, output_format, dest_acc)
+        ):
             result = convert_nan_to_inf(result)
         return result.reshape(reduced.shape)
 
@@ -3918,6 +3941,8 @@ class UnarySFPUGolden:
         max/min would propagate the NaN instead. A fold rather than one vectorised compare,
         since that order is not expressible as torch.max. Integer formats keep torch: they
         arrive with an integer dtype, and there is no NaN on that axis.
+
+        Quasar's compare is not that order; see _quasar_reduce_extremum.
         """
         if not torch.is_floating_point(x):
             return (
@@ -3925,6 +3950,9 @@ class UnarySFPUGolden:
                 if want_max
                 else torch.min(x, dim=dim).values
             )
+
+        if get_chip_architecture() == ChipArchitecture.QUASAR:
+            return UnarySFPUGolden._quasar_reduce_extremum(x, dim, want_max)
 
         moved = x.movedim(dim, 0)
         result = moved[0]
@@ -3935,6 +3963,82 @@ class UnarySFPUGolden:
                 else sfpu_min_elementwise(result, moved[i])
             )
         return result
+
+    @staticmethod
+    def _quasar_reduce_extremum(x, dim: int, want_max: bool):
+        """The Quasar MAX/MIN reduce, folded in calculate_reduce's own order.
+
+        Quasar's fp32 SFPSWAP compare never swaps when either operand is NaN, and treats
+        -0 == +0 (ckernel_sfpu_topk.h), so every reduce_combine keeps its DST operand on a NaN or
+        a tie: a NaN already in DST sticks, and a NaN arriving as SRC is dropped. Whether a NaN
+        reaches the output therefore depends on where it sits in the fold, so the fold is
+        modelled step for step. Taken from the Quasar simulator and that topk comment; silicon
+        confirmation is pending (#69552). `a . b` below keeps a unless b is ordered and wins.
+
+        Column (reduce_col_tile, one 32-row tile): row 4 * k + q of a half tile is row group k,
+        LREG row q. Each half folds g0 . (g1 . (g2 . g3)), the top half then takes the bottom one,
+        and after SFPTRANSP the four quarters fold Q0 . (Q1 . (Q2 . Q3)). Row 0 is the only
+        position a NaN survives from.
+
+        Row (reduce_row_block): per tile, lane j folds (c[2j] . c[2j+1]) . (c[16+2j] . c[17+2j]);
+        the tiles fold left to right into an accumulator seeded from the first; then the 8 lanes
+        (QUASAR_REDUCE_SFPU_COLUMNS) fold with rotated copies at distances 4, 2 and 1 (column X
+        feeds X+1), and column 0 is lane 0. Column 0 is the only position a NaN survives from.
+
+        A reduced axis shorter than a tile -- the sub-tile column sweep hands over only its real
+        rows -- is padded with the infinity that never wins, standing in for the stimulus pad.
+        """
+
+        def fold(dst, src):
+            wins = (dst < src) if want_max else (src < dst)
+            return torch.where(wins, src, dst)
+
+        def chain(a, b, c, d):
+            return fold(a, fold(b, fold(c, d)))
+
+        moved = x.movedim(dim, 0)
+        short = -moved.shape[0] % TILE_DIM
+        if short:
+            pad = torch.full(
+                (short, *moved.shape[1:]),
+                -math.inf if want_max else math.inf,
+                dtype=moved.dtype,
+            )
+            moved = torch.cat([moved, pad])
+
+        if dim == 0:
+            if moved.shape[0] != TILE_DIM:
+                raise ValueError(
+                    f"a Quasar column reduce folds one 32-row tile, got {moved.shape[0]} rows"
+                )
+            half = TILE_DIM // 2
+            quarters = [
+                fold(
+                    chain(*(moved[4 * k + q] for k in range(4))),
+                    chain(*(moved[half + 4 * k + q] for k in range(4))),
+                )
+                for q in range(4)
+            ]
+            return chain(*quarters)
+
+        acc = None
+        for start in range(0, moved.shape[0], TILE_DIM):
+            c = moved[start : start + TILE_DIM]
+            lanes = torch.stack(
+                [
+                    fold(
+                        fold(c[2 * j], c[2 * j + 1]),
+                        fold(c[FACE_C_DIM + 2 * j], c[FACE_C_DIM + 2 * j + 1]),
+                    )
+                    for j in range(QUASAR_REDUCE_SFPU_COLUMNS)
+                ]
+            )
+            acc = lanes if acc is None else fold(acc, lanes)
+        distance = QUASAR_REDUCE_SFPU_COLUMNS // 2
+        while distance:
+            acc = fold(acc, torch.roll(acc, shifts=distance, dims=0))
+            distance //= 2
+        return acc[0]
 
     def _reduce_columns(self, x, reduce_pool: ReducePool):
         """Reduce columns across tiles, computing sum, average, or max."""
@@ -4007,16 +4111,18 @@ class EltwiseBinaryGolden(FidelityMasking):
         op,
         t1,
         t2,
-        math_format_for_fidelity,
+        src_formats,
         math_fidelity,
         keep_float32=False,
         exponent_bias=127,
     ):
         """Compute a single eltwise operation with fidelity masking.
 
-        When ``keep_float32`` is True, the result stays in float32 (used by
+        *src_formats* is the (SrcA, SrcB) source-register format pair the fidelity
+        phases mask. When ``keep_float32`` is True, the result stays in float32 (used by
         accumulation paths that need extra precision before the final cast).
         """
+        src_a_format, src_b_format = src_formats
         MATH_FIDELITY_TO_ITER_COUNT = {
             MathFidelity.LoFi: 0,
             MathFidelity.HiFi2: 1,
@@ -4037,8 +4143,13 @@ class EltwiseBinaryGolden(FidelityMasking):
                 # already-masked operands zeroes every phase past the first and makes
                 # HiFi2/3/4 silently degrade to LoFi.
                 masked_1, masked_2 = self._apply_fidelity_masking(
-                    math_format_for_fidelity, t1, t2, fidelity_iter
+                    src_a_format, t1, t2, fidelity_iter, data_format_b=src_b_format
                 )
+                if src_a_format != src_b_format:
+                    # A partial product of the two masked mantissas is exact in fp32;
+                    # _mul would otherwise round it to SrcA's (narrower) dtype.
+                    masked_1 = masked_1.to(torch.float32)
+                    masked_2 = masked_2.to(torch.float32)
                 phase_result = self.ops[op](masked_1, masked_2)
                 if fidelity_iter == 0:
                     result = phase_result
@@ -4158,9 +4269,11 @@ class EltwiseBinaryGolden(FidelityMasking):
         operand2 = self._quantize_input(operand2, input_format_B, data_format)
 
         # Fidelity masking models the source register decomposition, so it uses the input
-        # format rather than the output format. Both operands are considered: if either is
-        # BFP/MX then both unpack to Float16_b in the source registers, so the math operates on
-        # Float16_b regardless of the other operand's format.
+        # formats rather than the output format. BFP/MX operands unpack to Float16_b. Each
+        # source register keeps its own format: a Float32 SrcB next to a Float16_b SrcA
+        # holds TF32 (truncated), and the multiplier's fidelity phases read those TF32
+        # mantissa bits. An operand passed already quantized (None) takes the
+        # other operand's format.
         def _src_reg_format(fmt):
             if fmt is None:
                 return None
@@ -4173,10 +4286,8 @@ class EltwiseBinaryGolden(FidelityMasking):
 
         src_a_fmt = _src_reg_format(input_format)
         src_b_fmt = _src_reg_format(input_format_B)
-        if src_a_fmt == DataFormat.Float16_b or src_b_fmt == DataFormat.Float16_b:
-            math_format_for_fidelity = DataFormat.Float16_b
-        else:
-            math_format_for_fidelity = src_a_fmt or src_b_fmt or data_format
+        fallback_fmt = src_a_fmt or src_b_fmt or data_format
+        src_formats = (src_a_fmt or fallback_fmt, src_b_fmt or fallback_fmt)
 
         t1, t2 = operand1, operand2
 
@@ -4197,7 +4308,7 @@ class EltwiseBinaryGolden(FidelityMasking):
                 op,
                 t1_tiles[:used_tiles],
                 t2_tiles[:used_tiles],
-                math_format_for_fidelity,
+                src_formats,
                 math_fidelity,
                 keep_float32=True,
                 exponent_bias=15 if hw_dest_dtype is torch.float16 else 127,
@@ -4213,7 +4324,7 @@ class EltwiseBinaryGolden(FidelityMasking):
                 op,
                 t1,
                 t2,
-                math_format_for_fidelity,
+                src_formats,
                 math_fidelity,
                 # A Float32 output from 16-bit operands keeps the fp32 Dest result; rounding it
                 # to the operand dtype first would check the packed value against a BF16 golden.

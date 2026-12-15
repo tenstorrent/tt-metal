@@ -31,13 +31,13 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 3, 4, 4],
+                "shape": [1, 3, 4, 8],
                 "dtype": "BFLOAT16",
                 "layout": "ROW_MAJOR",
                 "mem": {
                     "layout": "HEIGHT_SHARDED",
                     "buffer": "L1",
-                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [6, 4], "orientation": "ROW_MAJOR"},
+                    "shard": {"grid": [[0, 0, 1, 0]], "shape": [6, 8], "orientation": "ROW_MAJOR"},
                 },
             },
             {"k": "lit", "v": 2},
@@ -60,7 +60,7 @@ CASES = [
             "RDED full WH 8x8 grid, shard [ceil(115*115*16/64)=3307, 16] | shrink: shrunk (ke"
             "y preserved)"
         ),
-        "id": "00_1x3x4x4_bf16_hs-l1_b00bad",
+        "id": "00_1x3x4x8_bf16_hs-l1_b00bad",
         "kernel_key": [
             "qsr::fold_with_transpose_sharded",
             ["pad", "transpose(2,3)", "pad", "transpose(1,2)", "transpose(2,3)", "transpose(1,2)", "slice"],
