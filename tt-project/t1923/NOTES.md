@@ -209,3 +209,5 @@ Left, in order:
 - Conclusion: wall roughness = the export's 8-bit unsharp rounding down; knit = the sharpening itself, in step with
   its factor; teeth (by look) = Euler with one refine forward. Proposal for stream clips: the fast recipe changed
   (a sharpen that rounds to nearest, or none), not a split recipe; 2+2 only for sweater and teeth together.
+
+- Correction 18:20 PST: job 410 rendered 17:22-17:26 PST 12-14 (job.log 01:22-01:26 UTC), not 17:30-17:36; the page stamp and answer block are fixed.

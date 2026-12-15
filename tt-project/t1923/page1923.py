@@ -13,7 +13,7 @@ ARMS = {"a": "fast as served: 3 small + 1 full, Euler, colour keep on", "a0": "3
         "c": "3+2 Euler", "d": "3+2 LCM (fh3p2)", "e": "2+2 LCM (fh2p2)"}
 SECS = {"a": (6.23, "small 2.42 + upscaler 0.35 + full 2.19 + decode 1.27"), "a0": (6.21, ""), "b": (6.45, "small 2.65, full 2.21"),
         "c": (8.34, "full 4.30"), "d": (8.74, "small 2.66, full 4.49"), "e": (7.88, "small 1.85, full 4.44")}
-STAMP = "rendered 12-14 17:30-17:36 PST, box yyz2-d30u08 (broker job 410), tree ltx-rt 03e000630779"
+STAMP = "rendered 12-14 17:22-17:26 PST, box yyz2-d30u08 (broker job 410), tree ltx-rt 03e000630779"
 ENC = "export: hqdn3d 0.0001:0.0001:6:4.5, unsharp 5:5:A:5:5:0 (A = the sharpen; none at 0), libx264 veryfast crf 17, 24 fps"
 SEEDS = (42, 43, 44)
 
