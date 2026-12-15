@@ -33,6 +33,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.moe_block import BlockWeigh
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import HALO as GDN_HALO
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.gdn_prefill import GdnPrefill
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import driver as drv
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import g0_tap as g0tap
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import hc as hcm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import head as headm
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import persist_guard
@@ -540,9 +541,12 @@ class Sp4Ops:
     """``sp4.Ops`` for ONE view on the mesh (``Sp4Backend(resolve_mesh=MeshSeams)``)."""
 
     _vision_req = False  # the running request carries image features (``stage``): its QSA tables are freed even under ``KEEP_PREP_ENV``
+    g0_tap = None  # G0 tap capture (``g0_tap.G0Tap``): set from ``QWEN4_G0_TAP_DIR`` below, None = off
 
     def __init__(self, model, io: MeshIO, ple_pf: plem.PlePrefill | None):
         self.model, self.io = model, io
+        if os.environ.get(g0tap.ENV):
+            self.g0_tap = g0tap.from_env(lambda t: torch.cat([io.read(t, d) for d in range(io.k)], dim=2))
         self.layer_ids = model.layer_ids
         self.layers = [layer.pf for layer in model.layers]
         self.ple = PleView(ple_pf, model, io) if ple_pf is not None and model.uses_ple else None

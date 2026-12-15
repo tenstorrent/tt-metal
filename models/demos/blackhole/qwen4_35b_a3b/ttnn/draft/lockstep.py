@@ -35,8 +35,8 @@ def run_lockstep(ranks, ids, T):
         parts = nxt
 
 
-def selector_lockstep(ranks, hid, anchors, k):
-    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring)."""
+def selector_lockstep(ranks, hid, anchors, k, read=True):
+    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring); ``read=False``: the device words [1, 1, 1, 32] of the walk instead."""
     r0 = ranks[0]
     cfg, B = r0.cfg, r0.lanes
     rows = r0.select_rows(hid, k)
@@ -69,4 +69,47 @@ def selector_lockstep(ranks, hid, anchors, k):
         return acc
 
     pc, sc = gathered(lambda r: r.pred_cb, pred), gathered(lambda r: r.succ_cb, cand)
-    return r0.finish_proposals(rows, vals_t, cand_t, anchors, k, pc_sc=(pc, sc))
+    return r0.finish_proposals(rows, vals_t, cand_t, anchors, k, pc_sc=(pc, sc), read=read)
+
+
+def _pcc(a, b):
+    return float(torch.corrcoef(torch.stack([a.flatten(), b.flatten()]))[0, 1])
+
+
+class Compare:
+    """A rank set vs a REFERENCE rank set (``DraftFused`` both, the same chip) fed the same rows: the silicon numerics gate of a changed config (draft_ge1 --fused / --ref, ke_ge3b_window.sh; host check tests/numerics_ref_sim.py).
+    ``block`` runs both in lockstep and records, per round, the PCC / relative L2 error of every layer's residual stream output (rank 0 of each set: the residual is replicated after each all-reduce) and of the final hidden;
+    ``summary`` = the per-layer min / mean PCC, max relative error, final PCC and the gate verdict. Rings / appends are the caller's (both sets get the same ``load_ring`` / ``append``).
+    """
+
+    def __init__(self, ranks, refs):
+        self.ranks, self.refs = ranks, refs
+        self._cap = dict(dev=[], ref=[])
+        n, h = ranks[0].n, ranks[0].cfg.hidden
+        for tag, rk in (("dev", ranks[0]), ("ref", refs[0])):
+            rk.dbg = lambda l, r, tag=tag: self._cap[tag].append(ttnn.to_torch(r).reshape(n, h).float())
+        self.layer_pcc, self.layer_rel, self.final_pcc = [], [], []
+
+    def block(self, ids, T):
+        """(HID, HID_ref) of the block of both sets (device tensors)."""
+        hid, hid_r = run_lockstep(self.ranks, ids, T), run_lockstep(self.refs, ids, T)
+        a, b = self._cap["dev"], self._cap["ref"]
+        assert len(a) == len(b) == self.ranks[0].run_layers, (len(a), len(b))
+        self.layer_pcc.append([_pcc(x, y) for x, y in zip(a, b)])
+        self.layer_rel.append([float((x - y).norm() / y.norm()) for x, y in zip(a, b)])
+        self.final_pcc.append(_pcc(ttnn.to_torch(hid).float(), ttnn.to_torch(hid_r).float()))
+        a.clear(), b.clear()
+        return hid, hid_r
+
+    def summary(self, gate_layer=0.995, gate_final=0.998):
+        lp = torch.tensor(self.layer_pcc)  # [rounds, layers]
+        out = dict(
+            rounds=len(self.layer_pcc),
+            layer_pcc_min=lp.min(0).values.tolist(),
+            layer_pcc_mean=lp.mean(0).tolist(),
+            layer_relerr_max=torch.tensor(self.layer_rel).max(0).values.tolist(),
+            final_pcc_min=min(self.final_pcc),
+            final_pcc_mean=sum(self.final_pcc) / len(self.final_pcc),
+        )
+        out["ok"] = bool(float(lp.min()) >= gate_layer and out["final_pcc_min"] >= gate_final)
+        return out

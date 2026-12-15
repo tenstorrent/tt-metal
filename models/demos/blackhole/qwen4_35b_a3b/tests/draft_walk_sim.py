@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import OUT_WORDS, TOPK, DraftWalk, reference_walk
 
 sys.path.insert(0, "/home/ttuser/ssinghal/qwen4_program/g0")
@@ -48,7 +49,7 @@ def torch_walk(e, cand, B, K):
 
 def main():
     t0 = time.time()
-    dev = ttnn.open_device(device_id=0)
+    dev = open_dev()
     rng = np.random.default_rng(0)
     bad, n_cases, mutants_differ = [], 0, {1: 0, 2: 0}
     for B, K in [(4, 7), (4, 3), (4, 5), (8, 3), (1, 7)]:
@@ -88,7 +89,7 @@ def main():
                     elif kind == "ties" and not (got == want).all():
                         mutants_differ[mutant] += 1
         print(f"B={B} K={K} done {time.time() - t0:.0f}s", flush=True)
-    ttnn.close_device(dev)
+    close_dev(dev)
     ok = not bad and all(v > 0 for v in mutants_differ.values())
     print(
         f"SUMMARY sim=1 draft_walk cases={n_cases} mismatches={len(bad)} {bad[:3]} mutants_caught(last-max={mutants_differ[1]}, no-dependency={mutants_differ[2]}) {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
