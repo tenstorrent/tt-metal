@@ -38,7 +38,11 @@ void kernel_main() {
     constexpr uint32_t in1_cb = get_named_compile_time_arg_val("down_weight_cb");
     constexpr uint32_t block_tiles = flat_options::down_block_tiles;
     constexpr uint32_t tile_bytes = get_named_compile_time_arg_val("weight_tile_bytes");
-    constexpr uint32_t batch = get_named_compile_time_arg_val("down_weight_reads_per_barrier");
+    // Limit outstanding down reads on shared banks for tiled output. Row-major writers also
+    // send y between batches and need the original batch size to sustain throughput.
+    constexpr uint32_t batch = !flat_options::y_row_major && flat_options::gate_up_reads_in_flight == 1
+                                   ? 1
+                                   : get_named_compile_time_arg_val("down_weight_reads_per_barrier");
     constexpr uint32_t local_experts = flat_options::local_experts;
     static_assert(flat_options::row_tiles_per_sub_block == kSubBlockRowTiles);
     constexpr uint32_t y_columns = flat_options::down_columns;
