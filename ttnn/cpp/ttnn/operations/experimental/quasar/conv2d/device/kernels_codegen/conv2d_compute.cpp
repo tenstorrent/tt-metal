@@ -4,7 +4,8 @@
 // conv2d compute: block operations `tilize_window_block`, `wait_weight_slice` and `product_block`. One NEO of C: it
 // sees its own slice of the STRIDED rings (cb_window_rows, cb_window_tiles, cb_out_tiles) and every tile of the ALL
 // rings (cb_weight, cb_bias), so this is the single-threaded kernel over this NEO's units: one unit per round of the
-// cluster.
+// cluster. (With the window in place, CONV2D_WINDOW_IN_PLACE below, cb_window_rows is an ALL ring too: the cluster's
+// shard of the input, of which every NEO unpacks its own units' tile-rows.)
 //
 // Per unit (M_b output tile-rows x the cluster's N_b channel tiles x the whole window K_t):
 //   tilize_window_block  row_entries x M_b entries of cb_window_rows (row-major, entry_tiles tiles' bytes each) ->
@@ -287,6 +288,13 @@ ALWI void product_k(uint32_t walk, uint32_t win0, uint32_t win1, uint32_t w_cb, 
 //     entry at a time, so any number of slots a NEO from two up serves (three 65 KB entries of a 1,024-channel 1x1).
 //   * the weight: unit 0's first subblock waits for the slice share by share (the WMC wave), or once for the whole
 //     resident slice where the plan has no wave (the host then passes one share).
+// The window in place (CONV2D_WINDOW_IN_PLACE, the host's Plan::window_in_place): cb_window_rows is the cluster's own
+// shard of the input, an ALL ring of one entry a tile-row of the cluster (window_ring_rows of them) that the writer
+// hart pushes whole. The sticks of a unit-stride 1x1 window are the output positions, so tile-row r of the cluster is
+// entry r as it lies in the shard and nothing is gathered. Every NEO waits for the ring once, takes its units' two
+// tile-rows at their places in it (the gather reader's dealing: NEO t's unit of round u is the cluster's unit u C + t;
+// a padded slot recomputes the round's first unit and a tile-row past the cluster's last repeats the last one), and
+// pops the ring once at the end.
 // The walks of the unit above (mb2::product_k), not what the one-tile-row unit runs such a window through:
 // compute_kernel_lib::tilize (one pass of the entry through DEST and the packer into cb_window_tiles, one init/uninit
 // a unit) + matmul_tiles (both operands fetched for every product).
@@ -325,6 +333,15 @@ void kernel_main() {
     static_assert(false, "a one-entry window has no tap boundary to split a ring at");
 #endif
     constexpr uint32_t T = K_t * N_b;
+#ifdef CONV2D_WINDOW_IN_PLACE
+    constexpr uint32_t C = get_arg(args::compute_threads);
+    constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);  // cb_window_rows: the shard's tile-rows
+    // From a tile-row's entry to the next in the shard, in L1 rows one tile wide: 32 sticks of entry_tiles tiles.
+    constexpr uint32_t tile_row_step = 32 * entry_tiles;
+#ifdef CONV2D_TAPS
+    static_assert(false, "a window in place is a unit-stride 1x1 window on whole channel tiles");
+#endif
+#endif
 
     const uint32_t num_rounds = get_arg(args::num_rounds);
     const uint32_t S = get_arg(args::wmc_shares);  // the wave's shares; 1 on a plan without the wave
@@ -357,6 +374,13 @@ void kernel_main() {
     mm_tilize_in0_bcast_row_init(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_bias);
 #endif
 
+#ifdef CONV2D_WINDOW_IN_PLACE
+    // The cluster's shard, once: the ring's cursor does not move before the pop at the kernel's end, so the first
+    // tile-row's place in it is taken once.
+    const uint32_t cluster_rows = get_arg(args::window_rows);  // the cluster's tile-rows of the output (0: a pad)
+    rows.wait_front(window_ring_rows);
+    const uint32_t window_row0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
+#endif
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0, subblock 0)
     for (uint32_t u = 0; u < num_rounds; ++u) {
 #ifdef CONV2D_HAS_BIAS
@@ -364,18 +388,33 @@ void kernel_main() {
             bias.wait_front(N_b);
         }
 #endif
+#ifndef CONV2D_WINDOW_IN_PLACE
         unpack_wait_front_stream(dfb::cb_window_rows, M_b);  // both tile-rows' windows
+#endif
 #if defined(CONV2D_OUT_SHADOW)
         out.reserve_back(M_b * N_t);  // the unit's block of the borrowed output, across the whole C_out
 #elif defined(CONV2D_OUT_UNIT)
         out.reserve_back(M_b * N_b);  // the unit's block of the borrowed output shard
 #endif
         // Where the unit's operands lie, taken once a unit and not once a pass or a K tile (the ring cursors do not
-        // move inside a unit): the unit's two entries (this NEO's front entry and the one a pop of it leads to), and
-        // the weight ring's front. The unpack thread issues a K tile's loads back to back, and what it computes between
-        // them is on the NEO's chain: reading these again for every pass or K tile would slow the unit's products.
+        // move inside a unit): the unit's two entries, and the weight ring's front. The unpack thread issues a K tile's
+        // loads back to back, and what it computes between them is on the NEO's chain: reading these again for every
+        // pass or K tile would slow the unit's products.
+#ifdef CONV2D_WINDOW_IN_PLACE
+        // The unit's two tile-rows of the cluster, as the gather reader deals them: unit u C + t, or the round's first
+        // unit in a padded slot; a tile-row past the cluster's last repeats the last one.
+        uint32_t unit = u * C + neo;
+        if (unit * M_b >= cluster_rows) {
+            unit = u * C;
+        }
+        const uint32_t unit_row1 = unit * M_b + 1 < cluster_rows ? unit * M_b + 1 : cluster_rows - 1;
+        const uint32_t unit_win0 = window_row0 + unit * M_b * tile_row_step;
+        const uint32_t unit_win1 = window_row0 + unit_row1 * tile_row_step;
+#else
+        // This NEO's front entry and the one a pop of it leads to.
         const uint32_t unit_win0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
         const uint32_t unit_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
+#endif
         const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
         for (uint32_t s = 0; s < num_sub; ++s) {
             const uint32_t col0 = s * N_sub;
@@ -458,8 +497,10 @@ void kernel_main() {
 #elif defined(CONV2D_OUT_UNIT)
         out.push_back(M_b * N_b);
 #endif
+#ifndef CONV2D_WINDOW_IN_PLACE
         rows.pop_front(1);  // one entry at a time: the pair may wrap around this NEO's slots
         rows.pop_front(1);
+#endif
     }
 #ifdef CONV2D_WMC_PADS
     // A pad (no rounds: it only receives the wave) waits for the resident rings like any member and frees them below.
@@ -484,6 +525,14 @@ void kernel_main() {
         bias.pop_front(N_b);
 #endif
     }
+#ifdef CONV2D_WINDOW_IN_PLACE
+    // The shard's ring: the writer hart pushes it on every core of the program, so a core without rounds (a pad, whose
+    // wait above no unpack followed) orders its pop with a dummy unpack too.
+    if (num_rounds == 0) {
+        dummy_unpack(dfb::cb_window_rows);
+    }
+    rows.pop_front(window_ring_rows);
+#endif
 }
 #elif defined(CONV2D_MB2)
 // FUSED2 over a window of several entries a tile-row (one a tap): every unit is the fused two-tile-row unit (see

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // conv2d gather reader: gathers the input windows of the cluster's output tile-rows into the ring cb_window_rows, the
-// entries NEO t's units tilize or unpack.
+// entries NEO t's units tilize or unpack. (A plan whose window is unpacked in place, the host's Plan::window_in_place,
+// gathers nothing: its program has no gather reader.)
 //
 // Transaction ids. The gather's transfers leave user transaction id 0 to the weight reader: a cluster counts an id's
 // outstanding transfers over all of its DM cores, so on one shared id the weight reader's barriers would wait for the

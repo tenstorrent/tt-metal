@@ -166,7 +166,12 @@ struct Plan {
     i64 wmc_shares() const;
     i64 window_depth_blocks() const;
     i64 gather_inflight() const;
-    i64 window_rows_entries() const { return window_depth_blocks() * C(); }
+    // The base plan's window is unpacked in place: cb_window_rows is the cluster's own shard of the input, the fused
+    // one-entry unit unpacks every window tile from it, and nothing is gathered (a unit-stride 1x1 window without
+    // padding on a host input the plan sharded into its clusters' L1, with one N group)
+    bool window_in_place() const;
+    // cb_window_rows: the gather's slots, or with the window in place the tile-rows of the cluster's input shard
+    i64 window_rows_entries() const;
     i64 k_lo() const;
     i64 k_hi() const { return geo.k_t() - k_lo(); }
     i64 kw_lo() const;

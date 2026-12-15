@@ -168,6 +168,9 @@ void bind_conv2d_route(nb::module_& mod) {
                                             : plan.geo.host_upload == cg::HostUpload::Dram   ? "dram"
                                                                                              : "";
                     result["in_shard_rows"] = plan.geo.in_shard_rows;
+                    if (plan.kind == cg::PlanKind::Base) {
+                        result["window_in_place"] = plan.window_in_place();
+                    }
                     if (plan.kind == cg::PlanKind::Pad) {
                         result["wp"] = plan.wp;
                         result["grid_cores"] = plan.grid_cores;
