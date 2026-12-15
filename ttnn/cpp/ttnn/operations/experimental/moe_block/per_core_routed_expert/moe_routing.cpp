@@ -298,7 +298,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    const std::optional<ttnn::Tensor>& counts_all) {
+    const std::optional<ttnn::Tensor>& counts_all,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     auto out = ttnn::prim::moe_routing_index_all_gather(
         indices,
         global_expert_idx_table,
@@ -315,8 +316,19 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
         chunks_per_sync,
         num_workers_per_link,
         num_buffers_per_channel,
-        counts_all);
+        counts_all,
+        combine_pairs);
     return {out[0], out[1], out[2], out[3], out[4]};
+}
+
+ttnn::Tensor moe_combine_pairs_buffer(const ttnn::Tensor& indices) {
+    const auto spec = combine_pairs_spec(indices);
+    return ttnn::empty(
+        spec.logical_shape(),
+        spec.data_type(),
+        spec.layout(),
+        indices.device(),
+        spec.memory_config());
 }
 
 ttnn::Tensor moe_routed_combine(
@@ -324,14 +336,16 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     const std::optional<tt::tt_metal::DataType>& dtype,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     return ttnn::prim::moe_routed_combine(
         expert_outputs,
         combine_row_index,
         weights,
         dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
         memory_config.value_or(
-            tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
+            tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
+        combine_pairs);
 }
 
 ttnn::Tensor moe_routed_combine_reduce_scatter(
@@ -347,7 +361,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::optional<tt::tt_metal::DataType>& dtype,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<uint32_t> num_buffers_per_channel,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     return ttnn::prim::moe_routed_combine_reduce_scatter(
         expert_outputs,
         combine_row_index,
@@ -361,7 +376,9 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
         topology,
         chunks_per_sync,
         num_workers_per_link,
-        num_buffers_per_channel);
+        num_buffers_per_channel,
+        std::nullopt,
+        combine_pairs);
 }
 
 ttnn::Tensor moe_experts_combine_reduce_scatter(
@@ -388,7 +405,8 @@ ttnn::Tensor moe_experts_combine_reduce_scatter(
     const std::optional<tt::tt_metal::DataType>& dtype,
     std::optional<uint32_t> num_workers_per_link,
     uint32_t expert_rows,
-    uint32_t expert_wait) {
+    uint32_t expert_wait,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
     if (compute_kernel_config.has_value()) {
         TT_FATAL(
@@ -446,7 +464,8 @@ ttnn::Tensor moe_experts_combine_reduce_scatter(
         std::nullopt,
         num_workers_per_link.value_or(2),
         std::nullopt,
-        experts);
+        experts,
+        combine_pairs);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

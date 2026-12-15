@@ -69,6 +69,7 @@ struct MoeRoutingIndexAllGatherInputs {
     Tensor global_expert_idx_table;
     Tensor x;
     std::optional<Tensor> counts_all = std::nullopt;  // the index merged from the senders' ranks (MoeRoutingIndex)
+    std::optional<Tensor> combine_pairs = std::nullopt;  // written too (MoeRoutingIndex, combine_pairs_spec)
 };
 
 // (expert_token_counts, expert_region_offsets, x_row_index, combine_row_index, gathered x)
@@ -150,6 +151,7 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    const std::optional<ttnn::Tensor>& counts_all = std::nullopt);
+    const std::optional<ttnn::Tensor>& counts_all = std::nullopt,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 }  // namespace ttnn::prim

@@ -134,7 +134,13 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
-    const std::optional<ttnn::Tensor>& counts_all = std::nullopt);
+    const std::optional<ttnn::Tensor>& counts_all = std::nullopt,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
+
+// An (empty) tensor for the pair lists the routing index writes for the combine when given it (combine_pairs=): per
+// 32 rows of the indices (moe_router_packed's routing, whole tiles per head) their routed pairs and weights. The
+// combine ops take it (combine_pairs=) in place of scanning combine_row_index and the weights; same output.
+ttnn::Tensor moe_combine_pairs_buffer(const ttnn::Tensor& indices);
 
 // Combine (Blackhole): out[r] = sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]] over the pairs
 // whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR
@@ -148,7 +154,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 // moe_routed_combine and a reduce-scatter of its output in one program (Blackhole): the combine writes num_batches
 // batches ([B, 1, T, d]) and the reduce-scatter reduces each along T while the next is combined. Returns
@@ -168,7 +175,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 // per_core_routed_expert_moe and moe_routed_combine_reduce_scatter of its output in one program (Blackhole): the
 // experts on grid rows [0, expert_rows) (0: all but the last two), the combine on the rows below, the reduce-scatter
@@ -199,7 +207,8 @@ ttnn::Tensor moe_experts_combine_reduce_scatter(
     const std::optional<tt::tt_metal::DataType>& dtype,
     std::optional<uint32_t> num_workers_per_link,
     uint32_t expert_rows,
-    uint32_t expert_wait);
+    uint32_t expert_wait,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 

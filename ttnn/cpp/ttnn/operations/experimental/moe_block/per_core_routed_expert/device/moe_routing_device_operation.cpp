@@ -738,6 +738,33 @@ void MoeRoutingIndexDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(op.ring_size <= 32, "ring_size ({}) must be at most 32", op.ring_size);
         TT_FATAL(op.experts_per_device > 0, "ring balancing needs experts_per_device");
     }
+    if (t.combine_pairs.has_value()) {
+        TT_FATAL(
+            t.indices.layout() == Layout::TILE && t.indices.logical_shape()[-2] % TILE_DIM == 0 && 3 * top_k <= TILE_DIM,
+            "moe_routing_index: combine_pairs needs moe_router_packed's routing with whole tiles per head (got {})",
+            t.indices.logical_shape());
+        TT_FATAL(!t.counts_all.has_value(), "moe_routing_index: combine_pairs is not written by the merged index");
+        TT_FATAL(
+            t.combine_pairs->tensor_spec() == combine_pairs_spec(t.indices),
+            "moe_routing_index: combine_pairs must be combine_pairs_spec(indices)");
+        TT_FATAL(
+            x_row_index_entries(index_rows(t.indices), top_k, t.global_expert_idx_table.logical_shape()[-1]) <
+                (1u << 24),
+            "moe_routing_index: too many rows for combine_pairs' 24-bit row entries");
+    }
+}
+
+uint32_t combine_pairs_page_words(uint32_t top_k) { return tt::round_up(4 + 2 * TILE_DIM * top_k, 16); }
+
+TensorSpec combine_pairs_spec(const Tensor& indices) {
+    const uint32_t top_k = index_top_k(indices);
+    return rows_spec(ttnn::Shape({tt::div_up(index_rows(indices), TILE_DIM), combine_pairs_page_words(top_k)}),
+                     DataType::UINT32);
+}
+
+uint32_t combine_options() {
+    const char* v = std::getenv("MOE_COMBINE_OPTS");
+    return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 0));
 }
 
 MoeRoutingIndexDeviceOperation::spec_return_value_t MoeRoutingIndexDeviceOperation::compute_output_specs(
@@ -946,6 +973,11 @@ ProgramDescriptor routing_index_descriptor(
     const uint32_t o_gather_in = region(list_bytes);
     const uint32_t o_gather_out = region(GATHER_ENTRIES * 4);
     const uint32_t o_experts = region(2ull * counts_stride);
+    // combine_pairs: two routing tiles (this batch's weights and the next one's, read ahead) and the batch's page
+    const bool pairs = t.combine_pairs.has_value();
+    const uint32_t pairs_page_bytes = combine_pairs_page_words(top_k) * 4;
+    const uint32_t o_pair_tiles = region(pairs ? 2ull * BF16_TILE : 0);
+    const uint32_t o_pair_page = region(pairs ? pairs_page_bytes : 0);
     // the ids: the whole chunk at once if it fits, else batches of a multiple of 32 rows
     const uint64_t per_worker = l1_budget(t.indices) / 2;
     const uint32_t chunk_batch = tt::round_up(chunk_rows, INDEX_BATCH_ROWS);
@@ -1011,16 +1043,22 @@ ProgramDescriptor routing_index_descriptor(
         {"ids_tiled", t.indices.layout() == Layout::TILE ? 1u : 0u},
         {"ids_rows", static_cast<uint32_t>(t.indices.logical_shape()[-2])},
         {"cri_page_bytes", static_cast<uint32_t>(combine_row_index.buffer()->aligned_page_size())},
+        {"pairs", pairs ? 1u : 0u},
+        {"o_pair_tiles", o_pair_tiles},
+        {"o_pair_page", o_pair_page},
+        {"pairs_page_bytes", pairs ? static_cast<uint32_t>(t.combine_pairs->buffer()->aligned_page_size()) : 0u},
         {"risc", 0u},
     };
 
+    // without combine_pairs its slot holds combine_row_index (never written)
     std::vector<Buffer*> buffers = {
         t.indices.buffer(),
         t.global_expert_idx_table.buffer(),
         counts.buffer(),
         offsets.buffer(),
         x_row_index.buffer(),
-        combine_row_index.buffer()};
+        combine_row_index.buffer(),
+        pairs ? t.combine_pairs->buffer() : combine_row_index.buffer()};
     KernelDescriptor::RTArgList args;
     for (auto* b : buffers) {
         args.push_back(b);
@@ -1090,6 +1128,23 @@ void MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         op.output_dtype == DataType::BFLOAT16 || op.output_dtype == DataType::FLOAT32,
         "output dtype must be BFLOAT16 or FLOAT32");
+    if (t.combine_pairs.has_value()) {
+        validate_rows("combine_pairs", *t.combine_pairs, DataType::UINT32);
+        const uint32_t rows = t.combine_row_index.logical_shape().volume() / top_k;
+        TT_FATAL(
+            t.combine_row_index.layout() == Layout::TILE && t.combine_row_index.logical_shape()[-2] % TILE_DIM == 0,
+            "moe_routed_combine: combine_pairs comes with moe_routing_index's tiled combine_row_index (whole tiles per "
+            "head)");
+        TT_FATAL(
+            t.combine_pairs->logical_shape()[-1] == combine_pairs_page_words(top_k) &&
+                t.combine_pairs->logical_shape().volume() ==
+                    static_cast<uint64_t>(tt::div_up(rows, TILE_DIM)) * combine_pairs_page_words(top_k),
+            "moe_routed_combine: combine_pairs {} is not moe_combine_pairs_spec's for {} rows, top-k {}",
+            t.combine_pairs->logical_shape(),
+            rows,
+            top_k);
+        TT_FATAL(y0.logical_shape().volume() / d < (1u << 24), "moe_routed_combine: combine_pairs' rows are 24-bit");
+    }
 }
 
 MoeRoutedCombineDeviceOperation::spec_return_value_t MoeRoutedCombineDeviceOperation::compute_output_specs(
@@ -1159,11 +1214,16 @@ ProgramDescriptor routed_combine_descriptor(
     const uint32_t routing_tiles = routing_t % TILE_DIM == 0 ? 1
                                    : routing_t > TILE_DIM    ? 3
                                                           : std::min(TILE_DIM, tt::div_up(TILE_DIM - 1, routing_t) + 1);
+    // combine_pairs: each token tile's pair page (rows and weights) read one tile ahead into two sets of the index
+    // region; writer_w: the writer builds the weight matrices from them (the reader hands each set over)
+    const bool pairs = t.combine_pairs.has_value();
+    const bool writer_w = pairs && (op.opts & COMBINE_OPT_WRITER_W) != 0;
+    const uint32_t pairs_page_bytes = pairs ? static_cast<uint32_t>(t.combine_pairs->buffer()->aligned_page_size()) : 0;
     // pipelined: two sets of the index / weight regions (this token tile's and the next one's)
-    const uint32_t index_set_bytes = tt::round_up(TILE_DIM * ROW_STRIDE, 64);
+    const uint32_t index_set_bytes = tt::round_up(std::max(TILE_DIM * ROW_STRIDE, pairs_page_bytes), 64);
     const uint32_t weight_set_bytes =
         tt::round_up(packed_weights ? routing_tiles * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE, 64);
-    const uint32_t sets = pipelined ? 2 : 1;
+    const uint32_t sets = pipelined || pairs ? 2 : 1;
     const uint32_t o_index = region(sets * index_set_bytes);
     const uint32_t o_weight = region(sets * weight_set_bytes);
     const uint32_t o_pairs = region(3 * TILE_DIM * top_k * 4);
@@ -1189,10 +1249,14 @@ ProgramDescriptor routed_combine_descriptor(
         top_k,
         slices);
 
-    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_OUT = 16 };
+    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_PROGRESS, CB_HAND, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_WEIGHTS, 2 * top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
+    if (writer_w) {
+        // one page: the reader may read the next tile's pairs into a set once the writer is done with it
+        add_cb(desc, grid.cores, CB_HAND, 1, tt::DataFormat::UInt32, 64);
+    }
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
@@ -1273,10 +1337,19 @@ ProgramDescriptor routed_combine_descriptor(
         {"o_pairs", o_pairs},
         {"o_zero", o_zero},
         {"zero_bytes", ZERO_BYTES},
+        {"pairs", pairs ? 1u : 0u},
+        {"writer_w", writer_w ? 1u : 0u},
+        {"cb_hand", CB_HAND},
+        {"pairs_page_bytes", pairs_page_bytes},
     };
 
     auto reader = kernel("reader_moe_routed_combine.cpp", grid, named, ReaderConfigDescriptor{});
-    for (auto* b : {t.combine_row_index.buffer(), t.weights.buffer(), y0.buffer()}) {
+    // without combine_pairs its slot holds combine_row_index's args (never read)
+    for (auto* b :
+         {t.combine_row_index.buffer(),
+          t.weights.buffer(),
+          y0.buffer(),
+          pairs ? t.combine_pairs->buffer() : t.combine_row_index.buffer()}) {
         TensorAccessorArgs(b).append_to(reader.compile_time_args);
     }
     KernelDescriptor::RTArgList reader_args;
@@ -1284,6 +1357,12 @@ ProgramDescriptor routed_combine_descriptor(
     reader_args.push_back(t.weights.buffer());
     for (const auto& y : t.expert_outputs) {
         reader_args.push_back(y.buffer());
+    }
+    // common arg 2 + num_slices: the pair lists
+    if (pairs) {
+        reader_args.push_back(t.combine_pairs->buffer());
+    } else {
+        reader_args.push_back(0u);
     }
     reader.emplace_common_runtime_args(reader_args);
 
@@ -1481,15 +1560,20 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
-    const tt::tt_metal::MemoryConfig& output_memory_config) {
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     using Op = pc::MoeRoutedCombineDeviceOperation;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
             .output_dtype = output_dtype,
             .output_memory_config = output_memory_config,
-            .pipelined = pc::combine_pipelined_enabled()},
+            .pipelined = pc::combine_pipelined_enabled(),
+            .opts = pc::combine_options()},
         Op::tensor_args_t{
-            .expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights});
+            .expert_outputs = expert_outputs,
+            .combine_row_index = combine_row_index,
+            .weights = weights,
+            .combine_pairs = combine_pairs});
 }
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads, bool first_only) {

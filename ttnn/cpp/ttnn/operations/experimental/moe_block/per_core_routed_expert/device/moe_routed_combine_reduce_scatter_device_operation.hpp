@@ -56,9 +56,14 @@ struct MoeRoutedCombineReduceScatterInputs {
     std::optional<Tensor> expert_region_offsets;
     std::optional<Tensor> x_row_index;
     std::optional<Tensor> x_tail;
+    std::optional<Tensor> combine_pairs;
 
     MoeRoutedCombineDeviceOperation::tensor_args_t combine_args() const {
-        return {.expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights};
+        return {
+            .expert_outputs = expert_outputs,
+            .combine_row_index = combine_row_index,
+            .weights = weights,
+            .combine_pairs = combine_pairs};
     }
     PerCoreRoutedExpertFfnInputs expert_args() const {
         return {
@@ -163,6 +168,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
     const std::optional<ttnn::operations::experimental::moe_block::per_core_routed_expert::ExpertsBeside>& experts =
-        std::nullopt);
+        std::nullopt,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 }  // namespace ttnn::prim

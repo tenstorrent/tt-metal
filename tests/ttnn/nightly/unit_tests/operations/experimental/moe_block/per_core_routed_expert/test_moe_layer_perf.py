@@ -44,6 +44,21 @@ def with_env(env, fn):
 FUSED_TOPK = {"MOE_ROUTER_FUSED_TOPK": "1"}
 
 
+# the back's settings timed by the "back" variants (MOE_COMBINE_OPTS)
+BACK_SETTINGS = {"base": "0", "pairs": "1", "pairs + writer W": "3"}
+
+
+def combine_pairs_on():
+    """MOE_COMBINE_OPTS bit 0: the routing index writes per-tile pair lists, the combine reads them (read per call;
+    bit 1, the weight matrices on the combine's writer RISC, is read by the op)."""
+    return int(os.environ.get("MOE_COMBINE_OPTS", "0"), 0) & 1 != 0
+
+
+def pairs_kwargs(index):
+    """The combine's combine_pairs= from the index (its fifth entry when the index wrote pair lists)."""
+    return {"combine_pairs": index[4]} if len(index) > 4 else {}
+
+
 def traced_ms(mesh_device, fn, reps=3, runs=5):
     """Mean time of fn per call: reps calls captured in a trace, replayed runs times."""
     fn()
@@ -156,7 +171,7 @@ class Layer:
         return ttnn.to_layout(ttnn.reshape(x_all, [HEADS_PER_DEVICE * self.n, D]), ttnn.ROW_MAJOR_LAYOUT)
 
     def experts(self, x_rows, index, x_tail=None):
-        counts, offsets, x_row_index, _ = index
+        counts, offsets, x_row_index, _ = index[:4]
         return ops.per_core_routed_expert_moe(
             x_rows,
             offsets,
@@ -173,7 +188,7 @@ class Layer:
         )
 
     def combine(self, y, index, w_all):
-        return ops.moe_routed_combine([y], index[3], w_all, dtype=ttnn.bfloat16)
+        return ops.moe_routed_combine([y], index[3], w_all, dtype=ttnn.bfloat16, **pairs_kwargs(index))
 
     def reduce_scatter(self, combined, **kwargs):
         return ttnn.reduce_scatter(
@@ -227,13 +242,15 @@ class Layer:
             topology=self.ccl.reduce_scatter_topology,
             num_batches=HEADS_PER_DEVICE,
             dtype=ttnn.bfloat16,
+            **pairs_kwargs(index),
             **kwargs,
         )
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
     def experts_back(self, x_rows, index, w_all, x_tail=None, **kwargs):
         """The experts, the combine and the reduce-scatter in one program (moe_experts_combine_reduce_scatter)."""
-        counts, offsets, x_row_index, combine_row_index = index
+        counts, offsets, x_row_index, combine_row_index = index[:4]
+        kwargs = {**pairs_kwargs(index), **kwargs}
         out = ops.moe_experts_combine_reduce_scatter(
             x_rows,
             offsets,
@@ -266,6 +283,9 @@ class Layer:
             hyper["num_workers_per_link"] = num_workers_per_link
         if counts_all is not None:
             hyper["counts_all"] = counts_all
+        pairs = None
+        if combine_pairs_on() and counts_all is None:
+            pairs = hyper["combine_pairs"] = ops.moe_combine_pairs_buffer(ids_all)
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
             self.table,
@@ -281,6 +301,8 @@ class Layer:
             experts_per_device=EXPERTS // self.ring,
             **hyper,
         )
+        if pairs is not None:
+            index = [*index, pairs]
         return index, x_all
 
     def layer(self, x, pack_x=False, pack_routing=False, overlap=False, fuse_back=False):
@@ -484,6 +506,36 @@ class Layer:
         times["packed x all-gather (all of x)"] = t(lambda: self.gather_rows(x_packed))
         return times
 
+    def back_stage_times(self, settings=BACK_SETTINGS, rounds=2):
+        """The back's stages (index + x[1:] all-gather, combine, fused combine + reduce-scatter) per MOE_COMBINE_OPTS
+        setting, interleaved over rounds; the combine's output of each setting against the first, bit for bit."""
+        x = self.x
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        routing, x_first_all = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        composer = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        times, ref = {}, None
+        for r in range(rounds):
+            for tag, opts in settings.items():
+                env = {"MOE_COMBINE_OPTS": opts}
+                index, x_rest_all = with_env(env, self.index_gather_rows)(routing_all, x_rest)
+                y = self.experts(x_first_all, index, x_tail=x_rest_all)
+                if r == 0:
+                    out = ttnn.to_torch(with_env(env, self.combine)(y, index, routing_all), mesh_composer=composer)
+                    if ref is None:
+                        ref = out
+                    else:
+                        times[f"combine {tag}: bit-identical to {next(iter(settings))}"] = str(torch.equal(out, ref))
+                times[f"index + x[1:] all-gather, {tag} (round {r})"] = t(
+                    with_env(env, lambda: self.index_gather_rows(routing_all, x_rest))
+                )
+                times[f"combine, {tag} (round {r})"] = t(with_env(env, lambda: self.combine(y, index, routing_all)))
+                times[f"combine + reduce-scatter (fused), {tag} (round {r})"] = t(
+                    with_env(env, lambda: self.combine_reduce_scatter(y, index, routing_all))
+                )
+        return times
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -506,8 +558,18 @@ VARIANTS = {
     "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=True),
     # both: the split front and the fused back (what MAGI-2 runs)
     "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    # split_fuse with the routing index's pair lists read by the combine (MOE_COMBINE_OPTS bit 0), and with the
+    # weight matrices built on the combine's writer RISC too (bit 1)
+    "split_fuse_cp": with_env(
+        {"MOE_COMBINE_OPTS": "1"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
+    "split_fuse_cpw": with_env(
+        {"MOE_COMBINE_OPTS": "3"},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    ),
     # the split front, then the experts, the combine and the reduce-scatter in one program
-    "split_experts_back": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
+    "split_experts_back":lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
     # split_fuse with the router's top-k fused into the router scores' program (MOE_ROUTER_FUSED_TOPK=1)
     "split_fuse_ft": with_env(
         FUSED_TOPK, lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True)
@@ -599,6 +661,7 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_pn,split_fuse_ft,split_fuse_ss,split_fuse_ss_pr,split_fuse_best",
         "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
+        "split_fuse,split_fuse_cp,split_fuse_cpw",
     ],
     ids=[
         "baseline_stages",
@@ -612,6 +675,7 @@ def pcc_rmse(got, want):
         "frontss",
         "frontkeep",
         "back_opt",
+        "back",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
@@ -650,6 +714,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     if variants == "base":
         stages = layer.stage_times()
+    elif "split_fuse_cp" in names:
+        stages = layer.back_stage_times()
     elif "split_fuse_best" in names or "split_fuse_sspn" in names:  # layer times only (rounds interleaved by the job)
         stages = {}
     elif "split_fuse_ft" in names:

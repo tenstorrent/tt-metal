@@ -73,6 +73,14 @@ constexpr uint32_t WEIGHT_SET_BYTES = get_named_compile_time_arg_val("weight_set
 constexpr uint32_t EXPERT_WAIT = get_named_compile_time_arg_val("expert_wait");
 constexpr uint32_t EXPERT_SEM = get_named_compile_time_arg_val("expert_sem");
 constexpr uint32_t EXPERT_TARGET = get_named_compile_time_arg_val("expert_target");
+// combine_pairs: per token tile its page of routed pairs (moe_routing_index: word 0 the count n, from word 4 n
+// entries (row | token << 24, fp32 weight) in the order of the sum), read one tile ahead into two sets of the index
+// region (INDEX_SET_BYTES each); writer_w: the writer builds the weight matrices from the page (cb_hand hands each set
+// over and back), the reader only reads rows
+constexpr bool PAIRS = get_named_compile_time_arg_val("pairs") != 0;
+constexpr bool WRITER_W = get_named_compile_time_arg_val("writer_w") != 0;
+constexpr uint32_t cb_hand = get_named_compile_time_arg_val("cb_hand");
+constexpr uint32_t PAIRS_PAGE = get_named_compile_time_arg_val("pairs_page_bytes");
 
 }  // namespace
 
@@ -80,6 +88,7 @@ void kernel_main() {
     constexpr auto index_args = TensorAccessorArgs<0>();
     constexpr auto weight_args = TensorAccessorArgs<index_args.next_compile_time_args_offset()>();
     constexpr auto y_args = TensorAccessorArgs<weight_args.next_compile_time_args_offset()>();
+    constexpr auto pairs_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
     const auto index_acc = TensorAccessor(index_args, get_common_arg_val<uint32_t>(0), ROUTE_PAGE);
     const auto weight_acc = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(1), W_PAGE);
 
@@ -94,8 +103,8 @@ void kernel_main() {
     // the weight matrices, double-buffered: zero once; afterwards only the entries of the tile two before are
     // cleared (the halves alternate: every token tile reserves and pops a whole half)
     constexpr uint32_t W_PAGES = K;
-    cbw.reserve_back(2 * W_PAGES);
-    {
+    if constexpr (!WRITER_W) {  // else the writer builds them
+        cbw.reserve_back(2 * W_PAGES);
         volatile tt_l1_ptr uint32_t* w_all = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
         for (uint32_t i = 0; i < 2 * W_PAGES * 1024; ++i) {
             w_all[i] = 0;
@@ -214,6 +223,103 @@ void kernel_main() {
         const uint32_t ch = K + j, cl = 2 * K + j;
         col_hi[j] = (ch / 32) * 1024 + ((ch % 32) >> 4) * 256 + (ch & 15);
         col_lo[j] = (cl / 32) * 1024 + ((cl % 32) >> 4) * 256 + (cl & 15);
+    }
+    if constexpr (PAIRS) {
+        const auto pairs_acc = TensorAccessor(pairs_args, get_common_arg_val<uint32_t>(2 + S), PAIRS_PAGE);
+        CircularBuffer cbhand(cb_hand);
+        uint32_t set_group[2] = {0, 0};
+        const auto issue_pairs = [&](uint32_t set) {
+            const uint32_t u = next_unit();
+            set_group[set] = group;
+            noc.async_read(
+                pairs_acc, CoreLocalMem<uint32_t>(base + O_INDEX + set * INDEX_SET_BYTES), PAIRS_PAGE, {.page_id = u}, {});
+        };
+        if (total > 0) {
+            issue_pairs(0);
+            noc.async_read_barrier();
+            asm volatile("fence" ::: "memory");
+        }
+        for (uint32_t n = 0; n < total; ++n) {
+            DeviceZoneScopedN("CR-TILE");
+            const uint32_t set = n % 2;
+            const uint32_t* page = reinterpret_cast<const uint32_t*>(base + O_INDEX + set * INDEX_SET_BYTES);
+            const uint32_t npairs = page[0];
+            const uint32_t tile_group = set_group[set];
+            if constexpr (WRITER_W) {
+                // the writer is done with the previous tile's set (the next tile's): hand this one over
+                cbhand.reserve_back(1);
+                cbhand.push_back(1);
+            } else {
+                DeviceZoneScopedN("CR-WBUILD");
+                const uint32_t half_w = n % 2;
+                uint32_t* pair_at = pair_at_all + half_w * 32 * K;
+                cbw.reserve_back(W_PAGES);
+                volatile tt_l1_ptr uint32_t* w_tiles =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
+                for (uint32_t p = 0; p < last_pairs[half_w]; ++p) {
+                    w_tiles[pair_at[p]] = 0;
+                }
+                for (uint32_t p = 0; p < npairs; ++p) {
+                    const uint32_t i = page[4 + 2 * p] >> 24, c = p % 32;
+                    const uint32_t at = (p / 32) * 1024 + ((i >> 4) * 2 + (c >> 4)) * 256 + (i & 15) * 16 + (c & 15);
+                    w_tiles[at] = page[5 + 2 * p];
+                    pair_at[p] = at;
+                }
+                last_pairs[half_w] = npairs;
+            }
+            if (n + 1 < total) {
+                issue_pairs(set ^ 1);  // lands with this tile's row reads (their barriers)
+            }
+            const uint32_t kq = npairs == 0 ? 1 : (npairs + 31) / 32;
+            cbmeta.reserve_back(1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbmeta.get_write_ptr()) = kq;
+            asm volatile("fence" ::: "memory");
+            cbmeta.push_back(1);
+            if constexpr (!WRITER_W) {
+                cbw.push_back(W_PAGES);
+            }
+            if constexpr (EXPERT_WAIT == 1) {
+                if (n == 0) {
+                    noc_semaphore_wait_min(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EXPERT_SEM)), EXPERT_TARGET);
+                }
+            } else if constexpr (EXPERT_WAIT == 2) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EXPERT_SEM)), tile_group + 1);
+            }
+            if constexpr (EXPERT_WAIT != 0) {
+                invalidate_l1_cache();
+            }
+            {
+                DeviceZoneScopedN("CR-ROWS");
+                for (uint32_t b = 0; b < DT / DB; ++b) {
+                    for (uint32_t s = 0; s < S; ++s) {
+                        const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(2 + s), DT * 32 * 2);
+                        for (uint32_t tq = 0; tq < kq; ++tq) {
+                            cbrows.reserve_back(DB);
+                            const uint32_t dst = cbrows.get_write_ptr();
+                            for (uint32_t i = 0; i < 32; ++i) {
+                                const uint32_t p = tq * 32 + i;
+                                if (p < npairs) {
+                                    noc.async_read(
+                                        y_acc,
+                                        CoreLocalMem<uint32_t>(dst + i * BLOCK_BYTES),
+                                        BLOCK_BYTES,
+                                        {.page_id = page[4 + 2 * p] & 0xFFFFFF, .offset_bytes = b * BLOCK_BYTES},
+                                        {});
+                                } else {
+                                    noc_async_read(zero_noc, dst + i * BLOCK_BYTES, BLOCK_BYTES);
+                                }
+                            }
+                            noc.async_read_barrier();
+                            cbrows.push_back(DB);
+                        }
+                    }
+                }
+            }
+            asm volatile("fence" ::: "memory");  // the next tile's pairs landed with the barriers above
+        }
+        return;
     }
     if (PIPE && total > 0) {
         issue_routing(0);

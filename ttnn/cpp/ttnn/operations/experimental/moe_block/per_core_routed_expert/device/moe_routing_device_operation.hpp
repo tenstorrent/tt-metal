@@ -125,6 +125,8 @@ struct MoeRoutingIndexDeviceOperation {
         // the senders' pairs per expert (moe_router_packed_all_gather with index_ranks; the indices then carry each
         // pair's rank): the outputs are merged from these instead of scanned (moe_routing_index_merge.cpp)
         std::optional<Tensor> counts_all = std::nullopt;
+        // written as well when given (combine_pairs_spec): per 32-row tile of the indices, its routed pairs
+        std::optional<Tensor> combine_pairs = std::nullopt;
     };
     using spec_return_value_t = std::
         tuple<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>;
@@ -152,15 +154,23 @@ struct MoeRoutedCombineDeviceOperation {
         tt::tt_metal::MemoryConfig output_memory_config;
         // the reader reads the next token tile's routing while this one's rows are read (MOE_COMBINE_PIPE=1)
         bool pipelined = false;
+        // MOE_COMBINE_OPTS (combine_options(); read when the op is launched, so in the program hash). With
+        // combine_pairs: bit 1 = the weight matrices built on the writer RISC (the reader only reads rows).
+        uint32_t opts = 0;
 
         static constexpr auto attribute_names =
-            std::forward_as_tuple("output_dtype", "output_memory_config", "pipelined");
-        auto attribute_values() const { return std::forward_as_tuple(output_dtype, output_memory_config, pipelined); }
+            std::forward_as_tuple("output_dtype", "output_memory_config", "pipelined", "opts");
+        auto attribute_values() const {
+            return std::forward_as_tuple(output_dtype, output_memory_config, pipelined, opts);
+        }
     };
     struct tensor_args_t {
         std::vector<Tensor> expert_outputs;
         Tensor combine_row_index;
         Tensor weights;
+        // moe_routing_index's pair lists (combine_pairs_spec), written with combine_row_index: the combine takes each
+        // token tile's routed pairs and weights from them instead of scanning combine_row_index and the weights
+        std::optional<Tensor> combine_pairs = std::nullopt;
     };
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
@@ -202,6 +212,17 @@ struct MoePackRowsDeviceOperation {
 // MOE_COMBINE_PIPE=1 (read when the op is launched; an attribute, so in the program hash): the combine's reader reads
 // the next token tile's routing while this tile's rows are read.
 bool combine_pipelined_enabled();
+
+// MOE_COMBINE_OPTS (a bit mask, 0 when unset): see MoeRoutedCombineDeviceOperation::operation_attributes_t::opts.
+uint32_t combine_options();
+constexpr uint32_t COMBINE_OPT_WRITER_W = 2;
+
+// The pair lists moe_routing_index writes for the combine (combine_pairs): per 32-row tile of the indices [..., T, k]
+// (T a multiple of 32, rows flattened) one page of combine_pairs_page_words(k) u32: word 0 the tile's routed pairs n,
+// then from word 4 n entries of two words in token order, then choice order (the order of the combine's sum):
+// (row in the expert outputs | token in the tile << 24, the pair's fp32 weight). Rows < 2^24.
+uint32_t combine_pairs_page_words(uint32_t top_k);
+tt::tt_metal::TensorSpec combine_pairs_spec(const Tensor& indices);
 
 // step_order: instead, the rows are written in the order a ring reduce-scatter of ring_size positions on ring position
 // ring_index consumes them (per ring step, per batch: kernels/combine_order.hpp), and the semaphore is incremented
@@ -270,7 +291,8 @@ ttnn::Tensor moe_routed_combine(
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
-    const tt::tt_metal::MemoryConfig& output_memory_config);
+    const tt::tt_metal::MemoryConfig& output_memory_config,
+    const std::optional<ttnn::Tensor>& combine_pairs = std::nullopt);
 
 std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0, bool first_only = false);
 

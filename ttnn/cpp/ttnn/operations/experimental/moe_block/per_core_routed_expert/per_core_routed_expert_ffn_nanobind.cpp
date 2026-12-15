@@ -309,6 +309,8 @@ void bind_ops(::nanobind::module_& mod) {
             ring_size, experts_per_device: as moe_routing_index.
             counts_all (ttnn.Tensor, optional): moe_router_packed_all_gather's gathered counts (index_ranks; the
                 indices then carry each pair's rank): the same outputs merged from the senders' ranks, no scan.
+            combine_pairs (ttnn.Tensor, optional): moe_combine_pairs_buffer(indices): the per-tile pair lists for
+                the combine ops are written into it too.
 
         Returns:
             Tuple: moe_routing_index's four tensors, then the gathered x.
@@ -330,7 +332,23 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
-        nb::arg("counts_all") = nb::none());
+        nb::arg("counts_all") = nb::none(),
+        nb::arg("combine_pairs") = nb::none());
+
+    ttnn::bind_function<"moe_combine_pairs_buffer", NS>(
+        mod,
+        R"doc(
+        An empty tensor for the routing index's per-tile pair lists (moe_routing_index_all_gather(combine_pairs=)),
+        which the combine ops take (combine_pairs=) in place of scanning combine_row_index and the weights.
+
+        Args:
+            indices (ttnn.Tensor): moe_router_packed's routing as the index takes it (whole tiles per head).
+
+        Returns:
+            ttnn.Tensor: UINT32 ROW_MAJOR, one row per 32 rows of the indices.
+        )doc",
+        &moe_combine_pairs_buffer,
+        nb::arg("indices").noconvert());
 
     ttnn::bind_function<"moe_routed_combine", NS>(
         mod,
@@ -348,6 +366,8 @@ void bind_ops(::nanobind::module_& mod) {
         Keyword Args:
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
             memory_config (ttnn.MemoryConfig, optional): defaults to DRAM interleaved.
+            combine_pairs (ttnn.Tensor, optional): the routing index's pair lists (moe_combine_pairs_buffer), read in
+                place of scanning combine_row_index and the weights (same output).
 
         Returns:
             ttnn.Tensor: TILE (rows of combine_row_index, d).
@@ -358,7 +378,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("weights").noconvert(),
         nb::kw_only(),
         nb::arg("dtype") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("combine_pairs") = nb::none());
 
     ttnn::bind_function<"moe_routed_combine_reduce_scatter", NS>(
         mod,
@@ -389,6 +410,7 @@ void bind_ops(::nanobind::module_& mod) {
                 ttnn.reduce_scatter picks for the size); they take whole grid rows from the combine.
             num_batches (int, optional): batches of rows (default 1: the reduce-scatter starts after the combine).
             dtype (ttnn.DataType, optional): BFLOAT16 (default) or FLOAT32.
+            combine_pairs (ttnn.Tensor, optional): as moe_routed_combine.
 
         Returns:
             ttnn.Tensor: TILE (num_batches, 1, T / ring, d), this device's part of the reduced rows.
@@ -407,7 +429,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("dtype") = nb::none(),
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
-        nb::arg("num_buffers_per_channel") = nb::none());
+        nb::arg("num_buffers_per_channel") = nb::none(),
+        nb::arg("combine_pairs") = nb::none());
 
     ttnn::bind_function<"moe_experts_combine_reduce_scatter", NS>(
         mod,
@@ -428,6 +451,7 @@ void bind_ops(::nanobind::module_& mod) {
             expert_rows (int, optional): grid rows of the experts (default 0: all but the last two).
             expert_wait (int, optional): 1 (default): the combine starts once every expert core is done; 2: per
                 group of rows the experts report finished.
+            combine_pairs (ttnn.Tensor, optional): as moe_routed_combine.
 
         Returns:
             ttnn.Tensor: as moe_routed_combine_reduce_scatter.
@@ -457,7 +481,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("dtype") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("expert_rows") = 0,
-        nb::arg("expert_wait") = 1);
+        nb::arg("expert_wait") = 1,
+        nb::arg("combine_pairs") = nb::none());
 }
 
 }  // namespace

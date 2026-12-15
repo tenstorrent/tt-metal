@@ -313,7 +313,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    const std::optional<ttnn::operations::experimental::moe_block::per_core_routed_expert::ExpertsBeside>& experts) {
+    const std::optional<ttnn::operations::experimental::moe_block::per_core_routed_expert::ExpertsBeside>& experts,
+    const std::optional<ttnn::Tensor>& combine_pairs) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutedCombineReduceScatterDeviceOperation;
     auto* device = combine_row_index.device();
@@ -323,7 +324,11 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const uint32_t ring_size = ::ttnn::ccl::get_topological_dimension(combine_row_index, cluster_axis);
     const auto sub_device_id = device->get_sub_device_ids().at(0);
     Op::operation_attributes_t op{
-        .combine = {.output_dtype = output_dtype, .output_memory_config = dram, .pipelined = pc::combine_pipelined_enabled()},
+        .combine =
+            {.output_dtype = output_dtype,
+             .output_memory_config = dram,
+             .pipelined = pc::combine_pipelined_enabled(),
+             .opts = pc::combine_options()},
         .reduce_scatter =
             ttnn::experimental::prim::ReduceScatterMinimalAsyncParams{
                 /*dim=*/2,
@@ -345,6 +350,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
                 device->get_view().get_fabric_node_ids()},
         .num_batches = num_batches};
     Op::tensor_args_t t{.expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights};
+    t.combine_pairs = combine_pairs;
     if (experts.has_value()) {
         const auto& e = experts->inputs;
         op.experts = experts->params;
