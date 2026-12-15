@@ -428,8 +428,10 @@ inline void reduce_col_tile() {
  *
  * Each of the 8 columns holds a partial total, but the columns are independent lanes and
  * SFPSHFT2's rotate is the only way to move a value between them. So: rotate a copy by 4 and fold,
- * then by 2, then by 1. After three stages every column holds the total of all eight, so the store
- * that follows is correct whichever lane the packer reads.
+ * then by 2, then by 1. After three stages every column has folded in all eight partials, and
+ * column 0 (lane 0) is the one the row result is read from. The lanes need not agree: a
+ * floating-point MAX/MIN keeps a NaN that is already in DST (see reduce_combine), so a lane whose
+ * partial is NaN keeps it while lane 0 can end finite. Only lane 0 carries the result.
  *
  * @tparam POOL_TYPE: Reduction operator, values = <SUM/AVG/MAX/MIN>
  * @tparam IS_INT: Whether operands are integers
