@@ -104,7 +104,7 @@ public:
         return instance < planner_instances ? int32_t(instance) : -1;
     }
     CoreCoord first_planner_core() const { return planner_cores[instance_core(0)]; }
-    uint32_t router_row_tiles = 0, router_k_tiles = 0, expert_tiles = 0, top_k = 0, router_cores_per_link = 1;
+    uint32_t router_row_tiles = 0, router_k_tiles = 0, expert_tiles = 0, top_k = 0;
     // router iterations (HeadLayout.router_iterations): the router stage over router_row_tiles_per_iteration =
     // router_row_tiles / router_iterations of my owned row tiles at a time, one router core each
     uint32_t router_iterations = 1, router_row_tiles_per_iteration = 0;
@@ -239,7 +239,10 @@ public:
     std::vector<uint32_t> ranks(const Coord& coord) const;
     std::vector<uint32_t> tables(const Coord& coord) const;
     // ---- the router cores ----
-    std::vector<uint32_t> port_layout(uint32_t link, uint32_t bank = 0) const;
+    RouterLogitsLayout logits_layout(uint32_t destinations) const {
+        return {router_row_tiles_per_iteration, gather_links, destinations};
+    }
+    bool sends_logits(uint32_t link) const { return link < router_row_tiles_per_iteration; }
     // logits_first: the ports send the logits ahead of the x gather (meshes of up to 8 chips: x first only
     // with one router iteration - with several, every iteration's logits wait behind the whole gather's sends and the
     // matmul cores' router phase stalls; traced head, x first vs logits first: M3 2x4 5120 (4 iterations) 1179 vs

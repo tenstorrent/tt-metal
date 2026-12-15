@@ -275,17 +275,12 @@ std::vector<Args> ChipProgram::engine_destinations() const {
                 router_partial_block(owner, model.tp_size, bank) * model.expert_tiles * kFp32TileBytes);
             row_destinations.push_back(local_logit_counters + bank * kFlagBytes);
         } else {
-            const uint32_t link = (bank * model.router_row_tiles_per_iteration + router_core) % model.gather_links;
-            const auto router_core_indices = model.port_layout(link, bank);
             const XDirection direction = model.direction_toward(position, owner);
-            const auto direction_destinations = model.destinations(position, direction);
-            const uint32_t sub_block =
-                bank * u32(direction_destinations.size() * model.port_layout(link).size()) +
-                u32(std::find(direction_destinations.begin(), direction_destinations.end(), owner) -
-                    direction_destinations.begin()) *
-                    u32(router_core_indices.size()) +
-                u32(std::find(router_core_indices.begin(), router_core_indices.end(), router_core) -
-                    router_core_indices.begin());
+            const auto destinations = model.destinations(position, direction);
+            const uint32_t unit =
+                u32(std::find(destinations.begin(), destinations.end(), owner) - destinations.begin());
+            const auto [link, sub_block] =
+                model.logits_layout(u32(destinations.size())).port_slot(bank, unit, router_core);
             const auto& target_core = port_virtual_cores.at({direction, link});
             row_destinations.push_back(noc_xy_word(target_core));
             row_destinations.push_back(arena_base + sub_block * model.expert_tiles * kFp32TileBytes);

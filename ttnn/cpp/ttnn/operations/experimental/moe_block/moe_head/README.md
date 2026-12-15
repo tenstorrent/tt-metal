@@ -158,6 +158,12 @@ directly into a credited receiver slot. Router and shared-expert weights use the
 The sender links each payload to a ready signal and waits for its own copy of the signal before reusing
 the source word. The receivers acknowledge slot reuse separately.
 
+For each direction, the host stripes FP32 router partials across links in bank, destination and router
+core order. It visits the farthest destination first and continues the stripe across destinations. With
+five router cores, two destinations and two links, each link sends five partials instead of six on one
+and four on the other. The stripe uses at most one link per router core so each destination uses the
+same links for data and credits. The port reads the destination and remote core from one word per slot.
+
 The router, gate/up projections and H gather share the row multicast flags. For a reused X slot, each
 receiver reserves buffer space and credits the step owner. The owner waits for the whole row and resets
 its counter before sending the payload and its linked ready signal. Each receiver clears the signal

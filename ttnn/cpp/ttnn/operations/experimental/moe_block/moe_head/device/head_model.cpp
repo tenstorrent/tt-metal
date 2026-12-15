@@ -178,16 +178,6 @@ std::vector<uint32_t> HeadModel::tables(const Coord& coord) const {
     return out;
 }
 
-std::vector<uint32_t> HeadModel::port_layout(uint32_t link, uint32_t bank) const {
-    std::vector<uint32_t> out;
-    for (uint32_t j = 0; j < router_cores.size(); ++j) {
-        if ((bank * router_cores.size() + j) % gather_links == link) {
-            out.push_back(j);
-        }
-    }
-    return out;
-}
-
 std::vector<uint32_t> HeadModel::destinations(uint32_t from, XDirection direction) const {
     std::vector<uint32_t> targets;
     for (uint32_t to = 0; to < tp_size; ++to) {
@@ -561,10 +551,6 @@ std::shared_ptr<const HeadModel> make_head_model(
     // (the logits words: past both hand-off arrays and the latent's gap, kFlagWords aligned - head_program_common.hpp)
     const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
     model.logits_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
-    // (a port's logits sub-block words: a destination a direction x the link's router cores - head_gather_program.cpp
-    // checks the bound; every flag is a persistent word on the port cores, so no more than that)
-    model.port_words = std::max<uint32_t>(1, (tp_size - 1) * u32(ceil_div(router_cores_needed, model.gather_links)));
-
     // the router cores
     model.router_row_tiles = shape.rows / 32 / tp_size;
     TT_FATAL(
@@ -590,10 +576,11 @@ std::shared_ptr<const HeadModel> make_head_model(
             "moe_head: router cores need {} B of the arena's {}",
             model.router_bytes,
             model.arena_bytes);
-        model.router_cores_per_link = u32(ceil_div(model.router_cores.size(), model.gather_links));
-        model.logits_partials_bytes =
-            int64_t(tp_size - 1) * model.router_cores_per_link * model.expert_tiles * kFp32TileBytes;
     }
+    // Link zero carries the largest stripe. Reserve space for the busiest direction.
+    const auto logits = model.logits_layout(max_direction_destinations(tp_size, model.ring));
+    model.port_words = std::max(1u, logits.slots(0, 1));
+    model.logits_partials_bytes = int64_t(logits.slots(0, 1)) * model.expert_tiles * kFp32TileBytes;
 
     // the routing exchange
     model.tokens_per_chip = shape.rows / tp_size;
@@ -670,14 +657,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     // A single gate/up pass has little weight traffic left to overlap with the second send.
     if (sizing.gate_up_passes > 1 && model.router_iterations == 2 && sizing.row_chunks == model.router_iterations &&
         tp_size >= 3 && model.router_cores.size() >= model.gather_links && sizing.router_out_deferred) {
-        uint32_t max_targets = 0;
-        for (uint32_t source = 0; source < tp_size; ++source) {
-            for (auto direction : {XDirection::Forward, XDirection::Backward}) {
-                max_targets = std::max(max_targets, u32(model.destinations(source, direction).size()));
-            }
-        }
-        const uint32_t slots =
-            max_targets * u32(ceil_div(model.router_cores.size() * model.router_iterations, model.gather_links));
+        const uint32_t slots = logits.slots(0, model.router_iterations);
         const int64_t bytes = int64_t(slots) * model.expert_tiles * kFp32TileBytes;
         if (align_to_64(bytes + routing_bytes) + model.x_gather_cb_bytes <= model.arena_bytes) {
             model.buffered_logits = true;

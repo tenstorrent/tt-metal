@@ -66,8 +66,6 @@ Cells router_cells(const HeadShape& shape, uint32_t engine_rows, uint32_t engine
     return Cells::None;
 }
 
-uint32_t latent_destinations(uint32_t tp_size, bool ring) { return ring && tp_size > 2 ? tp_size / 2 : tp_size - 1; }
-
 int64_t region_of(const Regions& regions, const std::string& name) {
     for (const auto& [region_name, bytes] : regions) {
         if (region_name == name) {
@@ -99,7 +97,7 @@ std::string cores_check(
         return "packet headers: none left for the port's packet group (" + to_text(kHeaders) + " a RISC)";
     }
     if (shape.latent) {
-        const uint32_t num_destinations = latent_destinations(tp_size, ring);
+        const uint32_t num_destinations = max_direction_destinations(tp_size, ring);
         constexpr uint32_t kMaxLatentDestinations = moe_head_port_headers::kMaxLatentDestinations;  // (3)
         if (num_destinations > kMaxLatentDestinations) {
             return "latent all-to-all: " + to_text(num_destinations) + " destination blocks a port > " +
@@ -142,8 +140,8 @@ std::string cores_check(
     if (router_bytes > arena) {
         return "router cores: " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) + " KB";
     }
-    const int64_t router_cores_per_link = ceil_div(num_router_cores, links);
-    const int64_t logits_partials_bytes = int64_t(tp_size - 1) * router_cores_per_link * expert_tiles * kFp32TileBytes;
+    const RouterLogitsLayout logits{num_router_cores, links, max_direction_destinations(tp_size, ring)};
+    const int64_t logits_partials_bytes = int64_t(logits.slots(0, 1)) * expert_tiles * kFp32TileBytes;
     if (logits_partials_bytes > arena_cap) {
         return "the ports' logits sub-blocks: " + kilobytes(logits_partials_bytes) + " KB > the arena's " +
                kilobytes(arena_cap) + " KB";
@@ -388,7 +386,7 @@ using namespace head_plan_detail;
 
 uint32_t port_group(const HeadShape& shape) {
     const uint32_t others = moe_head_port_headers::headers_besides_group(
-        shape.latent ? latent_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
+        shape.latent ? max_direction_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
     return kHeaders > others ? std::min(kMaxPortGroup, kHeaders - others) : 0;
 }
 

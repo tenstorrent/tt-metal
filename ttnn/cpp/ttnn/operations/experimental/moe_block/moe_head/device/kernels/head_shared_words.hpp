@@ -144,6 +144,7 @@ inline constexpr Field kNocXyX{0, 16}, kNocXyY{kNocXyX.end(), 16};
 // (a chip a port tells "started": its fabric chip id | its mesh id << 16)
 inline constexpr Field kFabricChipId{0, 16}, kFabricMeshId{kFabricChipId.end(), 16};
 // (a logits unit, an owner chip of my direction: its fabric chip id | my slot in its arrival zone << 16)
+inline constexpr Field kLogitsDestination{kNocY.end(), 16};
 inline constexpr Field kLogitsUnitChipId{0, 16}, kLogitsUnitSlot{kLogitsUnitChipId.end(), 16};
 // (a latent unit, a destination chip of my direction: its block | my slot in its LATZ << 8 | its fabric chip id << 16)
 inline constexpr Field kLatentUnitBlock{0, 8}, kLatentUnitZoneSlot{kLatentUnitBlock.end(), 8},

@@ -221,8 +221,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         uint32_t num_active_ports = 0;  // (the ports that relay logits: each counts an iteration's sub-blocks sent)
         for (const auto& [direction, link, core] : model.chip(coord).ports) {
             num_active_ports += model.chip(coord).gather_ring.peer(direction) &&
-                                        !model.destinations(position, direction).empty() &&
-                                        !model.port_layout(link).empty()
+                                        !model.destinations(position, direction).empty() && model.sends_logits(link)
                                     ? 1
                                     : 0;
         }

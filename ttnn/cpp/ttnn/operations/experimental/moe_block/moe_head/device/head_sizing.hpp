@@ -34,6 +34,33 @@ inline int64_t ceil_div(int64_t value, int64_t divisor) { return (value + diviso
 inline int64_t positive_modulo(int64_t value, int64_t modulus) { return ((value % modulus) + modulus) % modulus; }
 }  // namespace head_math
 
+// At most half a ring, or all other ranks on a line, share one direction.
+inline uint32_t max_direction_destinations(uint32_t tp_size, bool ring) {
+    return ring && tp_size > 2 ? tp_size / 2 : tp_size - 1;
+}
+
+// Stripe the sequence [iteration bank][destination][router core] across links.
+// Each destination uses the same active links for its ready and credit signals.
+struct RouterLogitsLayout {
+    uint32_t cores;
+    uint32_t links;
+    uint32_t destinations;
+
+    uint32_t active_links() const { return std::min(links, cores); }
+    uint32_t slots(uint32_t link, uint32_t banks) const {
+        const uint32_t rows = banks * destinations * cores;
+        return link < active_links() && link < rows ? 1 + (rows - 1 - link) / active_links() : 0;
+    }
+    std::pair<uint32_t, uint32_t> port_slot(uint32_t bank, uint32_t destination, uint32_t core) const {
+        const uint32_t row = (bank * destinations + destination) * cores + core;
+        return {row % active_links(), row / active_links()};
+    }
+    std::pair<uint32_t, uint32_t> destination_core(uint32_t link, uint32_t slot) const {
+        const uint32_t row = slot * active_links() + link;
+        return {(row / cores) % destinations, row % cores};
+    }
+};
+
 // A requirement of the build failed (what(): which one, with its numbers).
 struct SizingError : std::runtime_error {
     using std::runtime_error::runtime_error;

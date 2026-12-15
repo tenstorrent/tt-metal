@@ -242,7 +242,6 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
         return out;
     }
     const auto destination_positions = model.destinations(position, direction);
-    const auto router_core_indices = model.port_layout(link);
     Args out = {u32(destination_positions.size())};
     for (uint32_t destination : destination_positions) {
         const auto destination_node = model.node(model.coord_of_position(coord, destination));
@@ -251,23 +250,20 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
             port_words::kLogitsUnitSlot.pack(position < destination ? position : position - 1));
         out.push_back(u32(*destination_node.mesh_id));
     }
-    auto all_cores = router_core_indices;
-    if (model.buffered_logits) {
-        const auto next = model.port_layout(link, 1);
-        all_cores.insert(all_cores.end(), next.begin(), next.end());
-    }
-    out.push_back(u32(all_cores.size()));
-    for (uint32_t router_core : all_cores) {
-        const auto router_virtual_core = model.virtual_core(model.router_cores[router_core]);
-        out.push_back(noc_word(router_virtual_core));
+    // Invert engine_destinations: the local slot index selects both the
+    // destination chip and its router core. A second bank continues the stripe.
+    const auto layout = model.logits_layout(u32(destination_positions.size()));
+    const uint32_t slots = layout.slots(link, model.buffered_logits ? model.router_iterations : 1);
+    out.push_back(slots);
+    for (uint32_t slot = 0; slot < slots; ++slot) {
+        const auto [unit, router_core] = layout.destination_core(link, slot);
+        const auto core = model.virtual_core(model.router_cores[router_core]);
+        out.push_back(noc_word(core) | port_words::kLogitsDestination.pack(unit));
     }
     // logits packet = the fabric payload rounded down to 64 B (router_fabric_sends.hpp splits sub-blocks by bytes)
     const uint32_t packet_bytes = u32(model.max_payload_bytes);
     TT_FATAL(packet_bytes > 0, "moe_head: fabric payload {} B", model.payload);
-    TT_FATAL(
-        destination_positions.size() * all_cores.size() <= model.port_words,
-        "moe_head: the port's sub-block words: {} a port",
-        model.port_words);
+    TT_FATAL(slots <= model.port_words, "moe_head: the port's sub-block words: {} a port", model.port_words);
     for (const Arg& value : std::initializer_list<Arg>{
              arena_base,
              mailbox + 4 * model.logits_words_offset,
@@ -276,7 +272,7 @@ Args ChipProgram::port_block(XDirection direction, uint32_t link) const {
              model.expert_tiles,
              packet_bytes,
              model.expert_tiles,
-             u32(router_core_indices.size())}) {
+             layout.slots(link, 1)}) {
         out.push_back(value);
     }
     add(out, iteration_args);
@@ -288,12 +284,11 @@ Args ChipProgram::logits_block(XDirection direction, uint32_t link) const {
     if (!model.chip(coord).gather_ring.peer(direction)) {
         return Args{0u, 0u, 0u};
     }
-    const auto router_core_indices = model.port_layout(link);
-    const uint32_t need = router_core_indices.empty() ? 0 : u32(model.destinations(position, direction).size());
+    const uint32_t need = !model.sends_logits(link) ? 0 : u32(model.destinations(position, direction).size());
     std::vector<uint32_t> sends;
     for (uint32_t peer_position = 0; peer_position < model.tp_size; ++peer_position) {
         if (peer_position == position || model.direction_toward(position, peer_position) != direction ||
-            router_core_indices.empty()) {
+            !model.sends_logits(link)) {
             continue;
         }
         const Coord peer_coord = model.coord_of_position(coord, peer_position);
