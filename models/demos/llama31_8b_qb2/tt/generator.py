@@ -238,9 +238,10 @@ class LlamaGenerator:
             raise ValueError("Argmax comparison must be semantically greedy")
         # The TT kernel multiplies logits by temp. Match the common sampling
         # formatter: public temperature T therefore binds inverse temperature.
-        self.sampler.reset_params(
-            k=k, p=p, temp=temp.reciprocal(), min_p=None if min_p is None else rows(min_p, torch.float32).tolist()
-        )
+        if min_p is not None:
+            min_p = rows(min_p, torch.float32).tolist()
+            min_p[self.max_batch_size :] = [0.0] * (32 - self.max_batch_size)
+        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal(), min_p=min_p)
         wide = self.sampler.ttnn_sampler
         if wide is not None:
             if seed is None:
