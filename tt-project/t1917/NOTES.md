@@ -887,3 +887,25 @@ State at 10:55 PST:
   new plan), the `update:` ack (10:53 PST).
 - The sheet `$P/sheet-lxr-fl.jpg` already has the third column (half precision): no rebuild.
 - `watchd26-1917.sh` (watcher for the d26 run) ended with 3 when the render was paused: not in use now.
+
+### Run 7674, hand-off state (about 11:00 PST): EXACT NEXT STEP
+
+- Sent 10:54 PST to ltx-rt-mac (thread e507442db34a726d): the correctness item with every row in hand, three notes
+  f669e1414fc384c1 (lxr-fl), ee3a6443625b40ac (fl107, names the bar to come), c24597dd47752f64 (fl243, ErosMax stream,
+  the lost device files). Texts: `$P/note-item{1,2,3}.txt`. `$P/ROWS.md` is at the state of 11:00 PST; the two open cells
+  carry the markers `<!--R4H_FORWARD4-->` and `<!--R4H_FINAL-->`.
+- Waiting for the coordinator's spec update that passes on Quad's free note for yyz2-c31u02. Nothing of mine runs on any
+  box. When the update is there:
+  1. `FREE_NOTE="<id or time of the passed-on note>" bash tt-project/t1917/restart-c31.sh` (dry run 10:57 PST: no render
+     of ours on the box, 3 saved forwards, block state sha256 equal). It starts remote detach `t1917-r4-bf16c`; the log
+     should say "goes on after block 40 from block-ckpt.pt". 10 blocks at about 325 s = about 55 min.
+  2. `ttp detach --step none --idle-ok "waits on the CPU run on yyz2-c31u02" t1917-watchc31 -- bash tt-project/t1917/watchc31-1917.sh`
+     (pulls forward03.pt and final-latent-video.pt, compares on the project host, posts both rows to the coordinator and
+     to ltx-rt-mac, records progress on o942).
+  3. One `ROWS t1917` note with the start time and the row time; hand off `waiting` on the watcher's rc
+     (`ttp detach --check <run dir>/t1917-watchc31.rc`).
+  4. When the rows are in: fill the two marked cells of `$P/ROWS.md` (forward 4: "PCC / rel RMS (spans); input ...";
+     final latent), the reading's fl107 bullet (last step and final latent against the bar), then hand off `done`.
+- No free note by 13:30 PST, or the restart fails: a `ROWS t1917` note with the new time (from block 40 about 55 min
+  after the start; from the forward-3 state alone 50 blocks, about 4.5 h).
+- The probe of the wait: `bash tt-project/t1917/wake1917f.sh` (passes at 13:30 PST 12-15; starts nothing).
