@@ -162,6 +162,7 @@ def test_exact_agmm_row_of_a_tall_output_keeps_the_grid_untransposed(exact_shape
         )
     finally:
         del matmul.agmm_shape_configs[(N, K, M, 4)]
+        matmul._clear_config_caches()
     assert ((grid.x, grid.y), _blocks(config), workers) == ((8, 5), (2, 3, 4, 1, 2), 3)
 
 
@@ -176,6 +177,7 @@ def test_exact_agmm_row_applies_only_at_link_counts_its_senders_split_into(exact
         )
     finally:
         del matmul.agmm_shape_configs[(N, K, M, 4)]
+        matmul._clear_config_caches()
     assert ((grid.x, grid.y) == (7, 9)) == row_used
     assert math.ceil(grid.y / workers) == num_links
 
@@ -196,5 +198,6 @@ def test_exact_agmm_row_outside_the_worker_grid_is_not_used(exact_shape, full_gr
         )
     finally:
         del matmul.agmm_shape_configs[(M, K, N, 4)]
+        matmul._clear_config_caches()
     limit = matmul.agmm_worker_grid(ttnn.CoreCoord(*full_grid), transposed)
     assert (grid.x, grid.y) != (12, 9) and grid.x <= limit.x and grid.y <= limit.y
