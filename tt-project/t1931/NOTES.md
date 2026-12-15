@@ -154,3 +154,23 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
   `bin/fasth3-box-hours add yyz2-d30u08 1931 <seconds> <what>`.
 - Dry run of the watcher against a local folder (WATCH1931_TEST=1 WATCH1931_T=<fake box> WATCH1931_F=<folder>):
   the resume from a cut file and the changed-file path both pass. read1931.sh tried on a made-up folder.
+
+## Run 7647, the read of job two (broker job 494) - DONE
+
+- The watcher caught a route window at 04:19 PST 12-15: 10 files whole and sha256-checked by 04:19:40 PST, the
+  kit's collect ran (RC 0 SECONDS 206), its commit is d81d0d5ca0bf. Local copy: `fetch-two/`.
+- Job 494 on yyz2-d30u08: 00:53-00:57 PST 12-15, 206 s, code 0. Base LightX2V, voice + first + last, seed 42,
+  243 frames, 1344x768, the serving project's 2+2 keys. Arm off: t_factor 1; arm on: t_factor 8. Stage lines of
+  both arms: "low-res first stage: 2 of 2 forwards at latent 32x56", "learned latent upscale to 84x48",
+  "refine pass: 2 forwards from sigma 0.861". The 2+2 case was hit.
+- Result: off against on 36 of 36 kept rows equal by sha256 (enc.audio 2, enc.out 2, lowres.in 3, main.in 6,
+  main.out 6, handoff.in 2, upscale 2, handoff.out 1, lowres.out 2, refine.in 4, refine.out 2, deca 2, decv 2);
+  frames sha bbea6cafdb1121f8 and sound sha 946adf7a6c3596c9 the same in both arms; 79 of 79 device points
+  (points-off.jsonl against points-on.jsonl: name, shape, per-chip hash on 32 chips) equal. The job skipped the
+  repeat arm off2 by its own rule (the off and on clips are byte-equal).
+- Answer: (a) the rows of the one encode_references call are equal, low-res copies included; (b) the runs never
+  differ. No fault in the tree found; no fix task. ErosMax, Mystic: not run (by order).
+- Sent: the ROWS note, the reply to the serving project's note 2e9756c7506b4bea (our note 6cb9904ab77fd7a2).
+- The clip wall seconds in the clip rows (44.8 s off, 54.0 s on) are first clips of cold processes under a host
+  load of 29-32: not a timing.
+- Nothing is left to do in this task.

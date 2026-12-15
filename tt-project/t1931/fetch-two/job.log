@@ -1,0 +1,75 @@
+job1931b tree c43101b15110 build build-91b739f8f40b arms off,on,off2 req voice mesh serving model lx left 540 s load 29.16
+=== arm off rc 0 after 96 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/run-off-1215-005808.log
+--- first error lines
+--- rows
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": false, "shard_key": "0", "load_s": 28.2}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.audio.in", "shape": [2, 1, 483200], "sha": "88f5e98b2c6c2b51", "mean": -0.0008586543845012784, "absmax": 0.502166748046875}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.audio.out", "shape": [2, 32, 604], "sha": "378f240390b45ff2", "mean": 0.021503310650587082, "absmax": 4.799014091491699}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.out.0", "shape": [2912, 96], "sha": "3ca2aed96f2f5178", "mean": 0.027468016371130943, "absmax": 4.307124137878418}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.out.1", "shape": [510, 32], "sha": "3ecedce776b457fc", "mean": 0.006557715591043234, "absmax": 2.0095067024230957}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.3", "shape": [74592, 96], "sha": "30635cbfc6451915", "mean": 0.0007839075988158584, "absmax": 5.242626667022705}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.4", "shape": [1320, 32], "sha": "711dc9e00baae553", "mean": 0.0019446887308731675, "absmax": 4.363341331481934}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.14", "shape": [896, 96], "sha": "9569e62e10d5c1d9", "mean": 0.01388196274638176, "absmax": 4.011825084686279}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.in.3", "shape": [33152, 96], "sha": "95209a07df2669ba", "mean": 0.00019428074301686138, "absmax": 5.4997239112854}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.in.4", "shape": [1320, 32], "sha": "711dc9e00baae553", "mean": 0.0019446887308731675, "absmax": 4.363341331481934}
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 420, "pc_after": 421, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projec
+T1908 ROW {"arm": "off", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.out.0", "shape": [33152, 96], "sha": "4bd1912a4ce04198", "mean": 0.061029255390167236, "absmax": 6.127248287200928}
+--- t_factor
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1614 - building the audio encoder (ref2va reference soundtracks, t_factor=1)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0: 159 tensors split (7718 MiB per chip,
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.14 s), 224 plain, 0 failed
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc: 13 tensors split (202 MiB per chip, 0.25 s), 153 plain, 0 failed
+=================== 1 passed, 3 warnings in 82.32s (0:01:22) ===================
+--- kernels
+JIT cache stats off: 2559/2562 hits (99.9%) [2559 cached, 15009 build-once dedup, 0 merged artifacts, 0 merged genfiles]
+--- last 12 lines
+0.27s teardown ::test_t1908[blackhole-4x8_serving]
+=========================== short test summary info ============================
+PASSED ../../t1925/tree-c43101b15110::test_t1908[blackhole-4x8_serving]
+=================== 1 passed, 3 warnings in 82.32s (0:01:22) ===================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-15 08:59:40.933 | info     |    BuildKernels | JIT cache stats: 2559/2562 hits (99.9%) [2559 cached, 15009 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-15 08:59:40.933 | info     |    BuildKernels | JIT telemetry: 41 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-15 08:59:41.227 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-12-15 08:59:41.227 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+2026-12-15 08:59:44.066 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+2026-12-15 08:59:44.067 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+2026-12-15 08:59:44.067 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+=== arm on rc 0 after 109 s (share 444 s) log /mnt/raid/smarton/fasth3-d30u08/t1931/out/two/run-on-1215-005944.log
+--- first error lines
+--- rows
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": true, "shard_key": null, "load_s": 28.8}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.audio.in", "shape": [2, 1, 483200], "sha": "88f5e98b2c6c2b51", "mean": -0.0008586543845012784, "absmax": 0.502166748046875}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.audio.out", "shape": [2, 32, 604], "sha": "378f240390b45ff2", "mean": 0.021503310650587082, "absmax": 4.799014091491699}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.out.0", "shape": [2912, 96], "sha": "3ca2aed96f2f5178", "mean": 0.027468016371130943, "absmax": 4.307124137878418}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "enc.out.1", "shape": [510, 32], "sha": "3ecedce776b457fc", "mean": 0.006557715591043234, "absmax": 2.0095067024230957}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.3", "shape": [74592, 96], "sha": "30635cbfc6451915", "mean": 0.0007839075988158584, "absmax": 5.242626667022705}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.4", "shape": [1320, 32], "sha": "711dc9e00baae553", "mean": 0.0019446887308731675, "absmax": 4.363341331481934}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "lowres.in.14", "shape": [896, 96], "sha": "9569e62e10d5c1d9", "mean": 0.01388196274638176, "absmax": 4.011825084686279}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.in.3", "shape": [33152, 96], "sha": "95209a07df2669ba", "mean": 0.00019428074301686138, "absmax": 5.4997239112854}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.in.4", "shape": [1320, 32], "sha": "711dc9e00baae553", "mean": 0.0019446887308731675, "absmax": 4.363341331481934}
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 468, "pc_after": 469, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "project
+T1908 ROW {"arm": "on", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "t1931", "name": "main.out.0", "shape": [33152, 96], "sha": "4bd1912a4ce04198", "mean": 0.061029255390167236, "absmax": 6.127248287200928}
+--- t_factor
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1614 - building the audio encoder (ref2va reference soundtracks, t_factor=8)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16_e470d3043fb3_x1.0: 159 tensors split (7718 MiB per chip,
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.61 s), 224 plain, 0 failed
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc: 13 tensors split (202 MiB per chip, 0.34 s), 153 plain, 0 failed
+=================== 1 passed, 3 warnings in 92.78s (0:01:32) ===================
+--- kernels
+JIT cache stats on: 2565/2565 hits (100.0%) [2565 cached, 17704 build-once dedup, 0 merged artifacts, 0 merged genfiles]
+--- last 12 lines
+0.39s teardown ::test_t1908[blackhole-4x8_serving]
+=========================== short test summary info ============================
+PASSED ../../t1925/tree-c43101b15110::test_t1908[blackhole-4x8_serving]
+=================== 1 passed, 3 warnings in 92.78s (0:01:32) ===================
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute
+2026-12-15 09:01:30.000 | info     |    BuildKernels | JIT cache stats: 2565/2565 hits (100.0%) [2565 cached, 17704 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)
+2026-12-15 09:01:30.000 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:599)
+2026-12-15 09:01:30.397 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:628)
+2026-12-15 09:01:30.397 | info     |             UMD | Closing devices in cluster (cluster.cpp:1599)
+2026-12-15 09:01:33.175 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1609)
+2026-12-15 09:01:33.176 | info     |             UMD | Cluster destructor started. (cluster.cpp:1290)
+2026-12-15 09:01:33.176 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1303)
+job1931b: the off and on clips are byte-equal; the repeat arm off2 is not needed
+job1931b ends after 205 s load 31.96
