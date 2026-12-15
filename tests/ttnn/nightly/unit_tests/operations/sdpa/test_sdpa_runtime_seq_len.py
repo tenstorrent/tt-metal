@@ -14,7 +14,7 @@ Q heads.
 """
 
 import os
-import random
+import secrets
 from pathlib import Path
 
 import pytest
@@ -88,13 +88,15 @@ def _run(
     # The JIT cache keeps binaries on disk across runs and commits, so a kernel
     # that an earlier run compiled per length would add no binary here. The
     # scale is a compile-time arg of the compute kernel, so the test draws one
-    # of about a million scales, which no earlier run has likely built: its
+    # of about 700,000 scales, which no earlier run has likely built: its
     # compute binary is then in this process's build directory, and no length
-    # may add a binary there. That proves that the compute kernel doesn't
-    # compile per length. The reader and writer don't take the scale, so for
-    # them the check holds only where an earlier run hasn't built their
-    # binaries. Nothing in the cache is removed.
-    scale = d**-0.5 * (1 + random.getrandbits(20) / 2**24)
+    # may add one there. That proves that the compute kernel doesn't compile
+    # per length. The draw uses secrets, since tests seed the random module.
+    # The reader and writer don't take the scale, so for them the check holds
+    # only where an earlier run hasn't built their binaries, and only at a
+    # length that adds no program: a new Q buffer factor changes the reader's
+    # compile args. Nothing in the cache is removed.
+    scale = d**-0.5 * (1 + secrets.randbits(20) / 2**24)
     before = _sdpa_kernel_builds()
     sdpa(*inputs(*lengths[0]), scale)
     new = {p for p in _sdpa_kernel_builds() - before if p.parent.name == "sdpa"}
@@ -116,7 +118,10 @@ def _run(
         added = device.num_program_cache_entries() - entries
         assert added == (0 if q_buffer_factor(sq) in q_buffer_factors else 1), f"Sq {sq}, Sk {sk}: {added} programs"
         q_buffer_factors.add(q_buffer_factor(sq))
-        assert builds_here() == builds, f"Sq {sq}, Sk {sk} compiled new SDPA kernels"
+        added_builds = builds_here() - builds
+        if added:
+            added_builds = {p for p in added_builds if p.parent.name == "sdpa"}
+        assert not added_builds, f"Sq {sq}, Sk {sk} compiled new SDPA kernels: {added_builds}"
 
         got = ttnn.to_torch(out)[:, :, :sq, :]
         rep = nh // nkv
