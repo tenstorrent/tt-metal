@@ -30,7 +30,7 @@ models/demos/audio/cohere_transcribe_2/
 +-- serving/
     +-- install_serving.sh     # installs vLLM, vLLM-Omni and the plugin into python_env
     +-- vllm-0.32.0.patch
-    +-- vllm-omni-01-qwen3-asr-backport.patch
+    +-- vllm-omni-01-host-frontend-route.patch
     +-- vllm-omni-02-cohere-transcribe.patch
     +-- vllm-overrides.txt
 ```

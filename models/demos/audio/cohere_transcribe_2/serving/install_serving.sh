@@ -73,7 +73,7 @@ step_serving() {
     # pipeline lookup loads the general plugins first, so that an out-of-tree
     # pipeline (the plugin's cohere_asr_v2) is found.
     # 02: the changes made for Cohere Transcribe 2 serving throughput.
-    patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-01-qwen3-asr-backport.patch"
+    patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-01-host-frontend-route.patch"
     patch -p1 -d "$SERVING_DIR/vllm-omni" < "$HERE/vllm-omni-02-cohere-transcribe.patch"
   fi
   du -sh "$SERVING_DIR/vllm" "$SERVING_DIR/vllm-omni"
