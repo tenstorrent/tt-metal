@@ -369,3 +369,44 @@ def test_as_tensor_shape_mismatch_keeps_cache_without_repair(tmp_path, expect_er
             ttnn.as_tensor(torch.rand(3, 7), **kwargs)
 
     assert cache_path.read_bytes() == original
+
+
+def test_as_tensor_cache_hit_keeps_file_when_preprocess_changes_shape(tmp_path):
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        preprocess=lambda tensor: tensor.T.contiguous(),
+        cache_file_name=tmp_path / "cache_file",
+    )
+    source = torch.rand(7, 3)
+    ttnn.as_tensor(source, **kwargs)
+    (cache_path,) = tmp_path.iterdir()
+    original = cache_path.read_bytes()
+
+    # The file holds (3, 7) and the input is (7, 3): that difference comes from preprocess, so the hit is valid.
+    with ttnn.as_tensor_cache_repair(False):
+        loaded = ttnn.as_tensor(torch.zeros_like(source), **kwargs)
+
+    assert torch.equal(ttnn.to_torch(loaded), source.T)
+    assert cache_path.read_bytes() == original
+
+
+@pytest.mark.parametrize("mesh_device", [pytest.param((1, 2), id="1x2_grid")], indirect=True)
+def test_as_tensor_cache_hit_keeps_file_when_mesh_mapper_changes_shape(tmp_path, mesh_device):
+    kwargs = dict(
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
+        cache_file_name=tmp_path / "cache_file",
+    )
+    source = torch.rand(64, 32)
+    assert tuple(ttnn.as_tensor(source, **kwargs).shape) == (32, 32)
+    (cache_path,) = tmp_path.iterdir()
+    original = cache_path.read_bytes()
+
+    # Each device holds (32, 32) and the input is (64, 32): that difference comes from the mapper, so the hit is valid.
+    with ttnn.as_tensor_cache_repair(False):
+        loaded = ttnn.as_tensor(torch.zeros_like(source), **kwargs)
+
+    assert torch.equal(ttnn.to_torch(loaded, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)), source)
+    assert cache_path.read_bytes() == original
