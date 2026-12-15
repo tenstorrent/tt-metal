@@ -1452,8 +1452,8 @@ void issue_read_buffer_dispatch_command_sequence(
 
     HostCq& cq = host_cq(*dispatch_params.device, dispatch_params.cq_id);
 
-    // Mock/emulated devices don't have real hardware to read from, skip actual dispatch
-    if (cq.backing().env().get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware have no completion queue to read from
+    if (!cq.backing().env().get_cluster().runs_dispatch_firmware()) {
         return;
     }
 

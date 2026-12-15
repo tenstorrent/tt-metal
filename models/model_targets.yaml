@@ -881,10 +881,11 @@ targets:
               decode_t/s: 375.0
               decode_t_s_u_tolerance: 0.2
               decode_t_s_tolerance: 0.2
-              # #61548 prefill (routed experts, packed prefill), re-seeded on the rebased head: All Model Tests run
-              # 44246170615 measured 1847.6 t/s and 0.0401 s (earlier branch runs: 1832-1849 t/s).
-              prefill_t/s: 1847.6
-              prefill_time_to_token: 0.0401
+              # One-copy prefill (#67199: dense and routed prefill on the decode streams, tp_route, last-tile LM head):
+              # All Model Tests runs 47254825473 and 47819398513 measured 2754 / 2979 t/s and 0.0269 / 0.0248 s;
+              # the midpoints keep both inside the 15% tolerance (before: 1847.6 t/s, 0.0401 s, #61548).
+              prefill_t/s: 2866.0
+              prefill_time_to_token: 0.0259
               # One traced decode step (~2.4 ms) after warmup, measured 3-10 ms: any first step under 15 ms passes.
               compile_decode: 0.0075
               compile_decode_tolerance: 1.0

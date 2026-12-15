@@ -71,8 +71,8 @@ MODES = ("untraced", "traced")
 # Untraced uses the fastest sample. Traced uses the replay time.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.17, 1.74, 4.03, 3.69),
-        "glm_5_3": (2.24, 1.67, 4.00, 3.54),
+        "kimi_k3_1": (1.84, 1.61, 3.55, 3.38),
+        "glm_5_3": (1.84, 1.62, 3.36, 3.22),
         "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
@@ -87,7 +87,7 @@ _TARGETS_MS = {
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
-        "kimi_k3_1": (1.83, 1.71, 3.23, 3.13),
+        "kimi_k3_1": (1.65, 1.60, 2.96, 2.89),
         "glm_5_3": (1.68, 1.48, 3.02, 2.84),
         "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
     },
@@ -101,16 +101,16 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.40, 1.88, 4.60, 4.09),
-        "L42-max": (2.57, 2.05, 5.90, 5.42),
+        "L58-median": (2.03, 1.82, 4.00, 3.80),
+        "L42-max": (2.15, 1.91, 5.24, 5.07),
     },
     "glm_5_3-no_indexer": {
         "L58-median": (1.47, 1.11, 1.68, 1.21),
         "L42-max": (1.59, 1.22, 2.28, 1.93),
     },
     "kimi_k3_1": {
-        "L31-median": (2.37, 1.99, 4.47, 4.13),
-        "L11-max": (2.35, 1.99, 4.95, 4.60),
+        "L31-median": (2.04, 1.84, 4.03, 3.82),
+        "L11-max": (2.07, 1.89, 4.47, 4.26),
     },
 }
 PERF_TARGETS_MS = {
