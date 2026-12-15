@@ -173,6 +173,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         !routing_exchange.done || zone_credits_to_forward || (router_done_gates_zone && zone_free_signals)) {
         size_t fabric_arg = args.fabric_connection_arg;
         auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
+        // Overlap the connection handshake with header allocation and routing.
+        connection.open_start();
         // (packets_per_group data headers, the blocking header, then one a latent destination; the routing-exchange,
         // logits and latent "started" headers come from the pool below: moe_head_port_headers::headers_besides_group)
         constexpr uint32_t max_latent_destinations = moe_head_port_headers::kMaxLatentDestinations;  // 3
@@ -205,7 +207,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 latent_unit.chip_id(),
                 static_cast<uint16_t>(latent_unit.mesh_id));
         }
-        connection.open();
+        connection.open_finish();
         // a fabric atomic increment of the word at `noc_address` through `header`, flushed blocking
         auto send_increment = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* header, uint64_t noc_address) {
             header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{noc_address, 1, true});

@@ -73,14 +73,16 @@ public:
     uint32_t x_segments_per_shard = 1, x_segment_steps = 0;
 
     uint32_t x_gather_steps() const {
-        // Already segmented shards can start early. For a whole shard, release
-        // its first half independently when both halves contain complete X0/X1
-        // pairs. Limit the extra fabric notifications to one per shard.
         constexpr uint32_t steps_per_pair = 2;
-        // Each step has one multicast owner. Bound the total owner signals
-        // across both halves by the old broadcast to every column.
-        const bool split = x_segments_per_shard == 1 && x_segment_steps <= sizing->engine_columns &&
-                           x_segment_steps % (2 * steps_per_pair) == 0;
+        if (x_segments_per_shard > 1) {
+            // In a single chunk the final segment directly gates the down projection.
+            // Release each step of a pair as it lands. With more chunks, keep the
+            // pair together to avoid extra notifications on the shared link.
+            return sizing->row_chunks == 1 && x_segment_steps == steps_per_pair ? 1 : x_segment_steps;
+        }
+        // Split a whole shard only into complete X0/X1 pairs. Bound the total
+        // owner signals across both halves by a broadcast to every column.
+        const bool split = x_segment_steps <= sizing->engine_columns && x_segment_steps % (2 * steps_per_pair) == 0;
         return split ? x_segment_steps / 2 : x_segment_steps;
     }
 

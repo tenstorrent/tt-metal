@@ -116,11 +116,11 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     }
                     const uint32_t cb_address =
                         write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
-                    // Only a segmented gather can release a partial shard to the engine.
-                    // Start its first group directly from X so the link need not wait on all
-                    // the producers. Limit the duplicate reads to one group per port.
+                    // Read one staging group per release in the first segment directly
+                    // from X while the matrix cores load their local shards.
+                    constexpr uint32_t leading_packets = packets_per_group * (x_segment_steps / x_gather_steps);
                     const bool leading_group =
-                        x_segments_per_shard > 1 && chunk == 0 && entry == 0 && packets_staged < packets_per_group;
+                        x_segments_per_shard > 1 && chunk == 0 && entry == 0 && packets_staged < leading_packets;
                     if (entry != 0) {
                         noc_semaphore_wait_min(
                             arrived,
