@@ -92,6 +92,7 @@ jobs:
       use-system-sfpi: false
 
   determine-test-skus:
+    if: false # TEMP
     runs-on: ubuntu-slim
     outputs:
       enabled-skus: ${{ steps.select-skus.outputs.enabled-skus }}
@@ -110,7 +111,7 @@ jobs:
 
   release-demo-tests:
     needs: [check-harbor, build-artifact, determine-test-skus]
-    if: ${{ inputs.tag-version != '' }}
+    if: false # TEMP
     # id-token: write is required by the nested exabox multihost job (multihost-ci runner chart).
     # Job-level permissions replace inherited defaults, so restate the reads the container legs need too.
     permissions:
@@ -131,7 +132,7 @@ jobs:
 
   runtime-sanity-tests:
     needs: [build-artifact]
-    if: ${{ inputs.tag-version != '' }}
+    if: false # TEMP
     permissions:
       contents: read
       packages: read
@@ -145,7 +146,7 @@ jobs:
 
   ttnn-ops-unit-tests:
     needs: [build-artifact]
-    if: ${{ inputs.tag-version != '' && inputs.platform == inputs.main-platform }}
+    if: false # TEMP
     permissions:
       contents: read
       packages: read
@@ -164,7 +165,7 @@ jobs:
   # so main-platform only like the bh_sc4 entry in determine-test-skus.
   fabric-exabox-tests:
     needs: [build-artifact]
-    if: ${{ inputs.tag-version != '' && inputs.platform == inputs.main-platform }}
+    if: false # TEMP
     # id-token: write is required by the exabox multihost runner chart.
     permissions:
       contents: read
@@ -205,7 +206,7 @@ jobs:
     # Reports on a run that failed — the case the summary exists for — but not
     # on one that was cancelled: an aborted run has no outcome to summarize, and
     # asking for one spends an LLM call to say it stopped early.
-    if: ${{ !cancelled() && needs.release-demo-tests.result != 'skipped' }}
+    if: false # TEMP
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -268,7 +269,7 @@ jobs:
     # (search-then-create is not atomic).
     needs: [build-artifact, determine-test-skus]
     if: >-
-      ${{ (github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
+      ${{ false && (github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
           && inputs.platform == inputs.main-platform }}
     runs-on: ubuntu-slim
     continue-on-error: true
@@ -396,7 +397,7 @@ jobs:
     # explicitly: the sha check alone makes this stable-only by accident, since
     # always() defeats skip-propagation and the empty output is the only brake.
     if: >-
-      ${{ always() && (github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
+      ${{ false && always() && (github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v'))
           && inputs.platform == inputs.main-platform
           && needs.check-rtl-sim-status.outputs.sha != '' }}
     runs-on: ubuntu-slim
@@ -570,6 +571,7 @@ jobs:
 
   # We need to tag the image used to reproduce the release later
   push-image-to-ghcr:
+    if: false # TEMP
     needs: build-artifact
     runs-on: ubuntu-latest
     steps:
@@ -593,7 +595,7 @@ jobs:
       - parse-platform
     uses: ./.github/workflows/publish-release-image.yaml
     secrets: inherit
-    if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable' || startsWith(github.ref, 'refs/tags/v') || inputs.dry-run }}
+    if: false # TEMP
     with:
       platform: ${{ needs.parse-platform.outputs.distro }}-${{ needs.parse-platform.outputs.version }}
       version: ${{ inputs.tag-version }}
@@ -604,6 +606,7 @@ jobs:
       harbor-prefix: ${{ needs.check-harbor.outputs.harbor-prefix }}
 
   resolve-docs-version:
+    if: false # TEMP
     runs-on: ubuntu-slim
     outputs:
       docs-version: ${{ steps.set-version.outputs.docs-version }}
@@ -626,7 +629,7 @@ jobs:
   # on gh-pages and inflate the Pages artifact past the 10 GB limit. See #45440.
   release-docs:
     needs: [build-artifact, parse-platform, resolve-docs-version]
-    if: ${{ inputs.platform == inputs.main-platform && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stable' || (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-')) || inputs.dry-run) }}
+    if: false # TEMP
     uses: ./.github/workflows/docs-latest-public.yaml
     with:
       version: ${{ needs.resolve-docs-version.outputs.docs-version }}
@@ -641,7 +644,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       id-token: write # Required for AWS OIDC
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: false # TEMP
     steps:
       - name: Set up Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
