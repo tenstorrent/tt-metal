@@ -33,7 +33,7 @@ G0 = "/home/ttuser/ssinghal/qwen4_program/g0"
 # programs of each class per round (tp 4, B = 4, K = 7, 5 layers; draft_op_count on ttsim + the program list of DFLASH2_PLAN K-E): name -> count
 COUNTS = {
     "mm_fc": 1, "mm_kv_d5": 2, "mm_rot_k_d5": 1, "mm_wqv": 5, "mm_wk": 5, "mm_wo": 5, "mm_wg_wu": 10, "mm_wd": 5, "mm_kp_fp32": 10, "mm_rot_q": 5, "mm_rot_k": 5, "mm_head": 1, "mm_sel": 1,
-    "topk": 1, "rms_32x2048": 16, "rms_q": 5, "rms_d5_hid": 2, "mult_32x2048": 0, "mult_rope": 11, "addcmul_rope": 11, "add_res": 11, "silu_mul": 5, "embedding": 1,
+    "topk": 1, "rms_32x2048": 11, "rms_q": 5, "rms_d5_hid": 1, "mult_32x2048": 0, "mult_rope": 11, "addcmul_rope": 11, "add_res": 11, "silu_mul": 5, "embedding": 1,
     "dyn_conv": 20, "ring_blk": 5, "ring_d5": 1, "shuf_split": 5, "shuf_merge": 5, "sdpa": 5,
 }  # fmt: skip
 
@@ -116,6 +116,26 @@ ap.add_argument(
 ap.add_argument("--conv-cores", type=int, default=0)
 ap.add_argument("--ring-cores", type=int, default=0)
 ap.add_argument("--shuf-cores", type=int, default=0)
+ap.add_argument(
+    "--mm-tiles",
+    type=int,
+    default=0,
+    help="FusedOpts.mm_tiles: explicit 1D-mcast weight matmul configs, ~T weight tiles in flight per block (0 = stock)",
+)
+ap.add_argument(
+    "--norm-cores", type=int, default=0, help="FusedOpts.norm_cores: sharded rms_norm over N cores (0 = stock, 1 core)"
+)
+ap.add_argument(
+    "--attn-mm",
+    action="store_true",
+    help="FusedOpts.attn_mm: QK^T + mask add + softmax + PV instead of the stock flash SDPA",
+)
+ap.add_argument("--attn-bf16", action="store_true", help="with --attn-mm: bf16 scores / probabilities (default fp32)")
+ap.add_argument(
+    "--head-bf8",
+    action="store_true",
+    help="FusedOpts.head_bf8: the selector's lm_head shard in bfloat8_b (the target's production head)",
+)
 ap.add_argument("--tiny", action="store_true")
 ap.add_argument("--out", default=None)
 args = ap.parse_args()
@@ -157,7 +177,14 @@ emb_t = ttnn.from_torch(
     emb, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
 )
 opts = FusedOpts(
-    conv_cores=args.conv_cores or None, ring_cores=args.ring_cores or None, shuf_cores=args.shuf_cores or None
+    conv_cores=args.conv_cores or None,
+    ring_cores=args.ring_cores or None,
+    shuf_cores=args.shuf_cores or None,
+    mm_tiles=args.mm_tiles,
+    norm_cores=args.norm_cores,
+    attn_mm=args.attn_mm,
+    attn_fp32=not args.attn_bf16,
+    head_bf8=args.head_bf8,
 )
 rk = DraftFused(dev, shard_weights(raw, cfg, TP, args.rank), cfg, lanes=B, embed=emb_t, lm_head_shard=head, opts=opts)
 say("rank uploaded; cores", dict(conv=opts.conv_cores, ring=opts.ring_cores, shuf=opts.shuf_cores))
@@ -296,8 +323,77 @@ def ablate():
     mm_lofi = lambda a, b: ttnn.matmul(
         a, b, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=ckc_lofi
     )  # noqa: E731
+
+    def mmT(
+        t, a, b, out=ttnn.bfloat16
+    ):  # the weight matmul under an explicit 1D-mcast config with ~t tiles in flight (DraftTT._mm_cfg)
+        def f():
+            old_t = rk.mm_tiles
+            rk.mm_tiles = t
+            try:
+                return rk.mm(a, b, out)
+            finally:
+                rk.mm_tiles = old_t
+
+        return f
+
+    def normN(n, gamma):  # [32, 2048] rms_norm sharded over n cores (+ the two memory-config moves)
+        def f():
+            old_n = rk.o.norm_cores
+            rk.o.norm_cores = n
+            if hasattr(rk, "_norm_mc"):
+                del rk._norm_mc
+            try:
+                return rk.rms(x32, gamma)
+            finally:
+                rk.o.norm_cores = old_n
+                if hasattr(rk, "_norm_mc"):
+                    del rk._norm_mc
+
+        return f
+
+    ckc_hifi2 = ttnn.init_device_compute_kernel_config(
+        dev.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
     ring_rows_ = [R_(1, 1, 32, hd) for _ in range(2)]
     rings = [rk.ringK[0], rk.ringV[0]]
+    mask_t = rk.P["mask"]
+    k_sc = rk.up(torch.randn(B, 1, cfg.ring_slots, hd, generator=g) * 0.5)
+
+    def attn_mm_variant(fp32):
+        def f():
+            old_f = rk.o.attn_fp32
+            rk.o.attn_fp32 = fp32
+            try:
+                return rk.sdpa_mm(q4, k_sc, k_sc, mask_t)
+            finally:
+                rk.o.attn_fp32 = old_f
+
+        return f
+
+    def sdpa_kc(kc):
+        def f():
+            grid = dev.compute_with_storage_grid_size()
+            pc = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(grid.x, grid.y), q_chunk_size=32, k_chunk_size=kc, exp_approx_mode=False
+            )
+            return ttnn.transformer.scaled_dot_product_attention(
+                q4,
+                k_sc,
+                k_sc,
+                attn_mask=mask_t,
+                is_causal=False,
+                scale=hd**-0.5,
+                program_config=pc,
+                compute_kernel_config=rk.ckc_sdpa,
+            )
+
+        return f
+
     q4 = R_(B, 1, 32, hd)
     k5 = R_(cfg.layers, 1, 32, hd)
     qv_in = R_(1, 1, 32, qd + 2 * hd)  # inputs of a trace body are made BEFORE the capture (no host write inside)
@@ -315,6 +411,56 @@ def ablate():
         "mm_rot_k": lambda: rk.mm(xk, rk.rot_k),
         "mm_head": lambda: rk.mm(rows, rk.head),
         "mm_head_bf8": lambda: rk.mm(rows, head8),
+        # ---- the cuts (count 0: variants; the round's own flags are --mm-tiles / --norm-cores / --attn-mm / --head-bf8)
+        "mm_head_bf8_T32": mmT(32, rows, head8),
+        "mm_head_T32": mmT(32, rows, rk.head),
+        "mm_fc_T16": mmT(16, taps, rk.fc),
+        "mm_fc_T32": mmT(32, taps, rk.fc),
+        "mm_fc_T64": mmT(64, taps, rk.fc),
+        "mm_wqv_T16": mmT(16, x32, F0["wqv"]),
+        "mm_wqv_T32": mmT(32, x32, F0["wqv"]),
+        "mm_wqv_T64": mmT(64, x32, F0["wqv"]),
+        "mm_wk_T32": mmT(32, x32, L0["wk"]),
+        "mm_wk_T64": mmT(64, x32, L0["wk"]),
+        "mm_wo_T32": mmT(32, xo, L0["wo"]),
+        "mm_wg_T16": mmT(16, x32, L0["wg"]),
+        "mm_wg_T32": mmT(32, x32, L0["wg"]),
+        "mm_wg_T64": mmT(64, x32, L0["wg"]),
+        "mm_wd_T16": mmT(16, xm, L0["wd"]),
+        "mm_wd_T32": mmT(32, xm, L0["wd"]),
+        "mm_wd_T64": mmT(64, xm, L0["wd"]),
+        "mm_kp_fp32_T16": mmT(16, x32, F0["a_kp"], ttnn.float32),
+        "mm_kp_fp32_T32": mmT(32, x32, F0["a_kp"], ttnn.float32),
+        "mm_kp_fp32_T64": mmT(64, x32, F0["a_kp"], ttnn.float32),
+        "mm_wd_T32_hifi2": lambda: ttnn.matmul(
+            xm,
+            L0["wd"],
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=ckc_hifi2,
+            program_config=rk._mm_cfg_for(xm, L0["wd"], 32),
+        ),
+        "rms_sharded8": normN(8, L0["in_ln"]),
+        "rms_sharded16": normN(16, L0["in_ln"]),
+        "rms_sharded32": normN(32, L0["in_ln"]),
+        "rms_hifi2": lambda: ttnn.rms_norm(
+            x32,
+            epsilon=cfg.eps,
+            weight=L0["in_ln"],
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=ckc_hifi2,
+        ),
+        "rms_lofi": lambda: ttnn.rms_norm(
+            x32,
+            epsilon=cfg.eps,
+            weight=L0["in_ln"],
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            compute_kernel_config=ckc_lofi,
+        ),
+        "attn_mm_fp32": attn_mm_variant(True),
+        "attn_mm_bf16": attn_mm_variant(False),
+        "sdpa_kc160": sdpa_kc(160),
+        "sdpa_kc32": sdpa_kc(32),
         "mm_head_lofi": lambda: mm_lofi(rows, rk.head),
         "mm_wd_lofi": lambda: mm_lofi(xm, L0["wd"]),
         "mm_wg_wu_lofi": lambda: mm_lofi(x32, L0["wg"]),

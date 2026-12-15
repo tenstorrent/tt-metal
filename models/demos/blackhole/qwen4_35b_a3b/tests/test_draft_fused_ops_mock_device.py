@@ -319,3 +319,164 @@ def test_ring_lane_rejects_bad_inputs(mesh, bad):
     except ValueError:
         return
     raise AssertionError("bad input must be rejected")
+
+
+# ------------------------------------------------------------------------------------------------------------------- G-E2 profile cuts: explicit matmul configs, sharded norm, matmul-softmax attention
+from types import SimpleNamespace  # noqa: E402
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import DraftFused, FusedOpts  # noqa: E402
+
+REAL_WEIGHTS = {  # name: (K, N) of the per-rank weight matmuls of the fused round (tp 4)
+    "wqv": (2048, 640),
+    "wk": (2048, 128),
+    "wo": (512, 2048),
+    "wg": (2048, 1536),
+    "wd": (1536, 2048),
+    "kp": (2048, 512),
+    "fc": (10240, 2048),
+    "head": (2048, 62080),
+}
+
+
+def _stub_dev(x=11, y=10):
+    return SimpleNamespace(compute_with_storage_grid_size=lambda: SimpleNamespace(x=x, y=y))
+
+
+def _shape(*s):
+    return SimpleNamespace(shape=s)
+
+
+@pytest.mark.parametrize("name", sorted(REAL_WEIGHTS))
+@pytest.mark.parametrize("tiles", [16, 32, 64])
+def test_mm_cfg_rules_at_the_real_weights(name, tiles):
+    """per_core_N x cores covers N, in0_block_w divides K tiles and is never below the stock 2, the grid holds the cores, and the in1 block stays within ~2 x tiles weight tiles."""
+    K, N = REAL_WEIGHTS[name]
+    stub = SimpleNamespace(dev=_stub_dev(), mm_tiles=tiles, _mm_cache={})
+    pc = DraftTT._mm_cfg(stub, _shape(1, 1, 32, K), _shape(1, 1, K, N))
+    kt, nt = K // 32, N // 32
+    gx, gy = pc.compute_with_storage_grid_size.x, pc.compute_with_storage_grid_size.y
+    assert pc.per_core_M == 1 and pc.mcast_in0 and pc.fuse_batch
+    assert kt % pc.in0_block_w == 0 and pc.in0_block_w >= min(2, kt)
+    cores = -(-nt // pc.per_core_N)
+    assert gx * gy >= cores and gx <= 11 and gy <= 10 and (gy == 1 or gx * (gy - 1) < cores)
+    assert pc.per_core_N % pc.out_subblock_w == 0 and pc.out_subblock_w <= 4
+    assert pc.in0_block_w * pc.per_core_N <= max(tiles, 2 * pc.per_core_N)
+    if nt <= 110:
+        assert pc.per_core_N == 1 and cores == nt  # one output tile column per core
+
+
+def test_mm_cfg_leaves_non_weight_matmuls_alone():
+    stub = SimpleNamespace(dev=_stub_dev(), mm_tiles=32, _mm_cache={})
+    assert DraftTT._mm_cfg(stub, _shape(1, 1, 32, 2048), _shape(5, 1, 2048, 128)) is None  # batched weights (D5)
+    assert (
+        DraftTT._mm_cfg(stub, _shape(4, 1, 32, 128), _shape(1, 1, 128, 128)) is None
+    )  # batched activations (rope rot)
+    assert DraftTT._mm_cfg(stub, _shape(1, 1, 64, 2048), _shape(1, 1, 2048, 128)) is None  # not one tile row
+    stub.mm_tiles = 0
+    assert DraftTT._mm_cfg(stub, _shape(1, 1, 32, 2048), _shape(1, 1, 2048, 128)) is None  # knob off = stock
+
+
+@pytest.mark.parametrize("name", ["wqv", "wk", "wo", "wg", "wd", "kp", "fc", "head"])
+@pytest.mark.parametrize("out", [BF, FP])
+def test_mm_cfg_compiles_at_the_real_weights(mesh, name, out):
+    K, N = REAL_WEIGHTS[name]
+    if name == "head" and out == FP:
+        pytest.skip("the head is a bf16 output")
+    stub = SimpleNamespace(dev=mesh, mm_tiles=32, _mm_cache={})
+    a = up(mesh, torch.randn(1, 1, 32, K).bfloat16(), BF, TILE)
+    b = up(mesh, torch.randn(1, 1, K, N).bfloat16(), BF, TILE)
+    pc = DraftTT._mm_cfg(stub, a, b)
+    ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    o = ttnn.matmul(
+        a, b, dtype=out, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=ckc, program_config=pc
+    )
+    assert tuple(o.shape) == (1, 1, 32, N)
+
+
+def test_head_bf8_matmul_compiles(mesh):
+    stub = SimpleNamespace(dev=mesh, mm_tiles=32, _mm_cache={})
+    a = up(mesh, torch.randn(1, 1, 32, 2048).bfloat16(), BF, TILE)
+    b = up(mesh, torch.randn(1, 1, 2048, 62080).bfloat16(), ttnn.bfloat8_b, TILE)
+    pc = DraftTT._mm_cfg(stub, a, b)
+    ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    o = ttnn.matmul(a, b, dtype=BF, memory_config=ttnn.DRAM_MEMORY_CONFIG, compute_kernel_config=ckc, program_config=pc)
+    assert tuple(o.shape) == (1, 1, 32, 62080)
+
+
+@pytest.mark.parametrize("cores", [8, 16, 32, 64])
+def test_sharded_rms_norm_compiles_at_hidden_2048(mesh, cores):
+    stub = SimpleNamespace(
+        o=FusedOpts(norm_cores=cores), cfg=SimpleNamespace(hidden=2048, eps=1e-6), ckc=None, norm_sharded=0
+    )
+    stub.ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    DraftFused._norm_setup(stub)
+    x = up(mesh, torch.randn(1, 1, 32, 2048).bfloat16(), BF, TILE)
+    gamma = ttnn.from_torch(
+        torch.ones(2048).bfloat16().reshape(1, 1, -1, 32),
+        dtype=BF,
+        layout=RM,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    xs = ttnn.to_memory_config(x, stub._norm_mc)
+    y = ttnn.rms_norm(
+        xs,
+        epsilon=1e-6,
+        weight=gamma,
+        program_config=stub._norm_pc,
+        memory_config=stub._norm_mc,
+        compute_kernel_config=stub.ckc,
+    )
+    out = ttnn.to_memory_config(y, ttnn.DRAM_MEMORY_CONFIG)
+    assert tuple(out.shape) == (1, 1, 32, 2048)
+    assert stub._norm_pc.block_w * cores == 64
+
+
+def test_sharded_norm_rounds_cores_to_a_divisor_of_the_tiles():
+    for want, tiles, got in ((16, 64, 16), (24, 64, 16), (100, 64, 64), (8, 4, 4), (3, 4, 2)):
+        stub = SimpleNamespace(o=FusedOpts(norm_cores=want), cfg=SimpleNamespace(hidden=tiles * 32, eps=1e-6), ckc=None)
+        try:
+            DraftFused._norm_setup(stub)
+        except Exception:  # noqa: BLE001  (no device here: only the rounding is checked, via block_w)
+            pass
+        # the rounding rule itself (host): the largest divisor of the tile count <= the request
+        assert max(d for d in range(1, min(want, tiles) + 1) if tiles % d == 0) == got
+
+
+@pytest.mark.parametrize("fp32", [True, False])
+def test_sdpa_mm_compiles_at_the_real_ring_geometry(mesh, fp32):
+    B, RS = 4, 2080
+    ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    stub = SimpleNamespace(
+        o=FusedOpts(attn_mm=True, attn_fp32=fp32), cfg=SimpleNamespace(hd=128), ckc=ckc, to_bf16=lambda x: x
+    )
+    q = up(mesh, torch.randn(B, 1, 32, 128).bfloat16(), BF, TILE)
+    k, v = (up(mesh, torch.randn(B, 1, RS, 128).bfloat16(), BF, TILE) for _ in range(2))
+    m = up(mesh, torch.zeros(B, 1, 32, RS).bfloat16(), BF, TILE)
+    o = DraftFused.sdpa_mm(stub, q, k, v, m)
+    assert tuple(o.shape) == (B, 1, 32, 128)

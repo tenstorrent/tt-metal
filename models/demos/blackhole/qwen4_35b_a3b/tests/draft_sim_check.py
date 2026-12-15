@@ -135,10 +135,25 @@ def main(argv=None):
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import DraftFused, FusedOpts
 
         fields = FusedOpts.__dataclass_fields__
-        want = set(fields) if a.fused == "all" else set(a.fused.split(","))
-        assert want <= set(fields), f"unknown fused ops {want - set(fields)}"
-        mk, kw = DraftFused, dict(opts=FusedOpts(**{f: f in want for f in fields}))
-        print("fused ops:", sorted(want), flush=True)
+        base = (
+            "conv",
+            "ring",
+            "d5",
+            "attn",
+            "mlp",
+        )  # 'all' = these five; knobs: name (bool True) or name=int, e.g. ``all,mm_tiles=32,head_bf8``
+        want = {}
+        for tok in (t for t in a.fused.split(",") if t):
+            k, _, v = tok.partition("=")
+            if k == "all":
+                want.update({f: True for f in base})
+                continue
+            assert k in fields, f"unknown fused op {k}"
+            want[k] = int(v) if v else True
+        opts = {f: want.get(f, False) for f in base}
+        opts.update({k: v for k, v in want.items() if k not in base})
+        mk, kw = DraftFused, dict(opts=FusedOpts(**opts))
+        print("fused ops:", want, flush=True)
     ranks = [
         mk(
             dev,
@@ -253,6 +268,10 @@ def main(argv=None):
         adv = [int(x) for x in rng.integers(1, 9, B)]
         d5(p, adv)
         p = [p[u] + adv[u] for u in range(B)]
+    print(
+        f"explicit matmul configs on rank 0: {tt.mm_explicit}; sharded norms: {getattr(tt, 'norm_sharded', 0)}",
+        flush=True,
+    )
     close_dev(dev)
     ok = min(r["pcc"] for r in rec) >= 0.995
     print(

@@ -91,12 +91,15 @@ class DraftTT:
         embed: torch.Tensor,
         lm_head_shard: torch.Tensor,
         allreduce=None,
+        head_dtype=BF16,
     ):
         """rank: ``weights.shard_weights`` output (torch, bf16); embed [vocab, hidden] bf16 (the target's table); lm_head_shard [vocab_per, hidden]."""
         s = rank.shard
         if s.kv_heads != 1:
             raise ValueError("DraftTT is the per-rank program of the TP design: exactly one KV head per rank")
         self.dev, self.cfg, self.s, self.lanes, self.rank = dev, cfg, s, lanes, rank
+        self._mm_cache = {}
+        self.mm_explicit = 0  # matmuls issued with an explicit program config (a test hook)
         self.n = lanes * LANE_ROWS
         self.allreduce = allreduce or (lambda x: x)
         self.ckc = ttnn.init_device_compute_kernel_config(
@@ -124,7 +127,7 @@ class DraftTT:
                 embed.to(torch.bfloat16).clone(), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
             )
         )  # ranks of one chip share it
-        self.head = self._t(lm_head_shard.t().contiguous())  # [hidden, vocab_per]
+        self.head = self._t(lm_head_shard.t().contiguous(), head_dtype)  # [hidden, vocab_per]
         zero = torch.zeros(1, cfg.rank, dtype=torch.bfloat16)  # row vocab_per = zero row (ids of other ranks' shards)
         self.pred_cb = ttnn.from_torch(
             torch.cat([rank.pred_cb, zero]), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
@@ -182,8 +185,53 @@ class DraftTT:
     def up(self, x, dtype=BF16):
         return self._t(x, dtype)
 
+    mm_tiles = 0  # weight-streaming matmuls: 0 = the stock auto config (in0_block_w 2); T > 0 = explicit 1D-mcast config with ~T weight tiles in flight per block (``_mm_cfg``)
+
+    def _mm_cfg_for(self, a, b, tiles):
+        """the explicit config at ``tiles`` weight tiles in flight (profiling window variants)"""
+        old, self.mm_tiles = self.mm_tiles, tiles
+        try:
+            return self._mm_cfg(a, b)
+        finally:
+            self.mm_tiles = old
+
+    def _mm_cfg(self, a, b):
+        """G-E2 profile (ke_prof_1215_1453Z): every weight matmul [32, K] @ [K, N] takes 25-34 us whatever its size (wk 0.5 MB 25 us, wg 6.3 MB 34 us = 4 GB/s per core): the stock auto config
+        streams in0_block_w = 2 tiles per barrier (matmul_program_config.cpp: ``K / 32 % 2 == 0 ? 2 : 1``), a latency chain. Here: one output tile column group per core (per_core_N = N tiles over
+        the grid, 1 when N <= the grid), ``in0_block_w`` = the largest divisor of K tiles with ``in0_block_w * per_core_N <= mm_tiles`` (never below the stock 2), mcast_in0. None = stock (batched
+        / non-weight operands, a tile row count other than 1)."""
+        if not self.mm_tiles:
+            return None
+        sa, sb = tuple(a.shape), tuple(b.shape)
+        if len(sa) < 2 or sa[-2] != 32 or any(d != 1 for d in sa[:-2]) or any(d != 1 for d in sb[:-2]):
+            return None
+        kt, nt = sb[-2] // 32, sb[-1] // 32
+        key = (kt, nt, self.mm_tiles)
+        if key not in self._mm_cache:
+            g = self.dev.compute_with_storage_grid_size()
+            p = max(1, -(-nt // (g.x * g.y)))  # per_core_N
+            cores = -(-nt // p)
+            gx = min(cores, g.x)
+            gy = -(-cores // gx)
+            bw = max(d for d in range(1, kt + 1) if kt % d == 0 and (d <= max(2, self.mm_tiles // p)))
+            sw = max(d for d in range(1, 5) if p % d == 0)  # fp32 dest: <= 4 tiles per subblock
+            self._mm_cache[key] = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=(gx, gy),
+                in0_block_w=bw,
+                out_subblock_h=1,
+                out_subblock_w=sw,
+                per_core_M=1,
+                per_core_N=p,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            )
+        return self._mm_cache[key]
+
     def mm(self, a, b, out=BF16):
-        return ttnn.matmul(a, b, dtype=out, memory_config=DRAM, compute_kernel_config=self.ckc)
+        pc = self._mm_cfg(a, b)
+        self.mm_explicit += pc is not None
+        return ttnn.matmul(a, b, dtype=out, memory_config=DRAM, compute_kernel_config=self.ckc, program_config=pc)
 
     def rms(self, x, gamma):
         return ttnn.rms_norm(x, epsilon=self.cfg.eps, weight=gamma, memory_config=DRAM, compute_kernel_config=self.ckc)

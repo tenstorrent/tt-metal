@@ -107,13 +107,11 @@ void kernel_main() {
                 }
             }
         }
-        // B_k: row 0 = the 32 base values of the tile column, the rest 0 (bf16: word = 2 elements; face 1 row 0 starts
-        // at word 128)
+        // B_k: row 0 = the 32 base values of the tile column, the rest undefined (bf16: word = 2 elements; face 1 row 0
+        // starts at word 128)
         const CoreLocalMem<volatile uint32_t> b0w(B0.get_write_ptr()), b1w(B1.get_write_ptr()), sb0(s_b0), sb1(s_b1);
-        for (uint32_t i = 0; i < 512; ++i) {
-            b0w[i] = 0;
-            b1w[i] = 0;
-        }
+        // (the other 31 rows are never read: the compute kernel row-broadcasts row 0 only; G-E2 profile: the 1024 zero
+        // stores per tile were ~3 us of the 23 us program)
         for (uint32_t i = 0; i < 8; ++i) {
             b0w[i] = sb0[i];
             b0w[128 + i] = sb0[8 + i];

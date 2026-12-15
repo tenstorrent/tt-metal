@@ -33,12 +33,26 @@ class FusedOpts:
     conv_cores: int | None = None
     ring_cores: int | None = None
     shuf_cores: int | None = None
+    # G-E2 profile: weight matmuls are latency-bound at in0_block_w 2 (see ``DraftTT._mm_cfg``); 0 = stock config
+    mm_tiles: int = 0
+    # G-E2 profile: stock SDPA = 143-150 us per layer (the prefill-style flash kernel runs one core per (lane, head group) and walks all 2080 keys serially: 4 busy cores of 110). attn_mm = QK^T matmul
+    # + scale-mask-softmax + PV matmul (3 programs, N-split over the grid): ~3 x 10-18 us [E]; scores / probabilities fp32 when attn_fp32
+    attn_mm: bool = False
+    attn_fp32: bool = True
+    # G-E2 profile: the stock interleaved rms_norm of a [32, 2048] row block runs on ONE core, 33 us each x 12. norm_cores = N > 0: width-sharded over N cores in L1 (interleaved_to_sharded + sharded
+    # rms_norm + sharded_to_interleaved, 3 programs); N is rounded down to a divisor of the tile count
+    norm_cores: int = 0
+    head_bf8: bool = False  # the selector's lm_head shard in bfloat8_b (the target's production FinalHead); G-E2 ran bf16 (254 MB per rank)
 
 
 class DraftFused(DraftTT):
     def __init__(self, *a, opts: FusedOpts | None = None, **kw):
+        if opts is not None and opts.head_bf8:
+            kw.setdefault("head_dtype", ttnn.bfloat8_b)
         super().__init__(*a, **kw)
         self.o = opts or FusedOpts()
+        self.mm_tiles = self.o.mm_tiles
+        self.norm_sharded = 0  # test hook: sharded rms_norm calls
         self.run_layers = (
             self.cfg.layers
         )  # profiling knob (draft_prof.py): block_steps runs the first n layers only (the hidden is then meaningless)
@@ -160,8 +174,15 @@ class DraftFused(DraftTT):
         if (
             self.o.attn
         ):  # row (h, j) of lane u rotates by position p_u + j: the lane's 8 block rows repeated for every head
-            self._stage("cosq", T.blk_cos.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1))
-            self._stage("sinq", T.blk_sin.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1))
+            qs = (
+                self.cfg.hd**-0.5 if self.o.attn_mm else 1.0
+            )  # attn_mm: the softmax scale rides on the q rope tables (rope is linear)
+            self._stage(
+                "cosq", (T.blk_cos.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_cos.dtype)
+            )
+            self._stage(
+                "sinq", (T.blk_sin.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_sin.dtype)
+            )
         else:
             self._stage("cosq", T.blk_cos.repeat(1, qh))
             self._stage("sinq", T.blk_sin.repeat(1, qh))
@@ -320,6 +341,52 @@ class DraftFused(DraftTT):
         res = ttnn.add(h, res, memory_config=DRAM)
         return self.rms(res, self.g_norm)
 
+    def _norm_setup(self):
+        tiles = self.cfg.hidden // 32
+        nc = max(d for d in range(1, min(self.o.norm_cores, tiles) + 1) if tiles % d == 0)
+        gx = min(nc, 8)
+        gy = -(-nc // gx)
+        bw = tiles // nc
+        self._norm_mc = ttnn.create_sharded_memory_config(
+            shape=(32, self.cfg.hidden // nc),
+            core_grid=ttnn.CoreGrid(x=gx, y=gy),
+            strategy=ttnn.ShardStrategy.WIDTH,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+        self._norm_pc = ttnn.LayerNormShardedMultiCoreProgramConfig(
+            compute_with_storage_grid_size=(gx, gy),
+            subblock_w=max(d for d in range(1, min(bw, 4) + 1) if bw % d == 0),
+            block_h=1,
+            block_w=bw,
+            inplace=False,
+        )
+
+    def rms(self, x, gamma):
+        """[32, hidden] row blocks on ``norm_cores`` cores (sharded) instead of one; every other width (k_norm, 128) stays stock."""
+        if (
+            not self.o.norm_cores
+            or tuple(x.shape)[-2:] != (32, self.cfg.hidden)
+            or any(d != 1 for d in tuple(x.shape)[:-2])
+        ):
+            return super().rms(x, gamma)
+        if not hasattr(self, "_norm_mc"):
+            self._norm_setup()
+        self.norm_sharded += 1
+        xs = ttnn.to_memory_config(x, self._norm_mc)
+        y = ttnn.rms_norm(
+            xs,
+            epsilon=self.cfg.eps,
+            weight=gamma,
+            program_config=self._norm_pc,
+            memory_config=self._norm_mc,
+            compute_kernel_config=self.ckc,
+        )
+        ttnn.deallocate(xs)
+        out = ttnn.to_memory_config(y, DRAM)
+        ttnn.deallocate(y)
+        return out
+
     def _rope(self, x, cos, sin):
         """x cos + (x rot) sin on the last dim (hd, any leading dims): rot matmul, x * cos, addcmul = 3 programs (stock: 4)."""
         a = ttnn.multiply(x, cos, memory_config=DRAM)
@@ -328,6 +395,20 @@ class DraftFused(DraftTT):
         ttnn.deallocate(a)
         ttnn.deallocate(r)
         return out
+
+    def sdpa_mm(self, q4, k, v, mask):
+        """softmax(q k^T + mask) v with four programs (q4 is PRE-SCALED by hd^-0.5: ``stage_round`` folds the scale into the q rope tables; ``scale_mask_softmax`` broadcasts the mask's first row,
+        wrong for per-row masks, so the mask is a plain add). q4 [B, 1, 32, hd], k / v [B, 1, RS, hd], mask [B, 1, 32, RS] additive; every program is split over the grid by its N tiles / tile rows.
+        """
+        dt = FP32 if self.o.attn_fp32 else BF16
+        sc = ttnn.matmul(q4, k, transpose_b=True, dtype=dt, memory_config=DRAM, compute_kernel_config=self.ckc)
+        sm = ttnn.add(sc, mask, dtype=dt, memory_config=DRAM)
+        ttnn.deallocate(sc)
+        pr = ttnn.softmax(sm, dim=-1, memory_config=DRAM, compute_kernel_config=self.ckc, numeric_stable=True)
+        ttnn.deallocate(sm)
+        o = ttnn.matmul(pr, v, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc)
+        ttnn.deallocate(pr)
+        return o
 
     def attention(self, l, xs, T: dict):
         """Attention PARTIAL of this rank on the attention layout (16 programs, stock 35): q | v matmul, k matmul, head_shuffle split, q norm + rope on [B, 1, nh * 8, hd], k norm + rope,
@@ -352,15 +433,19 @@ class DraftFused(DraftTT):
             row_layout=0,
             cores=self.o.ring_cores,
         ).write(k, qv, 0, self.qd // 32)
-        o4 = ttnn.transformer.scaled_dot_product_attention(
-            q4,
-            self.ringK[l],
-            self.ringV[l],
-            attn_mask=T["mask"],
-            is_causal=False,
-            scale=cfg.hd**-0.5,
-            program_config=self.sdpa_pc,
-            compute_kernel_config=self.ckc_sdpa,
+        o4 = (
+            self.sdpa_mm(q4, self.ringK[l], self.ringV[l], T["mask"])
+            if self.o.attn_mm
+            else ttnn.transformer.scaled_dot_product_attention(
+                q4,
+                self.ringK[l],
+                self.ringV[l],
+                attn_mask=T["mask"],
+                is_causal=False,
+                scale=cfg.hd**-0.5,
+                program_config=self.sdpa_pc,
+                compute_kernel_config=self.ckc_sdpa,
+            )
         )
         o = self.shuf.merge(o4)
         out = self.mm(o, W["wo"])

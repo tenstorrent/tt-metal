@@ -52,6 +52,29 @@ ap.add_argument(
 ap.add_argument(
     "--tiny", action="store_true", help="the simulator fixture (tests/draft_sim_check.CFG_TP4, synthetic weights)"
 )
+ap.add_argument(
+    "--mm-tiles",
+    type=int,
+    default=0,
+    help="FusedOpts.mm_tiles: explicit 1D-mcast weight matmul configs, ~T weight tiles in flight (0 = stock)",
+)
+ap.add_argument(
+    "--norm-cores",
+    type=int,
+    default=0,
+    help="FusedOpts.norm_cores: sharded [32, 2048] rms_norm over N cores (0 = stock, 1 core)",
+)
+ap.add_argument(
+    "--attn-mm",
+    action="store_true",
+    help="FusedOpts.attn_mm: QK^T + mask add + softmax + PV instead of the stock flash SDPA",
+)
+ap.add_argument("--attn-bf16", action="store_true", help="with --attn-mm: bf16 scores / probabilities (default fp32)")
+ap.add_argument(
+    "--head-bf8",
+    action="store_true",
+    help="FusedOpts.head_bf8: the selector's lm_head shard in bfloat8_b (the target's production FinalHead)",
+)
 ap.add_argument("--out", default=None, help="JSON path (default g0/ke_ge2_<label>_r<rank>.json)")
 args = ap.parse_args()
 B, K, TP = args.lanes, args.k, args.tp
@@ -98,6 +121,13 @@ emb_t = ttnn.from_torch(
     device=dev,
     memory_config=ttnn.DRAM_MEMORY_CONFIG,
 )
+OPTS = FusedOpts(
+    mm_tiles=args.mm_tiles,
+    norm_cores=args.norm_cores,
+    attn_mm=args.attn_mm,
+    attn_fp32=not args.attn_bf16,
+    head_bf8=args.head_bf8,
+)
 rk = DraftFused(
     dev,
     shard_weights(raw, cfg, TP, args.rank),
@@ -105,7 +135,7 @@ rk = DraftFused(
     lanes=B,
     embed=emb_t,
     lm_head_shard=head[args.rank * per : (args.rank + 1) * per],
-    opts=FusedOpts(),
+    opts=OPTS,
 )
 say("rank uploaded")
 
@@ -187,6 +217,13 @@ out = dict(
     k=K,
     tiny=args.tiny,
     eager_ms={k: round(statistics.median(v), 3) for k, v in seg.items()},
+    opts=dict(
+        mm_tiles=OPTS.mm_tiles,
+        norm_cores=OPTS.norm_cores,
+        attn_mm=OPTS.attn_mm,
+        attn_fp32=OPTS.attn_fp32,
+        head_bf8=OPTS.head_bf8,
+    ),
 )
 say("eager medians (ms, dispatch-bound):", out["eager_ms"])
 out["traced_ms"] = out["traced_restage_ms"] = out["trace_error"] = None
