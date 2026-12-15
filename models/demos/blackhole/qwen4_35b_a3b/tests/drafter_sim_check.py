@@ -100,6 +100,19 @@ def main(argv=None):
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
+            if (
+                rnd % 2 == 0
+            ):  # the five hc_taps slots [1, 1, 32, hidden] instead of the stacked tensor (K-H's WideOut.taps): one concat, the same result
+                tap_dev = [
+                    ttnn.from_torch(
+                        rows[k].reshape(1, 1, B * LANE_ROWS, CFG.hidden),
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    for k in range(CFG.ntaps)
+                ]
         if rnd == 0:
             x_next = np.array([int(ids[u][p[u]]) for u in range(B)])
             pos = np.array(p)

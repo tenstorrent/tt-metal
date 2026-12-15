@@ -6,7 +6,7 @@
 
 Contract (``ttnn/dfl/iface.py`` I3 / I4 / I6, FROZEN; this file only USES it):
 
-* ``taps`` = the persistent TAPS buffer of the chip, bf16 TILE ``[5, 1, 32, hidden]`` (tap k = batch k; rows = the verify rows, compact layout ``j B + u`` at positions ``p_u + j``; padded rows hold
+* ``taps`` = the persistent TAPS buffer of the chip, bf16 TILE ``[5, 1, 32, hidden]`` (tap k = batch k) OR the five slot tensors ``[1, 1, 32, hidden]`` of K-G's ``hc_taps.Taps.slots`` as a list (``cat_taps``: one concat program); rows = the verify rows, compact layout ``j B + u`` at positions ``p_u + j``; padded rows hold
   garbage).  Its tile order IS the feature concat of the five taps, so the draft reads it as ``[1, 1, 32, 5 hidden]`` with ``ttnn.experimental.view`` (no program).  ``None``: the FIRST draft of a lane
   after prefill (no verify round yet): no append, the block is anchored at ``pos``.
 * ``RoundIn.pos`` [B] = the anchor positions ``p_u`` of the verify round the taps come from (== the lane's DLEN: checked); ``adv`` [B] = ``accepted_counts`` in 1..W (the device ADV: ``DLEN += adv``,
@@ -21,6 +21,10 @@ Contract (``ttnn/dfl/iface.py`` I3 / I4 / I6, FROZEN; this file only USES it):
 * nothing is allocated per round: every per-round table is a persistent device tensor rewritten in place by ``stage_round`` (``copy_host_to_device_tensor``, the only H2D traffic), so the
   append + block of one round replay from a trace.  The selector merge of the tp ranks and the walk read are host-visible in ``LockstepDrafter`` (one chip, tp ranks in lockstep = the G-E1 arrangement);
   the mesh drafter replaces them by the device top-k merge (K-E phase 2 status).
+* DEFAULT CONFIG (G-E2b, silicon, one rank per chip, traced): ``dflash2f.FusedOpts()`` = "v3": explicit 1D-mcast weight matmuls (``mm_tiles`` 32), the [32, 2048] rms_norm sharded over 16 cores, the selector's lm_head in
+  bfloat8_b (the target's production head).  Round (append + block + selector) 3.159 ms traced, D = 3.315 ms with the host remainder (``stage_round`` H2D, the selector merge); ``FusedOpts.v0()`` = the pre-profile round
+  (4.331 ms).  The bfp8 head moves the proposals (CPU measurement: proposals equal to the CPU trajectories 0.906 vs 0.913, AL 3.526 vs 3.531); the numerics gate on silicon is ``ke_ge3b_window.sh`` (per-layer PCC v3 vs v0).
+  ``LockstepDrafter`` runs the tp ranks one after the other on ONE chip: its wall is ~tp x the per-rank figure (the G-E2b D is per rank on its own chip: the mesh drafter, tp ranks on tp chips with a CCL all-reduce, is K-E phase 3).
 """
 
 from __future__ import annotations
@@ -36,6 +40,24 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import build_tables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.ring_lane import RingLaneCopy, alloc_record
+
+
+def cat_taps(taps, cfg):
+    """``taps`` -> the feature concat [1, 1, 32, 5 hidden] the draft appends. Two forms: the stacked tensor bf16 TILE [5, 1, 32, hidden] (``ttnn.experimental.view``: its tile order IS the concat, no program) or the
+    five slot tensors [1, 1, 32, hidden] of K-G's ``hc_taps.Taps.slots`` (the persistent TAPS of the verify round: ONE ``ttnn.concat``, one program).
+    """
+    h = cfg.hidden
+    if isinstance(taps, (list, tuple)):
+        if len(taps) != cfg.ntaps:
+            raise ValueError(f"{len(taps)} tap slots, expected {cfg.ntaps}")
+        for t in taps:
+            if tuple(t.shape) != (1, 1, 32, h) or t.dtype != ttnn.bfloat16 or t.layout != ttnn.TILE_LAYOUT:
+                raise ValueError(f"tap slot: {t.dtype} {t.layout} {tuple(t.shape)}, expected bf16 TILE (1, 1, 32, {h})")
+        return ttnn.concat(list(taps), dim=3)
+    want = (cfg.ntaps, 1, 32, h)
+    if tuple(taps.shape) != want or taps.dtype != ttnn.bfloat16 or taps.layout != ttnn.TILE_LAYOUT:
+        raise ValueError(f"taps: {taps.dtype} {taps.layout} {tuple(taps.shape)}, expected bf16 TILE {want}")
+    return ttnn.experimental.view(taps, (1, 1, 32, cfg.ntaps * h))
 
 
 @dataclass(frozen=True)
@@ -172,11 +194,7 @@ class LockstepDrafter(Drafter):
             raise ValueError(f"lane {u}: prefill rows at {p0} but DLEN = {self.dlen[u]}")
         if not 1 <= n_real <= 32:
             raise ValueError(f"n_real {n_real} outside [1, 32]")
-        cfg = self.cfg
-        want = (cfg.ntaps, 1, 32, cfg.hidden)
-        if tuple(taps.shape) != want or taps.dtype != ttnn.bfloat16 or taps.layout != ttnn.TILE_LAYOUT:
-            raise ValueError(f"taps: {taps.dtype} {taps.layout} {tuple(taps.shape)}, expected bf16 TILE {want}")
-        cat = ttnn.experimental.view(taps, (1, 1, 32, cfg.ntaps * cfg.hidden))
+        cat = cat_taps(taps, self.cfg)
         for r in self.ranks:
             r.prefill(cat, u, int(p0))
         self.dlen[u] = p0 + n_real
@@ -205,12 +223,7 @@ class LockstepDrafter(Drafter):
         for r in self.ranks:
             r.stage_round(T, ids.reshape(-1))
         if taps is not None:
-            want = (cfg.ntaps, 1, 32, cfg.hidden)
-            if tuple(taps.shape) != want or taps.dtype != ttnn.bfloat16 or taps.layout != ttnn.TILE_LAYOUT:
-                raise ValueError(f"taps: {taps.dtype} {taps.layout} {tuple(taps.shape)}, expected bf16 TILE {want}")
-            cat = ttnn.experimental.view(
-                taps, (1, 1, 32, cfg.ntaps * cfg.hidden)
-            )  # tile order of [5, 32, h] == the feature concat: free
+            cat = cat_taps(taps, cfg)
             for r in self.ranks:
                 r.append(cat, None)
         hid = run_lockstep(self.ranks, None, None)

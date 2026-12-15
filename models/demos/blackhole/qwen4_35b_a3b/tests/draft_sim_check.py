@@ -82,7 +82,7 @@ def main(argv=None):
     ap.add_argument(
         "--fused",
         default="",
-        help="phase 2: run ttnn/draft/dflash2f.DraftFused with these fused ops (comma list of FusedOpts fields, or 'all'); default = the stock phase 1 program",
+        help="phase 2: run ttnn/draft/dflash2f.DraftFused with these fused ops (comma list of FusedOpts fields, 'all', or 'v3' = the default knobs; unnamed knobs = stock v0); default = the stock phase 1 program",
     )
     ap.add_argument(
         "--bench-path",
@@ -148,11 +148,14 @@ def main(argv=None):
             if k == "all":
                 want.update({f: True for f in base})
                 continue
+            if k == "v3":  # the default config's knobs (G-E2b)
+                want.update(mm_tiles=32, norm_cores=16, head_bf8=True)
+                continue
             assert k in fields, f"unknown fused op {k}"
             want[k] = int(v) if v else True
         opts = {f: want.get(f, False) for f in base}
         opts.update({k: v for k, v in want.items() if k not in base})
-        mk, kw = DraftFused, dict(opts=FusedOpts(**opts))
+        mk, kw = DraftFused, dict(opts=FusedOpts.v0(**opts))  # knobs not named stay at the stock v0 values
         print("fused ops:", want, flush=True)
     ranks = [
         mk(

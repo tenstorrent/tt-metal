@@ -33,24 +33,46 @@ class FusedOpts:
     conv_cores: int | None = None
     ring_cores: int | None = None
     shuf_cores: int | None = None
+    # G-E2b (silicon, 1 chip, traced round 4.331 -> 3.159 ms, D 3.315 ms): the defaults below are the "v3" config. mm_tiles 32 (64 was worse: 3.327), norm_cores 16, head_bf8; ``FusedOpts.v0()`` = the pre-profile round
     # G-E2 profile: weight matmuls are latency-bound at in0_block_w 2 (see ``DraftTT._mm_cfg``); 0 = stock config
-    mm_tiles: int = 0
+    mm_tiles: int = 32
     # G-E2 profile: stock SDPA = 143-150 us per layer (the prefill-style flash kernel runs one core per (lane, head group) and walks all 2080 keys serially: 4 busy cores of 110). attn_mm = QK^T matmul
-    # + scale-mask-softmax + PV matmul (3 programs, N-split over the grid): ~3 x 10-18 us [E]; scores / probabilities fp32 when attn_fp32
+    # + scale-mask-softmax + PV matmul (3 programs, N-split over the grid): ~3 x 10-18 us [E]; scores / probabilities fp32 when attn_fp32. G-E2b on silicon: no gain (v4 3.182 vs v3 3.159 ms) -> off
     attn_mm: bool = False
     attn_fp32: bool = True
     # G-E2 profile: the stock interleaved rms_norm of a [32, 2048] row block runs on ONE core, 33 us each x 12. norm_cores = N > 0: width-sharded over N cores in L1 (interleaved_to_sharded + sharded
     # rms_norm + sharded_to_interleaved, 3 programs); N is rounded down to a divisor of the tile count
-    norm_cores: int = 0
-    head_bf8: bool = False  # the selector's lm_head shard in bfloat8_b (the target's production FinalHead); G-E2 ran bf16 (254 MB per rank)
+    norm_cores: int = 16
+    head_bf8: bool = True  # the selector's lm_head shard in bfloat8_b (the target's production FinalHead); G-E2 ran bf16 (254 MB per rank)
+
+    @classmethod
+    def v0(cls, **kw):
+        """The G-E2 / G-E2b base round: stock matmul configs, interleaved 1-core norm, bf16 head (4.331 ms traced)."""
+        return cls(**{**dict(mm_tiles=0, norm_cores=0, head_bf8=False, attn_mm=False), **kw})
+
+    @classmethod
+    def from_spec(cls, spec: str = "v3"):
+        """``'v3'`` (the default config) or ``'v0'`` (the pre-profile round), then optional comma tokens: ``name`` (bool True), ``no_name`` (False), ``name=int``, e.g. ``v3,mm_tiles=64`` / ``v0,head_bf8``."""
+        toks = [t for t in spec.split(",") if t]
+        base = toks.pop(0) if toks and toks[0] in ("v0", "v3") else "v3"
+        kw = {}
+        for tok in toks:
+            k, _, v = tok.partition("=")
+            neg = k.startswith("no_")
+            k = k[3:] if neg else k
+            assert k in cls.__dataclass_fields__, f"unknown fused knob {k}"
+            kw[k] = False if neg else (int(v) if v else True)
+        return (cls.v0 if base == "v0" else cls)(**kw)
 
 
 class DraftFused(DraftTT):
     def __init__(self, *a, opts: FusedOpts | None = None, **kw):
-        if opts is not None and opts.head_bf8:
+        opts = opts or FusedOpts()
+        if opts.head_bf8:
             kw.setdefault("head_dtype", ttnn.bfloat8_b)
         super().__init__(*a, **kw)
-        self.o = opts or FusedOpts()
+        self.o = opts
+        self.dbg = None  # numerics hook (draft_ge1 --ref): dbg(layer, residual) after each layer's output, the last call is the pre-norm residual of the final layer
         self.mm_tiles = self.o.mm_tiles
         self.norm_sharded = 0  # test hook: sharded rms_norm calls
         self.run_layers = (
@@ -329,6 +351,8 @@ class DraftFused(DraftTT):
             W, F = self.L[l], self.F[l]
             if h is not None:
                 res = ttnn.add(h, res, memory_config=DRAM)
+                if self.dbg is not None:
+                    self.dbg(l - 1, res)
             a = self.rms(res, W["in_ln"])
             a, d_post = self._conv_pre(a, W["a_kp"], W["a_base"], F["a_kp"], F["a_conv"])
             att = yield self.attention(l, a, tab)
@@ -339,6 +363,8 @@ class DraftFused(DraftTT):
             mlp = yield self.mlp(l, a)
             h = self._conv_post(mlp, d_post, W["m_base"][1], F["m_conv"])
         res = ttnn.add(h, res, memory_config=DRAM)
+        if self.dbg is not None:
+            self.dbg(self.run_layers - 1, res)
         return self.rms(res, self.g_norm)
 
     def _norm_setup(self):

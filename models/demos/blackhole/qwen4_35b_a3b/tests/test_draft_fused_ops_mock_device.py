@@ -480,3 +480,24 @@ def test_sdpa_mm_compiles_at_the_real_ring_geometry(mesh, fp32):
     m = up(mesh, torch.zeros(B, 1, 32, RS).bfloat16(), BF, TILE)
     o = DraftFused.sdpa_mm(stub, q, k, v, m)
     assert tuple(o.shape) == (B, 1, 32, 128)
+
+
+def test_fused_opts_default_is_the_g_e2b_v3_config():
+    o = FusedOpts()
+    assert (o.mm_tiles, o.norm_cores, o.head_bf8, o.attn_mm) == (32, 16, True, False)
+    assert all(getattr(o, f) for f in ("conv", "ring", "d5", "attn", "mlp"))
+    assert FusedOpts.from_spec("v3") == o == FusedOpts.from_spec("")
+
+
+def test_fused_opts_v0_and_spec_tokens():
+    v0 = FusedOpts.v0()
+    assert (v0.mm_tiles, v0.norm_cores, v0.head_bf8, v0.attn_mm) == (0, 0, False, False)
+    assert FusedOpts.from_spec("v0") == v0
+    assert FusedOpts.from_spec("v0,head_bf8,mm_tiles=64") == FusedOpts.v0(head_bf8=True, mm_tiles=64)
+    assert FusedOpts.from_spec("v3,no_head_bf8,norm_cores=0").head_bf8 is False
+    assert FusedOpts.from_spec("mm_tiles=64").norm_cores == 16  # no base token = v3
+    try:
+        FusedOpts.from_spec("v3,nonsense")
+    except AssertionError:
+        return
+    raise RuntimeError("an unknown knob was accepted")
