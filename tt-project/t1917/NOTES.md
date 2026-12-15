@@ -370,3 +370,17 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
 - Next run: read the rows the watchers posted (j2b, R3 forward 1 about 18:07 PST, R4 forward 1), say which
   reading they fit; o942 progress by 18:45 PST; restart rules of update 7553.2 if a box went down; fed-in
   fl107 passes once all four R4 fp32 forwards exist (about 23:20 PST); R5; table and sheet; the receipt.
+
+## 16:55 PST 12-14: run 7547, R3's state never came off its box whole: snapmir1917.sh
+
+- Found at 16:51 PST: `t1917-mir-r3b2` (mirror1917.sh) ended each pull of R3's 1.67 GB block state at its
+  20-minute limit (one stream needs 23 min), and the state on the box changes every 17 min, so `--partial` could
+  not resume: no whole copy of R3's block state was ever on the project host (only a partial file, removed).
+  R4's 0.79 GB state is not hit (11 min a pull; whole copies at 16:36 and 16:50 PST).
+- Fix: `snapmir1917.sh <alias> <remote OUT> <local folder> [streams 2] [hours]`: `split -n 2` of block-ckpt.pt
+  into `<OUT>/snap/part.00/01` on the box (the state file is written by rename, so the cut is of one whole save),
+  two `ttp copy -- rsync --partial` streams (1.4 MB/s each measured), joined here, sha256 against the box's.
+  Good copy: `/home/smarton/fasth3/data/t1917/mirror/r3b/block-ckpt.pt`, with `block-ckpt.at` (the progress line
+  at the cut). Job `t1917-mir-r3b3` (12 h), first snapshot 16:53:10 PST, a round is about 11-13 min.
+  The old job was stopped by its name with `ttp detach --stop`. mirror1917.sh's copy limit is now 1500 s.
+- wake1917.sh also wakes when `t1917-mir-r3b3` ended or no `block-ckpt.at` is there by 17:25 PST.

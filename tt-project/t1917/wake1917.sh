@@ -9,6 +9,8 @@ R=/home/smarton/fasth3/tt-metal/tt-project/state/runs; ST=/home/smarton/fasth3/p
 n=0; for f in $R/7547/t1917-j2r.rc $R/7531/t1917-r3row.rc $R/7547/t1917-r4row2.rc; do [ -e $f ] && n=$((n + 1)); done
 [ $n -ge 3 ] && { echo "task 1917: the three row watchers ended"; exit 0; }
 [ -e $R/7547/t1917-twintime.rc ] && [ "$(tr -dc 0-9 < $R/7547/t1917-twintime.rc)" != 0 ] && { echo "task 1917: the twin's time watcher ended with $(cat $R/7547/t1917-twintime.rc)"; exit 0; }
+[ -e $R/7547/t1917-mir-r3b3.rc ] && { echo "task 1917: the copy job of R3's state ended with $(cat $R/7547/t1917-mir-r3b3.rc)"; exit 0; }
+[ "$(date +%s)" -ge 1797297900 ] && [ ! -s /home/smarton/fasth3/data/t1917/mirror/r3b/block-ckpt.at ] && { echo "task 1917: no whole copy of R3's block state on the project host by 17:25 PST"; exit 0; }
 probe() {  # probe TAG ALIAS PROGRESS-FILE STALE-SECONDS: prints one word into $ST/TAG.now
   o=$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 $2 "stat -c %Y $3 2>/dev/null || echo 0; date +%s" 2>/dev/null | tr '\n' ' ')
   set -- $1 $2 $3 $4 $o

@@ -9,7 +9,7 @@ END=$(( $(date +%s) + HOURS * 3600 ))
 mkdir -p "$L"
 now() { TZ=America/Los_Angeles date '+%H:%M:%S PST'; }
 while [ "$(date +%s)" -lt "$END" ]; do
-  if timeout 1200 ttp copy -- rsync -a --partial --chmod=u+rw --include 'block-ckpt.pt' --include 'forward*.pt' \
+  if timeout 1500 ttp copy -- rsync -a --partial --chmod=u+rw --include 'block-ckpt.pt' --include 'forward*.pt' \
       --include 'progress.jsonl' --include 'run.log' --include 'start.json' --include 'status.txt' --exclude '*' \
       "$H:$R/" "$L/"; then
     echo "$(now) pulled from $H: $(cd "$L" && ls -l --time-style=+%H:%M:%SZ block-ckpt.pt forward*.pt 2>/dev/null | awk '{print $7 " " $5 " " $6}' | tr '\n' ';') $(tail -n 1 "$L/status.txt" 2>/dev/null)"
