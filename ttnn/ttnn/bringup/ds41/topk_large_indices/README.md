@@ -6,9 +6,12 @@ Made for and tested with deepseek_v41_flash_d_p only (no other model calls it; o
 copied from the legacy flat fork `ttnn/ttnn/bringup/topk_large_indices` @ `d952ddb31f348a667ebccbcef8b75817431e4ecb`. Entered as: a copy to extend. Moved by DS.2 (the legacy folder deleted), cleaned to what deepseek_v41_flash_d_p calls (CHANGELOG.md).
 
 ## What it does
-Fork of `ttnn.experimental.topk_large_indices` (`ttnn/cpp/ttnn/operations/experimental/topk_large_indices`, synced
-to main `d8954a394ca`, CHANGELOG): the k largest values' indices per row of a bf16 ROW_MAJOR tensor, uint32, descending
-(Blackhole only). It runs main's own top-k LLK (`api/compute/experimental/topk_xl.h`, tt-llk `ckernel_sfpu_topk_xl*.h`:
+Fork of `ttnn.experimental.topk_large_indices` (`ttnn/cpp/ttnn/operations/experimental/topk_large_indices`): main's
+files @ `05a10441d31` plus a thin diff (IX.4, CHANGELOG): the k largest values' indices per row of a bf16 ROW_MAJOR
+tensor, uint32, descending (Blackhole only). Main's #68623 two-level selection (`block_max_tensor`: the caller's 32-key
+block maxima, e.g. indexer_score's `block_max_output`; `two_level_cutover`) is main's; the fork lets it run for any k up
+to 2048 (main: k in (1024, 2048]): a two-level program selects at K' 2048 and returns the first k ranks of its exact top
+2048 (`selection_k`). It runs main's own top-k LLK (`api/compute/experimental/topk_xl.h`, tt-llk `ckernel_sfpu_topk_xl*.h`:
 the row split across MATH and PACK and across core pairs, fused macros at K' 1024 / 2048, #63538's fused join) and
 adds the K' 512 port of the split segmented body: k 512 rows longer than one fused segment (32 x 512) take the fused
 segmented body split across MATH and PACK, as K' 2048 does (upstream: Classic). The one LLK routine main hard-wires to
@@ -22,8 +25,8 @@ main's). The kernel also resets SFPU_CONTROL at its end (DS41-416). The stock op
 ## Options
 As the source (`topk_large_indices_nanobind.cpp`): `topk_large_indices(input, *, k, valid_length=None,
 valid_length_tensor=None, valid_length_offset=0, subdevice_id=None, sub_core_grid=None, valid_end_tensor=None,
-dram_read_noc=None)`. `dram_read_noc` is upstream's (#62411). No fork-only option: the fork has no other user, so the
-changes are its behaviour.
+dram_read_noc=None, block_max_tensor=None, two_level_cutover=0)`. `block_max_tensor` / `two_level_cutover` are main's
+(#68623; the fork: any k <= 2048). No fork-only option: the fork has no other user, so the changes are its behaviour.
 
 Precision only: none (exact selection).
 

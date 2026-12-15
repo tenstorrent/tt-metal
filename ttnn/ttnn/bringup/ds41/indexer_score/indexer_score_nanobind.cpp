@@ -127,6 +127,12 @@ void bind_indexer_score(nb::module_& mod) {
             full_mesh_outer_axis: optional int (default 0). ``cluster_axis=None`` only: the mesh axis that is
                 outermost in the K-ownership and causal rank order, ``0`` row-major, ``1`` column-major. Pass
                 the SP axis when Q, K and the cache are SP-major (e.g. a TP-deduplicated cache, SP on axis 1).
+            block_max_output: optional [B, 1, Sq, T/32] BFLOAT16 row-major DRAM tensor that also receives the
+                maximum of each 32-key block of every score row, the block maxima ``topk_large_indices`` takes
+                as ``block_max_tensor``. Entries past kv_len/32 are not written.
+            block_max_from_length: optional int (default 0). block_max_output is written only for dispatches whose
+                valid length, rounded up to whole tiles, is at least this: the length from which its consumer reads
+                it (topk_large_indices' two-level cutover). Decided on device, so a traced replay follows it.
 
             natural_query_blocks: optional bool (default False; bring-up fork option). True: the queries are
                 NATURAL contiguous blocks of the chunk at any tile-aligned start -- the device at SP rank d and
@@ -243,7 +249,9 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("block_max_compute") = false,
         nb::arg("qk_transposed") = false,
         nb::arg("qk_lofi") = false,
-        nb::arg("full_mesh_outer_axis") = 0);
+        nb::arg("full_mesh_outer_axis") = 0,
+        nb::arg("block_max_output") = nb::none(),
+        nb::arg("block_max_from_length") = 0);
 }
 
 }  // namespace ttnn::operations::bringup::ds41::indexer_score::detail

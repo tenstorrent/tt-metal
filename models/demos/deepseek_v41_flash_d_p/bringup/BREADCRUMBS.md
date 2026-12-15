@@ -2732,3 +2732,74 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Gate --check: PASS, all units (4633 s); all 297 accuracy metrics = MO.2 (the committed code) bit for bit;
   determinism 0.0; 0 builds after warm-up; ladder device -1.00 ms a cell mean vs MO.2 (14 of 16 lower), walls in noise
   (results/SP.2_report.md). Diff vs main: main's copy built as DS41-559 / DS41-563 (/tmp/sp2/main, not kept).
+
+## IX.4 (perf, attempt 1): indexer_score + topk_large_indices = main @ 05a10441d31 + a thin diff
+
+- Expected saving (written before measuring): the block path (plain indexers at >= 196608 / 262144 keys) goes from 5
+  ops (PB.FBM compute maxes -> block_max_bf16 -> top blocks -> block_gather -> top-k -> block_keys) to 2 (the score with
+  main's block_max_output -> main's two-level topk_large_indices): host -4 launches a block-path indexer call (~0.2-0.3
+  ms host a call, ~3 plain indexer layers a chunk at 1M: ~0.5-1 ms host a chunk); device: the block top-k ~0.75 ms a
+  call committed vs main's two-level (#68623: 671 us, 160 rows, 1M random) ~0.6-0.8 ms; the score's maxima main's pool
+  + L1 slices vs PB.FBM's ~0.36 ms a call at 1M: +-0.2 ms. Net expected 0 to -1 ms a chunk at 1M, 0 below the block
+  threshold (the plain path's programs only change by main's #68916 row MOP on the HiFi2 path, unused by default).
+- What: (1) both forks re-based by a 3-way merge (DS41-559's method): base = main @ d8954a394ca (the forks' last
+  sync) through fork_op's rewrite + isolate_namespaces + fix_relative_includes, theirs = main @ 05a10441d31 likewise,
+  ours = the committed forks; git merge-file; topk 2 conflict hunks, indexer_score 18 (resolutions:
+  results/IX.4_report.md "Mapping"). Main's block_max_output (#68623), matmul_block_k row MOP (#68916), fence per DRAM
+  bank (#67984), two-level topk_large_indices come in. (2) Fork deltas on main: topk `selection_k` (two-level for any
+  k <= 2048 at K' 2048); indexer_score: main's maxima pool reads the transposed-back bf16 tiles under qk_transposed
+  (exact, DS41-389); the writer epilogue on main's LogicalRuns, its args after main's maxima words (CT `ep_arg0`).
+  PB.FBM's block_max_compute KEPT next to main's block_max_output (main's measured slower, DS41-568).
+  (3) Model: Setting INDEXER_BLOCK_TOPK (load-time; fbm default = the committed path; chain = main's maxima + the
+  chain; two_level = main's maxima + main's two-level top-k), tt/indexer.py (block_topk_mode, two_level_fits,
+  TtIndexer.main_maxima / bsel_epilogue / block_topk). (4) Fork tests: tests/unit/test_block_max_output.py (new),
+  test_held_mesh.py runs both maxima checks; model wrapper tests/perf/test_il1_fork_check.py likewise.
+- Probes: op tests/perf/test_ix4_probe.py (committed build vs rebased build, one process each: every score / epilogue /
+  top-k byte equal; fbm time = committed; chain +0.6..+0.8, two_level +0.8..+0.9 ms a call at 1M); model
+  tests/perf/test_ix4_model_probe.py (layers 0-2, steady + resumed, all three modes one load: chain == fbm bytes, 0
+  builds; chain / two_level +0.1..+0.5 ms a 1M cell). Numbers: results/IX.4_report.md.
+- Verdict: NOT written. `probe write --verdict pays` refused (summed model cells not faster: the 1M cell +0.44 ms vs
+  SP.2's record is cross-load noise); the change is a merge (time-neutral, byte-identical default), the case for an
+  owner / overseer `waived`; no_gain would revert the owner-mandated rebase. Gate not run (it needs the record).
+- Gotchas: kernels JIT-compile from the tree: capture the committed op's numbers BEFORE switching the fork sources
+  (done: /scratch/dnijemcevic/ix4/op_committed.json). Fork-folder test files are refused by the resident runner
+  (plan_from_cmd): run them through a model test wrapper (tests/perf/test_il1_fork_check.py). bringup/hooks.py is not
+  in this task's paths: INDEXER_BLOCK_TOPK is load-time; the probes flip the snapshot (packed_common.switch).
+  ttnn.bringup.ds41.block_max_bf16 stays (fbm). Random-data block-vs-plain overlap is ~0.99 from bf16 ties at the
+  512th score: judge with the tie-aware count (ids differing beyond ties = 0), K-42.
+- Per-chunk values (rule 20): none added. chain / two_level: main's maxima buffer is allocated at load (setup) when the
+  mode is not fbm; the two-level top-k takes each chip's valid length as the existing device tensor (packed) or the
+  scalar kv_len (single, as the plain top-k), cutover 0 (a constant); 0 program builds after warm-up (model probe).
+- Core map (rule 18): unchanged (the score's matmul cores within max_grid 11 x 10; main's maxima pool runs on the same
+  compute cores, its slice writes are data movement; topk_large_indices has no matmul).
+- Re-run: op `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task IX.4 --cmd
+  "IX4_OUT=<json> <test_packed_walls' env> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_probe.py"`; model: the same with
+  tests/perf/test_ix4_model_probe.py (IX4M_CELLS, IX4M_N); fork checks: tests/perf/test_il1_fork_check.py; gate (after
+  a waiver): `PYTHONPATH=$PWD python -m models.demos.common.bringup gate IX.4 --spec $BRINGUP_SPEC --check`.
+
+## IX.4 (perf, attempt 2): the isolation test for the off-by-default INDEXER_BLOCK_TOPK modes
+
+- Attempt 1's gate passed all 11 units and failed only on F339's isolation reach: tt/indexer.py two_level_fits and
+  TtIndexer.main_maxima (INDEXER_BLOCK_TOPK chain / two_level, default fbm) are never run by the gate's isolation units
+  (fast tier, deep sweep, served isolation: histories far below the block path's 196608-key threshold, mode fbm). No
+  model or fork code changed in this attempt (F348); the 11 units stay kept (`gate --status`).
+- Added tests/packed/test_ix4_block_topk_isolation.py (ISOLATION_TEST = True, BATCH_SHARED): the fast tier
+  (test_packed_fast_tier.run_tier: its requests, chunks, bystanders and == 0 checks) with indexer.force_block_select(True)
+  and indexer.block_topk_mode patched to "two_level" (monkeypatch) for the tier; bench + runtime.compile built inside.
+  Why a patch, not packed_common.switch: DS41-570 (INDEXER_BLOCK_TOPK is in hooks.batch_settings, not
+  batch_call_settings, so flipping its env made batch.shared_model ask for a fresh process and a 40-layer load).
+- Result (8x4, resident runner, the fast tier's gate env + the gate's tracer env): 26 segments vs alone: outputs 0
+  (max |diff| 0.0), served 0, acks 0, bystanders 0, fallback 0, one-ring layers [2, 8, 14], 0 programs built after
+  warm-up in 31 serving calls (453 s); hits two_level_fits 254 / 256, main_maxima 468-476. (The first, switch-based
+  version passed the same way in a fresh process.)
+- `gate IX.4 --check`: every unit reused; still FAIL on reach, because the gate judges reach only from its own units
+  and the new file is not one. NEEDS THE OVERSEER: add to IX.4's gate cmd (tasks.yaml) `BRINGUP_CHUNK=8192 <the fast
+  tier's env> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/packed/test_ix4_block_topk_isolation.py`. The other way, a test added to
+  test_packed_fast_tier.py (FIX.50's pattern), stales all 11 kept units (F175: the under-test key covers every gate
+  test file; checked with `gate --status`).
+- Per-chunk values (rule 20): none (a test only).
+- Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task IX.4 --cmd
+  "BRINGUP_CHUNK=8192 <test_packed_fast_tier's gate env> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/packed/test_ix4_block_topk_isolation.py"`.

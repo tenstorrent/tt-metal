@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """IL.1: the indexer_score fork's held-mesh checks of qk_transposed / qk_lofi
 (ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_qk_transposed.py: check_qk_transposed, the refusals) and of the
-default path (test_block_max_compute.py: check_block_max_compute, scores and block maxes exact) as a model test file,
+default path (test_block_max_compute.py: check_block_max_compute, and main's block maxima, test_block_max_output.py:
+check_block_max_output; scores and block maxes exact) as a model test file,
 so the resident runner can run them on its held mesh (0 model loads; the runner shares only model test files).
 
     python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "scripts/run_safe_pytest.sh
@@ -31,6 +32,7 @@ def _load(name: str):
 
 qkt = _load("test_qk_transposed")
 bmc = _load("test_block_max_compute")
+bmo = _load("test_block_max_output")
 
 BATCH_SHARED = True  # (a mesh-only op test: the resident runner's held mesh)
 
@@ -60,3 +62,4 @@ def test_il1_default_path(mesh_device, ratio):
     if mesh_device is None:
         pytest.skip("device test")
     assert bmc.check_block_max_compute(mesh_device, ratio=ratio)["cases"] >= 4
+    assert bmo.check_block_max_output(mesh_device, ratio=ratio)["cases"] >= 8  # main's block maxima (IX.4)

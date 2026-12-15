@@ -7,9 +7,12 @@ copied from the legacy flat fork `ttnn/ttnn/bringup/indexer_score` (it stays for
 
 ## What it does
 Fork of `ttnn.experimental.indexer_score_dsa` / `ring_indexer_score_dsa` / `indexer_score_msa` and
-`ttnn.IndexerScoreProgramConfig` (`ttnn/cpp/ttnn/operations/experimental/indexer_score`), synced to source @
-`d8954a394ca` (main; P1.6a: #65125 one program per mesh, #66265 posted score writes + fence, #67130
-round-robin ring units). The fork adds:
+`ttnn.IndexerScoreProgramConfig` (`ttnn/cpp/ttnn/operations/experimental/indexer_score`): main's files @
+`05a10441d31` (IX.4: #67984 fence per DRAM bank, #68916 q.kT as one matmul_block_k, #68623 block maxima
+`block_max_output`; before: #65125, #66265, #67130) plus the deltas below. Main's `block_max_output` (each score row's
+32-key block maxima, [B, 1, Sq, T / 32] bf16, for topk_large_indices' two-level selection) is main's; with
+`qk_transposed` the fork pools them from the transposed-back bf16 tiles (exact). DeepSeek-V4.1's default block maxima
+stay the fork's `block_max_compute` (faster at its k chunk 32, IX.4). The fork adds:
 - fp32 DEST for DSA scoring: `compute_kernel_config.fp32_dest_acc_en=True` accepted by `indexer_score_dsa` /
   `ring_indexer_score_dsa` (num_groups 1, block_size 0, learned gates), with the mask srcA reconfig it needs. MSA and
   block pooling still refuse it.
@@ -126,6 +129,13 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   `tests/unit/test_block_max_compute.py`; a reduce straight from the fp32 accumulator was 1 ulp low, DS41-389). No pin / bias. `ttnn.bringup.ds41.block_max_bf16(strip_major=True)`
   turns the output into `[Sq, NB]`. Hashed; works in the single, ranges and keys_gathered forms.
 
+- `block_max_output` / `block_max_from_length` (main's, #68623; ring op): each score row's 32-key block maxima,
+  `[B, 1, Sq, T / 32]` bf16 ROW_MAJOR DRAM (one row a page), pooled on the compute kernel (block_maxima_pool.hpp)
+  and written by per-core L1 slices; works in the fork's single, ranges and keys_gathered forms. Fork delta: with
+  `qk_transposed` the pool reads the transposed-back bf16 [q, k] tiles (the written scores: exact, DS41-389); main's
+  path pools the fp32 accumulator (its bf16 maxima can be 1 ulp below the written score there,
+  `tests/unit/test_block_max_output.py`). Measured slower than `block_max_compute` at k chunk 32 (IX.4, below).
+
 - `qk_transposed`, `qk_lofi` (ring op, fork, opt-in, default False; deepseek_v41_flash_d_p IL.1; k chunk 32
   only): `qk_transposed` scores transposed tiles S^T = k q^T (matmul in0 = the keys -> srcB, in1 = q -> srcA, q read
   into L1 as [Dt][heads] a row; the gates broadcast as rows, the reader expanding each gate column into a tile's first
@@ -159,6 +169,13 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   keys_gathered; sync wall a call, off = HiFi2 at q 32): pinned 8-key fp32 block max 131072 3.63 -> 3.37 ms (q 128),
   1024000 23.0 -> 19.8; block bias 2.83 -> 2.35, 22.1 -> 17.5. 0 bytes differ (scores, block maxes). HiFi2 at q 128
   alone is slower at 1M (24.1 -> 25.6 / 23.3 -> 24.5): the gain needs both.
+
+- IX.4 (8x4, the model's plain indexer, 256 rows a chip, q chunk 128, qk_transposed + qk_lofi, keys_gathered ranges /
+  the single ring; sync wall a call, `models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_probe.py`): the score
+  with `block_max_compute` 5.65-5.71 ms at 1024000 (plain 5.32-5.57), with main's `block_max_output` 6.41-6.55 ms
+  (+0.7..+0.9 ms: at k chunk 32 a unit holds one key tile, so main's writer sends each query row's maxima as a
+  2-byte NoC write, 32 a q-row a unit, where block_max_compute writes one 64-byte run a tile); 131072: 0.98-1.11 vs
+  1.11-1.16 ms. Scores byte-identical to the committed fork (sha256 of every chip's visible scores, both epilogues).
 
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.

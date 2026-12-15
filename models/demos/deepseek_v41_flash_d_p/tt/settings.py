@@ -753,6 +753,20 @@ TABLE = {
         "length; both paths' programs depend on shapes only and runtime.compile warms both). off = the plain "
         "top-k over every visible key (the path before)",
     ),
+    "INDEXER_BLOCK_TOPK": Setting(
+        "fbm",
+        ("fbm", "chain", "two_level"),
+        "IX.4 (OWNER 2026-12-14: the indexer forks = latest main + a thin diff; a slowdown ships only with the owner's "
+        "word): where the block path (INDEXER_BLOCK_SELECT) gets its block maxima and how it selects. fbm = PB.FBM: the "
+        "score op's compute-kernel 32-key maxes (block_max_compute, strip-major) + block_max_bf16 + the chain (top-512 "
+        "blocks, block_gather, top-512, block_keys). chain = main's block maxima (#68623 block_max_output, [Sq, T / 32] "
+        "bf16) + the same chain (no block_max_bf16). two_level = main's block maxima + main's two-level "
+        "topk_large_indices (one op; the fork runs k 512 at K' 2048). All exact (the same SET as the plain top-k up to "
+        "ties at the 512th value; fbm and chain the same bytes). Op probe, 8x4, sync wall a call, score + top-k "
+        "(tests/perf/test_ix4_probe.py, results/IX.4_report.md): 1M fbm 6.39-6.44 ms, chain 7.01-7.16, two_level "
+        "7.14-7.28 (main's maxima cost +0.7..+0.9 ms in the score at k chunk 32: one 2-byte NoC write a row a unit); "
+        "131k 1.53-1.67 / 1.63-1.68 / 1.75-1.79. Load-time",
+    ),
     "INDEXER_BLOCK_SELECT_MIN": Setting(
         "auto",
         None,

@@ -87,3 +87,33 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
   transposed exact-LoFi score with those epilogues (setting INDEXER_QK_LOFI_ALL).
 - Needed by: deepseek_v41_flash_d_p IL.2.
 - Files: tests/unit/test_qk_transposed.py, README.md.
+
+### Rebased onto main @ 05a10441d31 (IX.4)
+- What: the fork's files are main's `ttnn/cpp/ttnn/operations/experimental/indexer_score` @ `05a10441d31`
+  (fork_op.py's mechanical rewrite) plus the DS41 deltas, a 3-way merge (base = main @ `d8954a394ca`, the fork's last
+  sync, P1.6a). Main's commits since: 97eb17ea4a7 (#67984: one fence write per DRAM bank; the BH bcast-col custom off
+  ADDR_MOD_6/7, an LLK change already in the tree), 61fd5d7e541 (#68916: the q.kT pass as one matmul_block_k on the BH
+  row MOP, bit-identical), 6deb5cca2b5 (#68623: `block_max_output` / `block_max_from_length`: the compute kernel pools
+  each row's 32-key block maxima, block_maxima_pool.hpp; the writer sends them over the NoC to per-core L1 slices
+  written as one DRAM run a row; LogicalRuns in the writer), 5a110567cd8 (accessor cleanup).
+  Merge decisions: (a) PB.FBM's `block_max_compute` (compute-kernel row maxes, strip-major bf16 output) KEPT next to
+  main's `block_max_output` (the same job): measured, main's is +0.7..+0.9 ms a call slower at DeepSeek-V4.1's k chunk
+  32 (1M, 8x4; one 2-byte NoC write a query row a unit), so the model's default stays block_max_compute until the
+  owner decides (INDEXER_BLOCK_TOPK; results/IX.4_report.md). (b) qk_transposed (IL.1) with block_max_output: main's pool and the untilize read the
+  transposed-back bf16 [q, k] tiles (cb_qkt) instead of the fp32 accumulator (exact: the maxima of the written bf16
+  scores, DS41-389; the accumulator holds S^T there); with block_max_compute the PB.FBM row reduce runs first, as before. (c) the writer's block epilogue (block_keys 8: fp32 block_max_out
+  + pin, block_bias; IL.2) on main's LogicalRuns (EpFragments filled from them); its CT args after main's maxima
+  accessor, its common args after main's maxima words (named CT arg `ep_arg0`), the PB.7C range table last.
+- Checks: scores byte-identical to the committed fork in every probe form (ring / single / 4x2k at 131072 and
+  1024000, candidate / re-index epilogues; tests/perf/test_ix4_probe.py); tests/unit/test_block_max_output.py (new:
+  main's maxima exact on the transposed path, within 1 ulp on main's path), test_qk_transposed.py and
+  test_block_max_compute.py through the model's tests/perf/test_il1_fork_check.py on the 8x4 held mesh.
+  (d) the q.kT matmul: main's matmul_block_k row MOP on the default path; qk_transposed keeps its own LoFi matmul.
+- Why: OWNER 2026-12-14 (agent rule 24): every fork of a main op = latest main + a thin diff.
+- Needed by: deepseek_v41_flash_d_p IX.4.
+- Files: device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, device/indexer_score_program_factory.cpp,
+  device/ring_indexer_score_dsa_program_factory{.cpp,.hpp}, device/indexer_score_host_common.hpp,
+  device/kernels/{compute,reader,writer}_indexer_score.cpp, device/kernels/block_maxima_pool.hpp (main's),
+  tests/unit/test_block_max_output.py (new), tests/unit/test_held_mesh.py,
+  device/kernels/{indexer_ring_schedule,indexer_score_cb,indexer_score_common,indexer_score_runtime_args}.hpp
+  (main's), device/kernels/indexer_score_zones.hpp, indexer_score_nanobind.cpp.

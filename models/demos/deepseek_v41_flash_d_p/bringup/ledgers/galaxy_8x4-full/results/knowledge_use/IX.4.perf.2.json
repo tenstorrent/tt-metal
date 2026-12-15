@@ -1,0 +1,47 @@
+{
+ "used": [
+  {
+   "id": "DS41-570",
+   "how": "new this attempt: the isolation test patches indexer.block_topk_mode instead of flipping INDEXER_BLOCK_TOPK's env (which made batch.shared_model ask for a fresh process and a 40-layer load)",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "F339 / F348 tell an agent to 'add one isolation test file' when a gate fails only on isolation reach, but the gate judges reach only from units in the task's gate cmd (tasks.yaml, outside the task's paths), and adding a test to an existing gate test file stales every kept unit (F175: the under-test key covers all gate test files). The agent cannot finish the fix: the overseer must add the new file (tests/packed/test_ix4_block_topk_isolation.py) to IX.4's gate cmd.",
+  "which settings a batch-shared test may flip at call time without a new model load (hooks.batch_call_settings) vs which force a fresh process (everything else in batch_settings): now DS41-570"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "attempt 2 adds a test only; nothing padded or inflated"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "no new perf measurement; results/IX.4_report.md 'Ladder vs SP.2' quotes both steady (tok/s, device ms) and resumed (wall ms, resumed tok/s) for every cell from the gate's recorded metrics"
+  }
+ ],
+ "non_model_changes": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.4",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T02:13:08",
+  "head": "db65ca52acf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.4.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.4.perf.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_ix4_block_topk_isolation.py"
+  ]
+ }
+}

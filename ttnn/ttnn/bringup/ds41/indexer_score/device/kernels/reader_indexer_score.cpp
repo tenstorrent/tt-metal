@@ -840,12 +840,13 @@ void kernel_main() {
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
     const auto run = [&](const FusedRingGate* gate) {
         build_mask_tiles(noc);
-        if constexpr (block_pool) {
+        if constexpr (block_pool || block_max_out) {
             dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                 cb_scaler,
                 ckernel::PoolType::MAX,
                 ckernel::ReduceDim::REDUCE_ROW>();
         }
+
 #ifdef INDEXER_SCORE_BMAX_COMPUTE
         // bring-up fork (PB.FBM, block_max_compute): compute's 1.0 reduce-MAX scaler for the block maxes
         dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
@@ -853,7 +854,6 @@ void kernel_main() {
             ckernel::PoolType::MAX,
             ckernel::ReduceDim::REDUCE_ROW>();
 #endif
-
         WorkUnitSpan span;
         span.set_valid_k_len_tiles(kv_len_tiles);
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;

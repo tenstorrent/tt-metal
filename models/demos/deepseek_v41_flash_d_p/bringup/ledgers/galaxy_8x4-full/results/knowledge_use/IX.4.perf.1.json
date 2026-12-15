@@ -1,0 +1,124 @@
+{
+ "used": [
+  {
+   "id": "DS41-559",
+   "how": "rebased both forks by mechanical-copying main @ the last sync (d8954a394ca) as the merge base and @ 05a10441d31 as theirs, then git merge-file per file; the base copy equalled the forks up to their deltas",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-389",
+   "how": "under qk_transposed, main's block-maxima pool reads the transposed-back bf16 tiles, not the fp32 accumulator, so the maxima are exactly the written scores' (checked: test_block_max_output.py)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-416",
+   "how": "kept the topk kernel's SFPU_CONTROL reset as a delta on main's compute.cpp",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-522",
+   "how": "compared scores / maxima / ids as raw bytes (int16 / int32 views, sha256), never torch.equal on bf16 with NaN pages",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-523",
+   "how": "the model probe imports test_packed_walls / test_section_jitter before using packed_common.switch",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "K-42",
+   "how": "judged block vs plain top-k by a tie-aware count (ids differing beyond the 512th value's ties = 0), not raw overlap (~0.99 on random data)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the resident runner refuses fork-folder test files (plan_from_cmd: 'not a command of runs that may share a process'); a model test wrapper is needed (tests/perf/test_il1_fork_check.py)",
+  "a rebase of a fork onto main (owner rule 24) is a merge that cannot be probed on / off in one load, and probe.py's pays needs a faster model cell: an agent cannot record it and must not write waived; the brief's step 3 (full gate) then cannot start"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated: main's two-level top-k runs k 512 at its own K' 2048 by a fork option (selection_k), measured slower and not shipped; no weight or tensor padding added"
+  },
+  {
+   "id": "OV-115",
+   "answer": "done",
+   "evidence": "model probe tests/perf/test_ix4_model_probe.py reports steady AND resumed for every cell (results/IX.4_report.md, (b))"
+  }
+ ],
+ "non_model_changes": [
+  "NON-MODEL CHANGE: ttnn/ttnn/bringup/INDEX.md: the ds41 entries of ring_indexer_score and topk_large_indices updated to the rebased forks (docs only): upstream PR none"
+ ],
+ "cited_only": [
+  "DS41-49",
+  "DS41-563",
+  "DS41-568",
+  "DS41-569",
+  "K-13"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "IX.4",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T00:31:17",
+  "head": "db65ca52acf",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/IX.4_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/IX.4.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_il1_fork_check.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/README.md",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/indexer_score_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/block_maxima_pool.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/compute_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_ring_schedule.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_score_cb.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_score_common.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_score_runtime_args.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/indexer_score_zones.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/reader_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/kernels/writer_indexer_score.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/device/ring_indexer_score_dsa_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/indexer_score_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_block_max_output.py",
+   "ttnn/ttnn/bringup/ds41/indexer_score/tests/unit/test_held_mesh.py",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/README.md",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/compute.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/reader.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/topk_large_indices_runtime_args.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/topk_large_indices_two_level.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/writer.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/topk_large_indices_nanobind.cpp"
+  ]
+ }
+}

@@ -199,6 +199,10 @@ class warm_topk_grids:
 # max, their keys' scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids (ttnn.bringup.ds41.block_keys).
 # The top-512 keys always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key
 # >= it): the same SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
+# IX.4 (INDEXER_BLOCK_TOPK): fbm = the above (PB.FBM's compute-kernel maxes, strip-major, + block_max_bf16); chain =
+# main's block maxima (the score op's block_max_output, #68623: [1, 1, Sq, T / 32] bf16) + the same chain; two_level =
+# main's block maxima + main's two-level topk_large_indices (block_max_tensor: the top 2048 blocks, then the top-k of
+# their keys, one op; the fork runs k 512 at K' 2048).
 SCORE_BLOCK = 8  # the score writer's block (block_max_out needs block_keys <= 8)
 BSEL_BLOCK = 32  # the pre-selection's block (PB.BM probe at 1M: 32 -> 1.03 ms vs 8 -> 1.62 vs plain 3.22)
 _BSEL_FORCE = [None]  # runtime.compile: True = the block path whatever the length (both paths' programs warmed)
@@ -236,6 +240,20 @@ def score_config(cfg, gathered: bool = False):
 def block_select_on() -> bool:
     """INDEXER_BLOCK_SELECT=on (call-time, PB.BM)."""
     return settings.get("INDEXER_BLOCK_SELECT") == "on"
+
+
+def block_topk_mode() -> str:
+    """INDEXER_BLOCK_TOPK (IX.4): fbm (PB.FBM, the default) / chain / two_level (main's block maxima, #68623)."""
+    return settings.get("INDEXER_BLOCK_TOPK")
+
+
+# main's two-level topk_large_indices (#68623): the physical widths it takes (topk_two_level::min_width / max_width)
+TWO_LEVEL_WIDTH = (2048 * 32 + 32, 32 * 2048 * 32)
+
+
+def two_level_fits(t: int) -> bool:
+    """Whether scores of capacity ``t`` keys take main's two-level top-k (whole 32-key blocks, its width range)."""
+    return t % BSEL_BLOCK == 0 and TWO_LEVEL_WIDTH[0] <= t <= TWO_LEVEL_WIDTH[1]
 
 
 def bmax_compute_on() -> bool:
@@ -400,6 +418,7 @@ class TtIndexer:
         # capacity T -> {"strip": the compute kernel's strip-major bf16 [1, 1, Sq / 32 x NB / 8, 256], "bm": bf16
         # [1, 1, Sq, NB], "gath": gathered}
         self._bsel = {}
+        self._bsel_main = {}  # IX.4: capacity T -> main's block maxima [1, 1, Sq, T / 32] bf16 (INDEXER_BLOCK_TOPK)
 
     def share(self, memo, kv_src: int | None) -> None:
         """INDEXER_GLUE=on (P.16): the chunk's ChunkMemo and this layer's KV source (the tiled index keys are made once
@@ -421,6 +440,8 @@ class TtIndexer:
             )
         if self.bsel_ok and block_select_on() and bsel_blocks(t) >= self.topk:
             self.bsel_buffers(t)  # (PB.BM: at load; a later switch on allocates at its first call)
+            if block_topk_mode() != "fbm":
+                self.main_maxima(t)  # (IX.4: main's block maxima, likewise)
 
     def bsel_buffers(self, t: int):
         """PB.BM: the block path's buffers for capacity ``t`` (setup at load; a buffer the other INDEXER_BMAX_COMPUTE
@@ -444,9 +465,22 @@ class TtIndexer:
             hit[key] = alloc([1, 1, sq // 32 * nb // 8, 256], ttnn.bfloat16)
         return hit[key], hit["bm"], hit["gath"]
 
+    def main_maxima(self, t: int) -> ttnn.Tensor:
+        """IX.4 (INDEXER_BLOCK_TOPK chain / two_level): the score op's block maxima for capacity ``t``, main's
+        block_max_output (#68623) [1, 1, Sq, T / 32] bf16 row-major (setup at load; else at its first call)."""
+        hit = self._bsel_main.get(t)
+        if hit is None:
+            hit = self._bsel_main[t] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, self.sq, t // BSEL_BLOCK]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
+            )
+        return hit
+
     def bsel_epilogue(self, t: int) -> dict:
-        """The score op's block epilogue of the block path (INDEXER_BMAX_COMPUTE=on: the compute kernel's 32-key
-        maxes, strip-major bf16; CU.1 / CU.2 removed off's writer 8-key fp32 maxes + block_max_bf16's fold)."""
+        """The score op's block epilogue of the block path. INDEXER_BLOCK_TOPK=fbm (PB.FBM): the compute kernel's
+        32-key maxes, strip-major bf16 (CU.1 / CU.2 removed the writer's 8-key fp32 maxes + block_max_bf16's fold);
+        chain / two_level (IX.4): main's block maxima, block_max_output."""
+        if block_topk_mode() != "fbm":
+            return dict(block_max_output=self.main_maxima(t))
         return dict(block_keys=BSEL_BLOCK, block_max_out=self.bsel_buffers(t)[0], block_max_compute=True)
 
     def block_topk(
@@ -463,9 +497,28 @@ class TtIndexer:
         src_max, bm, gath = self.bsel_buffers(t)
         mg = dm_grid()
         kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
-        profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
-        # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
-        ttnn.bringup.ds41.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
+        mode = block_topk_mode()
+        if mode != "fbm":  # IX.4: main's block maxima (block_max_output) are already [Sq, T / 32]
+            bm = self.main_maxima(t)
+            if mode == "two_level" and phase is None and two_level_fits(t):
+                # main's two-level selection (#68623), every search length two-level (cutover 0: the host already
+                # chose the block path, use_block_select); the search length is the keys' valid length
+                if keys_vl is None:
+                    keys_vl = int(n) * BSEL_BLOCK
+                vlk = (
+                    dict(valid_length_tensor=keys_vl)
+                    if isinstance(keys_vl, ttnn.Tensor)
+                    else dict(valid_length=int(keys_vl))
+                )
+                profiler.signpost("indexer_topk")
+                out = topk_large_indices(logits, k=self.topk, block_max_tensor=bm, two_level_cutover=0, **vlk)
+                if BSEL_CHECK[0] is not None:
+                    BSEL_CHECK[0](self, logits, out, keys_vl)
+                return out
+        else:
+            profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
+            # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
+            ttnn.bringup.ds41.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
         src = bm if phase is None else phase(bm)
         vl = dict(valid_length=int(n)) if n_tensor is None else dict(valid_length_tensor=n_tensor)
         profiler.signpost("indexer_topk")

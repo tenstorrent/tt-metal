@@ -25,7 +25,7 @@ enum Phase : uint32_t {
     MulCfg,     // cb_w wait + set_mul_mode_custom (pack relu off, reconfig, bcast-mul init)
     Mul,        // the gate MAC phase (cb_qk wait, 32 head MACs into DEST, acc pack, pop)
     Mask,       // srcA reconfig + causal mask stamps
-    Bmax,       // block_max_compute: copy to bf16 tiles + row-max reduce
+    Bmax,       // block maxima (main's block_max_output) / IL.1 transpose to bf16 tiles
     Until,      // untilize of the unit's accumulator strip
     KWait,      // k.wait_front at each unit (the reader's keys)
     QWait,      // q.wait_front a row (resident: first band only)
