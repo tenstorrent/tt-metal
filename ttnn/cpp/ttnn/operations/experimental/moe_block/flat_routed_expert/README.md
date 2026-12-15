@@ -75,8 +75,8 @@ layout options.
 | down | <= 32 cores, 4 H chains by default, 8 for dense row passes | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
 
 `expert_schedule.hpp` pulls the token counts from DRAM once on feeder 0 (NOC 0), multicasts `SCHED_READY` to all other
-worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of a dominant
-expert) identically on every core; its kernels are built with the same schedule options (`flat_schedule_options`).
+worker cores for L1 reads, and builds the per-call schedule (active experts, sub-blocks, pinning of one or two
+dominant experts) identically on every core; its kernels are built with the same schedule options (`flat_schedule_options`).
 
 Compile-time configuration is all named: every kernel gets the program's options (`kernels/flat_options.hpp`, one name a
 meaning, shared by every kernel) plus its own named values (CBs, semaphores; each kernel's header lists them); no
