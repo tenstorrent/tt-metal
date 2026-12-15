@@ -17,6 +17,7 @@
 //   rmsnorm_sumsq::clear()                        sums = 0
 //   rmsnorm_sumsq::update(dst)                    fold all 32 Dest rows of tile dst
 //   rmsnorm_sumsq::update_rows(dst, n)            fold Dest rows [0, n) of tile dst
+//   rmsnorm_sumsq::update_sum(dst)                add all 32 Dest rows of tile dst as they are (no squaring)
 //   rmsnorm_sumsq::finalize_to_row<N>(dst)        sums / N -> row 0 of tile dst (rows 1-3 zeroed), the layout
 //                                                 welford_finalize_to_row gives the variance tile
 //   rmsnorm_sumsq::finalize_to_slot<N>(dst, slot) sums / N -> the 4-row slot `slot` of tile dst, in register
@@ -91,6 +92,24 @@ RMSNORM_SUMSQ_INLINE void fold_quad(const std::uint32_t rows) {
     }
     if (rows > 3) {
         TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG3, ACC1, ACC1, 0 /* instr_mod1 */);
+    }
+}
+
+// acc += x for the four rows of the loaded quad.
+RMSNORM_SUMSQ_INLINE void sum_quad() {
+    TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, ACC0, ACC0, 0 /* instr_mod1 */);
+    TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, ACC1, ACC1, 0 /* instr_mod1 */);
+    TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, ACC0, ACC0, 0 /* instr_mod1 */);
+    TTI_SFPADD(p_sfpu::LREG3, p_sfpu::LCONST_1, ACC1, ACC1, 0 /* instr_mod1 */);
+}
+
+// All 32 Dest rows of the tile, summed as they are.
+template <std::uint32_t Q = 0>
+RMSNORM_SUMSQ_INLINE void sum_all_rows() {
+    if constexpr (Q < QUADS_PER_TILE) {
+        load_quad<Q>();
+        sum_quad();
+        sum_all_rows<Q + 1>();
     }
 }
 
@@ -174,6 +193,14 @@ ALWI void update_rows([[maybe_unused]] std::uint32_t dst_idx, [[maybe_unused]] s
 /** @brief Fold all 32 Dest rows of tile dst_idx into the running sums. */
 ALWI void update([[maybe_unused]] std::uint32_t dst_idx) {
     MATH((detail::on_tile(dst_idx, []() __attribute__((always_inline)) { detail::fold_rows(TILE_R_DIM); })));
+}
+
+/**
+ * @brief Add all 32 Dest rows of tile dst_idx, as they are, to the running sums: for a tile that already holds
+ *        squares (the split-row kernel's accumulated x^2 tile).
+ */
+ALWI void update_sum([[maybe_unused]] std::uint32_t dst_idx) {
+    MATH((detail::on_tile(dst_idx, []() __attribute__((always_inline)) { detail::sum_all_rows(); })));
 }
 
 /**
