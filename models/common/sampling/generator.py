@@ -83,6 +83,7 @@ class SamplingParams:
     enable_log_probs: bool | list[bool] = False
     num_logprobs: int | list[int] = 0
     log_probs_enable_temperature: bool | list[bool] = False
+    min_p: float | list[float] = 0.0
 
 
 SAMPLING_PARAM_FIELDS = tuple(f.name for f in fields(SamplingParams))
@@ -407,12 +408,17 @@ class SamplingGenerator:
     # ---------------------------------------------------------------------
     def reset_sampling_params(self, sampling_params, empty_slots: list[int] | None = None):
         num_logprobs = getattr(sampling_params, "num_logprobs", None)
-        # Only samplers with the full-vocab path take request_seeded (subclasses may override reset_params).
+        # Legacy subclasses override reset_params without the TTNN controls.
+        min_p = getattr(sampling_params, "min_p", None)
+        if getattr(self.tt_sampling, "ttnn_sampler", None) is None and not is_default_value(min_p, 0.0):
+            raise ValueError("Nonzero min_p requires FullVocabSampler")
         full_vocab_kwargs = (
             {"request_seeded": has_request_seed(getattr(sampling_params, "seed", None))}
             if getattr(self.tt_sampling, "full_vocab_enabled", False)
             else {}
         )
+        if getattr(self.tt_sampling, "ttnn_sampler", None) is not None:
+            full_vocab_kwargs["min_p"] = min_p
         self.tt_sampling.reset_params(
             k=sampling_params.top_k,
             p=sampling_params.top_p,
@@ -850,6 +856,7 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
     defaults = {
         "temperature": 0.0,
         "top_p": 1.0,
+        "min_p": 0.0,
         "top_k": 1,
         "presence_penalty": 0.0,
         "frequency_penalty": 0.0,
@@ -972,6 +979,8 @@ def format_sampling_params(sampling_params, max_batch_size, *, clamp_top_k: bool
     # Only include logprobs fields if the input dataclass has them
     # (vLLM's TTSamplingParams may not have these fields)
     input_fields = {f.name for f in fields(sampling_params)}
+    if "min_p" in input_fields:
+        kwargs["min_p"] = _pad_per_user(sampling_params.min_p, "min_p")
     if "num_logprobs" in input_fields:
         kwargs["num_logprobs"] = num_logprobs
     if "enable_log_probs" in input_fields:

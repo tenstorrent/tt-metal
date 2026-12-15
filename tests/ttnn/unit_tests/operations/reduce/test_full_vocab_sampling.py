@@ -119,6 +119,12 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
             x[4, i] = 100
             x[5, [i, vocab - 1]] = torch.tensor([64.0, 63.75], dtype=torch.bfloat16)
             rows[4], rows[5] = (32, 1, 1, 0), (2, 1, 0.05, 0)
+            # Exercise mixed rows, including ties at the maximum, and change
+            # only the threshold between replays of each sampling program.
+            rows[2] = (32, 1, 1, 1)
+            rows[6] = (32, 0.9, 0.75, (0.0, 0.05, 1.0)[i])
+            rows[7] = (64 if short else 65, 0.9, 0.75, 0.1)
+            rows[8] = (32 if short else 0, 1, 1, 0.05)
             counters[5] = 2**32 - 1
             host = ttnn.from_torch(
                 x.view(1, 1, 32, -1),

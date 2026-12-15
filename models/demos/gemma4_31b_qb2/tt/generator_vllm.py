@@ -199,6 +199,7 @@ class Gemma4ForCausalLM:
         return dict(
             top_k=rows("top_k"),
             top_p=rows("top_p"),
+            min_p=rows("min_p") if getattr(params, "min_p", None) is not None else None,
             temperature=rows("temperature"),
             seed=seeds,
             seed_positions=seed_positions,

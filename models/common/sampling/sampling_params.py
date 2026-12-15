@@ -22,3 +22,4 @@ class SamplingParams:
     seed: int | list[int] | None = None
     enable_log_probs: bool | list[bool] = False
     num_logprobs: int | list[int] = 0
+    min_p: float | list[float] = 0.0

@@ -38,6 +38,22 @@ def test_positive_top_p_underflow_keeps_only_first_maximum(sampler, k):
     assert controls["temperature"][:2] == [0.0, 1.0]
 
 
+def test_min_p_reuses_controls_and_clears_on_reload(sampler):
+    params = SamplingParams(temperature=[0.5, 1.0], top_k=32, top_p=1.0, min_p=[0.5, 0.125])
+    fmt = format_sampling_params(params, 32, clamp_top_k=False)
+    sampler.set_params(fmt.top_k, fmt.top_p, fmt.temperature, min_p=fmt.min_p)
+    sampler.prepare(None, [0, 1])
+    state = sampler.state
+    assert state.short
+    assert state.update.call_args.kwargs["min_p"] == [0.5, 0.125] + [0.0] * 30
+    sampler.prepare(None, [0, 1])
+    state.update.assert_called_once()
+    sampler.set_params(fmt.top_k, fmt.top_p, fmt.temperature)
+    sampler.prepare(None, [0, 1])
+    assert sampler.state is state
+    assert state.update.call_args.kwargs["min_p"] == [0.0] * 32
+
+
 def test_python_top_p_underflow_at_fp32_boundary(sampler):
     # A Python float can reach the sampler before any FP32 conversion.
     half = 2.0**-150

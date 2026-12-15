@@ -64,7 +64,7 @@ def test_full_vocab_sampler_device(mesh_device):
     draws = [0.9801436183042824, 0.8193431561812758]
     levels = torch.tensor([1.0, 0.875, 0.75, 0.625]).repeat_interleave(32)
     try:
-        for step, k in enumerate((64, 64, 0, 0, 65, 64), start=1):
+        for step, k in enumerate((64, 64, 0, 0, 65, 64, 64, 0, 64, 0), start=1):
             left, right = step, vocab - step
             scores.fill_(-128)
             scores[0, 0, 0, left] = 8.0
@@ -72,7 +72,10 @@ def test_full_vocab_sampler_device(mesh_device):
             scores[0, 0, 3, right] = 8.0
             host = ttnn.from_torch(scores, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=shard)
             ttnn.copy_host_to_device_tensor(host, logits)
-            params = SamplingParams(temperature=[0.0, 1.0, 0.0, 1.0], top_k=[1, k, 1, 32], top_p=1.0)
+            # Reuse both captured programs with a nonzero cutoff, then clear it.
+            # Only the highest group survives a 0.95 threshold.
+            overrides = {"min_p": [0.0, 0.95, 0.0, 0.0]} if step in (7, 8) else {}
+            params = SamplingParams(temperature=[0.0, 1.0, 0.0, 1.0], top_k=[1, k, 1, 32], top_p=1.0, **overrides)
             reload = step not in (2, 4)
             sampler.apply_decode_state([params], reload_sampling_params=reload, reset_sampling_state=step == 1)
             full.prepare([40] * 32 if reload else None, [0, 1, 3])
@@ -80,9 +83,11 @@ def test_full_vocab_sampler_device(mesh_device):
             ttnn.synchronize_device(mesh_device)
             assert output is feedback and log_probs is None
             assert full.state.short == (k == 64)
-            cdf = levels[: {64: 64, 65: 96, 0: 128}[k]].double().exp().cumsum(0)
+            weights = levels[: {64: 64, 65: 96, 0: 128}[k]].double().exp()
+            cutoff = 0.95 if overrides else 0.0
+            cdf = weights[weights >= cutoff * weights.max()].cumsum(0)
             selected = int(torch.searchsorted(cdf, cdf[-1] * draws[0 if reload else 1]))
-            assert selected >= 32
+            assert (selected < 32) == bool(overrides)
             for device_tokens in ttnn.get_device_tensors(output):
                 assert ttnn.to_torch(device_tokens).flatten().tolist() == [left, selected, 0, right] + [0] * 28
             for device_controls in ttnn.get_device_tensors(full.state.controls):
