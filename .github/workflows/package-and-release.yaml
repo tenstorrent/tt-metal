@@ -677,6 +677,10 @@ jobs:
     # Scan limit 60 min + Cloudsmith wait 30 min + about 30 min for the
     # download, the Cycode install, the unpack and the upload (about 240 MB).
     timeout-minutes: 120
+    # For now, a failed publish of an rc or dev version (X.Y.Z-suffix) only
+    # warns and does not fail the run. A failed publish of a final version fails
+    # the run.
+    continue-on-error: ${{ contains(needs.create-tag.outputs.version, '-') }}
     permissions:
       id-token: write # Cloudsmith and Cycode sign-in with OIDC
     strategy:
@@ -694,9 +698,9 @@ jobs:
           VERSION: ${{ needs.create-tag.outputs.version }}
         run: |
           # X.Y.Z (final release) goes to main. main never replaces a package.
-          # X.Y.Z-suffix (rc and nightly dev) goes to testing. A second dev run on
-          # the same day gets the same version (the tag moves), and a re-run repeats
-          # the version, so testing replaces the package.
+          # X.Y.Z-suffix (rc and nightly dev) goes to testing. A re-run of a failed
+          # leg repeats the version of packages that are maybe already published,
+          # so testing replaces the package.
           if [[ "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             repository=main
             republish=false
@@ -733,7 +737,7 @@ jobs:
           done
 
       - name: Scan and publish to Cloudsmith
-        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release
+        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release, commit 9a8a5ae8146de1994a25301ea4946aae13948a7a
         with:
           # The ~ubuntu<version> part of the package version keeps the two builds apart.
           files: |
