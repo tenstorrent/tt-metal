@@ -888,29 +888,41 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         return getattr(getattr(model, "sampling", None), "tt_sampling", None)
 
     def _configure_vllm_sampling(self, max_batch_size):
-        from models.common.sampling.vocab_sampler import vllm_sampling_mode
+        from models.common.sampling.vocab_sampler import log_sampler_selection, vllm_sampling_mode
 
         mode = vllm_sampling_mode()
-        if mode is None or isinstance(self, (Gemma4DFlashBase, Gemma4SpecContractBase)):
-            return
         sampler = self._gemma4_tt_sampler()
         if sampler is None:
+            log_sampler_selection(self, mode, "host", "no device sampler on this mesh")
             return
-        if (
-            mode == "decode_only"
-            and len(self.model) == 1
-            and max_batch_size == 32
-            and getattr(sampler, "_allow_topk_sampling", True)
-            and self.model[0].sampling.can_sample_full_vocab()
-        ):
-            self.model[0].sampling.enable_full_vocab_sampling()
+        if isinstance(self, (Gemma4DFlashBase, Gemma4SpecContractBase)):
+            log_sampler_selection(self, mode, "bounded", "speculative adapter keeps its own sampling policy")
+            return
+
+        limit = 32 if getattr(sampler, "_allow_topk_sampling", True) else 0
+        if limit == 0:
+            reason = "fractured weights prevent stochastic sampling"
+        elif mode is None:
+            reason = "device sampling mode unset or vLLM configuration unavailable"
+        elif mode != "decode_only":
+            reason = "prefill requires the bounded sampler"
+        elif len(self.model) != 1:
+            reason = f"expected one model, got {len(self.model)}"
+        elif max_batch_size != 32:
+            reason = f"expected 32 slots, got {max_batch_size}"
+        elif not self.model[0].sampling.can_sample_full_vocab():
+            reason = "unsupported sampling layout"
         else:
-            # One bound applies to both phases. The bounded sampler silently
-            # clamps larger requests, so the plugin must route them to the host.
-            limit = 32 if getattr(sampler, "_allow_topk_sampling", True) else 0
-            self.model_capabilities = {**self.model_capabilities, "max_device_top_k": limit}
-            if not getattr(sampler, "_allow_penalties_sampling", True):
-                self.model_capabilities["supports_device_penalties"] = False
+            self.model[0].sampling.enable_full_vocab_sampling()
+            log_sampler_selection(self, mode, "FullVocabSampler", "eligible decode layout")
+            return
+
+        # Older plugins do not expose the vLLM configuration at load. Advertise
+        # the bound even then so they cannot silently clamp a wider request.
+        self.model_capabilities = {**self.model_capabilities, "max_device_top_k": limit}
+        if not getattr(sampler, "_allow_penalties_sampling", True):
+            self.model_capabilities["supports_device_penalties"] = False
+        log_sampler_selection(self, mode, "bounded" if limit else "greedy", reason)
 
     def _create_sampling_params(self, can_sample_on_device, batch_size, greedy_only: bool = False):
         """The warmup sampling sweep, minus the request shapes this mesh's sampler opts out of.
@@ -7068,19 +7080,10 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         "supports_sample_on_device": True,
         # The spec rails do not implement deferred grammar sampling.
         "supports_device_grammar": False,
-        # Sampling routes exactly as on the plain class: no ``max_device_top_k``
-        # and no ``supports_device_penalties`` pin, so the runner device-samples
-        # a penalised or wide-top_k request here as the plain entry does (the
-        # device sampler's bf16 penalties, its 32 candidates, its seeds). The
-        # pins came with the contract rails (fbc67ac4f34, 6f8d9debe99) to keep
-        # such requests on vLLM's host sampler, whose controls an ``argmax_ids``
-        # verify cannot apply. This rail never drafts a row that is not
-        # argmax-certifiable (``_mtp_propose``), so no verify carries them, and
-        # the host route only cost: a host-sampled plain step reads [B, vocab]
-        # logits back (~63 ms against ~38 ms device-sampled on the 31B QB2),
-        # and vLLM's fp32 full-vocabulary sampling is not the device route bit
-        # for bit, so the release penalty-conformance case passed on the plain
-        # class and failed here (31B Galaxy, 2026-10-31 and 2026-11-01).
+        # This speculative adapter keeps its 32-candidate sampler without
+        # advertising a top-k or penalty bound. The ordinary adapter sets
+        # instance limits separately in _configure_vllm_sampling. _mtp_propose
+        # drafts only rows whose sampling an argmax_ids verify can certify.
         # Asynchronous scheduling (contract s.4c). ``supports_async_decode`` is
         # the base's env-gated declaration (GEMMA4_SUPPORTS_ASYNC_DECODE): the
         # ordinary steps of this class are the base's resident traced decode,

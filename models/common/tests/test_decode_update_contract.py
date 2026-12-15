@@ -239,7 +239,7 @@ def test_deepseek_rejects_partial_forward_reload_before_decode(expect_error):
 def test_decode_warmup_does_not_reset_absent_request_history():
     calls = []
     fake = SimpleNamespace(
-        _create_sampling_params=lambda *args, **kwargs: [object()],
+        _create_decode_sampling_params=lambda *args, **kwargs: [object()],
         _create_decode_warmup_inputs=lambda *args: (
             torch.zeros((1, 1)),
             torch.zeros((1,)),

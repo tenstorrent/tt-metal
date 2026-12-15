@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
-from models.common.sampling.vocab_sampler import FullVocabSampler, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import FullVocabSampler, log_sampler_selection, vllm_sampling_mode
 from models.demos.gemma4_31b_qb2.tt.decoder import Decoder
 from models.demos.gemma4_31b_qb2.tt.generator import CacheState, build_generator
 
@@ -66,14 +66,20 @@ class Gemma4ForCausalLM:
         generator = build_generator(mesh_device, max_seq_len=max_seq_len)
         adapter = cls(generator, max_batch_size, max_seq_len)
         vocab = generator.model.config.vocab_size
-        if (
-            vllm_sampling_mode() is not None
-            and hasattr(getattr(ttnn, "SamplingState", None), "supports_layout")
-            and ttnn.SamplingState.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab)
-        ):
+        mode = vllm_sampling_mode()
+        if mode is None:
+            reason = "device sampling mode unset or vLLM configuration unavailable"
+        elif not hasattr(getattr(ttnn, "SamplingState", None), "supports_layout"):
+            reason = "TTNN SamplingState.supports_layout unavailable"
+        elif not ttnn.SamplingState.supports_layout(mesh_device, vocab_size=vocab, padded_vocab_size=vocab):
+            reason = "unsupported sampling layout"
+        else:
             generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, vocab, vocab)
             adapter.model_capabilities = adapter.model_capabilities.copy()
             del adapter.model_capabilities["max_device_top_k"]
+            log_sampler_selection(adapter, mode, "FullVocabSampler", "eligible TP4 layout")
+            return adapter
+        log_sampler_selection(adapter, mode, "bounded", reason)
         return adapter
 
     @classmethod

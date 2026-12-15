@@ -26,7 +26,7 @@ from vllm.model_executor.models.qwen3_5 import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
 import ttnn
-from models.common.sampling.vocab_sampler import configure_vllm_sampling, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import _current_vllm_config, configure_vllm_sampling, vllm_sampling_mode
 from models.common.utility_functions import is_blackhole
 from models.demos.blackhole.qwen36.tt.common import create_tt_model
 from models.demos.blackhole.qwen36.tt.generator_interface import warmup_decode_buckets
@@ -170,6 +170,18 @@ class _Qwen36Generator(Generator, SupportsMultiModal):
         optimizations=None,
         **kwargs,
     ):
+        if not cls._ENABLE_MTP:
+            config = _current_vllm_config()
+            tt = (config.additional_config or {}).get("tt", {}) if config is not None else {}
+            if (
+                tt.get("sample_on_device_mode") == "decode_only"
+                and tt.get("trace_mode", "all") != "none"
+                and not tt.get("enable_model_warmup", True)
+            ):
+                raise ValueError(
+                    "Qwen3.6 traced device sampling requires enable_model_warmup=True. "
+                    "Compiling decode on a live request would advance its recurrent state."
+                )
         # Weights dir: MODEL_WEIGHTS_DIR → HF_MODEL → hf_config._name_or_path; a hub id resolves to a local snapshot.
         name_or_path = os.environ.get("MODEL_WEIGHTS_DIR") or os.environ.get("HF_MODEL") or hf_config._name_or_path
         if name_or_path and not os.path.isdir(os.path.expanduser(name_or_path)):
@@ -194,7 +206,7 @@ class _Qwen36Generator(Generator, SupportsMultiModal):
         inst = cls([model], [args], mesh_device)
         # Speculative verification has a separate bounded sampler.
         if not cls._ENABLE_MTP:
-            # Warmup is optional. Reject unsupported meshes before the plugin reads instance capabilities.
+            # Reject unsupported meshes before the plugin reads instance capabilities.
             inst._validate_device_sampling_request(vllm_sampling_mode() is not None)
             configure_vllm_sampling(inst, inst.model, max_batch_size, decode_only=True)
         inst._vision_warmup_patches = _vision_warmup_patches(model)

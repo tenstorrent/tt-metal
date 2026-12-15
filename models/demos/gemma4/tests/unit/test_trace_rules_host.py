@@ -976,7 +976,8 @@ def test_fresh_wave_releases_sampling_traces_with_decode_buffers(monkeypatch):
 @pytest.mark.parametrize(
     "mode,batch,eligible,expected",
     [
-        (None, 32, True, None),
+        (None, 32, True, 32),
+        ("legacy", 32, True, 32),
         ("decode_only", 32, True, None),
         ("decode_only", 8, True, 32),
         ("decode_only", 32, False, 32),
@@ -990,7 +991,11 @@ def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expecte
     from models.common.sampling import vocab_sampler
     from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
 
-    monkeypatch.setattr(vocab_sampler, "vllm_sampling_mode", lambda: mode)
+    tt_config = {} if mode is None else {"sample_on_device_mode": mode}
+    config = SimpleNamespace(additional_config={"tt": tt_config})
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: None if mode == "legacy" else config)
+    log = Mock()
+    monkeypatch.setattr(vocab_sampler, "log_sampler_selection", log)
     sampler = Mock()
     sampler.can_sample_full_vocab.return_value = eligible
     adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
@@ -998,6 +1003,10 @@ def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expecte
     adapter._configure_vllm_sampling(batch)
     assert sampler.enable_full_vocab_sampling.called == (mode == "decode_only" and batch == 32 and eligible)
     assert adapter.model_capabilities.get("max_device_top_k") == expected
+    log.assert_called_once()
+    assert log.call_args.args[1] == (None if mode == "legacy" else mode)
+    assert log.call_args.args[2] == ("FullVocabSampler" if expected is None else "bounded")
+    assert log.call_args.args[3]
     assert "max_device_top_k" not in Gemma4ForCausalLM.model_capabilities
 
 

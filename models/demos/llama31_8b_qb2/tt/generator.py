@@ -315,13 +315,33 @@ class LlamaGenerator:
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
         return trace_id
 
+    def _prepare_sampling_programs(self, *, capture):
+        def prepare(mode):
+            if not capture:
+                self._sample_step()
+            elif mode not in self.sampling_traces:
+                self.sampling_traces[mode] = self._capture_trace(self._sample_step)
+
+        wide = self.sampler.ttnn_sampler
+        if wide is None:
+            prepare(self.sampling_mode)
+            return
+
+        selected = wide.state
+        try:
+            # Compile with independent RNG controls; record each trace against its live controls.
+            for short, state in (wide.states if capture else wide.warmup).items():
+                wide.state = state
+                prepare("short" if short else "general")
+        finally:
+            wide.state = selected
+
     def _capture_decode_graphs(self, cache, signature):
         try:
             batch = self.decode_execution_batch
             if batch not in self.model_traces:
                 self.model_traces[batch] = self._capture_trace(lambda: self._model_step(cache, batch))
-            if self.sampling_mode not in self.sampling_traces:
-                self.sampling_traces[self.sampling_mode] = self._capture_trace(self._sample_step)
+            self._prepare_sampling_programs(capture=True)
         except BaseException:
             self.release_traces(clear_prefill=False)
             raise
@@ -400,9 +420,9 @@ class LlamaGenerator:
         saved_logits = ttnn.clone(self.logits)
         # Warmup mutates cache/token/position/seed state; save only small state
         # here. This is setup, outside the token loop and performance window.
-        wide = self.sampler.ttnn_sampler
-        rng_state = wide.state.controls if wide is not None else self.sampler.seeds_tt_tensor
-        state_tensors = [self.tokens, rng_state, self.history_index]
+        state_tensors = [self.tokens, self.history_index]
+        if self.sampler.ttnn_sampler is None:
+            state_tensors.append(self.sampler.seeds_tt_tensor)
         for positions, rotary, _ in self.decode_family_states.values():
             state_tensors.extend((positions, rotary))
         state = [self._read_replicated(t).clone() for t in state_tensors]
@@ -414,7 +434,7 @@ class LlamaGenerator:
         # Compile both families before either trace can own allocator addresses.
         for batch in self.decode_family_states:
             self._model_step(cache, batch)
-        self._sample_step()
+        self._prepare_sampling_programs(capture=False)
         ttnn.synchronize_device(self.mesh_device)
         self.stats["capture_synchronizations"] += 1
         for host, target in zip(state, state_tensors):
@@ -422,7 +442,9 @@ class LlamaGenerator:
         self._capture_decode_graphs(cache, signature)
         ttnn.copy(saved_logits, self.logits)
         del saved_logits
-        self.compiled_decode_graphs.add(compiled_key)
+        self.compiled_decode_graphs.update(
+            (signature, mode, tuple(self.decode_family_states)) for mode in self.sampling_traces
+        )
 
     @staticmethod
     def _cache_signature(cache):
@@ -464,6 +486,9 @@ class LlamaGenerator:
 
     def replay_sampling(self):
         ttnn.execute_trace(self.mesh_device, self.sampling_traces[self.sampling_mode], cq_id=0, blocking=False)
+        wide = self.sampler.ttnn_sampler
+        if wide is not None and ttnn.CONFIG.enable_comparison_mode:
+            wide.state.check_errors()
         self.stats["sampling_trace_replays"] += 1
 
     def _read_replicated(self, tensor):

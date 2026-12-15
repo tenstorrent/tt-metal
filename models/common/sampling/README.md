@@ -286,6 +286,12 @@ On eligible model instances SamplingGenerator.enable_full_vocab_sampling install
 
 The TTNN operation uses two programs. A decode with only greedy or bounded draws through k=64 selects the short program. Other draws use the general program. Shared prefill uses the general program to keep the outer trace stable. The operation reads the active slots and random draw counters from device memory. It does not need a third trace for unfiltered requests.
 
+The TTNN programs need at least 96 compute cores per Blackhole chip or 64 per Wormhole chip. A smaller compute grid, such as 8x7, cannot run these programs. The plugin routes positive `min_p` to the host. The standalone TTNN operation accepts `min_p`, but `FullVocabSampler.prepare` always passes zero. When an API request's positive `top_p` rounds to zero in FP32, `FullVocabSampler.set_params` selects the first maximum.
+
+Each stochastic draw consumes one 32-bit uniform value. The kernel mixes `seed + counter * 0x9e3779b9` modulo 2^32, so adding `0x9e3779b9` to a seed shifts its stream forward by one draw. The counter wraps after 2^32 draws. The kernel uses fixed-point weights and drops weights at or below 2^-46 of the largest weight.
+
+An active row with NaN, positive infinity or no finite score yields token 0 and sets `controls[row, 13]`. Normal serving does not synchronize to check this word. Enable TTNN comparison mode to raise with the affected row indices on eager execution and shared decode trace replay. Callers that capture their own trace can call `SamplingState.check_errors()` after replay, before any update or reuse of the controls. Inactive rows also yield 0 but do not report an error.
+
 ## Pitfalls
 
 **`padded_vocab_size` vs `vocab_size`**: TTSampling device offsets for global token IDs must use the padded vocab size to match how the LM head shards logits across devices. Using unpadded `vocab_size` for offsets shifts token IDs from devices 1+ and produces garbled output.

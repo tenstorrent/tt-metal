@@ -54,8 +54,8 @@ export TT_MESH_GRAPH_DESC_PATH="$PWD/tt_metal/fabric/mesh_graph_descriptors/p300
 export VLLM_DEBUG_LOG_API_SERVER_RESPONSE=false GEMMA4_26B_ALLOW_HOST_SAMPLING=1
 
 git clone https://github.com/tenstorrent/vllm-tt-plugin.git "$work/vllm-tt-plugin"
-# Keep installation and serving on the validated plugin revision.
-git -C "$work/vllm-tt-plugin" checkout 0a76258e14ca7237067ca9a22ec02e257bee570a
+# TTModelRunner must set the current vLLM configuration while the adapter loads.
+git -C "$work/vllm-tt-plugin" checkout b6ae0aefe86a2df822334a75cfdcbc382942eee5
 git -C "$work/vllm-tt-plugin" rev-parse HEAD > "$results/plugin-revision.txt"
 unset VLLM_TT_PLUGIN_REF
 pushd "$work/vllm-tt-plugin"
@@ -138,7 +138,14 @@ done
 curl --max-time 2 -fsS http://127.0.0.1:8000/health
 mark_phase "server_ready_$capacity"
 
-python -m pytest "$model_dir/tests/test_api.py" \
+# Run this request alone before other requests can produce a sampling replay.
+probe="$model_dir/tests/test_api.py::test_supported_sampling_domain[k65-general]"
+python -m pytest "$probe" --gemma-server-url http://127.0.0.1:8000 --junitxml "$results/k65.xml"
+if ! grep -Eq 'Gemma4 26B first decode sampling replay: program=general max_top_k=65([^0-9]|$)' "$startup_log"; then
+    echo "Expected a general device sampling replay for top_k=65" >&2
+    exit 1
+fi
+python -m pytest "$model_dir/tests/test_api.py" --deselect "$probe" \
     --gemma-server-url http://127.0.0.1:8000 --junitxml "$results/api.xml"
 mark_phase api_tests_complete
 

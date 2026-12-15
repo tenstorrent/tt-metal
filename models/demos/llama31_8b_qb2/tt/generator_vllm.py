@@ -8,7 +8,7 @@ from dataclasses import replace
 import torch
 
 import ttnn
-from models.common.sampling.vocab_sampler import FullVocabSampler, vllm_sampling_mode
+from models.common.sampling.vocab_sampler import FullVocabSampler, log_sampler_selection, vllm_sampling_mode
 from models.demos.llama31_8b_qb2.tt.generator import LlamaGenerator
 
 
@@ -50,12 +50,17 @@ class LlamaForCausalLM:
             # admission groups rarely repeat, so compile those eagerly.
             trace_prefill_max_batch_size=1,
         )
-        if vllm_sampling_mode(standalone="all") is not None:
+        adapter = cls(generator)
+        mode = vllm_sampling_mode(standalone="all")
+        if mode is not None:
             # QB2 enforces a 1x4 Blackhole mesh, 32 physical rows and a fixed Llama head.
             model = generator.model
             generator.sampler.ttnn_sampler = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
             generator.sampling_mode = "general"
-        return cls(generator)
+            log_sampler_selection(adapter, mode, "FullVocabSampler", "1x4 Blackhole mesh with 32 sampling rows")
+        else:
+            log_sampler_selection(adapter, mode, "host", "no device sampling mode in the active vLLM configuration")
+        return adapter
 
     @classmethod
     def get_max_tokens_all_users(cls, **kwargs):

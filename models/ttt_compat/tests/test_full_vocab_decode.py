@@ -281,3 +281,52 @@ def test_cold_decode_stages_both_routes_before_recording(monkeypatch, device_fir
         int(not device_first),
         int(device_first),
     ]
+
+
+@pytest.mark.parametrize("full_vocab", [False, True])
+@pytest.mark.parametrize("lean", [False, True])
+def test_decode_warmup_covers_both_sampling_programs(monkeypatch, full_vocab, lean):
+    if lean:
+        monkeypatch.setenv("TT_LEAN_DECODE_WARMUP", "1")
+    else:
+        monkeypatch.delenv("TT_LEAN_DECODE_WARMUP", raising=False)
+    from models.common.sampling.generator import format_sampling_params
+    from models.common.sampling.vocab_sampler import FullVocabSampler
+
+    sampler = SamplingGenerator.__new__(SamplingGenerator)
+    sampler._active_trace_bucket = 32
+    sampler._trace_states = {}
+    wide = FullVocabSampler.__new__(FullVocabSampler)
+    wide.states = {short: Mock(short=short) for short in (False, True)}
+    sampler.tt_sampling = SimpleNamespace(ttnn_sampler=wide if full_vocab else None)
+    generator = Generator.__new__(Generator)
+    generator.data_parallel = 1
+    generator.model = [SimpleNamespace(sampling=sampler)]
+    generator.model_args = [SimpleNamespace(vocab_size=128)]
+
+    def select_trace(**kwargs):
+        params = kwargs["sampling_params"]
+        if params is None or not any(params.temperature):
+            return
+        formatted = format_sampling_params(params, 32, clamp_top_k=not full_vocab)
+        if full_vocab:
+            wide.set_params(formatted.top_k, formatted.top_p, formatted.temperature)
+            wide.prepare([1] * 32, active_slots=None)
+        sampler._trace_slot(
+            bool(params.presence_penalty), any(params.enable_log_probs), False, grammar_on="grammar_bitmask" in kwargs
+        )
+
+    generator.decode_forward = select_trace
+    generator.precapture_decode_trace_variants = Mock(return_value=False)
+    generator.warmup_model_decode(None, True, 32, 1, True, can_sample_device_grammar=True)
+    programs = {(k.full_vocab_short, k.penalties_on, k.log_probs_on, k.grammar_on) for k in sampler._trace_states}
+    assert programs == {
+        (short, penalty, logprobs, grammar)
+        for short in ([False, True] if full_vocab else [None])
+        for penalty in ([False] if lean else [False, True])
+        for logprobs in ([False] if lean else [False, True])
+        for grammar in ([False] if logprobs else [False, True])
+    }
+    assert generator._create_decode_sampling_params(False, 32) == [None]
+    greedy, host = generator._create_decode_sampling_params(True, 32, greedy_only=True)
+    assert greedy.top_k == [1] * 32 and host is None

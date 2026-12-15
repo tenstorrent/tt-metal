@@ -36,7 +36,7 @@ def sampled_ids(response):
     [
         {"temperature": 0.8, "seed": 42},
         {"temperature": 0.8, "seed": 2**31 - 1, "top_k": 32},
-        {"temperature": 0.8, "seed": 42, "top_k": 65},
+        {"temperature": 0.8, "seed": 42, "top_k": 65, "ignore_eos": True},
         {"temperature": 0.8, "seed": 0, "top_k": 1},
         {"temperature": 0, "seed": 42},
     ],

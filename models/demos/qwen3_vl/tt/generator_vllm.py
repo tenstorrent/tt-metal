@@ -199,8 +199,10 @@ class Qwen3VLForConditionalGeneration(QwenVLGenerator, SupportsMultiModal):
             reference_model=reference_model,
             visual_model=visual_model,
         )
+        configure_vllm_sampling(generator, [model], max_batch_size, decode_only=True)
         if vllm_sampling_mode(standalone=None) is not None:
-            configure_vllm_sampling(generator, [model], max_batch_size, decode_only=True)
+            if not generator.model_capabilities.get("supports_sample_on_device"):
+                raise ValueError("Qwen3-VL has no device sampler on this layout. Unset sample_on_device_mode.")
             if "max_device_top_k" in generator.model_capabilities or max_batch_size != 32:
                 raise ValueError("Qwen3-VL requires a 32-slot full-vocabulary sampler for device decode.")
             # TTNN does not use the legacy all-gather semaphore. Keep token feedback disabled.

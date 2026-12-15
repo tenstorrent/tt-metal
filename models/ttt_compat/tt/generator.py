@@ -6,7 +6,7 @@ import inspect
 import math
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from loguru import logger
@@ -387,6 +387,17 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             -1,
             dtype=torch.int32,
         )
+
+    def _create_decode_sampling_params(self, can_sample_on_device, batch_size, greedy_only=False):
+        params = self._create_sampling_params(can_sample_on_device, batch_size, greedy_only=greedy_only)
+        if can_sample_on_device and not greedy_only:
+            sampling = getattr(self.model[0], "sampling", None)
+            if getattr(getattr(sampling, "tt_sampling", None), "ttnn_sampler", None) is not None:
+                # Decode traces bind either the short top-k or general full-vocabulary program.
+                # Preserve the adapter's choices of penalties, logprobs and greedy warmup.
+                general = [replace(p, top_k=[0] * batch_size) for p in params if p is not None and any(p.temperature)]
+                return general + params
+        return params
 
     def warmup_model_prefill(self, kv_cache, enable_trace, can_sample_on_device, greedy_only: bool = False):
         self.warmup_vision_encoder()

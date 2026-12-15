@@ -18,7 +18,7 @@ from models.demos.gemma4_26b_a4b_qb2.tt.generator import Gemma4Generator, _Gemma
 
 def make_adapter(monkeypatch, mode, supported=True):
     gen = object.__new__(Gemma4Generator)
-    gen.mesh = SimpleNamespace(shape=(1, 4), get_num_devices=lambda: 4)
+    gen.mesh = SimpleNamespace(shape=(1, 4), get_num_devices=lambda: 4, compute_with_storage_grid_size=lambda: (13, 10))
     gen.model = Mock(layer_indices=[0])
     gen.host_sampling = gen.prefill_trace_enabled = False
     gen.prefill_prepared = gen.trace_id = None
@@ -43,6 +43,7 @@ def make_adapter(monkeypatch, mode, supported=True):
         def __init__(self, device, *, short, **kwargs):
             self._short = short
             self.update = Mock()
+            self.check_errors = Mock()
 
         def for_warmup(self):
             return Mock(short=self.short)
@@ -64,7 +65,12 @@ def make_adapter(monkeypatch, mode, supported=True):
 
 @pytest.mark.parametrize("mode,supported", [("standalone", True), (None, True), ("all", False)])
 def test_original_bound_without_device_mode_or_supported_layout(monkeypatch, mode, supported):
+    log = Mock()
+    monkeypatch.setattr(generator_vllm, "log_sampler_selection", log)
     adapter = make_adapter(monkeypatch, mode, supported)
+    log.assert_called_once()
+    assert log.call_args.args[1:3] == (None if mode == "standalone" else mode, "bounded")
+    assert log.call_args.args[3]
     assert adapter.model_capabilities["max_device_top_k"] == 32
     assert adapter.generator.sampler.tt_sampling.ttnn_sampler is None
     assert adapter.generator._validate_sampling(SamplingParams(1.0, 65, 0.9)).top_k[0] == 32
@@ -128,10 +134,27 @@ def test_wide_k_row_movement_and_counter_reset(monkeypatch, mode):
     assert moved["counters"][:2] == [26, 10]
 
 
+@pytest.mark.parametrize("comparison", [True, False])
+def test_prefill_replay_checks_sampling_errors_only_in_comparison_mode(monkeypatch, comparison):
+    gen = make_adapter(monkeypatch, "all").generator
+    gen.sampler._log_probs_active = gen.sampled_mode = False
+    gen._serving_prefill_key = Mock(return_value=(8,))
+    gen._copy = Mock()
+    gen.counters = {}
+    gen.prefill_trace_id, gen.prefill_sampling_trace_id = 10, 11
+    gen.prefill_prepared = dict(key=(8,), tokens=object(), table_host=(), tables=(), output=object())
+    monkeypatch.setattr(ttnn, "CONFIG", SimpleNamespace(enable_comparison_mode=comparison))
+    monkeypatch.setattr(ttnn, "execute_trace", Mock())
+    gen.serving_prefill_tokens(torch.ones(1, 8), page_table=(), kv_cache=(), prompt_lens=[8])
+    assert [c.args[1] for c in ttnn.execute_trace.call_args_list] == [10, 11]
+    assert gen.sampler.tt_sampling.ttnn_sampler.state.check_errors.call_count == int(comparison)
+
+
 def test_decode_precompile_capture_and_replay_keep_public_tokens(monkeypatch):
     from contextlib import nullcontext
 
     from models.common.sampling import generator as common
+    from models.demos.gemma4_26b_a4b_qb2.tt import generator
 
     gen = make_adapter(monkeypatch, "all").generator
     gen.counters = {}
@@ -157,13 +180,18 @@ def test_decode_precompile_capture_and_replay_keep_public_tokens(monkeypatch):
     monkeypatch.setattr(ttnn, "begin_trace_capture", Mock(side_effect=[10, 11, 12]))
     for name in ("clone", "copy", "synchronize_device", "end_trace_capture", "execute_trace", "release_trace"):
         monkeypatch.setattr(ttnn, name, Mock())
+    log = Mock()
+    monkeypatch.setattr(generator, "logger", log)
     gen._capture()
+    log.info.assert_not_called()
     assert observed == [wide.warmup[False], wide.warmup[True], wide.states[False], wide.states[True]]
     assert sampler.format_public_tokens.call_count == 4
     assert wide.state.short
-    gen._replay()
     gen.configure_sampling(SamplingParams(1.0, 65, 0.9, seed=42), seed_offsets=[9], _reuse_trace=True)
     gen._replay()
-    assert [c.args[1] for c in ttnn.execute_trace.call_args_list] == [10, 12, 10, 11]
+    gen.configure_sampling(SamplingParams(1.0, 64, 0.9, seed=42), seed_offsets=[10], _reuse_trace=True)
+    gen._replay()
+    assert [c.args[1] for c in ttnn.execute_trace.call_args_list] == [10, 11, 10, 12]
+    log.info.assert_called_once_with("Gemma4 26B first decode sampling replay: program=general max_top_k=65")
     sampler.reset_trace()
     assert [c.args[1] for c in ttnn.release_trace.call_args_list] == [11, 12]

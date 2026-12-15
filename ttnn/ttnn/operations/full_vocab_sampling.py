@@ -199,6 +199,17 @@ class SamplingState:
         """Device control pages for diagnostics. Use update to modify them."""
         return self._controls
 
+    def check_errors(self) -> None:
+        """Synchronize one replica and check the last draw before updating or reusing this state.
+
+        Call outside trace capture. Inactive rows never set the error word.
+        """
+        replica = ttnn.get_device_tensors(self._controls)[0]
+        errors = ttnn.to_torch(replica)[:_ROWS, 13].tolist()
+        if any(errors):
+            rows = [r for r, error in enumerate(errors) if error]
+            raise RuntimeError(f"Invalid sampling logits in rows {rows}: NaN, positive infinity or no finite score")
+
     def read_rng_state(self) -> tuple[list[int], list[int]]:
         """Read the replicated seeds and next draw counters outside trace capture."""
         replica = ttnn.get_device_tensors(self._controls)[0]
@@ -301,6 +312,8 @@ def sample_full_vocab(
 ) -> ttnn.Tensor:
     """Sample 32 tiled BF16 rows on a 1x1, 1x2, 1x4 or 1x8 Blackhole or Wormhole mesh.
 
+    Each chip needs at least 96 compute cores on Blackhole or 64 on Wormhole.
+
     The local input shape is [1, 1, 32, shard_width]. Apply temperature,
     min-p relative to the maximum, top-k including ties, then top-p with
     increasing global ID for ties. This tie order can differ from host
@@ -313,6 +326,8 @@ def sample_full_vocab(
     Inactive rows and rows with NaN, positive infinity or no finite score
     return zero and do not advance their counter. Invalid active rows set
     controls[row, 13] to one. Use negative infinity for masked tokens.
+    Call state.check_errors() after replay for synchronous validation.
+    TTNN comparison mode also checks eager calls outside capture.
     The operation mutates the state. Do not share it between concurrent calls.
     """
     _validate(logits, state, (1, 1, 32, state._width), ttnn.bfloat16, ttnn.TILE_LAYOUT)
@@ -329,4 +344,6 @@ def sample_full_vocab(
         dst = output_tensor if stage == 6 else state._buffers[stage]
         state._launch(stage, logits, src, dst)
         src = ttnn.all_gather(dst, dim=2) if state._chips > 1 and stage != 6 else dst
+    if ttnn.CONFIG.enable_comparison_mode and not ttnn.is_trace_capture_active(state._device):
+        state.check_errors()
     return output_tensor

@@ -11,6 +11,7 @@ import os
 import statistics
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1465,3 +1466,42 @@ def test_vllm_warmup_leaves_no_late_allocations(
             p = (end - 1) // layout.block_size * layout.block_size
             state = layout.step_state([hit], bmax, checkpoints=[(p, ckpt) if p else None])
             gen.prefill_forward(long_prompt, page_table[:1], kv_cache, [end], mamba_state=state)
+
+
+@pytest.mark.parametrize(
+    "tt_config,mtp,unsafe",
+    [
+        ({"sample_on_device_mode": "decode_only", "enable_model_warmup": False}, False, True),
+        (
+            {"sample_on_device_mode": "decode_only", "trace_mode": "decode_only", "enable_model_warmup": False},
+            False,
+            True,
+        ),
+        ({"sample_on_device_mode": "decode_only", "trace_mode": "none", "enable_model_warmup": False}, False, False),
+        ({"sample_on_device_mode": "decode_only"}, False, False),
+        ({"enable_model_warmup": False}, False, False),
+        ({"sample_on_device_mode": "decode_only", "enable_model_warmup": False}, True, False),
+    ],
+)
+def test_traced_device_sampling_requires_startup_warmup(expect_error, monkeypatch, tt_config, mtp, unsafe):
+    cls = _import_qwen36_vllm(monkeypatch)
+    from models.demos.blackhole.qwen36.tt import qwen36_vllm
+
+    class ModelLoad(Exception):
+        pass
+
+    monkeypatch.setattr(cls, "_ENABLE_MTP", mtp)
+    monkeypatch.setattr(
+        qwen36_vllm, "_current_vllm_config", lambda: SimpleNamespace(additional_config={"tt": tt_config})
+    )
+    monkeypatch.setenv("MODEL_WEIGHTS_DIR", ".")
+    load = Mock(side_effect=ModelLoad("loading model weights"))
+    monkeypatch.setattr(qwen36_vllm, "create_tt_model", load)
+    if unsafe:
+        with expect_error(ValueError, "requires enable_model_warmup=True"):
+            cls.initialize_vllm_model(None, None, 32, 4096)
+        load.assert_not_called()
+    else:
+        with expect_error(ModelLoad, "loading model weights"):
+            cls.initialize_vllm_model(None, None, 32, 4096)
+        load.assert_called_once()

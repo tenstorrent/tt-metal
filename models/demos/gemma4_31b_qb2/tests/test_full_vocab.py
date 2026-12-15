@@ -40,6 +40,7 @@ def make_adapter(monkeypatch, mode="all", supported=True):
             assert shard_width == 65536 and vocab_size == 262144
             self._short = short
             self.update = Mock()
+            self.check_errors = Mock()
             self.read_rng_state = Mock()
 
         @staticmethod
@@ -56,7 +57,12 @@ def make_adapter(monkeypatch, mode="all", supported=True):
 
 @pytest.mark.parametrize("mode,supported", [("standalone", True), (None, True), ("all", False)])
 def test_bounded_sampling_without_device_mode_or_supported_layout(monkeypatch, mode, supported, expect_error):
+    log = Mock()
+    monkeypatch.setattr(generator_vllm, "log_sampler_selection", log)
     adapter = make_adapter(monkeypatch, mode, supported)
+    log.assert_called_once()
+    assert log.call_args.args[1:3] == (None if mode == "standalone" else mode, "bounded")
+    assert log.call_args.args[3]
     assert adapter.model_capabilities["max_device_top_k"] == 32
     assert adapter.generator.sampler.ttnn_sampler is None
     with expect_error(ValueError, "top_k"):
@@ -118,6 +124,7 @@ def test_sampling_trace_lifecycle(monkeypatch):
     ):
         monkeypatch.setattr(ttnn, name, Mock())
     monkeypatch.setattr(ttnn, "begin_trace_capture", Mock(side_effect=[10, 11, 12]))
+    monkeypatch.setattr(ttnn, "CONFIG", SimpleNamespace(enable_comparison_mode=True))
     state = CacheState([], {}, 4, 128)
     result = gen.sample_prefill_outputs([Mock()], state, dict(top_k=65, top_p=0.9, seed=10, seed_positions=9))
     assert result.item() == 42
@@ -132,7 +139,10 @@ def test_sampling_trace_lifecycle(monkeypatch):
     assert all(c.kwargs["output_tensor"] is entry["tokens"] for c in ttnn.sample_full_vocab.call_args_list)
     entry["remaining_steps"] = 2
     gen.configure_sampling(batch=4, top_k=32, top_p=0.9)
+    wide.states[False].check_errors.assert_called_once_with()
+    ttnn.CONFIG.enable_comparison_mode = False
     gen.replay(entry)
+    wide.states[True].check_errors.assert_not_called()
     gen.replay(entry, sample=False)
     assert ttnn.execute_trace.call_args_list == [call(gen.mesh, i, cq_id=0, blocking=False) for i in (11, 10, 12, 10)]
     assert gen.counters["sampling_replays"] == 2

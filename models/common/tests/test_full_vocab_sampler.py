@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from models.common.sampling import SamplingGenerator, SamplingParams, format_sampling_params, vocab_sampler
 
@@ -19,6 +20,33 @@ def sampler(monkeypatch):
     )
     monkeypatch.setattr(vocab_sampler, "ttnn", runtime)
     return vocab_sampler.FullVocabSampler(Mock(get_num_devices=lambda: 2), 128256, 128256)
+
+
+@pytest.mark.parametrize("k", [0, 32, 65, 128256])
+def test_positive_top_p_underflow_keeps_only_first_maximum(sampler, k):
+    p = torch.tensor([1e-46, 0.75], dtype=torch.float32).tolist()
+    assert p[0] == 0
+    params = SamplingParams(temperature=[1.0, 1.0], top_p=p, top_k=[k, 32])
+    fmt = format_sampling_params(params, 32, clamp_top_k=False)
+    sampler.set_params(fmt.top_k, fmt.top_p, fmt.temperature)
+    sampler.prepare(None, [0, 1])
+    controls = sampler.state.update.call_args.kwargs
+    assert sampler.state.short
+    assert controls["top_k"][:2] == [1, 32]
+    assert controls["top_p"][:2] == [1.0, 0.75]
+    assert controls["temperature"][:2] == [0.0, 1.0]
+
+
+def test_unset_mode_leaves_device_sampler_unallocated(monkeypatch):
+    monkeypatch.setattr(vocab_sampler, "_current_vllm_config", lambda: SimpleNamespace(additional_config={"tt": {}}))
+    model = Mock(_supports_on_device_sampling=True)
+    adapter = SimpleNamespace(model_capabilities={"max_device_top_k": 32})
+    log = Mock()
+    monkeypatch.setattr(vocab_sampler, "log_sampler_selection", log)
+    vocab_sampler.configure_vllm_sampling(adapter, [model], 32)
+    model.sampling.enable_full_vocab_sampling.assert_not_called()
+    assert adapter.model_capabilities == {"max_device_top_k": 32}
+    assert log.call_args.args[1:3] == (None, "host")
 
 
 @pytest.mark.parametrize("k", [-1, 0, 33, 64, 65, 128256])
@@ -101,11 +129,14 @@ def test_shared_trace_keys_replay_and_reject_stale_buffers(sampler, monkeypatch,
     sg._active_trace_bucket, sg._trace_states = None, {}
     logits, feedback = Mock(), Mock()
     for short in (True, False, True):
+        runtime.CONFIG.enable_comparison_mode = short
         sampler.state = sampler.states[short]
         _, slot = sg._trace_slot(False, False, False)
         slot.update(id=int(short) + 1, input=logits, output=(feedback, None))
         assert sg.sample(logits, tt_out_tok=feedback, enable_trace=True)[0] is feedback
     assert len(sg._trace_states) == 2
+    assert sampler.states[True].check_errors.call_count == 2
+    sampler.states[False].check_errors.assert_not_called()
     assert [c.args[1] for c in runtime.execute_trace.call_args_list] == [2, 1, 2]
     with expect_error(ValueError, "logits tensor"):
         sg.sample(Mock(), tt_out_tok=feedback, enable_trace=True)

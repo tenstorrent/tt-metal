@@ -53,6 +53,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
     width, vocab = (262400, 262208) if mesh_device.get_num_devices() == 8 else (152064, 152061)
     x = torch.randn(32, width, generator=torch.Generator().manual_seed(421)).bfloat16()
     x[:, vocab:] = 200
+    x[4, vocab:] = torch.nan
     x[0, [0, vocab - 1]] = 100
     x[1, :vocab] = 0
     x[2, :vocab] = -torch.inf
@@ -111,6 +112,20 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         for i in range(3):
             rows = [params[(r + i) % len(params)] for r in range(32)]
             counters = [i * 13 + r for r in range(32)]
+            # Reuse the captured buffers with different histogram pages, score
+            # magnitudes and winners. Leave the cutoff and invalid rows intact.
+            x[4:24, :vocab] = torch.randn(20, vocab, generator=torch.Generator().manual_seed(422 + i)).bfloat16()
+            x[4, i] = 100
+            x[5, [i, vocab - 1]] = torch.tensor([64.0, 63.75], dtype=torch.bfloat16)
+            rows[4], rows[5] = (32, 1, 1, 0), (2, 1, 0.05, 0)
+            counters[5] = 2**32 - 1
+            host = ttnn.from_torch(
+                x.view(1, 1, 32, -1),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=3),
+            )
+            ttnn.copy_host_to_device_tensor(host, logits)
             if i == 0:
                 for r, p in enumerate((2**-16 - 2**-40, 2**-16, 2**-16 + 2**-39), start=24):
                     rows[r] = (64 if short else 0, p, 1, 0)
@@ -149,7 +164,9 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
                 for replica in ttnn.get_device_tensors(output):
                     assert ttnn.to_torch(replica).flatten().tolist() == expected
                 for r in range(28):
-                    counters[r] += int(top_k[r] != 1 and temperature[r] != 0)
+                    counters[r] = (counters[r] + int(top_k[r] != 1 and temperature[r] != 0)) % 2**32
+                with expect_error(RuntimeError, r"rows \[28, 29, 30\]"):
+                    state.check_errors()
                 assert state.read_rng_state() == (seeds, counters)
                 for replica in ttnn.get_device_tensors(state.controls):
                     words = ttnn.to_torch(replica).long()

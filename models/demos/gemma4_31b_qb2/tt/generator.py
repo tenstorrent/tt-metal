@@ -484,6 +484,8 @@ class Gemma4Generator:
         wide = self.sampler.ttnn_sampler
         short = wide is not None and wide.state.short
         ttnn.execute_trace(self.mesh, entry["sampling_traces"][short], cq_id=0, blocking=False)
+        if wide is not None and ttnn.CONFIG.enable_comparison_mode:
+            wide.state.check_errors()
         self.counters["sampling_replays"] += 1
 
     def _sample_step(self, entry, controls=None):

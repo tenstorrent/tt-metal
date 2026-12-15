@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 
 import torch
+from loguru import logger
 from transformers import AutoTokenizer
 
 import ttnn
@@ -389,6 +390,9 @@ class Gemma4Generator:
         else:
             ttnn.execute_trace(self.mesh, self.prefill_trace_id, cq_id=0, blocking=False)
             ttnn.execute_trace(self.mesh, self.prefill_sampling_trace_id, cq_id=0, blocking=False)
+            wide = self.sampler.tt_sampling.ttnn_sampler
+            if wide is not None and ttnn.CONFIG.enable_comparison_mode:
+                wide.state.check_errors()
             self.counters["prefill_replays"] = self.counters.get("prefill_replays", 0) + 1
         self.last_log_probs = None
         return state["output"]
@@ -725,6 +729,13 @@ class Gemma4Generator:
             sampled = self.sampler.sample(self.trace_logits, tt_out_tok=self.tokens, enable_trace=True)
             self.last_log_probs = sampled[1] if isinstance(sampled, tuple) else None
             self.counters["sampling_replays"] = self.counters.get("sampling_replays", 0) + 1
+            if self.counters["sampling_replays"] == 1:
+                wide = self.sampler.tt_sampling.ttnn_sampler
+                if wide is not None:
+                    program = "short" if wide.state.short else "general"
+                    active_k = (k for k, active in zip(wide.k, wide.active, strict=True) if active)
+                    max_k = max(active_k, default=0)
+                    logger.info(f"Gemma4 26B first decode sampling replay: program={program} max_top_k={max_k}")
         return self.tokens
 
     def _record_token(self):

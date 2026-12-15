@@ -23,8 +23,10 @@ class ModelCapabilitiesMixin:
     ``check_and_update_config``, before any generator instance exists, so a
     capability narrowed on ``self.model_capabilities`` inside ``__init__`` does
     not reach the scheduler configuration. A subclass dict replaces the
-    inherited one rather than merging into it, so an absent key means "not
-    supported" and no reader assumes otherwise.
+    inherited one. TTModelRunner reads supports_sample_on_device,
+    max_device_top_k and supports_device_penalties from the loaded instance.
+    Missing keys have individual defaults. In particular, an absent or None
+    max_device_top_k imposes no stochastic top-k bound.
 
     Keys:
 

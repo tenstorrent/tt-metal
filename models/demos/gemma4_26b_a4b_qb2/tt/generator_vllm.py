@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.common.hf_layer_type_attention import layer_type_attention
-from models.common.sampling.vocab_sampler import vllm_sampling_mode
+from models.common.sampling.vocab_sampler import log_sampler_selection, vllm_sampling_mode
 from models.demos.gemma4_26b_a4b_qb2.tt.generator import Gemma4Generator
 
 
@@ -64,10 +64,18 @@ class Gemma4ForCausalLM:
         generator = Gemma4Generator(mesh_device, max_seq_len=max_seq_len)
         generator.model.precision_summary()
         adapter = cls(generator, max_batch_size)
-        if vllm_sampling_mode() is not None and generator.sampler.can_sample_full_vocab():
+        mode = vllm_sampling_mode()
+        if mode is None:
+            reason = "device sampling mode unset or vLLM configuration unavailable"
+        elif not generator.sampler.can_sample_full_vocab():
+            reason = "unsupported sampling layout"
+        else:
             generator.sampler.enable_full_vocab_sampling()
             adapter.model_capabilities = adapter.model_capabilities.copy()
             del adapter.model_capabilities["max_device_top_k"]
+            log_sampler_selection(adapter, mode, "FullVocabSampler", "eligible TP4 layout")
+            return adapter
+        log_sampler_selection(adapter, mode, "bounded", reason)
         return adapter
 
     @classmethod
@@ -317,8 +325,8 @@ class Gemma4ForCausalLM:
                 gen.sampler.reset_output_state(output_tokens)
             else:
                 prompt_tokens = tokens.masked_fill(positions >= prompt_lengths, -1)
-                # Seed each sample by its absolute logit position. The pinned
-                # plugin supplies positions, but not generated-token counts.
+                # Seed each sample by its absolute logit position, including
+                # when the plugin supplies no generated-token counts.
                 gen.configure_sampling(
                     sampling_params,
                     prompt_tokens=prompt_tokens,

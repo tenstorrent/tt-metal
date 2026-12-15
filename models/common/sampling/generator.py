@@ -160,17 +160,29 @@ class SamplingGenerator:
     def can_sample_full_vocab(self) -> bool:
         """Check the loaded sampler before allocating any trace workspaces."""
         sampler = self.tt_sampling
-        return (
-            not getattr(sampler, "full_vocab_enabled", False)
-            and sampler.max_batch_size == 32
-            and sampler._sampling_dp == 1
-            and sampler.sub_core_grids is None
-            and not sampler.log_probs_calculator._use_topk_logprobs
-            and hasattr(getattr(ttnn, "SamplingState", None), "supports_layout")
-            and ttnn.SamplingState.supports_layout(
-                self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
+        if getattr(sampler, "full_vocab_enabled", False):
+            reason = "Gumbel sampling is already enabled"
+        elif sampler.max_batch_size != 32:
+            reason = f"expected 32 sampling slots, got {sampler.max_batch_size}"
+        elif sampler._sampling_dp != 1:
+            reason = f"sampling spans {sampler._sampling_dp} data parallel groups"
+        elif sampler.sub_core_grids is not None:
+            reason = "sampling uses a restricted core grid"
+        elif sampler.log_probs_calculator._use_topk_logprobs:
+            reason = "device top-k logprobs require the candidate sampler"
+        elif not hasattr(getattr(ttnn, "SamplingState", None), "supports_layout"):
+            reason = "TTNN lacks SamplingState.supports_layout"
+        elif not ttnn.SamplingState.supports_layout(
+            self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
+        ):
+            reason = (
+                f"unsupported mesh {self.mesh_device.shape}, grid {self.mesh_device.compute_with_storage_grid_size()}, "
+                f"vocabulary {sampler.vocab_size} padded to {sampler.padded_vocab_size}"
             )
-        )
+        else:
+            return True
+        logger.info(f"FullVocabSampler unavailable: {reason}")
+        return False
 
     def enable_full_vocab_sampling(self):
         """Install both TTNN workspaces before capturing any model traces."""
@@ -717,6 +729,8 @@ class SamplingGenerator:
             raise RuntimeError("Trace has not been captured yet.")
 
         ttnn.execute_trace(self.mesh_device, slot["id"], cq_id=self.cq_id, blocking=False)
+        if key.full_vocab_short is not None and ttnn.CONFIG.enable_comparison_mode:
+            self.tt_sampling.ttnn_sampler.state.check_errors()
         return slot["output"]
 
     def sample(

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import secrets
 
+from loguru import logger
+
 import ttnn
 
 
@@ -31,33 +33,45 @@ def vllm_sampling_mode(*, standalone=None):
     return (config.additional_config or {}).get("tt", {}).get("sample_on_device_mode")
 
 
+def log_sampler_selection(adapter, mode, sampler, reason):
+    """Report the load-time choice once, outside the serving loop."""
+    logger.info(f"{type(adapter).__name__} sample_on_device_mode={mode!r} sampler={sampler} ({reason})")
+
+
 def configure_vllm_sampling(adapter, models, max_batch_size: int, *, decode_only: bool = False) -> None:
     """Install the shared sampler before warmup, keeping the class default for other instances."""
     mode = vllm_sampling_mode(standalone=None if decode_only else "all")
     if decode_only and mode == "all":
         raise ValueError(f"{type(adapter).__name__} returns prefill logits. Use sample_on_device_mode='decode_only'.")
     if mode is None:
+        log_sampler_selection(adapter, mode, "host", "no device sampling mode in the active vLLM configuration")
         return
     if any(not getattr(model, "_supports_on_device_sampling", False) or model.sampling is None for model in models):
         adapter.model_capabilities = {**adapter.model_capabilities, "supports_sample_on_device": False}
         adapter.model_capabilities.pop("supports_device_grammar", None)
         adapter._device_grammar_available = False
+        log_sampler_selection(adapter, mode, "host", "model has no device sampler")
         return
     # vLLM assigns different seeds to children of one request. Independent
     # requests with the same seed must agree on both bounded and wide layouts.
     for model in models:
         model.sampling.seed_manager.salt_duplicate_seeds = False
     if len(models) != 1:
+        log_sampler_selection(adapter, mode, "bounded", f"expected one model, got {len(models)}")
         return
     model = models[0]
     # The output must match the feedback buffer. Qwen3.6 pads logits to 32
     # and reads back IDs separately, even for a smaller decode bucket.
     if max_batch_size != 32 and getattr(model, "_tt_supports_decode_token_feedback", True):
+        log_sampler_selection(adapter, mode, "bounded", f"token feedback needs 32 slots, got {max_batch_size}")
         return
     if model.sampling.can_sample_full_vocab():
         model.sampling.enable_full_vocab_sampling()
         adapter.model_capabilities = adapter.model_capabilities.copy()
         del adapter.model_capabilities["max_device_top_k"]
+        log_sampler_selection(adapter, mode, "FullVocabSampler", "compatible sampler and layout")
+    else:
+        log_sampler_selection(adapter, mode, "bounded", "incompatible sampler or layout")
 
 
 class FullVocabSampler:
@@ -85,7 +99,10 @@ class FullVocabSampler:
 
     def set_params(self, k, p, inverse_temperature):
         # The common model formatter encodes greedy as k=1, p=0, inverse temperature=1.
-        self.k = [int(value) for value in k]
+        # A positive API top_p can also round to zero in the FP32 request
+        # buffer. Its nucleus contains only the first maximum. Canonicalize
+        # that row here and keep the TTNN operation's input validation strict.
+        self.k = [1 if float(prob) == 0 else int(limit) for limit, prob in zip(k, p, strict=True)]
         self.p = [1.0 if limit == 1 else float(value) for limit, value in zip(self.k, p, strict=True)]
         self.temperature = [
             0.0 if limit == 1 or inv == 0 else 1.0 / float(inv)
