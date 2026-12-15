@@ -77,3 +77,32 @@ Next step: read genfiles.cpp 1118-1135, 1253-1278 and depend.cpp `dependencies_u
 with a before/after copy of `chlkc_descriptors.h`, `kernel_includes.hpp`, `ncrisc/*.dephash` of
 `aa_snake_reader/10532067925227708196` into `/mnt/raid/smarton/fasth3-d30u08/t1930` (ledger entry first).
 Device jobs so far: 0 of 3. Notes sent: one milestone. No ROWS notes yet, no result.json.
+
+## State at the 6th compaction (2026-12-14 about 22:35 PST)
+
+Cause found, read-only (no device job yet, 0 of 3 used):
+- Task 1926's chain sends `job1926.sh` with 9 arguments: host libraries AND kernel root = `build-91b739f8f40b`.
+  Task 1925's voice cells pass a 10th argument (`$A29`): kernel root = `build-a29b7b89691c`. Task 1917: `B=build-a29b7b89691c`.
+  All three use one kernel cache, `$T/cache/jit/tt-metal-cache13535927564808533182/kernels`.
+- The tt_dit custom kernels (aa_snake_reader/writer/compute, unpatchify_reader/writer) resolve their source
+  through `TT_METAL_KERNEL_PATH` (`$T/t1908/tree-c1386094baad`), the same path under both roots, so both
+  roots get the same `<kernel>/<hash>` folder. Standard kernels resolve through the root, so their folder
+  hash differs by root (separate entries, no fight).
+- `<target>/.build_state` differs by root. Entries with a dephash since 12-14 20:00 UTC:
+  ncrisc: 3224 entries with 91b paths, all state 17361431144876735983; 433 with a29 paths, all 15528304103617559540.
+  brisc: 2668 with 91b, all 7127861202665339424; 486 with a29, all 3686537736295729760.
+  So a process of the other root reads `.build_state`, finds it not its own (`build_state_matches`, build.cpp:726),
+  sets `state_changed` (build.cpp:1058) and compiles every object of that folder again, then writes its own state.
+  `dependencies_up_to_date` (depend.cpp:239) has no path check and would pass.
+- Timeline (12-14 PST) shows the alternation: 19:00 to 19:56 tasks 1926 and 1925 took turns, each compiling 440
+  aa_snake objects; from 20:32 task 1925 ran alone on root a29: lazy 40, then first 0 (5001/5001 hits) at 20:34 and 20:44.
+  So capture-first is not the cause: it only touches 88 aa_snake programs (9 audio lengths) where lazy touches 8.
+- The 266 custom folders now hold a29-root objects (dephash 03:56-04:33 UTC 12-15, 0 lines with 91b).
+
+Next steps:
+1. Read build.cpp 690-725 (origin/ltx-rt): which input of `build_state_hash_` carries the root.
+2. Optional confirming job: capture-first of `$T/t1926/tree-c17e9ede81bb` with kernel root a29 (10th arg), expect 0 compiled.
+3. ROWS notes (two), clean-up of temp files, result.json.
+
+Temp files outside the task folder (delete, list in hand-off): /dev/shm/.t1930-build.cpp, /dev/shm/.t1930-genfiles.cpp (blx04);
+on the box /dev/shm/.t1930-l and $T/tmp/job/.t1930-h were written and removed in the same commands.
