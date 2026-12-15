@@ -234,8 +234,9 @@ def test_cold_vs_restored(mesh_device, tmp_path):
         dc is not None
     ):  # DNIJ_RESTORE_DEVCACHE_MIB (DS41F-0178): restore b AGAIN, its records now served from the device cache
         hits0 = dc.hits
-        run([v ^ 1 for v in a], False)  # displace the slot again
+        run([v ^ 1 for v in a], False)  # displace the slot again (its own chunks restore too: paged hits)
         before = rt.chunks.copy()
+        ph = hp.pages["hit"]
         warm2 = run(b, True)
         assert rt.chunks["restored"] - before["restored"] == 2
         assert dc.hits > hits0, f"no device-cache hit on the second warm restore ({dc.stats()})"
@@ -246,7 +247,7 @@ def test_cold_vs_restored(mesh_device, tmp_path):
             for key in want:
                 assert got[key] == want[key], ("devcache", boundary, restored, key)
         if pages:
-            assert hp.pages["hit"] == 4 and hp.pages["fallback"] == 0, hp.pages
+            assert hp.pages["hit"] - ph == 2 and hp.pages["fallback"] == 0, (ph, hp.pages)
             _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "warm2")
             print(f"restore pages after warm2: {hp.pages}; slot pages identical", flush=True)
     if os.environ.get("DNIJ_TEST_PREFIX_PAIRS") == "1":
