@@ -445,13 +445,6 @@ def _resolve_audio_t_shard(
     return 1, None
 
 
-def _audio_encoder_t_shard(preset: Mapping) -> bool:
-    """Whether the reference soundtrack encoder is time-sharded over the mesh columns: the preset's
-    `audio_t_shard`, unless `MINIMAX_H3_AUDIO_T_SHARD` is set (1 on, anything else off)."""
-    env = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
-    return env == "1" if env is not None else preset.get("audio_t_shard", False)
-
-
 # Cache namespace under TT_DIT_CACHE_DIR. `utils.cache` keys each entry on this plus the subfolder,
 # the parallel config, the mesh shape, the dtype and the FSDP flag.
 MODEL_NAME = "minimax-h3"
@@ -1019,6 +1012,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     #: and the encoder T-sharded on the quad. False turns it off. Read when the residency table is filled.
     keep_audio_encoder: bool | None = None
     _audio_encoder_kept: bool = False  # what `_register_residency` made of it
+    _preset_audio_t_shard: bool = False  # the mesh preset's `audio_t_shard`
+    #: Mesh shapes on which this model leaves the preset's `audio_t_shard` off (`audio_t_shard`).
+    _audio_t_shard_off_meshes: frozenset[tuple[int, ...]] = frozenset()
+    _audio_encoder_t_sharded: bool | None = None  # the split `_build_audio_encoder` gave `_audio_encoder`
     #: Rows of a second, shorter condition-video upload buffer; None: the cap's alone. A request whose condition
     #: rows fit sends and projects these rows instead of the cap's. The source-table rows from the stream's end to
     #: the cap are never read (`_assembly_indices`), so the result is the same.
@@ -1091,7 +1088,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             topology = ttnn.Topology.Linear if fabric_is_line else preset["topology"]
         residency_preset = preset.get("residency", MiniMaxH3Residency())
         coresident = task in residency_preset.coresident_tasks if coresident is None else coresident
-        self.audio_t_shard = _audio_encoder_t_shard(preset)
+        self._preset_audio_t_shard = preset.get("audio_t_shard", False)
         self.coresident = coresident
         path = _resolve_denoise_path(
             preset,
@@ -2640,6 +2637,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The video VAE orchestrator, constructed at init; sub-models load on first use."""
         return self._vae
 
+    @property
+    def audio_t_shard(self) -> bool:
+        """Whether the reference soundtrack encoder is time-sharded over the mesh columns: the preset's
+        `audio_t_shard`, off on the class's `_audio_t_shard_off_meshes`, unless `MINIMAX_H3_AUDIO_T_SHARD` is set
+        (1 on, anything else off). Read from the class at each use: a built pipeline whose class was swapped
+        (Flash's `adopt`) gets that class's answer."""
+        env = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
+        if env is not None:
+            return env == "1"
+        return self._preset_audio_t_shard and tuple(self.mesh_device.shape) not in self._audio_t_shard_off_meshes
+
     def _build_audio_encoder(self) -> None:
         """The audio VAE's encoder half, for `ref2va` reference soundtracks.
 
@@ -2648,7 +2656,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         and a non-strict load would hide a renamed key.
         """
         config = self.audio_config
-        t_factor = tuple(self.mesh_device.shape)[1] if self.audio_t_shard else 1
+        self._audio_encoder_t_sharded = self.audio_t_shard
+        t_factor = tuple(self.mesh_device.shape)[1] if self._audio_encoder_t_sharded else 1
         audio_parallel = ParallelFactor(factor=t_factor, mesh_axis=1) if t_factor > 1 else None
         self._host_log(f"building the audio encoder (ref2va reference soundtracks, t_factor={t_factor})")
         self._audio_encoder = MiniMaxH3AudioEncoder(
@@ -2690,6 +2699,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         }
 
     def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
+        stale = self._audio_encoder
+        if stale is not None and self._audio_encoder_t_sharded not in (None, self.audio_t_shard):
+            # Built for the other split (the pipeline's class was swapped since): its weights go as an eviction's
+            # do and it is built again, which fills the table again without it.
+            if stale.is_loaded():
+                stale.deallocate_weights()
+            self._audio_encoder = None
         if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
             self._build_audio_encoder()
         encoder = self._audio_encoder

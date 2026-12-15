@@ -294,6 +294,64 @@ def test_flash_sends_its_host_temb_and_no_endpoint(tmp_path, how):
         assert type(pipeline) is MiniMaxH3Pipeline, "a second adopt keeps the class the first one found"
 
 
+@pytest.mark.parametrize(
+    ("cls", "shape", "env", "expected"),
+    [
+        (MiniMaxH3Pipeline, (4, 8), None, True),
+        (MiniMaxH3FlashPipeline, (4, 8), None, False),
+        (MiniMaxH3FlashPipeline, (4, 32), None, True),
+        (MiniMaxH3FlashPipeline, (4, 8), "1", True),
+        (MiniMaxH3Pipeline, (4, 8), "0", False),
+    ],
+)
+def test_reference_voice_encoder_split_by_model_and_mesh(monkeypatch, cls, shape, env, expected):
+    """Both Blackhole presets split the encoder over time; Flash leaves the 4x8's off unless the env key is 1."""
+    monkeypatch.delenv("MINIMAX_H3_AUDIO_T_SHARD", raising=False)
+    if env is not None:
+        monkeypatch.setenv("MINIMAX_H3_AUDIO_T_SHARD", env)
+    pipeline = object.__new__(cls)
+    pipeline.mesh_device = SimpleNamespace(shape=shape)
+    pipeline._preset_audio_t_shard = pm._PRESETS_BH[shape]["audio_t_shard"]
+    assert pipeline.audio_t_shard is expected
+
+
+def test_adopt_and_release_build_the_reference_voice_encoder_again_for_their_split(tmp_path, monkeypatch):
+    """A 4x8 pipeline's encoder is built split; Flash adopts it and the next use builds an unsplit one, the split
+    one's weights freed; after `release` the next use builds a split one again."""
+    monkeypatch.delenv("MINIMAX_H3_AUDIO_T_SHARD", raising=False)
+    monkeypatch.setattr(pf, "is_blackhole", lambda: True)
+    monkeypatch.setattr(pm, "_is_host_rank", lambda: False)  # no build log, no device
+
+    def encoder(**kwargs):
+        module = MagicMock(parallel_config=kwargs["parallel_config"])
+        module.is_loaded.return_value = True
+        return module
+
+    monkeypatch.setattr(pm, "MiniMaxH3AudioEncoder", encoder)
+    pipeline = _built_base_pipeline()
+    pipeline.mesh_device, pipeline._preset_audio_t_shard = SimpleNamespace(shape=(4, 8)), True
+    pipeline.audio_ccl_manager, pipeline._audio_encoder, pipeline.trace_denoise = object(), None, False
+    pipeline.audio_config = dict(encoder_dim=1, encoder_rates=[2], latent_dim=1, latent_channels=1)
+    pipeline.audio_config["num_attention_heads"] = 1
+    pipeline._ensure_residency_entry = pipeline._load_resident = lambda module: None
+
+    split = pipeline._prepare_audio_encoder()
+    assert pipeline.audio_t_shard is True and split.parallel_config.factor == 8
+    assert pipeline._prepare_audio_encoder() is split
+
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    assert pipeline.audio_t_shard is False
+    unsplit = pipeline._prepare_audio_encoder()
+    assert unsplit is not split and unsplit.parallel_config is None
+    split.deallocate_weights.assert_called_once()
+    assert pipeline._prepare_audio_encoder() is unsplit
+
+    MiniMaxH3FlashPipeline.release(pipeline)
+    assert pipeline.audio_t_shard is True
+    assert pipeline._prepare_audio_encoder().parallel_config.factor == 8
+    unsplit.deallocate_weights.assert_called_once()
+
+
 def test_adopt_leaves_the_pipeline_as_it_was_when_the_folder_is_not_flash(tmp_path, expect_error):
     pipeline = _built_base_pipeline()
     with expect_error(FileNotFoundError, "holds no Flash partition"):

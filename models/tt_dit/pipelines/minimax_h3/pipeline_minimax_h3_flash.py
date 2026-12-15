@@ -284,6 +284,9 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     # A reference voice gets the rows of an encode at its own length, as the authors' code gives them: the zeros of
     # the fixed 604 hops change its last rows. On the device it still runs at that one length (encoder `pad_samples`).
     _reference_audio_pad_to_max_duration = False
+    # On the 4x8 mesh a reference voice's encoder runs unsharded unless `MINIMAX_H3_AUDIO_T_SHARD=1`. An encoder a
+    # pipeline built with the other split before `adopt` or `release` is built again at its next use.
+    _audio_t_shard_off_meshes = frozenset({(4, 8)})
 
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():

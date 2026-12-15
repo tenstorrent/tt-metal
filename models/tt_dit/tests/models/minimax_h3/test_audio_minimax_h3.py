@@ -902,7 +902,7 @@ def test_audio_encode_as_the_pipeline_builds_it(mesh_device):
     )
     means = {}
     for name, t_shard in (("unsharded", False), ("time_sharded", True)):
-        pipeline.audio_t_shard = t_shard
+        pipeline._preset_audio_t_shard = t_shard
         pipeline._build_audio_encoder()
         encoder = pipeline._audio_encoder
         encoder.load_torch_state_dict(dict(encoder_state))

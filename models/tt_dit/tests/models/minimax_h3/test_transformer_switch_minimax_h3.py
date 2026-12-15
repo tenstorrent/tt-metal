@@ -206,7 +206,7 @@ def test_audio_encoder_beside_a_kept_vae_loads_once(
     log: list = []
     pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=coresident)
     pipeline.vae_residency_mode, pipeline.trace_denoise, pipeline.keep_audio_encoder = vae_mode, True, keep
-    pipeline.audio_t_shard = t_shard
+    pipeline._preset_audio_t_shard = t_shard
     monkeypatch.setattr(pm.ttnn, "using_distributed_env", lambda: quad, raising=False)
     monkeypatch.setattr(pipeline, "_release_denoise_traces", lambda: log.append("denoise traces released"))
     pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
