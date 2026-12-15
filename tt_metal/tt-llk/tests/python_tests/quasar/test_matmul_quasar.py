@@ -1270,7 +1270,7 @@ TINY_MATMUL_GATE_SHAPE_CASES = [
 def test_matmul_tiny_gate(
     input_tile_dimensions, formats, dest_acc, ct_dim, rt_dim, kt_dim
 ):
-    test_matmul(
+    _run_matmul_test(
         input_tile_dimensions,
         ct_dim,
         rt_dim,
