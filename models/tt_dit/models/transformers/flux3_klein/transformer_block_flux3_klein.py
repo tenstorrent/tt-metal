@@ -14,7 +14,7 @@ from ....layers.linear import ColParallelLinear, RowParallelLinear
 from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.matmul import _copy_matmul_config, agmm_shape_buffers, get_agmm_config
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
@@ -173,6 +173,7 @@ class Flux3KleinTransformerBlock(Module):
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         mlp_hidden_dim = MLP_RATIO * HIDDEN
         fsdp_mesh_axis = parallel_config.sequence_parallel.mesh_axis if is_fsdp else None
+        self._is_fsdp = is_fsdp
 
         self.attn = Flux3KleinAttention(
             query_dim=HIDDEN,
@@ -335,6 +336,8 @@ class Flux3KleinTransformerBlock(Module):
         )
 
     def _shared_gather_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        if self._is_fsdp:  # the gathered matmuls take the full weights, which FSDP shards
+            return None
         parallel = self._parallel_config
         split = (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor)
         return SHARED_GATHER_QKV_MLP_IN_BLOCKS.get(split, {}).get(rows)
@@ -447,4 +450,5 @@ class Flux3KleinTransformerBlock(Module):
     def fuses_proj_out(self) -> bool:
         """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis; on a TP pair (DP4's
         (4, 2), DP8's (2, 2)) it runs matmul, reduce-scatter and addcmul."""
-        return self._ccl_manager.get_topology(self._parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
+        tp_axis = self._parallel_config.tensor_parallel.mesh_axis
+        return self._ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring

@@ -252,8 +252,8 @@ class Flux3KleinVae:
         """`[h * w, 128]` bf16 latent tokens of a PIL image (sides multiples of 16): the encoder gives the latent mean,
         then the 2x2 patchify and the BatchNorm on the host, as pipeline_flux2.py does."""
         width, height = image.size
-        if height % SCALE or width % SCALE:
-            raise ValueError(f"reference sides must be multiples of {SCALE}, got {width}x{height}")
+        if height % (SCALE * PATCH) or width % (SCALE * PATCH):
+            raise ValueError(f"reference sides must be multiples of {SCALE * PATCH}, got {width}x{height}")
         encoder = self._encoder
         padded_h, padded_w = encoder.padded_size(height, width)
         x = torch.zeros(1, padded_h, padded_w, 3, dtype=torch.bfloat16)
