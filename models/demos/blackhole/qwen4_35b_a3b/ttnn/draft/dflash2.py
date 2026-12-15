@@ -167,13 +167,20 @@ class DraftTT:
         self.ringV = [self._t(z) for _ in range(cfg.layers)]
 
     # ------------------------------------------------------------------------------------------------------------------------------- helpers
-    def _t(self, x, dtype=BF16):
-        """torch (or ``PerRank``) -> TILE tensor on the device, leading dims padded to 4-D (a 3-D / 2-D tensor is the trailing dims of ``[1, 1, ., .]``)."""
+    def _prep(self, x, dtype=BF16):
         if dtype == BF16 and x.dtype != torch.bfloat16:
             x = x.to(torch.bfloat16)
         while x.dim() < 4:
             x = x.unsqueeze(0)
-        return self.place.put(x.contiguous(), dtype, TILE)
+        return x.contiguous()
+
+    def _t(self, x, dtype=BF16):
+        """torch (or ``PerRank``) -> TILE tensor on the device, leading dims padded to 4-D (a 3-D / 2-D tensor is the trailing dims of ``[1, 1, ., .]``)."""
+        return self.place.put(self._prep(x, dtype), dtype, TILE)
+
+    def _refill(self, dev_tensor, x, dtype=BF16):
+        """``_t`` into an existing device tensor, in place (same address)."""
+        self.place.refill(dev_tensor, self._prep(x, dtype), dtype, TILE)
 
     def _gamma(self, g):
         return ttnn.from_torch(
@@ -361,8 +368,14 @@ class DraftTT:
             else getattr(hr, name)[l].permute(0, 2, 1, 3).contiguous()
         )
         for l in range(self.cfg.layers):
-            self.ringK[l] = self._t(mk("K", l))
-            self.ringV[l] = self._t(mk("V", l))
+            for ring, name in ((self.ringK, "K"), (self.ringV, "V")):
+                x = mk(name, l)
+                # IN PLACE when the ring tensor exists (the ctor allocates it): a captured trace keeps the ring's ADDRESS, so a second load (the next lane group of G-E4) must not move it (G-E4 traced 17:31Z: a rebound ring left
+                # the traces on the freed old buffers: group 1 proposals_equal 0.00). A new tensor only for a ring of another shape.
+                if tuple(ring[l].shape) == tuple(self._prep(x).shape):
+                    self._refill(ring[l], x)
+                else:
+                    ring[l] = self._t(x)
 
     def upload_ctx(self, T):
         return dict(cos=self.up(T.ctx_cos), sin=self.up(T.ctx_sin), hit=self.up(T.ctx_hit), keep=self.up(T.ctx_keep))

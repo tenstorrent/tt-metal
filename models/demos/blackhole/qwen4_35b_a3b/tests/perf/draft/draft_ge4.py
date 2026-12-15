@@ -185,10 +185,13 @@ def timed_step(taps, rin):
     t1 = time.perf_counter()
     props, nv = out.read()
     t2 = time.perf_counter()
+    if dr.prof:
+        dr.prof[-1]["words_ms"] = (t2 - t1) * 1e3  # the words readback: traced = the wait for trace B
     return props, (t2 - t) * 1e3, (t1 - t) * 1e3
 
 
 res, d_replay, prof_replay = [], [], []
+ring_addrs = None
 rng = torch.Generator().manual_seed(11)
 for g, grp in enumerate(args.groups.split(";")):
     users = [int(u) for u in grp.split(",")]
@@ -201,6 +204,8 @@ for g, grp in enumerate(args.groups.split(";")):
         m = min(p0[lane], cfg.window)
         mir.fill(taps[:, p0[lane] - m : p0[lane]], p0[lane], lane)
     dr.load_rings(mir.rings)
+    ring_addrs = ring_addrs if g else dr._ring_addrs()
+    assert dr._ring_addrs() == ring_addrs, "load_rings moved a ring buffer (a captured trace keeps the old address)"
     dr.dlen[:] = p0  # the rings hold [p0 - window, p0): a warm lane (lo = 0)
     dr.lo[:] = 0
     nr = [min(args.rounds, len(data[l][2]["rounds"])) if l < live_n else 0 for l in range(B)]
@@ -277,7 +282,8 @@ def stats(x, skip):
 
 skip = args.warm + 3  # the eager warm-up rounds and the capture round
 host = lambda pr: {
-    k: round(statistics.median(r[k] for r in pr[skip:] or pr), 3) for k in ("a_ms", "merge_ms", "b_ms")
+    k: round(statistics.median(r[k] for r in pr[skip:] or pr), 3)
+    for k in ("a_ms", "merge_ms", "b_ms", "read_ms", "cpu_ms", "stage_ms", "words_ms")
 }  # noqa: E731
 eq = float(np.mean([r["eq"] for r in res]))
 pos = np.mean([r["pos_eq"] for r in res], 0).round(3).tolist()

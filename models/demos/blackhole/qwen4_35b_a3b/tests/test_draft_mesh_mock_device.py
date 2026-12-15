@@ -60,7 +60,7 @@ def test_no_bare_to_torch_in_the_draft_package():
     [
         ("tests/mesh_drafter_sim.py --mode mesh4 --mock --rounds 3", "mesh_drafter mode=mesh4"),
         (
-            "tests/perf/draft/draft_ge4.py --label mock --tiny --spmd --rounds 2 --bench 3 --groups 0,1",
+            "tests/perf/draft/draft_ge4.py --label mock --tiny --spmd --rounds 2 --bench 3 --groups '0,1;2,3'",
             "ke_ge4 mock spmd=1",
         ),
     ],

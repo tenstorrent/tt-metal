@@ -130,6 +130,10 @@ class Single:
         h = ttnn.from_torch(parts[self.view or 0], dtype=dtype, layout=layout)
         ttnn.copy_host_to_device_tensor(h, dev_tensor)
 
+    def refill(self, dev_tensor, x, dtype, layout):
+        """Rewrite a persistent tensor in place from torch ``x`` (this rank's part of a ``PerRank``): the same bytes ``put`` would upload, at the SAME address (a captured trace keeps its addresses)."""
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(self.part(x), dtype=dtype, layout=layout), dev_tensor)
+
 
 class ViewRank(Single):
     """Rank ``r`` of a ``PerRank`` weight set on its own: ``put`` uploads part r."""
@@ -164,6 +168,13 @@ class Mesh(Single):
                 raise ValueError(f"{len(x)} per-rank tensors for a mesh of {self.n} devices")
             return self.per_device.upload(x.parts, dtype, layout, DRAM)
         return ttnn.from_torch(x, dtype=dtype, layout=layout, device=self.dev, memory_config=DRAM)
+
+    def refill(self, dev_tensor, x, dtype, layout):
+        if isinstance(x, PerRank):
+            if len(x) != self.n:
+                raise ValueError(f"{len(x)} per-rank tensors for a mesh of {self.n} devices")
+            return self.feed(dev_tensor, x.parts, dtype, layout)
+        super().refill(dev_tensor, x, dtype, layout)
 
     def feed(self, dev_tensor, parts, dtype, layout):
         """Rewrite a persistent per-device tensor in place: ``parts[d]`` = the bytes of device d (the per-round gather indices of the codebook lookups)."""

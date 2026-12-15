@@ -166,12 +166,24 @@ class MeshDrafter(LockstepDrafter):
         self.profile = False
 
     def load_rings(self, rings):
-        """Bulk-load the context window of every rank from host rings (``rings[r]`` = rank r's ``ring.HostRing``, e.g. ``mirror.rings``): before the first traced step (the traces capture the ring addresses)."""
+        """Bulk-load the context window of every rank from host rings (``rings[r]`` = rank r's ``ring.HostRing``, e.g. ``mirror.rings``). The ring tensors are rewritten IN PLACE (``DraftTT.load_ring``): the traces
+        capture their addresses, so a load after the first capture (the next lane group) must not move them; a move raises.
+        """
+        before = self._ring_addrs()
         if self.spmd:
             self.ranks[0].load_ring(list(rings[: self.tp]))
         else:
             for r, rk in enumerate(self.ranks):
                 rk.load_ring(rings[r])
+        if before != self._ring_addrs() and any(
+            s.tid is not None for s in list(self._a.values()) + list(self._b.values())
+        ):
+            raise RuntimeError(
+                "load_rings moved a ring buffer after a trace was captured: the traces keep the old address"
+            )
+
+    def _ring_addrs(self):
+        return [t.buffer_address() for r in self.ranks for t in (*r.ringK, *r.ringV)]
 
     @property
     def trace_errors(self):
@@ -267,8 +279,10 @@ class MeshDrafter(LockstepDrafter):
         hid, outs = a(taps, k)
         self.last_hid = hid
         t1 = time.perf_counter()
-        vals, ids = self._read_topk(outs, self.B * k)
+        vals, ids = self._read_topk(outs, self.B * k)  # (traced: blocks until trace A has finished)
+        t1r = time.perf_counter()
         cand, val = merge_candidates(vals, ids, self.cfg.topk)
+        t1m = time.perf_counter()
         self._stage_host(k, x, cand, val)
         t2 = time.perf_counter()
         b = self._b.get(k)
@@ -277,7 +291,15 @@ class MeshDrafter(LockstepDrafter):
         words = b(k)
         if self.profile:
             self.prof.append(
-                dict(a_ms=(t1 - t0) * 1e3, merge_ms=(t2 - t1) * 1e3, b_ms=(time.perf_counter() - t2) * 1e3)
+                dict(
+                    a_ms=(t1 - t0) * 1e3,
+                    merge_ms=(t2 - t1) * 1e3,
+                    b_ms=(time.perf_counter() - t2) * 1e3,
+                    read_ms=(t1r - t1)
+                    * 1e3,  # merge_ms = read_ms (the top-16 readback: traced = the wait for A) + cpu_ms (merge_candidates) + stage_ms (the host -> device writes for B)
+                    cpu_ms=(t1m - t1r) * 1e3,
+                    stage_ms=(t2 - t1m) * 1e3,
+                )
             )
         return words
 
