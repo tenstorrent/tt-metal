@@ -1,17 +1,19 @@
 #!/bin/bash
 # t1925 device proof on yyz2-d30u08, serving's device set, tree 1f1a3ed0714e (the tables are allocated at the build).
-# usage: chain.sh [cells|mem15]. One broker job a pass. Every arm stops itself 110 s before its share ends (job1925.sh),
+# usage: chain.sh [cells|mem15|final]. One broker job a pass. Every arm stops itself 110 s before its share ends (job1925.sh),
 # so no job runs into the broker's limit; an arm counts only from a pass in which it compiled no kernel (judge.py), and
 # the arms not yet proven are sent again. A cell: tag, clip sha, sound sha (- -: only has to run to its end), frames,
 # host libraries, arms, the other job arguments.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd); K=/home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box
 export BROKER_BOX_STATE=$D/broker
-BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1925; SHA=1f1a3ed0714e; TREE=$Q/tree-$SHA; A29=$L/build-a29b7b89691c
+BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1925; SHA=${T1925_SHA:-1f1a3ed0714e}; TREE=$Q/tree-$SHA; A29=$L/build-a29b7b89691c
 WHICH=${1:-cells}
 mkdir -p $D/broker $D/rows
 cells() {
   if [ $WHICH = mem15 ]; then echo "mem15 - - 362 build-91b739f8f40b first voice serving lx 0 0 $A29"; return; fi
+  # final: the one cell the landing head needs when it is not the head the five cells ran on (T1925_SHA names it)
+  if [ $WHICH = final ]; then echo "final-$SHA cb3e5994dbb07653 6de36759eb4e705f 243 build-91b739f8f40b lazy,first voice serving lx 0 0 $A29"; return; fi
   cat <<CELLS
 lxvs cb3e5994dbb07653 6de36759eb4e705f 243 build-91b739f8f40b lazy,first voice serving lx 0 0 $A29
 lxfl 7af952b15179b38c f57fadb103cc8f24 243 build-a29b7b89691c lazy,first fl serving lx 0
