@@ -2895,6 +2895,40 @@ namespace detail {
 
 inline constexpr bool eltwise_chain_skip_compute_v = CKL_ELTWISE_CHAIN_SKIP_COMPUTE != 0;
 
+// Skip-compute on Quasar. The hardware orders a tile-counter POP or PUSH after its WAIT only across a real TDMA on
+// the same thread (TEN-4746 / #48552): a pop with no unpack since its wait_front, or a push with no pack since its
+// reserve_back, can retire before the wait has resolved. ttsim (v1.15.0 on) can stop on such a push
+// (tile_counter_check_pass), and the LLK TDMA guard (LLK asserts, --dev) stops on either. So in skip mode the chain
+// still issues the hardware's no-op TDMA wherever the real build unpacks or packs: one dummy_unpack per unpacked
+// operand tile and one dummy_pack per packed tile, each on the buffer whose wait it orders. They move no data. WH/BH
+// have no such rule, and their skip build issues no TDMA.
+#ifdef ARCH_QUASAR
+inline constexpr bool eltwise_chain_skip_orders_tdma_v = eltwise_chain_skip_compute_v;
+#else
+inline constexpr bool eltwise_chain_skip_orders_tdma_v = false;
+#endif
+
+// The no-op unpacks standing in for one tile of a CB reader: one per buffer it unpacks from.
+template <class ElemT>
+ALWI void emit_skip_unpack([[maybe_unused]] const ElemT& elem) {
+#ifdef ARCH_QUASAR
+    dummy_unpack(input_a_buffer(elem).get_id());
+    if constexpr (is_binary_fpu_op_v<ElemT>) {
+        if constexpr (!ElemT::same_dfb) {
+            dummy_unpack(input_b_buffer(elem).get_id());
+        }
+    }
+#endif
+}
+
+// The no-op pack standing in for one packed tile.
+template <class ElemT>
+ALWI void emit_skip_pack([[maybe_unused]] const ElemT& elem) {
+#ifdef ARCH_QUASAR
+    dummy_pack(output_buffer(elem).get_id());
+#endif
+}
+
 template <
     bool EmitMathInit,
     bool EmitSfpuInit,
@@ -2933,7 +2967,9 @@ ALWI void elem_apply_compute(
     // returns the local CB-front offset (the just-waited window).
     [[maybe_unused]] constexpr bool use_local_idx = element_uses_per_block_index_v<ElemT>;
     if constexpr (is_runtime_conditional_sequence_op_v<ElemT>) {
-        if constexpr (!eltwise_chain_skip_compute_v) {
+        // In a Quasar skip build the taken branch still runs: its caller-managed readers emit their no-op unpacks,
+        // and its other elements emit nothing.
+        if constexpr (!eltwise_chain_skip_compute_v || eltwise_chain_skip_orders_tdma_v) {
             elem.template apply<SlotBase, PrevA, PrevB, PrevP, PackHetero>(
                 i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt);
         }
@@ -2989,6 +3025,11 @@ ALWI void elem_apply_compute(
                     const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
                     elem.exec(i_arg, ht, wt + j, SlotBase + j * chain_lane_width);
                 }
+            }
+        } else if constexpr (eltwise_chain_skip_orders_tdma_v) {
+#pragma GCC unroll 0
+            for (uint32_t j = 0; j < inner_count; ++j) {
+                emit_skip_unpack(elem);
             }
         }
         if constexpr (is_binary_fpu_op_v<ElemT>) {
@@ -3067,6 +3108,11 @@ ALWI void elem_apply_pack(
             const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
             elem.exec(i_arg, ht, wt + j, j * chain_lane_width);
         }
+    } else if constexpr (eltwise_chain_skip_orders_tdma_v) {
+#pragma GCC unroll 0
+        for (uint32_t j = 0; j < inner_count; ++j) {
+            emit_skip_pack(elem);
+        }
     }
     if constexpr (ElemT::Push == PushPolicy::PerTile) {
         emit_push<true>(output_buffer(elem), 1);
@@ -3089,6 +3135,8 @@ ALWI void elem_apply_seed_first_l1_pack(
         constexpr bool use_local_idx = element_uses_per_block_index_v<ElemT>;
         const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
         selected.value.exec(i_arg, ht, wt + j, j * chain_lane_width);
+    } else if constexpr (eltwise_chain_skip_orders_tdma_v) {
+        emit_skip_pack(selected.value);
     }
 }
 

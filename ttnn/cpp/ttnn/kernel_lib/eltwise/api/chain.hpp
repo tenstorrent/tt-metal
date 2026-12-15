@@ -199,6 +199,13 @@ enum class InitReconfigOwner {
 // reconfiguration, compute, and pack execution is compile-time-elided. CB counts are unchanged, so
 // the dataflow handshake remains intact, but the published output is intentionally garbage.
 //
+// On Quasar the chain also keeps one no-op TDMA wherever the real build unpacks or packs: a
+// dummy_unpack per unpacked operand tile and a dummy_pack per packed tile. The hardware orders a
+// pop or push after its wait only across a real unpack or pack on that thread (TEN-4746 / #48552);
+// without them the simulator can stop on the push, and LLK asserts on the pop or the push. They move
+// no data, so the skip figure stays a handshake-only floor, but on Quasar it includes one TDMA
+// issue at each place the real build unpacks or packs. WH/BH need no such ordering and issue none.
+//
 // Use this only for local run-versus-skip profiling to separate compute cost from the
 // CB/data-movement floor. Do not use it in production or correctness runs.
 //
