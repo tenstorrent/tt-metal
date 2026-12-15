@@ -67,11 +67,11 @@ class _NotApplicable(Exception):
     pass
 
 
-def _unread_tensors(hf_dir: str, layout: Any) -> list[str]:
-    from ttml.distributed_checkpointing.formats.hf import HfCheckpoint
+def _unread_tensors(hf_dir: str, hf_spec: Any) -> list[str]:
+    from ttml.formats.hf import HfCheckpoint
 
-    read = {tensor.name for held in layout.values() for tensor in held.tensors}
-    with HfCheckpoint(hf_dir) as checkpoint:
+    read = set(hf_spec.target_names)
+    with HfCheckpoint(hf_dir, canonical_name=hf_spec.canonical_name) as checkpoint:
         return sorted(checkpoint.names - read)
 
 
@@ -122,14 +122,14 @@ def check_bringup(
             hf_dir, max_sequence_length=max_sequence_length, lora=HfLora(tuple(lora_targets)), model_type=model_type
         )
         spec_holder["spec"] = spec
-        return f"model_type {spec.model_type}, {len(spec.layout)} parameters, LoRA on {list(lora_targets)}"
+        return f"model_type {spec.model_type}, {len(spec.hf_spec.ttml_names)} parameters, LoRA on {list(lora_targets)}"
 
     if not _run(checks, "check_hf takes the checkpoint", checkpoint):
         return checks
     spec = spec_holder["spec"]
 
     def every_tensor_read() -> str:
-        if unread := _unread_tensors(hf_dir, spec.layout):
+        if unread := _unread_tensors(hf_dir, spec.hf_spec):
             raise AssertionError(f"no parameter reads {unread}: every export would drop them")
         return "every tensor of the checkpoint has a parameter"
 
@@ -204,9 +204,9 @@ def _device_checks(
 ) -> list[Check]:
     import ttml
     from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
-    from ttml.distributed_checkpointing.formats import hf
+    from ttml.formats import hf
+    from ttml.formats.peft import export_peft, load_peft
     from ttml.models import HfLora, from_hf
-    from ttml.models.peft import export_peft, load_peft
 
     checks: list[Check] = []
     # The transformers model both logits checks compare with: loaded once, in float32 on the host.
@@ -256,7 +256,7 @@ def _device_checks(
             from safetensors.numpy import load_file
 
             with tempfile.TemporaryDirectory() as out:
-                hf.export(built.base, out, hf_source_dir=hf_dir, spec=built.layout)
+                hf.export(built.base, out, hf_source_dir=hf_dir, spec=built.hf_spec)
                 written, source = {}, {}
                 for path in Path(out).glob("*.safetensors"):
                     written.update(load_file(str(path)))
@@ -293,13 +293,13 @@ def _device_checks(
                     adapted.model,
                     {n: (rng.standard_normal(a.shape) * scale[n]).astype(np.float32) for n, a in adapters.items()},
                 )
-                export_peft(adapted.model, adapted.layout, adapter_dir, base_model_name_or_path=hf_dir)
+                export_peft(adapted.model, adapted.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
                 adapted_holder["adapted"] = adapted
                 # What PEFT holds of the adapters, loaded into a fresh model and exported from it again.
                 with tempfile.TemporaryDirectory() as second:
                     fresh = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
-                    load_peft(fresh.model, fresh.layout, adapter_dir, base_model_name_or_path=hf_dir)
-                    export_peft(fresh.model, fresh.layout, second, base_model_name_or_path=hf_dir)
+                    load_peft(fresh.model, fresh.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
+                    export_peft(fresh.model, fresh.hf_spec, second, base_model_name_or_path=hf_dir)
                     before = load_file(str(Path(adapter_dir) / "adapter_model.safetensors"))
                     after = load_file(str(Path(second) / "adapter_model.safetensors"))
                 if differ := sorted(n for n in before if n not in after or not np.array_equal(before[n], after[n])):
