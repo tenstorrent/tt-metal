@@ -73,11 +73,20 @@ ALWI void math_walk() {
 
 // The unpacks of math_walk in its order: product 0 takes both operands, every later one the operand the one before
 // released. win0 / win1: the two tile-rows' tiles of the K tile; w0: the weight tile of (k, channel 0).
+// Of product 0's two loads the first goes to the unpacker that did not load the last tile of the K tile before, which
+// is free while the other still works: walk A ends on a window load and walk B on a weight load, so where the walks
+// take turns (an even n_b) walk A starts with the window and walk B with the weight; where every K tile takes walk A
+// (an odd n_b) it starts with the weight.
 template <uint32_t n_b, bool walk_a>
 ALWI void unpack_walk(uint32_t win0, uint32_t win1, uint32_t w0, uint32_t s_wt) {
     constexpr uint32_t P = 2 * n_b;
-    mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
-    mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
+    if constexpr (walk_a && n_b % 2 == 0) {
+        mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
+        mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
+    } else {
+        mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
+        mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
+    }
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = walk_a ? ((j + 1) >> 1) & 1 : (j >> 1) & 1;
