@@ -74,9 +74,11 @@ if latest is not None:
   newer version, a missing field.
 - **Only some ranks.** When the MPI world also holds ranks that do not train, such as the rollout rank of an
   asynchronous GRPO run, pass `ranks=` to `save` and `load`: the ranks that save or load, as ranks of the current
-  context, a single rank or every rank of it (GRPO's trainer, rank 0, passes `ranks=[0]`). Only the listed ranks call
-  them, each with the same list; the other ranks are left alone. A listed rank must not share its mesh with an
-  unlisted one. The ranks that load need not be the ones that saved, nor as many ([section 5](#rank-numbers)).
+  context (GRPO's trainer, rank 0, passes `ranks=[0]`). A group of some but not all of them makes its communicator
+  through the launcher, so it needs a job launched by mpirun, prterun or tt-run; elsewhere `ranks=` takes a single rank
+  or every rank. Only the listed ranks call them, each with the same list; the other ranks are left alone. A listed
+  rank must not share its mesh with an unlisted one. The ranks that load need not be the ones that saved, nor as many
+  ([section 5](#rank-numbers)).
 - **Errors.** Every failure of `save` and `load`, on one process as on many, is a `CheckpointError` or one of its
   subclasses. An error from outside the package (an `OSError` for a full disk, a `TypeError` for a bad argument) is
   raised as a `CheckpointError` that names the step that failed, with the original error as its cause. A
@@ -256,7 +258,7 @@ only some mesh coordinates. The coordinator turns the ranks' pieces into one che
 goes over MPI; tensor bytes go through the shared filesystem, each rank writing its own files.
 
 **Requirements.** `save` and `load` are collective: every rank of the current context calls them at the same point,
-with the same directory and options. With `ranks=`, a single rank or every rank of the context, the listed ranks do,
+with the same directory and options. With `ranks=`, the listed ranks do,
 every one of them with the same list, and no other rank calls them; ranks that pass different lists cannot form their communicator and wait for each other forever,
 as ranks that call different collectives do. A listed rank's mesh must be held by listed ranks only, which every rank
 checks before any device work: a rank outside the list that shares a mesh would never join the FSDP reshard or a

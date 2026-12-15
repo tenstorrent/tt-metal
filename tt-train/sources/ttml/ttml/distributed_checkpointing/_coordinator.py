@@ -178,6 +178,9 @@ _TRANSPORTS: dict[tuple[int, tuple[int, ...]], "MpiTransport"] = {}
 # The first exchange of this process that failed, or None: once one has, no save or load of the process attempts
 # another, whichever ranks it lists, since a peer may still wait in the collective this rank left.
 _FATAL: str | None = None
+# The tag a group of some ranks of the context makes its communicator under; tt-metal adds the members to it, so one
+# tag serves every group.
+_SUBCONTEXT_TAG = "ttml.dcp"
 
 
 def current_world():
@@ -189,12 +192,11 @@ def _transport(members: tuple[int, ...], rank: int, size: int) -> Transport | No
     """``None`` for a group of one (the single-process path), else an ``MpiTransport`` over a communicator of the
     group's own, which the members make on the group's first save or load and keep for the life of the process. A group
     of every rank of the context duplicates it (``MPI_Comm_dup``, a collective of the context); a group of some ranks
-    makes it with ``create_sub_context`` (``MPI_Comm_create_group``), in which the other ranks take no part. tt-metal
-    makes the latter under tag 0, and Open MPI then exchanges on the context's own communicator with that tag: a
-    point-to-point message with tag 0 outstanding between the members can be matched by it: the creation fails, hangs,
-    or takes that message in place of one of its own. So ``ranks=`` takes a single rank or every rank for now
-    (``_ranks._ONE_OR_EVERY_RANK``). Making it is a collective of the members: one that fails is fatal, as a failed
-    exchange is."""
+    makes it with ``create_sub_context`` under a tag (tt-metal's tagged sub-context), in which the other ranks take no
+    part. The members agree through the launcher's runtime rather than on the context's communicator, so no
+    point-to-point message outstanding between them can be taken by the creation, which a tag-0
+    ``MPI_Comm_create_group`` could take; ``current_group`` refuses such a group where the launch does not support
+    it. Making it is a collective of the members: one that fails is fatal, as a failed exchange is."""
     global _FATAL
     if len(members) == 1:
         return None
@@ -202,7 +204,10 @@ def _transport(members: tuple[int, ...], rank: int, size: int) -> Transport | No
     if key not in _TRANSPORTS:
         try:
             world = current_world()
-            context = world.duplicate() if len(members) == size else world.create_sub_context(list(members))
+            if len(members) == size:
+                context = world.duplicate()
+            else:
+                context = world.create_sub_context(list(members), tag=_SUBCONTEXT_TAG)
         except Exception as err:  # noqa: BLE001  (MPI_ERR_PROC_FAILED and friends surface as RuntimeError)
             _FATAL = (
                 f"rank {rank} of the context: making the communicator of ranks {list(members)} failed ({err}); a peer "
@@ -402,8 +407,10 @@ def current_group(ranks: Sequence[int] | None = None) -> Group:
     group of one runs on a ``LoopbackTransport`` under the process's MPI world rank as ``this_world_rank`` reports it
     (nonzero in a one-rank sub context of a split launch, or with ``ranks=[r]``), which names its data files. A
     ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the
-    check with the ``TypeError`` or ``ValueError`` as its cause, as an argument checked in a phase would be. After a
-    failed exchange (``_FATAL``) every call raises ``CheckpointFatalError`` at once."""
+    check with the ``TypeError`` or ``ValueError`` as its cause, as an argument checked in a phase would be; so is a
+    group of some ranks of the context where the launch cannot make its communicator (tagged sub-contexts need a job
+    launched by mpirun, prterun or tt-run), which every member finds alike. After a failed exchange (``_FATAL``) every
+    call raises ``CheckpointFatalError`` at once."""
     if _FATAL is not None:
         raise CheckpointFatalError(
             f"an exchange between the ranks already failed in this process ({_FATAL}); no further exchange is "
@@ -411,6 +418,12 @@ def current_group(ranks: Sequence[int] | None = None) -> Group:
         )
     try:
         members, rank, size = this_group(ranks)
+        if 1 < len(members) < size and not current_world().supports_tagged_sub_context():
+            raise ValueError(
+                f"ranks {list(members)} lists {len(members)} of the {size} ranks of the current context, a group "
+                "whose communicator needs tagged sub-contexts, which this launch does not support (a job launched by "
+                "mpirun, prterun or tt-run does); here ranks= takes a single rank or every rank"
+            )
     except (TypeError, ValueError) as err:
         raise CheckpointError(f"checking the arguments failed: {describe_error(err)}") from err
     transport = _transport(members, rank, size) or LoopbackTransport(this_world_rank())

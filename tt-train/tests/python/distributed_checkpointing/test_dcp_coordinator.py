@@ -31,7 +31,7 @@ from dcp_oracle import (
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
-from ttml.distributed_checkpointing import _coordinator, _load, _ranks, _save, _state_dict
+from ttml.distributed_checkpointing import _coordinator, _load, _save, _state_dict
 from ttml.distributed_checkpointing._coordinator import (
     Election,
     Group,
@@ -693,21 +693,25 @@ class _FakeContext:
         return len(self.members)
 
 
-def _current_context(monkeypatch, rank, size, world_rank=None):
-    """Make this process rank ``rank`` of a current context of ``size`` ranks; returns the lists the communicators
-    were made from."""
+def _current_context(monkeypatch, rank, size, world_rank=None, tagged=True):
+    """Make this process rank ``rank`` of a current context of ``size`` ranks, whose launch supports tagged
+    sub-contexts when ``tagged``; returns what the communicators were made from: "duplicate", or a sub-context's
+    ``(ranks, tag)``."""
     monkeypatch.setattr(_coordinator, "_TRANSPORTS", {})
     fake_context(monkeypatch, rank, size, world_rank)
     made = []
 
     class World:
-        def create_sub_context(self, members):
-            made.append(list(members))
+        def create_sub_context(self, members, tag=None):
+            made.append((list(members), tag))
             return _FakeContext(members, rank)
 
         def duplicate(self):
             made.append("duplicate")
             return _FakeContext(range(size), rank)
+
+        def supports_tagged_sub_context(self):
+            return tagged
 
     monkeypatch.setattr(_coordinator, "current_world", World)
     return made
@@ -716,20 +720,20 @@ def _current_context(monkeypatch, rank, size, world_rank=None):
 def test_a_group_makes_its_own_communicator_once(monkeypatch):
     """Each group of this process makes a communicator of its own from the current context on its first save or load
     and keeps it: a duplicate of the context for every rank of it (ranks=None or the full list), a sub-context of the
-    listed ranks otherwise. A rank's position in its group is its rank there; its world rank is kept for its file
-    names. A group of some ranks of the context is a subset, which ranks=None and the full list are not, alike on
-    every member."""
+    listed ranks, made under DCP's tag, otherwise. A rank's position in its group is its rank there; its world rank is
+    kept for its file names. A group of some ranks of the context is a subset, which ranks=None and the full list are
+    not, alike on every member."""
     made = _current_context(monkeypatch, rank=1, size=3, world_rank=5)
     whole = _coordinator.current_group().transport
     assert whole is _coordinator.current_group().transport is _coordinator.current_group([0, 1, 2]).transport
     assert (whole.rank, whole.size, whole.world_rank) == (1, 3, 5)
-    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
     pair = _coordinator.current_group([1, 2]).transport
     assert (pair.rank, pair.size, pair.world_rank) == (0, 2, 5)
-    assert made == ["duplicate", [1, 2]], "one communicator per group, made once"
+    pair_made = ([1, 2], _coordinator._SUBCONTEXT_TAG)
+    assert made == ["duplicate", pair_made], "one communicator per group, made once"
     group = _coordinator.current_group([1])
     assert isinstance(group.transport, LoopbackTransport) and (group.rank, group.size, group.world_rank) == (0, 1, 5)
-    assert made == ["duplicate", [1, 2]], "a group of one needs none"
+    assert made == ["duplicate", pair_made], "a group of one needs none"
     assert group.subset and _coordinator.current_group([1, 2]).subset
     assert not _coordinator.current_group().subset and not _coordinator.current_group([0, 1, 2]).subset
 
@@ -739,7 +743,6 @@ def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkey
     list raises at once, without making a communicator or reaching the transport, since a peer may still wait in
     the collective this rank left."""
     made = _current_context(monkeypatch, rank=1, size=3)
-    monkeypatch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)  # ranks= refuses a group of some ranks for now
     group = _coordinator.current_group([1, 2])
 
     def failing(value):
@@ -753,7 +756,7 @@ def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkey
             CheckpointFatalError, r"^an exchange between the ranks already failed in this process \(rank 0 \(ranks"
         ):
             _coordinator.current_group(ranks)
-    assert made == [[1, 2]], "no communicator was made after the failure"
+    assert made == [([1, 2], _coordinator._SUBCONTEXT_TAG)], "no communicator was made after the failure"
 
 
 def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
@@ -787,12 +790,6 @@ def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
         ([1, 3], ValueError, r"ranks \[1, 3\] are not all ranks of the current context, 0 to 2"),
         ([-1, 1], ValueError, r"ranks \[-1, 1\] are not all ranks of the current context, 0 to 2"),
         ([0, 2], ValueError, r"rank 1 is not in ranks \[0, 2\]: only the listed ranks call save and load"),
-        (
-            [1, 2],
-            ValueError,
-            r"ranks \[1, 2\] lists 2 of the 3 ranks of the current context; ranks= takes a single rank or every "
-            "rank of it",
-        ),
         ("12", TypeError, r"ranks must be a list of ranks, not str"),
         ([0, 1.0], TypeError, r"ranks must be a list of int ranks, got \[0, 1.0\]"),
         (1, TypeError, r"ranks must be a list of int ranks, got 1"),
@@ -804,7 +801,6 @@ def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
         "past_the_end",
         "negative",
         "not_listed",
-        "some_ranks",
         "str",
         "float",
         "int",
@@ -817,6 +813,22 @@ def test_ranks_are_checked_before_any_message(monkeypatch, expect_error, ranks, 
     with expect_error(CheckpointError, rf"^checking the arguments failed: {cause.__name__}: {message}$") as raised:
         _coordinator.current_group(ranks)
     assert type(raised.value) is CheckpointError and type(raised.value.__cause__) is cause and made == []
+
+
+def test_a_group_of_some_ranks_needs_tagged_sub_contexts(monkeypatch, expect_error):
+    """Where the launch cannot make tagged sub-contexts (srun --mpi=pmix), a group of some ranks is refused before any
+    communicator is made, alike on every member, since the launch is the same for all; a single rank and every rank
+    still form their groups."""
+    made = _current_context(monkeypatch, rank=1, size=3, tagged=False)
+    with expect_error(
+        CheckpointError,
+        r"^checking the arguments failed: ValueError: ranks \[1, 2\] lists 2 of the 3 ranks of the current context, a "
+        r"group whose communicator needs tagged sub-contexts, which this launch does not support",
+    ) as raised:
+        _coordinator.current_group([1, 2])
+    assert type(raised.value.__cause__) is ValueError and made == []
+    assert isinstance(_coordinator.current_group([1]).transport, LoopbackTransport)
+    assert _coordinator.current_group().size == 3 and made == ["duplicate"]
 
 
 def test_ranks_on_a_single_process(monkeypatch, expect_error):

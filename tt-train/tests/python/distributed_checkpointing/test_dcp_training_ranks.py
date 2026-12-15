@@ -36,7 +36,6 @@ from tp_block import fresh_tp
 import ttml
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import set_seed
-from ttml.distributed_checkpointing import _ranks
 from ttml.distributed_checkpointing._state_dict import local_coords, mesh_id
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -50,10 +49,7 @@ NOTES = {0: b"rank 0 is left out", 2: b"rank 2 is listed"}  # sent to rank 1 on 
 @pytest.fixture(scope="module")
 def three_ranks():
     what = "three ranks, one alone on a [1, 2] mesh and two sharing a [1, 4] mesh"
-    # The pair of mesh 1 saves and loads as a group of two of the three ranks, which ranks= refuses for now: the module
-    # lifts that check to run the path such a group takes, its own communicator made with create_sub_context.
-    with pytest.MonkeyPatch.context() as patch, rank_world(3, MESHES.__getitem__, "ranks", what) as (rank, root):
-        patch.setattr(_ranks, "_ONE_OR_EVERY_RANK", False)
+    with rank_world(3, MESHES.__getitem__, "ranks", what) as (rank, root):
         meshes = [int(v) for v in ttnn.distributed_context_allgather_int(mesh_id())]
         assert meshes == [0, 1, 1], f"the descriptor placed the ranks on meshes {meshes}"
         yield rank, root
@@ -111,28 +107,25 @@ def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_
 
 def test_the_listed_ranks_save_and_load_while_the_others_send_their_own_messages(three_ranks):
     """Ranks 1 and 2 save and load among themselves. Meanwhile two messages to rank 1 are outstanding on the world
-    communicator, tag 0: one from rank 0, which is left out, from before the save, and one from rank 2 during the load,
-    the direction of the group's own gather; neither is matched by the group's exchanges, which run on its own
-    communicator. (Rank 2's waits until the pair's first save has made that communicator: tt-metal makes it under tag 0,
-    which Open MPI matches against such a message between the members.) The files are named by world rank (1, 2), the
-    per-rank state keyed by position (0, 1): each rank gets back its own shards, dataloader position and generators.
-    Nothing trains: the models differ by their seeds."""
+    communicator, tag 0, from before the save until after the load: one from rank 0, which is left out, and one from
+    rank 2, a member, in the direction of the group's own gather. Neither is matched by the group's exchanges, which run
+    on its own communicator, nor by the pair's first save making that communicator: it is made under DCP's tag, where a
+    tag-0 MPI_Comm_create_group would take rank 2's message. The files are named by world rank (1, 2), the per-rank
+    state keyed by position (0, 1): each rank gets back its own shards, dataloader position and generators. Nothing
+    trains: the models differ by their seeds."""
     rank, root = three_ranks
     path = os.path.join(root, dcp.step_dir_name(1))
-    if rank == 0:
+    if rank != 1:
         # Small enough to go out eagerly: the send returns before rank 1 receives it, after the load.
-        ttnn.distributed_context_send_bytes(NOTES[0], 1, 0)
+        ttnn.distributed_context_send_bytes(NOTES[rank], 1, 0)
+    if rank == 0:
         return
     received = NOTES
     try:
         local = local_coords()
         model, params, opt, loader = _seeded_pair_model(rank)
         before, expected = model_shards(params, local), generator_states()
-        try:
-            dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
-        finally:
-            if rank == 2:  # once the save is over, passed or failed, so rank 1's receive below always has its note
-                ttnn.distributed_context_send_bytes(NOTES[2], 1, 0)
+        dcp.save(path, model=model, optimizer=opt, dataloader=loader, header={"step": 1}, ranks=PAIR)
 
         index, state = dcp.read_index(path), dcp.read_train_state(path)
         assert index.world["group_size"] == 2 and [r["world_rank"] for r in index.world["ranks"]] == PAIR
