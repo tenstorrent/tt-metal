@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import dataclasses
+import math
 import os
+import re
 import time
 from collections import OrderedDict, defaultdict
 
@@ -3438,6 +3440,104 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                 submesh_kv[layer_idx] = submesh_kv[source_idx]
         self._attach_sdpa_splitfree_scratch(kv_cache)
         return kv_cache
+
+    _KV_TRANSFER_TILE = 32
+    _KV_TRANSFER_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+
+    def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+        """Declare paged DRAM KV tensors for vLLM KV connectors (direct-DRAM NIXL P/D).
+
+        Covers every Gemma 4 variant (E2B, E4B, 12B, 26B-A4B, 31B), both uniform
+        (``GEMMA4_HYBRID_KV_CACHE_GROUPS=0``) and HMA-shared
+        (``GEMMA4_HYBRID_KV_CACHE_GROUPS=1``) pools, ``GEMMA4_KV_PAIR_SHARD=1``,
+        and both ``bfloat16`` and ``bfloat8_b`` KV caches. Emits 1-chip shards
+        ``((0,), ..., (tp - 1,))`` so homogeneous P/D transfers each chip's
+        local KV head (or replicated global head / pair-sharded half-block) 1-to-1.
+        For E2B/E4B ``kv_shared_layer_map`` sink layers, returns ``()`` so the
+        shared physical buffer is transferred only once under its source layer.
+        """
+        if self._bounded_sliding_kv_cache:
+            raise ValueError(
+                "Gemma4 KV transfer does not support bounded sliding KV rings "
+                "(GEMMA4_BOUNDED_SLIDING_KV_CACHE=1): sliding blocks are shrunk and "
+                "remapped outside vLLM's block pool. Set GEMMA4_BOUNDED_SLIDING_KV_CACHE=0 "
+                "and GEMMA4_PREFIX_CACHING=1."
+            )
+        if self._lanes_enabled():
+            raise ValueError("Gemma4 KV transfer does not support lane-sharded KV (GEMMA4_GALAXY_LANES=1).")
+        if not isinstance(kv_caches, (list, tuple)) or len(kv_caches) != 1:
+            found = len(kv_caches) if isinstance(kv_caches, (list, tuple)) else type(kv_caches).__name__
+            raise ValueError(f"Gemma4 KV transfer requires a single DP submesh; got {found}.")
+
+        per_layer = kv_caches[0]
+        tile_bytes_by_dtype = {
+            ttnn.bfloat16: 2048,
+            ttnn.float32: 4096,
+            ttnn.bfloat8_b: 1088,
+            ttnn.bfloat4_b: 576,
+        }
+        kv_shared_map = getattr(self.model[0], "kv_shared_layer_map", None) or {}
+        expected_blocks = int(kv_cache_config.num_blocks)
+
+        layout = {}
+        for group in kv_cache_config.kv_cache_groups:
+            for name in group.layer_names:
+                match = self._KV_TRANSFER_LAYER_RE.search(name)
+                if match is None:
+                    raise ValueError(f"Gemma4 KV transfer: layer name {name!r} has no 'layers.<index>' component.")
+                layer_idx = int(match.group(1))
+                if layer_idx in kv_shared_map:
+                    layout[name] = ()
+                    continue
+                if layer_idx >= len(per_layer) or per_layer[layer_idx] is None or len(per_layer[layer_idx]) != 2:
+                    raise ValueError(
+                        f"Gemma4 KV transfer: missing [k, v] cache entry for layer {name} (index {layer_idx})."
+                    )
+                k_cache, v_cache = per_layer[layer_idx]
+                parts = []
+                for cache in (k_cache, v_cache):
+                    shape = tuple(int(d) for d in cache.shape)
+                    if len(shape) != 4:
+                        raise ValueError(f"Layer {name}: expected 4-D KV tensor, got shape {shape}.")
+                    blocks, heads, bs, hd = shape
+                    if blocks != expected_blocks:
+                        raise ValueError(f"Layer {name}: KV tensor has num_blocks={blocks}, expected {expected_blocks}.")
+                    tile_bytes = tile_bytes_by_dtype.get(cache.dtype)
+                    if (
+                        tile_bytes is None
+                        or cache.layout != ttnn.TILE_LAYOUT
+                        or bs % self._KV_TRANSFER_TILE
+                        or hd % self._KV_TRANSFER_TILE
+                    ):
+                        raise ValueError(
+                            f"Layer {name}: unsupported KV tensor dtype={cache.dtype}, "
+                            f"layout={cache.layout}, shape={shape}."
+                        )
+                    chips = int(cache.device().get_num_devices())
+                    block_bytes = heads * (bs // self._KV_TRANSFER_TILE) * (hd // self._KV_TRANSFER_TILE) * tile_bytes
+                    shards = tuple((chip,) for chip in range(chips))
+                    parts.append((cache, block_bytes, shards))
+                layout[name] = tuple(parts)
+        return layout
+
+    def _align_resume_offsets(self, num_cached_per_user, prompt_lens, kv_cache):
+        """Align resumed prefill offsets to the LCM of every layer's logical block size and SDPA_CHUNK_ALIGN.
+
+        Base ``Generator._align_resume_offsets`` queries ``_paged_prefill_block_size``
+        (which returns ``min(sizes)`` so page tables stay wide enough for every layer).
+        Under HMA 2x block unification or ``GEMMA4_KV_PAIR_SHARD=1`` with
+        ``--block-size >= 128``, a layer can have a larger logical block size than
+        ``min(sizes)`` (for example 256 vs 128); flooring to the LCM across all
+        layers ensures every layer's chunk fill starts on a whole logical block.
+        """
+        aligned = super()._align_resume_offsets(num_cached_per_user, prompt_lens, kv_cache)
+        if kv_cache is None or kv_cache[0] is None:
+            return aligned
+        sizes = self._prefill_page_table_block_sizes(kv_cache)
+        if not sizes:
+            return aligned
+        lcm_align = math.lcm(SDPA_CHUNK_ALIGN, *sizes)
+        return [(int(pos) // lcm_align) * lcm_align if int(pos) > 0 else 0 for pos in aligned]
 
     def _ensure_page_tables_per_layer(self, page_tables_per_layer, page_table):
         """Broadcast legacy ``page_table`` to per-layer whenever the plugin

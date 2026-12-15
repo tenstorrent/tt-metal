@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Host-only unit tests for Gemma4ForCausalLM.get_kv_transfer_layout and _align_resume_offsets.
+
+Covers uniform and HMA-shared KV pools, GQA-replicated global heads (26B-A4B, 31B),
+pair-sharded global KV, E2B/E4B kv_shared_layer_map sink layers, dtype tile sizes,
+refusal of bounded sliding rings / lane-sharded KV / multi-DP submeshes, and
+LCM resume-offset alignment across heterogeneous layer block sizes.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import ttnn
+
+from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+
+
+class _FakeDevice:
+    def __init__(self, num_devices: int):
+        self._num_devices = num_devices
+
+    def get_num_devices(self) -> int:
+        return self._num_devices
+
+
+class _FakeTensor:
+    def __init__(self, shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, chips: int = 4):
+        self.shape = tuple(shape)
+        self.dtype = dtype
+        self.layout = layout
+        self._device = _FakeDevice(chips)
+
+    def device(self):
+        return self._device
+
+
+def _make_adapter(
+    *,
+    bounded_sliding: bool = False,
+    lanes: bool = False,
+    kv_shared_map: dict[int, int] | None = None,
+) -> Gemma4ForCausalLM:
+    adapter = object.__new__(Gemma4ForCausalLM)
+    adapter._bounded_sliding_kv_cache = bounded_sliding
+    adapter._lanes_enabled = lambda: lanes
+    adapter.model = [SimpleNamespace(kv_shared_layer_map=kv_shared_map or {})]
+    return adapter
+
+
+def _kv_config(num_blocks: int, groups: list[list[str]]):
+    return SimpleNamespace(
+        num_blocks=num_blocks,
+        kv_cache_groups=[SimpleNamespace(layer_names=names) for names in groups],
+    )
+
+
+def test_uniform_mode_26b_a4b_tp4_replicated_global_heads():
+    """26B-A4B on TP=4 (HYBRID=0): sliding has 2 heads/chip x 256, global has 1 replicated head/chip x 512."""
+    adapter = _make_adapter()
+    num_blocks = 16
+    per_layer = [
+        [_FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4), _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat16, chips=4)],
+        [_FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4), _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=4)],
+    ]
+    names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+    layout = adapter.get_kv_transfer_layout([per_layer], _kv_config(num_blocks, [names]))
+
+    expected_shards = ((0,), (1,), (2,), (3,))
+    # 2 heads * (64/32) * (256/32) * 2048 B = 32 tiles * 2048 = 65536 B
+    assert [(b, s) for _, b, s in layout[names[0]]] == [(65536, expected_shards), (65536, expected_shards)]
+    # 1 head * (64/32) * (512/32) * 2048 B = 32 tiles * 2048 = 65536 B
+    assert [(b, s) for _, b, s in layout[names[1]]] == [(65536, expected_shards), (65536, expected_shards)]
+
+
+def test_hma_shared_buffer_31b_tp4_bfp8():
+    """31B on TP=4 (HYBRID=1, bfloat8_b): sliding (bs=64) and full (bs=128) share one (N, 4, 64, 256) tensor."""
+    adapter = _make_adapter()
+    num_blocks = 32
+    shared_k = _FakeTensor((num_blocks, 4, 64, 256), ttnn.bfloat8_b, chips=4)
+    shared_v = _FakeTensor((num_blocks, 4, 64, 256), ttnn.bfloat8_b, chips=4)
+    per_layer = [None] * 6
+    per_layer[0] = [shared_k, shared_v]
+    per_layer[5] = [shared_k, shared_v]
+    cfg = _kv_config(num_blocks, [["model.layers.0.self_attn"], ["model.layers.5.self_attn"]])
+
+    layout = adapter.get_kv_transfer_layout([per_layer], cfg)
+
+    # 4 heads * (64/32) * (256/32) * 1088 B = 64 tiles * 1088 = 69632 B
+    expected_shards = ((0,), (1,), (2,), (3,))
+    for name in ("model.layers.0.self_attn", "model.layers.5.self_attn"):
+        assert layout[name] == (
+            (shared_k, 69632, expected_shards),
+            (shared_v, 69632, expected_shards),
+        )
+
+
+def test_pair_shard_31b_tp8_one_to_one_chip_shards():
+    """31B on TP=8 with GEMMA4_KV_PAIR_SHARD=1 emits 8 single-chip shards matching each chip's half-block."""
+    adapter = _make_adapter()
+    num_blocks = 24
+    shared_k = _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat8_b, chips=8)
+    shared_v = _FakeTensor((num_blocks, 2, 64, 256), ttnn.bfloat8_b, chips=8)
+    per_layer = [[shared_k, shared_v]]
+    cfg = _kv_config(num_blocks, [["model.layers.0.self_attn"]])
+
+    layout = adapter.get_kv_transfer_layout([per_layer], cfg)
+
+    expected_shards = tuple((c,) for c in range(8))
+    # 2 * 2 * 8 * 1088 = 34816 B
+    assert layout["model.layers.0.self_attn"] == (
+        (shared_k, 34816, expected_shards),
+        (shared_v, 34816, expected_shards),
+    )
+
+
+def test_e2b_kv_shared_sink_layers_declare_empty_parts():
+    """E2B/E4B sink layers in kv_shared_layer_map return () so only source layers transfer KV."""
+    adapter = _make_adapter(kv_shared_map={2: 0, 3: 1})
+    num_blocks = 8
+    k0, v0 = _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1), _FakeTensor((num_blocks, 1, 128, 256), ttnn.bfloat16, chips=1)
+    k1, v1 = _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1), _FakeTensor((num_blocks, 1, 64, 512), ttnn.bfloat16, chips=1)
+    per_layer = [[k0, v0], [k1, v1], [k0, v0], [k1, v1]]
+    names = [f"model.layers.{i}.self_attn" for i in range(4)]
+
+    layout = adapter.get_kv_transfer_layout([per_layer], _kv_config(num_blocks, [names]))
+
+    assert layout[names[0]] == ((k0, 65536, ((0,),)), (v0, 65536, ((0,),)))
+    assert layout[names[1]] == ((k1, 65536, ((0,),)), (v1, 65536, ((0,),)))
+    assert layout[names[2]] == ()
+    assert layout[names[3]] == ()
+
+
+def test_refuses_bounded_sliding_lanes_and_multi_dp():
+    cfg = _kv_config(8, [["model.layers.0.self_attn"]])
+    k = _FakeTensor((8, 1, 64, 256), chips=1)
+    v = _FakeTensor((8, 1, 64, 256), chips=1)
+
+    with pytest.raises(ValueError, match="GEMMA4_BOUNDED_SLIDING_KV_CACHE=0"):
+        _make_adapter(bounded_sliding=True).get_kv_transfer_layout([[[k, v]]], cfg)
+
+    with pytest.raises(ValueError, match="lane-sharded KV"):
+        _make_adapter(lanes=True).get_kv_transfer_layout([[[k, v]]], cfg)
+
+    with pytest.raises(ValueError, match="single DP submesh"):
+        _make_adapter().get_kv_transfer_layout([[[k, v]], [[k, v]]], cfg)
+
+
+def test_align_resume_offsets_uses_lcm_of_all_layer_block_sizes(monkeypatch):
+    """When HMA or pair-shard gives layers [128, 256], resume offsets floor to 256 rather than 128."""
+    adapter = _make_adapter()
+    adapter._prefill_page_table_block_sizes = lambda kv_cache: [128, 256]
+
+    # Simulate base Generator._align_resume_offsets returning offsets floored only to min(sizes)=128.
+    monkeypatch.setattr(
+        Gemma4ForCausalLM.__mro__[1],
+        "_align_resume_offsets",
+        lambda self, num_cached, prompt_lens, kv_cache: [0, 128, 256, 384, 512],
+    )
+
+    result = adapter._align_resume_offsets([0, 200, 300, 450, 600], [500, 500, 500, 500, 700], [["kv"]])
+    assert result == [0, 0, 256, 256, 512]
