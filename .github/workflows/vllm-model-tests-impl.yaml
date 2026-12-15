@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Observe Qwen3-VL decode draws
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 audit_install.py
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +513,14 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Compare every Qwen decode against FP64, all eight replicas and HTTP
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 34
+        run: |
+          set -o pipefail
+          python3 audit_client.py "${{ matrix.test-group.model }}" | tee output/qwen-fp64.log
+          grep -q '^PASS QWEN_FP64' output/qwen-fp64.log
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
