@@ -1,7 +1,10 @@
 # Source files for ttnn_op_bringup_ds41_update_padded_kv_cache.
 # Module owners should update this file when adding/removing/renaming source files.
 
-set(TTNN_OP_BRINGUP_DS41_UPDATE_PADDED_KV_CACHE_API_HEADERS update_padded_kv_cache.hpp)
+set(TTNN_OP_BRINGUP_DS41_UPDATE_PADDED_KV_CACHE_API_HEADERS
+    update_padded_kv_cache.hpp
+    read_padded_kv_cache.hpp
+)
 
 # Registered on the shared `ttnn` Python module target from
 # ttnn/ttnn/bringup/ds41/update_padded_kv_cache/CMakeLists.txt (see the `if(TARGET ttnn)` block there).

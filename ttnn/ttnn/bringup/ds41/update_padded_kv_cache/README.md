@@ -9,8 +9,12 @@ copied from the legacy flat fork `ttnn/ttnn/bringup/update_padded_kv_cache` @ `d
 Fork of `ttnn.experimental.deepseek_prefill.update_padded_kv_cache`. Adds one thing: on the ROW_MAJOR copy path (no
 RoPE / scales inputs) a chip's written stripe (input_seq / tp) and the cache depth need only be whole rows, not whole
 32-row tiles, so a TP-deduped ROW_MAJOR cache can take stripes such as 80 rows (a ratio-2 compressed cache, 640 tokens
-a mesh row over 4 columns). Everything else is the stock op (synced to main d8954a394ca: one program for the whole
-mesh, #64703).
+a mesh row over 4 columns). Everything else is the stock op: since FK.1 main's files at `05a10441d31` (fork_op.py's
+rewrite) + the fork's deltas (one program for the whole mesh, #64703; #67064's shared headers
+kv_cache_linearization.hpp / kv_cache_metadata.hpp / chip_table_mesh_workload.hpp and `local_cache_offset` in
+cache_dataflow_helpers.hpp; a plain copy into an FP8 cache also takes UINT8 rows). Main's `read_padded_kv_cache`
+(#67064, the read mirror) is carried unchanged as `ttnn.bringup.ds41.read_padded_kv_cache` so the folder stays main +
+deltas; deepseek_v41_flash_d_p does not call it.
 
 ## Consider it instead of
 `ttnn.experimental.deepseek_prefill.update_padded_kv_cache`, when a TP-deduped ROW_MAJOR cache's per-chip stripe or

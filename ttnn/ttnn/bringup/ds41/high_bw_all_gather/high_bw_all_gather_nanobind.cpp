@@ -16,7 +16,6 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
     ttnn::bind_function<"high_bw_all_gather", "ttnn.bringup.ds41.">(
         mod,
         R"doc(
-            deepseek_v41_flash_d_p's fork of ttnn.experimental.high_bw_all_gather (send_noc).
             Gathers a row-major or tile-layout DRAM tensor over one device-mesh axis, or over the
             whole 2D mesh, into a preallocated DRAM output.
 
@@ -73,12 +72,45 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
                     slot; bytes outside those prefixes are left unchanged. ``gathered_dim_size``
                     is the total valid extent, not a contiguous output prefix: consumers must
                     preserve the fixed per-rank stride when locating every rank's valid data.
+                input_batch_index_tensor: TRACE-SAFE form of ``input_batch_index``. A 1-element
+                    uint32 ROW_MAJOR DRAM tensor holding the USER id; the reader reads it on-device
+                    and recomposes the flat cache slot as
+                    ``user_id * batch_slot_num_layers + batch_slot_layer_idx`` (the cache batch dim is
+                    user-major). Use this instead of ``input_batch_index`` whenever the call is captured
+                    into a ttnn trace: a host scalar is patched per dispatch, and a replay never re-runs
+                    that patch, so every replay would re-read the slot live at capture time. Mutually
+                    exclusive with ``input_batch_index``.
+                batch_slot_num_layers: Layers per user in the input cache's batch dim. Runtime (NOT
+                    hashed, so one program serves caches of any depth) and only read on the
+                    ``input_batch_index_tensor`` path.
+                batch_slot_layer_idx: This call's layer index within a user's slots. Runtime (not
+                    hashed, so all layers share one program) and only read on the
+                    ``input_batch_index_tensor`` path.
+                gathered_prefix_tensor: TRACE-SAFE form of ``gathered_dim_size``. A 1-element uint32
+                    ROW_MAJOR DRAM tensor holding this chunk's START position in the gathered dim; the
+                    reader derives the active extent on-device as
+                    ``min(round_up(start + gathered_slab_global, gathered_slab_global), full_extent)``
+                    and recomputes its own page partition from it. Use this instead of
+                    ``gathered_dim_size`` whenever the call is captured into a ttnn trace: the scalar
+                    grows every chunk, and a replay would re-gather only the captured chunk's prefix.
+                    Mutually exclusive with ``gathered_dim_size``.
+                gathered_slab_global: Block-cyclic slab width in gathered-dim elements
+                    (``chunk_local * num_devices``). Required with ``gathered_prefix_tensor`` and hashed,
+                    being structural rather than per-chunk.
+                gathered_active_below: With ``gathered_prefix_tensor``: copy nothing when the chunk start is at
+                    or past this (0: always copy), so one captured call serves chunks on both sides. Every chip
+                    decides from its own copy of the chunk start: ``gathered_prefix_tensor`` must hold the same value
+                    on every chip. Hashed.
                 ready_semaphore: Optional caller-owned persistent startup semaphore. Must be
                     supplied together with ``data_valid_semaphore`` and initialized to zero on
                     the complete worker-core restriction before the first call.
                 data_valid_semaphore: Optional caller-owned persistent relay/completion semaphore.
                     Supplying both semaphore handles selects the allocation-free, no-internal-sync
                     dispatch path intended for sub-device overlap.
+                full_mesh_outer_axis: Full-mesh mode (``cluster_axis=None``) only. The mesh axis that is
+                    outermost in the gathered order: ``0`` (default) gathers rank ``r * cols + c``
+                    row-major, ``1`` gathers rank ``c * rows + r`` column-major. Pass the SP axis when the
+                    shards are SP-major, e.g. a TP-deduplicated cache with SP on mesh axis 1.
                 send_noc: NoC of the senders and local-copy writers, ``1`` (default, the stock op) or
                     ``0``; the readers use the other one, and the link workers are placed by hops on the
                     senders' NoC to their Ethernet core. A data move on another route: the output is the same.
@@ -100,8 +132,15 @@ void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
         nb::arg("num_links") = nb::none(),
         nb::arg("input_batch_index") = nb::none(),
         nb::arg("gathered_dim_size") = nb::none(),
+        nb::arg("input_batch_index_tensor") = nb::none(),
+        nb::arg("batch_slot_num_layers") = 1,
+        nb::arg("batch_slot_layer_idx") = 0,
+        nb::arg("gathered_prefix_tensor") = nb::none(),
+        nb::arg("gathered_slab_global") = 0,
+        nb::arg("gathered_active_below") = 0,
         nb::arg("ready_semaphore") = nb::none(),
         nb::arg("data_valid_semaphore") = nb::none(),
+        nb::arg("full_mesh_outer_axis") = 0,
         nb::arg("send_noc") = 1,
         nb::arg("output_rank_stride") = nb::none());
 }

@@ -34,3 +34,12 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Why: OWNER 2026-12-07, self-contained model PR: the ds41 ops must not depend on kernel_lib content that differs from main (ds41/common/kernel_lib/README.md). Same code, same calls in the same order: no behaviour change.
 - Needed by: deepseek_v41_flash_d_p MT.1
 - Files: device/kernels/compute/tilize_chunked.cpp
+
+### Checked against main @ 05a10441d31 (FK.1)
+- What: no change. Main's source folder has no commit between the fork's sync `d8954a394ca` and `05a10441d31`
+  (`git log d8954a394ca..05a10441d31 -- <source>` is empty; the fork_op.py copies at both shas are identical), so the
+  fork is already main @ 05a10441d31 + its deltas. The diff vs main (files, lines, one line per delta) is in
+  results/FK.1_report.md.
+- Why: OWNER 2026-12-14 (agent rule 24): every fork of a main op is latest main + a thin diff.
+- Needed by: deepseek_v41_flash_d_p FK.1
+- Files: none

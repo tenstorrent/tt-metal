@@ -86,6 +86,11 @@ struct HighBwAllGatherParams {
     // It is structural -- identical for every chunk and every layer -- so it is hashed.
     uint32_t gathered_slab_global = 0;
 
+    // Metadata path only: with gathered_active_below > 0 the op copies nothing for a chunk starting at or past it
+    // (every kernel exits before its fence). Each chip decides from its own copy of the chunk start, so the prefix
+    // tensor must hold the same value on every chip (replicated metadata). Structural and hashed.
+    uint32_t gathered_active_below = 0;
+
     // ds41 PF.2: rank r's pages start at r x output_rank_stride along dim in the output (default: the input's length
     // along dim, the stock layout). A runtime value (a common arg; not hashed), so one program serves every stride. The
     // output's length along dim must hold num_devices x output_rank_stride.

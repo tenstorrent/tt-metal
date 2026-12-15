@@ -1,0 +1,98 @@
+{
+ "used": [
+  {
+   "id": "DS41-559",
+   "how": "mechanical-copied main at the BASE (d8954a394ca) too and diffed it against each fork before the 3-way merge (embedding / rotary: base == 05a10441d31, nothing to merge)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-419",
+   "how": "main's new read_padded_kv_cache called chip_lookup_table / chip_mapping_hash unqualified: qualified them as the fork's update op already does",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-338",
+   "how": "kept the deletion of the source header's ttnn::experimental using-alias when taking main's high_bw_all_gather.hpp back",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "an A/B of two C++ builds of one fork: restoring a side's sources with rsync -a / cp -p keeps old mtimes, ninja skips the host rebuild while the JIT takes the kernels (host / kernel arg mismatch, a box hang): added as DS41-571",
+  "a merge pick (owner rule 24) has no probe verdict an agent may write: pays needs a faster model metric, no_gain reverts the mandated merge, waived is owner-only (IX.4 hit the same)",
+  "the model probes' layer digests (test_hs3_ids_chain_probe._timed digest='all') are not stable across runs of the same build: they compare sides only inside one run"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: a merge of main's fork sources, no shape change"
+  }
+ ],
+ "non_model": [
+  "NON-MODEL CHANGE: ttnn/ttnn/bringup/INDEX.md: the ds41 entries of update_padded_kv_cache, high_bw_all_gather, embedding, rotary_embedding_indexed (docs; upstream PR: none)"
+ ],
+ "cited_only": [
+  "DS41-116",
+  "DS41-523",
+  "DS41-571",
+  "GLM-5"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "FK.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T06:23:17",
+  "head": "a1ab6fb9bda",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FK.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/FK.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/FK.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_fk1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_fk1_probe.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/embedding/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/README.md",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/high_bw_all_gather_fabric_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_chunk_walk.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_common.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_copy_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/device/kernels/fabric/fabric_all_gather_sender.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.cpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/high_bw_all_gather/high_bw_all_gather_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/rotary_embedding_indexed/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/CMakeLists.txt",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/README.md",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/chip_table_mesh_workload.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kernels/dataflow/cache_dataflow_helpers.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kernels/dataflow/read_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kernels/dataflow/writer_update_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kv_cache_linearization.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/kv_cache_metadata.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/read_padded_kv_cache_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/read_padded_kv_cache_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/device/update_padded_kv_cache_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/read_padded_kv_cache.cpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/read_padded_kv_cache.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/sources.cmake",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/update_padded_kv_cache.hpp",
+   "ttnn/ttnn/bringup/ds41/update_padded_kv_cache/update_padded_kv_cache_nanobind.cpp"
+  ]
+ }
+}

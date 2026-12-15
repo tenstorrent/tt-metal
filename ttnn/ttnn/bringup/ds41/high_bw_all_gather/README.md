@@ -4,6 +4,9 @@ Made for and tested with deepseek_v41_flash_d_p only (no other model calls it; o
 
 ## Origin
 forked from stock TTNN `ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather` @ `31ede48ef96f78f0daca0da7d6bae30504e9d0ae`. Entered as: a fork of the stock op.
+Synced to main `05a10441d31` by deepseek_v41_flash_d_p FK.1 (OWNER 2026-12-14: main's files + a thin diff): main's #68624
+(`gathered_active_below`), #67595 (programs bound to the op's device) and #66944 (multi-host link-worker placement) are
+the base; the fork's deltas (`send_noc`, `output_rank_stride`) sit on top as options (CHANGELOG.md, results/FK.1_report.md).
 
 ## What it does
 What `ttnn.experimental.high_bw_all_gather` does (the stock README: ttnn/cpp/ttnn/operations/experimental/high_bw_all_gather/README.md), plus
@@ -23,9 +26,9 @@ the NoC route matters (`send_noc=0`). With `send_noc=1` it is the stock op.
   along dim of the output; the output must hold num_devices x stride along dim (it may be longer; bytes outside the
   ranks' prefixes are left alone). A runtime value (not hashed): one program for every stride. Not with the trace-safe
   prefix metadata. deepseek_v41_flash_d_p PF.2: the gathered history's owner slots of R + 256 rows (SDPA_HIST_READ).
-- Every other argument is the stock op's, limited to the ones deepseek_v41_flash_d_p passes (cluster_axis,
-  subdevice_id, sub_core_grids, num_links, input_batch_index, gathered_dim_size, ready_semaphore,
-  data_valid_semaphore).
+- Every other argument is main's, unchanged (since FK.1 the whole stock Python API, the trace-safe metadata tensors,
+  `gathered_active_below` and `full_mesh_outer_axis` included; deepseek_v41_flash_d_p passes cluster_axis, subdevice_id,
+  sub_core_grids, num_links, input_batch_index, gathered_dim_size and the two semaphores).
 
 ## Measured
 output_rank_stride: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py (byte for byte); the reason
@@ -34,8 +37,7 @@ for it: tests/perf/test_pf2_sdpa_capacity.py (sparse_sdpa 0.70 -> 0.557 ms a lay
 column 11, both NoCs; see BREADCRUMBS NB.1). Model level: results/NB.1_report.md (the orchestrator's A/B).
 
 ## Limits
-The stock op's limits. The trace-safe metadata tensors (`input_batch_index_tensor`, `gathered_prefix_tensor`) and
-`full_mesh_outer_axis` are not in the Python API. They stay in the device operation at their stock defaults.
+The stock op's limits. `output_rank_stride` is refused with the trace-safe `gathered_prefix_tensor`.
 `send_noc=0` is tested on the Galaxy 8x4 only. The source-test baseline (tests/source.yaml) is not recorded yet.
 
 ## How to call

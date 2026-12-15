@@ -55,3 +55,21 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Tested: models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py (8x4, mesh only: records over the whole
   mesh and bf16 rows over SP, strides R + 256 and R in an owners x (R + 256) output, with and without a prefix, full
   grid and gather sub-device, byte for byte incl. the untouched rows).
+
+### Synced to main @ 05a10441d31: main's files + the fork's deltas (FK.1)
+- What: main's high_bw_all_gather at `05a10441d31` through fork_op.py's mechanical rewrite, then a 3-way merge
+  (`git merge-file`, base = main @ `d8954a394ca`, the merge base of the fork's origin `31ede48ef96`) of the fork's
+  deltas. Taken from main: #68624 `gathered_active_below` (geometry word 8, every kernel returns before its fence on
+  an inactive chunk; metadata path only, default 0), #67595 (programs bound to the op's device, not the default
+  MetalContext), #66944 (each rank places the link workers of its own chips, the ranks swap the results; single host:
+  the same placement). The fork's deltas re-applied on top: `send_noc` (GatherPlan's `placement_noc`, read by main's
+  placement lambda), `output_rank_stride` (moved from geometry word 8 to word 9, after main's word 8). The Python / C++ entry point
+  is main's again (the trace-safe metadata tensors, `full_mesh_outer_axis`, `gathered_active_below`) plus `send_noc`
+  and `output_rank_stride` at the end: the "cleaned to DS41's calls" removal is undone, so the API diff vs main is
+  additions only.
+- Why: OWNER 2026-12-14 (agent rule 24): every fork of a main op is latest main + a thin diff, mainlinable op by op.
+- Kept copy-only (not for upstream): the source header's `ttnn::experimental` using-alias deleted (DS41-338).
+- Bytes and time: results/FK.1_report.md (tests/perf/test_fk1_probe.py, test_hbag_rank_stride.py, test_hbag_send_noc.py).
+- Needed by: deepseek_v41_flash_d_p FK.1
+- Files: high_bw_all_gather.{hpp,cpp}, high_bw_all_gather_nanobind.cpp, device/high_bw_all_gather_device_operation{.hpp,.cpp,_types.hpp},
+  device/high_bw_all_gather_fabric_factory.cpp, device/kernels/fabric/fabric_all_gather_{common.hpp,chunk_walk.hpp,reader.cpp,sender.cpp,copy_writer.cpp}

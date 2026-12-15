@@ -2803,3 +2803,37 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task IX.4 --cmd
   "BRINGUP_CHUNK=8192 <test_packed_fast_tier's gate env> scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/packed/test_ix4_block_topk_isolation.py"`.
+
+## FK.1 (perf, attempt 1): the remaining ds41 forks of main ops = main @ 05a10441d31 + a thin diff
+
+- Expected saving per chunk: 0 device, 0 host (a merge of main's sources; owner rule 24). The probe checks it is not
+  slower and byte-identical.
+- Forks with a main source not yet synced: update_padded_kv_cache (d8954a394ca -> 05a10441d31: #67064) and
+  high_bw_all_gather (31ede48ef96 = main d8954a394ca content -> 05a10441d31: #66944, #67595, #68624). embedding and
+  rotary_embedding_indexed: main unchanged since their d8954a394ca sync (already main + deltas; CHANGELOG note only).
+  indexer_score / topk_large_indices (IX.4), sparse_sdpa (SP.1), moe_block (MO.2) were done; the rest are own ops
+  (list in results/FK.1_report.md).
+- Method (DS41-559): fork_op.rewrite copies of main at base and theirs (/tmp/fk1/tools/mkcopy.py), base vs fork =
+  the deltas, `git merge-file` per file. upkv: 1 conflict (writer; main's shared local_cache_offset used by the PF.4
+  loop); main's read_padded_kv_cache carried unchanged (needs DS41-419's qualified chip_lookup_table /
+  chip_mapping_hash). hbag: main's #68624 and PF.2 both took common-arg word 8 -> main keeps 8 (active_below), the
+  rank stride moves to 9; #66944's placement lambda reads send_noc's NoC from GatherPlan.placement_noc (main's capture list unchanged); main's full Python API restored
+  (the cleaned entry point dropped), the fork's two options appended.
+- Gotcha (DS41-571): `rsync -a` back of the rebased folders after the committed-side build kept old mtimes; ninja did
+  not rebuild the host .so, the JIT did take the new kernels: host / kernel common-arg mismatch -> per-run hbag bytes,
+  test_hbag_send_noc failures and a model-probe hang (box recovered by the safe runner's triage). `touch` + rebuild
+  fixed it; those records are in /scratch/dnijemcevic/fk1/invalid_mixed_build/.
+- Probe: op level bytes identical 26 / 26 (both rebased runs), hbag -0.2 % summed, upkv noise; model level (layers
+  0-2) within the load-to-load band. The model probe's layer digests are not stable between two runs of the same
+  build (rebased vs rebased_b): do not use them across builds. No probe record written (merge, time-neutral: the
+  overseer's / owner's waiver, as IX.4). `gate FK.1 --check` did not refuse and ran: PASS (11 units, 319 checks,
+  determinism 0.0, isolation reach ok). Never wrap `gate --check` in `timeout`: a cut client leaves its submitted
+  units running in the resident and unfiled (they ran twice here).
+- Per-chunk values (rule 20): none touched (hbag gathered_active_below = 0, hashed; output_rank_stride stays a
+  common arg; upkv targets / windows unchanged).
+- Re-run: op `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task FK.1 --cmd
+  "FK1_SIDE=<side> scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_fk1_probe.py
+  models/demos/deepseek_v41_flash_d_p/tests/test_hbag_send_noc.py models/demos/deepseek_v41_flash_d_p/tests/test_hbag_rank_stride.py
+  models/demos/deepseek_v41_flash_d_p/tests/test_upkv_resync.py"`; model: `<test_packed_walls' env> FK1_SIDE=<side>
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_fk1_model_probe.py`;
+  the committed side = `git checkout HEAD -- <the two fork folders>` + ./build_metal.sh (then restore WITH touch).

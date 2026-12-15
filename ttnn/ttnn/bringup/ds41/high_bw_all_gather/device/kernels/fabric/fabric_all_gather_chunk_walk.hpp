@@ -90,6 +90,7 @@ struct ChipShardGeometry {
     uint32_t valid_pages_per_outer_slice;
     uint32_t pages_per_outer_slice;
     uint32_t num_ranks;
+    bool active;  // false: this chunk starts at or past gathered_active_below, so the op copies nothing
     uint32_t output_pages_per_rank;  // ds41 PF.2: the rank stride in the output (stock: pages_per_outer_slice)
 };
 

@@ -45,3 +45,22 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Files: update_padded_kv_cache.hpp/.cpp, update_padded_kv_cache_nanobind.cpp,
   device/update_padded_kv_cache_device_operation.{hpp,cpp}, device/kernels/dataflow/{reader,writer}_update_padded_kv_cache.cpp,
   tests/unit/test_targets.py
+
+### Synced to main @ 05a10441d31: main's files + the fork's deltas (FK.1)
+- What: main's update_padded_kv_cache folder at `05a10441d31` through fork_op.py's mechanical rewrite, then a 3-way
+  merge (`git merge-file`, base = main @ `d8954a394ca`, the last sync P1.5a) of the fork's deltas. Taken from main
+  (#67064, GLM-5.4 prefill): the block-cyclic helpers moved to shared headers (device/kv_cache_linearization.hpp,
+  device/kv_cache_metadata.hpp, device/chip_table_mesh_workload.hpp; `kv_cache_dataflow::local_cache_offset` in
+  cache_dataflow_helpers.hpp), the UINT8-rows-into-an-FP8-cache plain copy, and the new read mirror
+  `read_padded_kv_cache` (device op, kernel, binding: carried unchanged, not called by deepseek_v41_flash_d_p). One
+  conflict (writer kernel): the fork's option-targets loop (PF.4) kept, its two offsets now through main's shared
+  `kv_cache_dataflow::local_cache_offset` (the same function, moved). Copy-only fixes as before: the experimental
+  `pack_scaled_fp8_kv_cache` / `chip_lookup_table` / `chip_mapping_hash` names stay fully qualified (the mechanical
+  rewrite moves them into the fork's namespace; now also in read_padded_kv_cache_device_operation.cpp).
+- Why: OWNER 2026-12-14 (agent rule 24): every fork of a main op is latest main + a thin diff, mainlinable op by op.
+- Bytes and time: results/FK.1_report.md (tests/perf/test_fk1_probe.py, tests/test_upkv_resync.py).
+- Needed by: deepseek_v41_flash_d_p FK.1
+- Files: CMakeLists.txt, sources.cmake, update_padded_kv_cache.hpp, update_padded_kv_cache_nanobind.cpp,
+  read_padded_kv_cache.{hpp,cpp} (new, main's), device/{chip_table_mesh_workload,kv_cache_linearization,kv_cache_metadata}.hpp
+  (new, main's), device/read_padded_kv_cache_device_operation.{hpp,cpp} (new, main's), device/update_padded_kv_cache_device_operation.cpp,
+  device/kernels/dataflow/{cache_dataflow_helpers.hpp,writer_update_padded_kv_cache.cpp,read_padded_kv_cache.cpp}
