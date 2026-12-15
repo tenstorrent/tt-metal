@@ -35,8 +35,8 @@ bool reshape_view_tiled_keeps_last_dim(
     const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
 
 // Whether a tensor has the layout the row factory's kernels index: TILE layout
-// with standard 32x32 tiles of 16x16 faces, rank 2 or more, and only the last
-// two dims padded, each to whole tiles.
+// with standard 32x32 tiles of 16x16 faces, rank 2 or more, and its last two
+// dims padded to whole tiles and no further. Upper dims aren't checked.
 bool reshape_tiled_rows_layout(const Tensor& tensor);
 
 struct ReshapeViewTiledRowsProgramFactory {
