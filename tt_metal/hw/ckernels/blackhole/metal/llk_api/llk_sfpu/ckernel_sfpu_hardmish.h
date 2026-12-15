@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpi.h"
 
@@ -26,29 +27,25 @@ namespace sfpu {
 // Constants 0.5 and 1.0 are exactly representable in IEEE 754.
 // Clamping to [0, 1] gives exact boundary values (0 or 1),
 // so the final multiply produces exact 0 or exact x at transitions.
-inline void hardmish_init() {
-    // The paired store walks dest through ADDR_MOD_6, advancing by the two rows the loop just wrote
-    // (one sfpi row is two dest counter steps), so the loop body needs no separate increment.
-    // Blackhole has no addr_mod base, so the store names ADDR_MOD_6 directly (as square does).
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
-    math::reset_counters(p_setrwc::SET_ABD_F);
-    // 0.5 lives in a programmable constant register so the body does not re-load it per row.
-    sfpi::vConstFloatPrgm0 = 0.5f;
-}
+inline void hardmish_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 
 /**
  * hardmish(x) on ITERATIONS Dest rows, two rows per iteration with the statements interleaved: each
- * row's MAD -> clamp (2x SFPSWAP) -> MUL chain is serial, so pairing two independent rows fills the
- * dependency stalls with the other row's work.
+ * row MAD -> clamp (2x SFPSWAP) -> MUL chain is serial, so pairing two independent rows fills the
+ * dependency stalls with the other row work.
  *
  * @tparam APPROXIMATION_MODE: Unused; the kernel is exact in both modes.
  * @tparam ITERATIONS: Number of Dest rows to process; must be even.
- * @note Call @ref hardmish_init after any other SFPU init that writes vConstFloatPrgm0 or ADDR_MOD_6;
- *       this reads 0.5 from vConstFloatPrgm0 and advances Dest through ADDR_MOD_6.
+ * @note The body programs vConstFloatPrgm0 (0.5) and ADDR_MOD_6 (dest.incr = 4) itself and restores the
+ *       dest.incr = 2 invariant on exit.
  */
-template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, DataFormat DEST_16BIT_FORMAT, int ITERATIONS = 8>
 inline void hardmish() {
     static_assert(ITERATIONS % 2 == 0, "hardmish processes two rows per iteration");
+    // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+    // 0.5 lives in a programmable constant register so the body does not re-load it per row.
+    sfpi::vConstFloatPrgm0 = 0.5f;
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
         sfpi::vFloat x0 = sfpi::dst_reg[0];
@@ -59,10 +56,13 @@ inline void hardmish() {
         scale0 = sfpi::clamp(scale0, /*lower*/ 0.0f, /*upper*/ 1.0f);
         scale1 = sfpi::clamp(scale1, 0.0f, 1.0f);
 
-        sfpi::dst_reg[0] = x0 * scale0;
-        // Row 1's store also advances Dest past both rows (ADDR_MOD_6 from hardmish_init).
-        sfpi::dst_reg[1].mode(ADDR_MOD_6) = x1 * scale1;
+        sfpi::dst_reg[0] = round_to_dest<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(x0 * scale0);
+        // Row 1 store also advances Dest past both rows (ADDR_MOD_6 set at body start).
+        sfpi::dst_reg[1].mode(ADDR_MOD_6) = round_to_dest<is_fp32_dest_acc_en, DEST_16BIT_FORMAT>(x1 * scale1);
     }
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 }  // namespace sfpu
