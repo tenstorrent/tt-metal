@@ -65,6 +65,7 @@ uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * T
 constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hpp)
 constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
 constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul / activation / pack times (pipe drains)
+constexpr uint32_t OPT_GLU_PAIRS = 8;  // SwiGLU constants loaded and slice recorded once per dest acquire
 constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
 constexpr uint32_t OPT_RESERVE_ROWS_SHIFT = 16;  // bits 16-19: grid rows left out (from the last), for other work
 constexpr uint32_t OPT_BATCHES_SHIFT = 24;  // bits 24-27: units dealt in batches of global experts (work_queue.hpp)
@@ -258,6 +259,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
         {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
+        {"glu_pairs", (options & OPT_GLU_PAIRS) != 0 ? 1u : 0u},
         {"batches", batches},
         {"group_ring", group_ring},
         {"ring_index", ring_index},

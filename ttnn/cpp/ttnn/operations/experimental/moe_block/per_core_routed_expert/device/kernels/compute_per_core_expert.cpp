@@ -44,6 +44,7 @@ constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  /
 constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
 constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
 constexpr bool FINE = PROF && get_named_compile_time_arg_val("prof_fine") != 0;
+constexpr bool GLU_PAIRS = get_named_compile_time_arg_val("glu_pairs") != 0;  // routed_expert_glu_pairs
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -188,8 +189,12 @@ void kernel_main() {
                     tile_regs_wait();
                     fine_mark();
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    PACK((glu(0, 1, 0)));
-                    PACK((glu(2, 3, 2)));
+                    if constexpr (GLU_PAIRS && SWIGLU_OAI) {
+                        PACK((ckernel::routed_expert_glu_pairs(2)));
+                    } else {
+                        PACK((glu(0, 1, 0)));
+                        PACK((glu(2, 3, 2)));
+                    }
                     PACK(fine_add(9));
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                     pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
