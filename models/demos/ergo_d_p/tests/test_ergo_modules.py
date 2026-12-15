@@ -29,6 +29,7 @@ from models.demos.ergo_d_p.tests.common import (
 )
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
+from models.demos.ergo_d_p.tt.expert_placement import owners
 from models.demos.ergo_d_p.tt.kv_export import read_layer_kv
 from models.demos.ergo_d_p.tt.model import ErgoModel
 from models.demos.ergo_d_p.tt.norm import tp_rms_norm
@@ -131,7 +132,7 @@ def _ffn_input(config, checkpoint, layer_idx):
 
 
 def test_router(mesh_device, device_params):
-    """Router of layer 1: device top-8 sets and weights vs HF's recorded choice."""
+    """Router of layer 1: device top-8 experts, mapped from slot labels, and weights vs HF's recorded choice."""
     config, checkpoint, n, prefill, model = _setup(mesh_device, TRACE_DIR, layer_ids=[1])
     moe = model.layers[0].ffn
     x = _ffn_input(config, checkpoint, 1)
@@ -142,7 +143,8 @@ def test_router(mesh_device, device_params):
         w, i = moe.route(prefill.shard_rows(x, start), prefill.metadata)
         weights.append(prefill.gather_rows(w))
         ids.append(prefill.gather_rows(i))
-    ids, weights = torch.cat(ids)[:n].long(), torch.cat(weights)[:n]
+    expert_of = owners(model.label_table, moe.num_labels)[0]
+    ids, weights = expert_of[torch.cat(ids)[:n].long()], torch.cat(weights)[:n]
     ref_ids, ref_w = ref["router_topk_ids_layer_1"].long(), ref["router_topk_weights_layer_1"]
     same = sum(set(a.tolist()) == set(b.tolist()) for a, b in zip(ids, ref_ids)) / n
     dense = torch.zeros(n, config.num_experts).scatter(1, ids, weights)
