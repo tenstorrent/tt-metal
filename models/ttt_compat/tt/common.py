@@ -789,11 +789,7 @@ def get_max_prefill_chunk_size(seq_len, max_prefill_seq_len, min_chunk_size=2048
     - `seq_len` is a multiple of `min_chunk_size` (default: 2048).
     - `max_prefill_seq_len` is a multiple of `min_chunk_size`.
     """
-    if (
-        not isinstance(seq_len, int)
-        or not isinstance(max_prefill_seq_len, int)
-        or not isinstance(min_chunk_size, int)
-    ):
+    if not isinstance(seq_len, int) or not isinstance(max_prefill_seq_len, int) or not isinstance(min_chunk_size, int):
         raise TypeError("seq_len, max_prefill_seq_len, and min_chunk_size must be integers.")
     if seq_len <= 0 or max_prefill_seq_len <= 0 or min_chunk_size <= 0:
         raise ValueError("seq_len, max_prefill_seq_len, and min_chunk_size must be positive integers.")
