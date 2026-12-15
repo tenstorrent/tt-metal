@@ -1565,3 +1565,35 @@ after a hang send no second job.
 - 19:42 PST: broker job 450's log says it waited in the queue and has had no output since about 19:36 PST (its start);
   the broker keeps it alive on storage IO. Expected end about 19:44 PST.
 - result.json of run 7583 written: `waiting` on `ttp detach --check .../runs/7583/t1926-chain3.rc`.
+
+## Run 7588 (task #1926): the proof read, the push refused twice (written 20:30 PST 12-14, after compaction 2)
+
+- Proof on tree c17e9ede81bb (the landing head), all jobs exit 0 and ended by themselves, all four arms EQUAL to
+  frames cb3e5994dbb07653 / sound 6de36759eb4e705f:
+  - warm-p4, broker job 450 (391 s): `first`, key 0: t_factor [1], 442 kernels compiled, encode median 0.681 s (not quiet).
+  - warm-p5, job 452 (386 s): `firstd`, key unset: t_factor [8], 442 compiled, encode median 0.143 s (not quiet).
+  - pl-p1, job 454 (194 s, quiet, `clean: yes`, 20:02:58-20:06:10 PST): `lazy` key 0 t_factor [1], 42 compiled, encode
+    median 0.672 s; `lazyd` key unset t_factor [8], 0 compiled, encode median 0.109 s. The seconds row: 0.672 s off
+    against 0.109 s on.
+  - pl-p2, job 456 (142 s) and pl-p3, job 457 (154 s): `lazy` again, 42 then 0 compiled, encode 0.671 s, clean yes.
+  - `proof.log` ends "chain done: warm (first and firstd on the landing head) and pl proven".
+- Box at 20:24 PST: job 457 completed exit 0; the queue holds only the serving project's own guard job (458); the two
+  CPU renders quiet.sh paused run again. Nothing reset.
+- origin/ltx-rt at 20:25 PST: 5b8e5dee0004 (unchanged). Land branch clean at c17e9ede81bb.
+- 20:23 PST: `ttp push --detach` in `tmp/land` refused: "task #1926's spec does not ask it to land on origin/ltx-rt".
+  `ttp push --land --detach` refused: "`--land` needs a passed review of this exact commit (c17e9ede81) ... Commit,
+  run `ttp checks` and hand off; the review lands the change".
+  Why: the push tool reads a landing step only from a spec line like "Land on ltx-rt with `ttp push`." (task #1891's
+  spec had it) or a line that starts with `ttp push`; step (4) of this spec ("(4) `ttp checks ...`, `ttp push --detach`
+  from tmp/land2") matches neither. `--land` wants the daemon's own review marker on exactly this commit; my opus
+  ponytail lane (run 7583's `ponytail.json`, pass) does not count for it.
+- 20:27 PST: notes sent: `ROWS preset proof:` (779 bytes) and `missing-entry: the spec of task #1926 | Land on ltx-rt
+  with `ttp push`. | order #5857` (568 bytes). The second asks the coordinator for the spec line.
+
+Exact next step: once the spec has the landing line (`ttp task FastH3 show 1926 | grep -n "Land on ltx-rt"`, or an
+"Update for your task"): `git -C tmp/land fetch origin ltx-rt`; if origin/ltx-rt is still 5b8e5dee0004, `ttp push
+--detach` in `tmp/land` and hand off `waiting` on the printed probe. If the tip moved: rebase the land branch, host
+tests, restage the tree, one job on the exact head (chain kit), the opus ponytail lane and `ttp checks --target
+origin/ltx-rt` again, a new tell-first note to ltx-rt-mac, then the push. After the landing: `ttp note "landed: <sha>
+<one line>"`, the rows to the serving project (`ttp note --reply 94150c248a888034`) and to ltx-rt-mac (`ttp note
+--reply aeee52ee9f426306`), each under 900 characters, ending `[Authored by AI]`.
