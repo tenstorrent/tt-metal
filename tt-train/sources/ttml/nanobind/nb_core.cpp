@@ -433,38 +433,7 @@ void py_module(nb::module_& m) {
         py_dist_ctx.def(
             "create_sub_context",
             [](DistributedContext& self, const std::vector<int>& ranks) {
-                // Checked here, before any message: MPI calls a list that repeats a rank erroneous, and Open MPI makes
-                // the group anyway, so the repeated rank would wait for its own second copy forever.
-                // TODO(awliu-TT): #69343 - drop this check once that PR lands: it moves the check into
-                // MPIContext::create_sub_context, with the same messages, for its C++ callers too.
-                const int size = *self.size();
-                const int me = *self.rank();
-                std::vector<bool> seen(static_cast<std::size_t>(size), false);
-                std::string problem;
-                for (int rank : ranks) {
-                    if (rank < 0 || rank >= size) {
-                        problem = "holds rank " + std::to_string(rank) + ", outside this context of " +
-                                  std::to_string(size) + " ranks";
-                        break;
-                    }
-                    if (seen[static_cast<std::size_t>(rank)]) {
-                        problem = "repeats rank " + std::to_string(rank);
-                        break;
-                    }
-                    seen[static_cast<std::size_t>(rank)] = true;
-                }
-                if (problem.empty() && (me < 0 || me >= size || !seen[static_cast<std::size_t>(me)])) {
-                    problem = "leaves out this rank (" + std::to_string(me) + "), which would not be a member";
-                }
-                if (!problem.empty()) {
-                    std::ostringstream listed;
-                    listed << "[";
-                    for (std::size_t i = 0; i < ranks.size(); ++i) {
-                        listed << (i ? ", " : "") << ranks[i];
-                    }
-                    listed << "]";
-                    throw nb::value_error(("create_sub_context: the list " + listed.str() + " " + problem).c_str());
-                }
+                // tt-metal refuses a bad list (std::invalid_argument, so ValueError) before any message.
                 nb::gil_scoped_release release;
                 return self.create_sub_context(ttsl::Span<int>(const_cast<int*>(ranks.data()), ranks.size()));
             },
