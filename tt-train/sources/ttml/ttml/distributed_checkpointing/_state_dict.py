@@ -173,6 +173,39 @@ def _python_parameters(model, params) -> tuple[dict[int, list[str]], dict[int, d
     return names, declarations
 
 
+def collect_model_names(model, *, include_buffers: bool = False) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Collect parameter names and tied-alias map without resharding FSDP or reading device buffers.
+
+    Raises ``LazyParameterError`` if any parameter is unmaterialized. Returns ``(param_names, name_to_primary)`` where
+    ``param_names`` lists ``role == "param"`` FQNs (in ``model.parameters()`` order) and ``name_to_primary`` maps every
+    primary name and tied alias (plus buffers when ``include_buffers=True``) to its primary FQN.
+    """
+    from ._index import alias_map
+
+    raw_params = model.parameters()
+    py_names, _ = _python_parameters(model, raw_params)
+    param_names = tuple(raw_params)
+    entries: list[tuple[str, tuple[str, ...], str]] = [
+        (
+            f"{MODEL_PREFIX}{fqn}",
+            tuple(sorted({f"{MODEL_PREFIX}{fqn}", *(f"{MODEL_PREFIX}{n}" for n in py_names.get(id(t), []))})),
+            fqn,
+        )
+        for fqn, t in raw_params.items()
+    ]
+    if include_buffers:
+        root = _root_name(model, raw_params)
+        buf_names: dict[int, list[str]] = {}
+        for bname, btensor in _named_buffers(model):
+            buf_names.setdefault(id(btensor), []).append(f"{root}/{bname.replace('.', '/')}")
+        for fqns in buf_names.values():
+            primary_buf = fqns[0]
+            entries.append(
+                (f"{MODEL_PREFIX}{primary_buf}", tuple(sorted(f"{MODEL_PREFIX}{n}" for n in fqns)), primary_buf)
+            )
+    return param_names, alias_map(entries, MODEL_PREFIX)
+
+
 def _module_name(key: str) -> str:
     return key.rsplit("/", 2)[-2] if key.count("/") >= 2 else key
 
