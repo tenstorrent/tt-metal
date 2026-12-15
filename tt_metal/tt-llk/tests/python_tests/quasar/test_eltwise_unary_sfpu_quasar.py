@@ -2090,9 +2090,10 @@ def _int32_formats_for_mathop(mathop):
 
 
 def _dest_acc_for_mathop_formats(mathop, formats):
+    cfg = OP_CONFIG_BY_MATHOP.get(mathop)
     return quasar_sfpu_dest_acc_modes(
         generate_quasar_sfpu_format_variants(
-            mathop, formats_for_op(OP_CONFIG_BY_MATHOP[mathop])
+            mathop, formats_for_op(cfg) if cfg else SFPU_UNARY_FORMATS
         ),
         formats,
     )
@@ -2733,13 +2734,20 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group and the single-row remainder of expm1, exp2 and exp, alone (1) and
+# after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    mathop=[
+        MathOperation.Sigmoid,
+        MathOperation.Silu,
+        MathOperation.Expm1,
+        MathOperation.Exp2,
+        MathOperation.Exp,
+    ],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
@@ -2760,6 +2768,8 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         ApproximationMode.No,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
+        # exp_tile's kernel, whose fp32-Dest path runs two rows a pass.
+        compute_api_kernels=mathop == MathOperation.Exp,
     )
 
 
