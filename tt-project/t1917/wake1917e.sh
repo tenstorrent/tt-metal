@@ -23,5 +23,5 @@ for x in $R/7644/t1917-fw3-twin $R/7644/t1917-r5c2 $R/7650/t1917-sheet3; do
   fi
 done
 [ $e = 3 ] && ev e-all && { echo "task 1917: the twin's watcher, the fl243 sender and the sheet job have ended: the full table is due"; exit 0; }
-echo "task 1917: waiting on the fl107 half-precision twin (forward 4 about 11:11 PST 12-15), the fl243 row and the sheet job"
+echo "task 1917: waiting on the fl107 half-precision twin (forward 4 about 11:11 PST 12-15) and the fl243 row"
 exit 1

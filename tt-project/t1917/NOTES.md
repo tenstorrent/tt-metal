@@ -834,7 +834,10 @@ fp32 forward 1 on yyz2-d35u02 at block 22 of 50, 204 s a block: file about 06:02
 sender r5c (run 7596; restart r5c2 until 13:20 PST) sends device job r6a: row about 06:20 PST. Times note posted
 04:32 PST.
 
-Alive: 7644/t1917-fw3-twin (pid 3913373), 7596/t1917-r5c with 7644/t1917-r5c2, 7650/t1917-sheet3,
+The sheet job ended with 0 at 04:37 PST: sheet with three columns, `$P/pix-r3-half.txt`, the pixel row posted
+(`$P/note-pix-r3.txt`; to ltx-rt-mac 6d92c1f77d1fba64) and in ROWS.md (`tmp/rows7650b.py`). R1, R2, R3 are whole.
+
+Alive: 7644/t1917-fw3-twin (pid 3913373), 7596/t1917-r5c with 7644/t1917-r5c2,
 7644/t1917-beat3 (progress note every 100 minutes; ends on `touch /home/smarton/fasth3/private/t1917/beat.stop`).
 
 Wake probe now: `bash tt-project/t1917/wake1917e.sh 1797363900` (hard cap 11:45 PST): wakes when fw3-twin, r5c2 or
