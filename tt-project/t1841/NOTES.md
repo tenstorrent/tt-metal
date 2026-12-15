@@ -430,3 +430,33 @@ authors' forward-1 dump and noise of arm B and the sound rows, start rows and me
 to `/home/smarton/fasth3/data/flash-voice-authors/f1/`. Before the clean-up of ledger entry 10208 check that
 `f1/ref-voice768-s42/forward00.pt` and the `noise-*.pt` files are there (rc 0 in `keep1841.rc`); if not, run the
 script again (it resumes). The hand-off of run 7320 is `waiting` on `probe1841.sh c 7`.
+
+## State at 16:30 PST 12-14 (run 7546): arm A is slower than told, early read added
+
+Spec update of 15:46 PST (message id 6111): Quad's kill repro runs on yyz2-d26u08 from about 17:20 PST and may take the
+host down. On a restart: start arm A again from its last saved forward (`bash ~/fasth3-t1841/bin/upd26-1841.sh` on the
+box once it is back, as the launch was done; it goes on after the last forwardNN.pt), never from the beginning. Box
+stays down: yyz2-c31u02 on whole free cores, CPU only, nice 19, after a note to Quad (`ttp note --reply
+28543d53c0fafac7`, with the cores); the staged rig is in `/home/smarton/fasth3/data/flash-voice-authors/stage` and
+the saved forwards in `.../full`.
+
+- Arm A at 16:11 PST: pid 2620952 alive on yyz2-d26u08 (up 17:56 h, boot id 398e7853-...), forwards 1-3 saved at
+  04:20, 09:10 and 13:55 PST (rows-voice.txt), forward 4 at block 32 of 50, about 258 s a block.
+- Pace: forward 1 took 3.6 h, forwards 2-4 take 4.8 h each. Cause: another project's pytest shards are pinned on CPUs
+  33,34,40-47 (the sibling threads of our cores 8-15) and task 1917's render on 0,3-7,32,35-39; load 36-46.
+- New times: forward 4 about 17:25 PST 12-14, forward 5 about 20:55-22:15, forward 6 about 00:25-03:00 PST 12-15,
+  final row about 01:00-03:40 PST 12-15. The 19:00-20:30 PST told in chat and order o900's 22:30 PST are missed by the
+  full run. Notes sent: `ROWS voice full run, times: ...`, `DUE flash voice vs authors: ...`, progress on o893 and o900.
+- Protection: `forward02.pt` (sha256 7d1446a2d493a2c4...) and the noise files are in
+  `/home/smarton/fasth3/data/flash-voice-authors/full`. Note to Quad ecc7f5c15956cb35: can the repro's start wait
+  until forward03.pt exists (17:25-17:35 PST)?
+- Early read (the fix for the missed time): `early1841.sh` + `early1841.py`. For each saved forward of arm A and for
+  the same forwards of our port's device dump: clean-sound estimate xa + sigma * va on the 810 target rows, decoded
+  with the authors' audio decoder in the rig on yyz2-d30u08 (`/mnt/raid/smarton/fasth3-t1841/early`, under
+  `ttp lock --cpu yyz2-d30u08`), likeness on yyz2-c21u08 (`snd/clips/t1841-early`, `work/measures-early.jsonl`).
+  Rows come back in `/home/smarton/fasth3/data/flash-voice-authors/snd-early/measures.jsonl`, printed as EARLYROW.
+  Our port's rows (est1..est6, dec) calibrate the authors' rows. Run it again after each new forward:
+  `ttp detach early1841 --step none -- bash tt-project/t1841/early1841.sh` (finished decodes are kept).
+- Next: wake on `bash tt-project/t1841/probe1841.sh c 4` (forward 4 saved, or the job gone after a reboot), run the
+  early read, send `ROWS flash voice vs authors, early read: ...`; again at forward 5; the end as in the section above
+  (finish1841.sh and steps 3-6 there).
