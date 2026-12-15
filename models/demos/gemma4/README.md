@@ -85,12 +85,12 @@ The ordinary `Gemma4ForCausalLM` adapter used to reduce larger and unrestricted 
 
 | Server setting and layout | Where vLLM samples |
 |---|---|
-| `sample_on_device_mode="decode_only"`, one model, 32 slots, supported layout | CPU for prefill. `FullVocabSampler` handles decode, including `top_k=64`, larger values and unrestricted draws. |
-| `sample_on_device_mode="all"`, multiple model instances, a different slot count or an unsupported full-vocabulary layout | The device sampler accepts greedy rows and stochastic rows with `top_k` from 1 to 32. One stochastic row outside that range moves sampling for the entire forward to the CPU. |
+| `sample_on_device_mode="decode_only"`, one model, 1 to 32 users, supported 32-slot sampler layout | CPU for prefill. `FullVocabSampler` handles decode, including `top_k=64`, larger values and unrestricted draws. |
+| `sample_on_device_mode="all"`, multiple model instances, more users than sampler slots or an unsupported full-vocabulary layout | The device sampler accepts greedy rows and stochastic rows with `top_k` from 1 to 32. One stochastic row outside that range moves sampling for the entire forward to the CPU. |
 | Fractured weights with top-k sampling disabled | The device supports greedy sampling only. |
 | No device sampler or no device sampling mode | CPU for both phases. |
 
-Other request features can still require CPU sampling. Use `decode_only` on an eligible layout to keep the checkpoint distribution during decode. On a bounded layout, use `--override-generation-config '{"top_k": 32}'` only if a 32-candidate default is acceptable. The override changes the distribution for requests that omit `top_k`. It cannot override an explicit request or enable stochastic sampling on a greedy-only layout. These rules exclude the dedicated QB2 and speculative adapters.
+Gemma pads the scores for a single user to 32 slots and returns only the active token ID. The 32 slots limit the number of users per step. They do not limit how many tokens each user can choose from. Other request features can still require CPU sampling. Use `decode_only` on an eligible layout to keep the checkpoint distribution during decode. On a bounded layout, use `--override-generation-config '{"top_k": 32}'` only if a 32-candidate default is acceptable. The override changes the distribution for requests that omit `top_k`. It cannot override an explicit request or enable stochastic sampling on a greedy-only layout. These rules exclude the dedicated QB2 and speculative adapters.
 
 ## Code Support Matrix
 

@@ -979,7 +979,11 @@ def test_fresh_wave_releases_sampling_traces_with_decode_buffers(monkeypatch):
         (None, 32, True, 32),
         ("legacy", 32, True, 32),
         ("decode_only", 32, True, None),
-        ("decode_only", 8, True, 32),
+        ("decode_only", 1, True, None),
+        ("decode_only", 2, True, None),
+        ("decode_only", 8, True, None),
+        ("decode_only", 1, False, 32),
+        ("decode_only", 33, True, 32),
         ("decode_only", 32, False, 32),
         ("all", 32, True, 32),
     ],
@@ -997,11 +1001,12 @@ def test_plain_gemma4_sampling_bound(monkeypatch, mode, batch, eligible, expecte
     log = Mock()
     monkeypatch.setattr(vocab_sampler, "log_sampler_selection", log)
     sampler = Mock()
+    sampler.tt_sampling.max_batch_size = 32
     sampler.can_sample_full_vocab.return_value = eligible
     adapter = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
     adapter.model = [SimpleNamespace(sampling=sampler)]
     adapter._configure_vllm_sampling(batch)
-    assert sampler.enable_full_vocab_sampling.called == (mode == "decode_only" and batch == 32 and eligible)
+    assert sampler.enable_full_vocab_sampling.called == (expected is None)
     assert adapter.model_capabilities.get("max_device_top_k") == expected
     log.assert_called_once()
     assert log.call_args.args[1] == (None if mode == "legacy" else mode)

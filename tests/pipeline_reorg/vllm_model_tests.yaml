@@ -337,7 +337,7 @@
   benchmark-timeout: 10
   mesh-device: P150x4
   arch: arch-blackhole
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "l1_small_size": 24576}'
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 268435456, "l1_small_size": 24576, "sample_on_device_mode": "decode_only"}'
   additional-server-args: "--max_num_seqs 1 --async-scheduling"
   default-chat-template-kwargs: '{"enable_thinking": false}'
   multimodal: true
@@ -356,7 +356,7 @@
   benchmark-timeout: 10
   mesh-device: P150x4
   arch: arch-blackhole
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 1073741824, "l1_small_size": 24576}'
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 1073741824, "l1_small_size": 24576, "sample_on_device_mode": "decode_only"}'
   additional-server-args: "--max_num_seqs 8 --max_model_len 65536 --async-scheduling"
   default-chat-template-kwargs: '{"enable_thinking": false}'
   multimodal: false
@@ -681,7 +681,7 @@
   benchmark-timeout: 10
   mesh-device: T3K
   arch: arch-wormhole_b0
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 28467200}'
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 85000000, "sample_on_device_mode": "decode_only"}'
   structured-output: true
   multimodal: true
   additional-server-args: "--max_model_len 2048 --async-scheduling"
@@ -717,7 +717,7 @@
   benchmark-timeout: 10
   mesh-device: T3K
   arch: arch-wormhole_b0
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 28467200}'
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 85000000, "sample_on_device_mode": "decode_only"}'
   structured-output: true
   multimodal: true
   additional-server-args: "--max_model_len 131072 --async-scheduling"
