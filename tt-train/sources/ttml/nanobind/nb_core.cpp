@@ -21,6 +21,7 @@
 #include "nanobind/nb_export_enum.hpp"
 #include "nanobind/nb_util.hpp"
 #include "serialization/serializable.hpp"
+#include "tt-metalium/experimental/distributed_context.hpp"
 #include "tt-metalium/mesh/multihost/distributed_context.hpp"
 #include "ttnn/distributed/create_socket.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -430,19 +431,42 @@ void py_module(nb::module_& m) {
             "raises TypeError on its own rank only, before the gather, and leaves the other ranks waiting in it.");
         py_dist_ctx.def(
             "create_sub_context",
-            [](DistributedContext& self, const std::vector<int>& ranks) {
-                // tt-metal refuses a bad list (std::invalid_argument, so ValueError) before any message.
+            [](DistributedContext& self,
+               const std::vector<int>& ranks,
+               const std::optional<std::string>& tag) -> std::shared_ptr<DistributedContext> {
+                // tt-metal refuses a bad list or tag (std::invalid_argument, so ValueError) before any message.
+                const ttsl::Span<int> members(const_cast<int*>(ranks.data()), ranks.size());
                 nb::gil_scoped_release release;
-                return self.create_sub_context(ttsl::Span<int>(const_cast<int*>(ranks.data()), ranks.size()));
+                if (tag.has_value()) {
+                    return tt::tt_metal::experimental::DistributedContext::create_sub_context(self, members, *tag);
+                }
+                return self.create_sub_context(members);
             },
             nb::arg("ranks"),
-            "Collective over the listed ranks only (MPI_Comm_create_group): a new context of `ranks`, distinct ranks "
-            "of this context that include this one, numbered in list order. Every listed rank passes the same list; "
-            "the other ranks do not call it. A list that repeats a rank, holds one outside this context or leaves "
-            "this rank out raises ValueError before any message. The group is made under tag 0 on this context, "
-            "which Open MPI matches against point-to-point traffic: no tag-0 message (the default tag of send and "
-            "recv) may be outstanding between the listed ranks when they call it, or the creation can fail, hang, or "
-            "exchange its own message with that one.");
+            nb::arg("tag") = nb::none(),
+            "Collective over the listed ranks only: a new context of `ranks`, distinct ranks of this context that "
+            "include this one, numbered in list order. Every listed rank passes the same list; the other ranks do not "
+            "call it. A list that repeats a rank, holds one outside this context or leaves this rank out raises "
+            "ValueError before any message.\n\n"
+            "Without `tag`, the group is made with MPI_Comm_create_group under tag 0 on this context, which Open MPI "
+            "matches against point-to-point traffic: no tag-0 message (the default tag of send and recv) may be "
+            "outstanding between the listed ranks when they call it, or the creation can fail, hang, or exchange its "
+            "own message with that one.\n\n"
+            "With `tag` (1 to 255 characters without a NUL, the same on every listed rank; ValueError otherwise), the "
+            "members agree through the launcher's runtime instead (tt-metal's experimental tagged sub-context), so no "
+            "message pending between them can be taken. One tag serves any number of groups, but two threads making "
+            "tagged contexts at the same time need distinct tags, and a blocking send from one member to another must "
+            "not be pending through the creation, as through any collective. It costs milliseconds, not microseconds, "
+            "so make such a context once and keep it. A list of this rank alone works anywhere; a list of several "
+            "ranks needs supports_tagged_sub_context() and raises RuntimeError where it is false.");
+        py_dist_ctx.def(
+            "supports_tagged_sub_context",
+            [](DistributedContext& self) {
+                return tt::tt_metal::experimental::DistributedContext::supports_tagged_sub_context(self);
+            },
+            "Whether create_sub_context(ranks, tag=...) can make a context of several ranks here: under MPI, a job "
+            "launched by mpirun, prterun or tt-run (srun --mpi=pmix is not enough), with an MPI library that has "
+            "MPI_Comm_create_from_group. True for a single-host context without MPI, whose only list is this rank.");
         // Byte-level point-to-point primitives — pure host-MPI, no device or
         // mesh-socket dependency. These are the operations the C++ training
         // stack uses underneath SocketManager (e.g. for the multi-host socket
