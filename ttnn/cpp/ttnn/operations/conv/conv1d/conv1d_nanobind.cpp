@@ -25,39 +25,98 @@ namespace ttnn::operations::conv::conv1d {
 
 void bind_conv1d(nb::module_& mod) {
     const auto* doc = R"doc(
-        Applies a 1D convolution over an input signal composed of several input planes. Implemented as a 2D Convolution of input height 1 and input width as input_length.
+        Applies a 1D convolution over an input made of several input planes, as ``torch.nn.functional.conv1d`` does,
+        with the input in [N, L, C] order. It runs as a 2D convolution with an input height of 1 and an input width of
+        `input_length`.
 
-        Args:
-            input_tensor (ttnn.Tensor): The input tensor. This must be in the format [N, H, W, C]. It can be on host or device.
-            weight_tensor (ttnn.Tensor): The weight tensor. The weights can be passed in the same format as PyTorch, [out_channels, in_channels, kernel_height, kernel_width].
-            device (ttnn.MeshDevice): The device to use.
-            in_channels (int): Number of input channels.
-            out_channels (int): Number of output channels.
-            batch_size (int): Batch size.
-            input_length (int): Length of the input signal.
-            kernel_size (int): Size of the convolving kernel.
-            stride (int): Stride of the cross-correlation.
-            padding (int or tuple[int, int]): Zero-padding added to both sides of the input. pad_length or [pad_left, pad_right].
-            dilation (int): Spacing between kernel elements.
-            groups (int): Number of blocked connections from input channels to output channels.
+        The convolution runs in L1 when the input is in L1, or when `slice_config` is ``L1Full``. Otherwise, for an
+        input on the host or in DRAM, it slices the input and the output through DRAM along the length.
 
         Keyword Args:
-            bias_tensor (ttnn.Tensor, optional): Optional bias tensor. Default: None
-            dtype (ttnn.DataType, optional): The data type of the input tensor. Default: None (will use the same dtype as input_tensor).
-            conv_config (ttnn.Conv2dConfig, optional): Configuration for convolution. Default: None
-            compute_config (ttnn.DeviceComputeKernelConfig, optional): Configuration for compute kernel. Default: None
-            memory_config (ttnn.MemoryConfig, optional): Output Tensor's Memory Configuration. Default: None
-            slice_config (ttnn.Conv2dSliceConfig, optional): Configuration for slicing the input & output tensors in DRAM along the input_length (width) dimension. Use slice_type=Conv2dDRAMSliceWidth with num_slices=0 to auto-determine the number of slices, or num_slices=N to slice manually. DRAM_HEIGHT slicing is not supported because the conv1d height is always 1. If None, slicing is auto-routed by input location: inputs already in L1 run fully in L1, while DRAM/host inputs are auto width-sliced through DRAM. Default: None
-            return_output_dim (bool, optional): If true, the op also returns the length of the output tensor. Default: False
-            return_weights_and_bias (bool, optional): If true, the op also returns the preprocessed weight and bias on device. Default: False
+            input_tensor (ttnn.Tensor): the input, in [N, L, C] or [N, 1, L, C] format, on the host or on the device.
+            weight_tensor (ttnn.Tensor): the weights, in [out_channels, in_channels // groups, kernel_size] format on the host in ROW_MAJOR layout, as in ``torch.nn.Conv1d``, or in [out_channels, in_channels // groups, 1, kernel_size] format; or weights already prepared on the device, returned by an earlier call with `return_weights_and_bias`.
+            device (ttnn.MeshDevice): the device that runs the convolution.
+            in_channels (int): the number of input channels.
+            out_channels (int): the number of output channels.
+            batch_size (int): the batch size N.
+            input_length (int): the input length L.
+            kernel_size (int): the kernel size.
+            stride (int, optional): the stride. Defaults to `1`.
+            padding (int or tuple[int, int], optional): the padding added on both sides, or [pad_left, pad_right]. Defaults to `0`.
+            dilation (int, optional): the spacing between kernel elements. Defaults to `1`.
+            groups (int, optional): the number of groups the input and output channels are split into. Defaults to `1`.
+            dtype (ttnn.DataType, optional): the data type of the output. Defaults to `None`, which uses the input's data type.
+            bias_tensor (ttnn.Tensor, optional): the bias, in [1, 1, 1, out_channels] format on the host in ROW_MAJOR layout, or a bias already prepared on the device. Defaults to `None`.
+            conv_config (ttnn.Conv1dConfig, optional): the sharding, blocking, weights data type and output layout of the convolution. ``ttnn.Conv1dConfig`` is ``ttnn.Conv2dConfig``. Defaults to `None`, which uses ``ttnn.Conv1dConfig()``.
+            compute_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration. Defaults to `None`, which picks one from the device and the input and weights data types.
+            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output when the convolution runs in L1. Defaults to `None`, which keeps the convolution's L1 sharded output.
+            slice_config (ttnn.Conv2dSliceConfig, optional): how the input and the output are sliced through DRAM: ``Conv2dDRAMSliceWidth`` slices along the length, with `num_slices` 0 to choose the count automatically; ``L1Full`` runs the whole convolution in L1. ``Conv2dDRAMSliceHeight`` is not supported, since the height is 1. Defaults to `None`, which runs in L1 for an input in L1, and otherwise slices through DRAM along the length with an automatically chosen count.
+            return_output_dim (bool, optional): whether to also return the output length. Defaults to `False`.
+            return_weights_and_bias (bool, optional): whether to also return the weights and bias as prepared on the device, to pass to later calls with the same arguments. Defaults to `False`.
 
         Returns:
-            The output tensor, output length, and the preprocessed weights and bias.
+            ttnn.Tensor or tuple: the output tensor, in [1, 1, N * output_length, out_channels] format, followed by the output length with `return_output_dim`, and by the prepared weights and bias with `return_weights_and_bias`:
 
-            - ttnn.Tensor: The output tensor, when return_output_dim = False and return_weights_and_bias = False
-            - tuple[ttnn.Tensor, int]: The output tensor, and its length, if return_output_dim = True
-            - tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor]]: The output tensor, and its weights and biases, if return_weights_and_bias = True
-            - tuple[ttnn.Tensor, int, tuple[ttnn.Tensor, ttnn.Tensor]]: The output tensor, its length, and its weights and biases, if return_output_dim = True and return_weights_and_bias = True
+            - ``ttnn.Tensor``: neither option.
+            - ``tuple[ttnn.Tensor, int]``: `return_output_dim` only.
+            - ``tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor | None]]``: `return_weights_and_bias` only. The bias is ``None`` without `bias_tensor`.
+            - ``tuple[ttnn.Tensor, int, tuple[ttnn.Tensor, ttnn.Tensor | None]]``: both options.
+
+        Note:
+            Supported input dtypes and layouts:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32
+                 - ROW_MAJOR, TILE
+               * - BFLOAT8_B
+                 - TILE
+
+            Supported output dtypes and layouts:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32
+                 - ROW_MAJOR, TILE
+               * - BFLOAT8_B
+                 - TILE
+
+            The output layout is `conv_config.output_layout`, TILE by default. A ROW_MAJOR output needs the convolution
+            to run in L1.
+
+            Supported weight dtypes and layouts, on the host:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32
+                 - ROW_MAJOR
+
+            Supported prepared weight dtypes and layouts, in `conv_config.weights_dtype`:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32, BFLOAT8_B
+                 - TILE
+
+            Without `conv_config.weights_dtype`, the weights keep the data type of `weight_tensor`. A host bias takes
+            the same dtypes as the host weights and is prepared in the weights' data type.
+
+        Memory Support:
+            - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
+            - Output: L1 sharded, or `memory_config`, when the convolution runs in L1; DRAM interleaved when it slices through DRAM
         )doc";
 
     ttnn::bind_function<"conv1d">(
