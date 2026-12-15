@@ -63,15 +63,14 @@ class BuiltModel:
     Attributes:
         model: What trains: a ``LoraModel`` with LoRA, whose adapters alone take a gradient.
         base: The model under the adapters; ``model`` itself without LoRA.
-        layout: Each base parameter's HF tensors (``ttml.distributed_checkpointing.formats.hf.HfTensors``), which the
-            ``peft`` and ``hf`` checkpoint formats write by; None when the model has no HF form (it saves ``tt``
-            checkpoints alone).
+        hf_spec: The base model's declarative HuggingFace spec (``ttml.formats.hf.HfSpec``), which the ``peft`` and
+            ``hf`` checkpoint formats write by; None when the model has no HF form (it saves ``tt`` checkpoints alone).
         hf_source_dir: An HF directory whose config and tokenizer files an ``hf`` checkpoint copies.
     """
 
     model: Any
     base: Any
-    layout: Optional[Mapping[str, Any]] = None
+    hf_spec: Optional[Any] = None
     hf_source_dir: Optional[str] = None
 
 
@@ -82,7 +81,7 @@ class ModelProvider(Protocol):
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
         base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``).
-        exports_hf: Whether ``build()`` gives a ``layout``, which the ``peft`` and ``hf`` formats need.
+        exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need.
     """
 
     tokenizer: Any
@@ -199,7 +198,7 @@ class HfModelProvider:
             model_type=self.settings.model_type,
             **self.overrides,
         )
-        return BuiltModel(built.model, built.base, built.layout, hf_source_dir=self.directory)
+        return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
 
 
 register_model_provider("hf", HfModelProvider)
