@@ -117,7 +117,7 @@ def _layout(
 
 
 @pytest.mark.parametrize(
-    "cond_valid, cond_rows",
+    "attended_reference_length, reference_length",
     [(4096, 4096), (2584, 4096), (10625, 16384), (16384, 16384), (0, 0), (8192, 8192), (12288, 16384), (40960, 40960)],
 )
 def test_masked_rows_after_attended(attended_reference_length, reference_length):

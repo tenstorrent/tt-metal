@@ -254,7 +254,7 @@ def test_pairs_are_freed_from_4096_on_dp4_and_from_2048_on_dp8() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mesh_shape", "tp_axis", "topology", "fabric", "ring_axes", "request", "tp_rs"),
+    ("mesh_shape", "tp_axis", "topology", "fabric", "ring_axes", "requested", "tp_rs"),
     [
         # DP8's (2, 2) group on FABRIC_1D: proj_out's reduce-scatter runs the fused 2-device Ring
         ((2, 2), 1, "Linear", "FABRIC_1D", (), "Linear", "Ring"),
@@ -266,7 +266,7 @@ def test_pairs_are_freed_from_4096_on_dp4_and_from_2048_on_dp8() -> None:
     ids=["dp8_pair", "linear_4x8", "dp4_default"],
 )
 def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
-    monkeypatch, mesh_shape, tp_axis, topology, fabric, ring_axes, request, tp_rs
+    monkeypatch, mesh_shape, tp_axis, topology, fabric, ring_axes, requested, tp_rs
 ):
     """A real CCLManager without a device: no sub-device or semaphores, `fabric` wrapping only `ring_axes`, and 2
     forwarding links per pair."""
@@ -288,7 +288,7 @@ def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
     ccl = dit_ccl_manager(
         mesh, num_links=2, topology=None if topology is None else getattr(ttnn.Topology, topology), tp_axis=tp_axis
     )
-    assert ccl.topology == getattr(ttnn.Topology, request)  # what ColParallelLinear's fused all-gather gate reads
+    assert ccl.topology == getattr(ttnn.Topology, requested)  # what ColParallelLinear's fused all-gather gate reads
     assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
     assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
     if tp_rs == "Ring":
