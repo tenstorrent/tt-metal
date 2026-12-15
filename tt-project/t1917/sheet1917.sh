@@ -29,7 +29,7 @@ fi
 HALF=
 n=$(timeout 60 $S $BOX "ls $Q/in/cpu-bf16/frames 2>/dev/null | grep -c '^[0-9][0-9][0-9][0-9].png$'")
 if [ "${n:-0}" != 243 ]; then
-  m=$(timeout 60 $S $SH "[ -s $SD/cpu.mp4 ] && ls $SD/frames 2>/dev/null | grep -c '^[0-9][0-9][0-9][0-9].png$'")
+  m=$(timeout 60 $S $SH "{ [ -s $SD/cpu.mp4 ] || grep -q ' done: ' $SD/run.log; } && ls $SD/frames 2>/dev/null | grep -c '^[0-9][0-9][0-9][0-9].png$'")
   if [ "${m:-0}" = 243 ]; then
     mkdir -p $L/frames
     timeout 1500 ttp copy -- rsync -a "--rsync-path=nice -n 19 rsync" $SH:$SD/frames/ $L/frames/ > /dev/null 2>&1 || { say "the copy of R3's frames from $SH failed"; exit 4; }

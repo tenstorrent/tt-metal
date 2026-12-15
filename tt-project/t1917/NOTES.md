@@ -800,3 +800,56 @@ Next step (when the probe passes):
 4. When R1-R4 are whole (R4 needs the twin's forwards 2-4, forward 4 due about 11:05 PST on its box): final ROWS.md,
    ROWS note(s), rows-only reply to ltx-rt-mac, `ttp obligation receipt o942`, `touch .../beat.stop`, hand off done
    with the eight cells or `continue:` follow-ups. Due 14:00 PST 12-15.
+
+## Run 7650 (04:22 to about 04:50 PST 12-15): R3 whole in the latent, the R5 feed check, the sheet job made passable (read this first)
+
+Woken by event r3f4. The route answered for all four boxes from about 04:20 PST.
+
+Read and written into `/home/smarton/fasth3/private/t1917/ROWS.md` (237 lines; the copy from before this run is
+`ROWS.md.before-7650`; the edit script is `tt-project/t1917/tmp/rows7650.py`):
+- R3 forward 4 and the final latent, three ways (`$P/fw-r3-forward4.txt`; to ltx-rt-mac 94b91a7020f517b2):
+  half | device | device against half: forward 4 0.8767 | 0.8782 | 0.9308; final latent 0.7517 | 0.7538 | 0.8634.
+- fl107 half bar forward 2 (`$P/note-fw-twin-forward2.txt`; c9e4e4e8d22782f5): 0.9964 | 0.9933 | 0.9922.
+- R5 half bar (438ccac271fd3116): 0.9989 / 0.046; device against half 0.9942 / 0.107 (`$P/r5d-threeway.txt`, read by
+  hand over ssh on yyz2-d30u08 with cmpfw1917.py).
+- R5 feed check: broker job 500 (job r5d, RC 0) has `fed_check` in its pass row (video 32,256 rows and sound 810
+  rows bit-equal, sha d8dcba9fca1b3f5e and ea75c88f05b409b8 on both sides). The sender `sendr5d.sh` ended with 7 and
+  posted a wrong hosts note at 04:24 PST ("no fed_check in the pass row"): its copy of the rows file was cut at
+  2,512 bytes. Posted by hand: `$P/note-r5d.txt` (ROWS note; to ltx-rt-mac f80f4a9033bfc628).
+- The reading in ROWS.md is rewritten (state of 04:40 PST): (a), (b), (c) per job, no verdict.
+
+The sheet job: R3's run on yyz2-c21u08 ended 04:05 PST with 243 frames, but wrote no `cpu.mp4` (its box has no clip
+writer: run.log says "no clip written here (FileNotFoundError...)" and then "done:"). `sheetwait1917.sh` and
+`sheet1917.sh` waited for `cpu.mp4`, so they could never pass.
+- `sheet1917.sh` line 32 now also takes `grep -q ' done: ' $SD/run.log` for the end of the decode.
+- `sheetnow1917.sh <until>` (new; `7650/t1917-sheet3`, cap 11:20 PST): runs sheet1917.sh every 60 s until it gives
+  the sheet with the half-precision column, then posts R3's pixel row (`$P/note-pix-r3.txt`, the reply id in
+  `$P/note-pix-r3.id`) as a ROWS note and in ltx-rt-mac's thread, and an o942 progress line. Codes 0 / 5 / 6 / 75.
+- Stopped with `ttp detach --stop`: 7596/t1917-sheetw and 7644/t1917-sheetw2 (rc 137, expected).
+- Seen files set in `$P/wake-state-b`: rc-sheetw2, dead-sheetw2, rc-r5d2, dead-r5d2, r3f4.
+
+Times at 04:24-04:26 PST: the twin on yyz2-c31u02 at forward 3 block 26 of 50, about 330 s a block (box load 33-36
+from task 1895's renders; no idle cores to widen it): forward 3 about 06:36 PST, forward 4 about 11:11 PST. fl243's
+fp32 forward 1 on yyz2-d35u02 at block 22 of 50, 204 s a block: file about 06:02 PST, then the watcher pulls it,
+sender r5c (run 7596; restart r5c2 until 13:20 PST) sends device job r6a: row about 06:20 PST. Times note posted
+04:32 PST.
+
+Alive: 7644/t1917-fw3-twin (pid 3913373), 7596/t1917-r5c with 7644/t1917-r5c2, 7650/t1917-sheet3,
+7644/t1917-beat3 (progress note every 100 minutes; ends on `touch /home/smarton/fasth3/private/t1917/beat.stop`).
+
+Wake probe now: `bash tt-project/t1917/wake1917e.sh 1797363900` (hard cap 11:45 PST): wakes when fw3-twin, r5c2 or
+sheet3 ends with a code other than 0 or is gone, when all three have ended, or at the cap. Events `e-rc-<job>`,
+`e-dead-<job>`, `e-all` (seen files in `$P/wake-state-b`).
+
+Next step (when the probe passes):
+1. `tail -3` of `runs/7644/t1917-{fw3-twin,r5c2}.log`, `runs/7596/t1917-r5c.log`, `runs/7650/t1917-sheet3.log`;
+   `ls -t /home/smarton/fasth3/private/t1917 | head -20`.
+2. Into ROWS.md: the twin's forwards 3 and 4 with the final latent (`$P/note-fw-twin-forward3.txt`, `-forward4.txt`,
+   `fw-twin-forward<K>.txt`), the fl243 rows (r6a; `$P/r6a-*`, the note the sender posts), R3's pixel row
+   (`$P/pix-r3-half.txt`) and the sheet's third column if not in yet; the reading for fl107 (is the build the job's own
+   in half precision: device against the bar at forwards 3-4 and the final latent) and fl243.
+3. A job that failed: read its last 20 log lines and first error line; a route failure goes back to a patient
+   detached wait (no model retry loop), anything else is fixed in the driver.
+4. When R1-R4 are whole: final ROWS note(s), rows-only reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`),
+   `ttp obligation receipt o942 "<evidence>"`, `touch /home/smarton/fasth3/private/t1917/beat.stop`, hand off done
+   with the eight cells (or `cells_unrunnable` / `continue:` follow-ups). Due 14:00 PST 12-15.
