@@ -92,23 +92,6 @@ void connect_inter_domain(
 // NOTIFY_HOST, use force_disconnect_inter_domain_peer.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Use the full mesh because port discovery covers the fabric context and the marker target counts mesh devices.
-// A submesh (a mesh device with a parent, unit meshes included) throws std::runtime_error before any port changes.
-// Serialize commands on the affected ports. Cleanup returns the ports that required a forced disconnect or drain
-// confirmation for `peer_domain_id`. It disables splitting onto affected auxiliary routers. The drain excludes
-// packets already in the owner's receive relay.
-//
-// Each wave requires one count per chip. The host supplies the exit chip's count only. A retry resumes pending
-// waves. Drops after confirmation require a new wave.
-//
-// Each forced router gets its own `timeout`. A timeout throws std::runtime_error and stops the scan at that port.
-// Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws
-// std::runtime_error listing ports with missing markers.
-std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
-    const tt::tt_metal::distributed::MeshDevice& mesh_device,
-    uint32_t peer_domain_id,
-    std::chrono::milliseconds timeout = std::chrono::seconds(30));
-
 // A core that runs the inter-domain request handler, and its InterDomainExitTable.
 struct InterDomainRequestHandler {
     FabricNodeId node{MeshId{0}, 0};
@@ -141,6 +124,28 @@ void stop_inter_domain_requests(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,
     std::span<const InterDomainRequestHandler> handlers);
+
+// Use the root mesh device of all of this process's chips: port discovery covers the fabric context and the marker
+// target counts the mesh device's chips.
+// A submesh (a mesh device with a parent, unit meshes included) throws std::runtime_error before any port changes.
+// Serialize commands on the affected ports. Cleanup returns the ports that required a forced disconnect or drain
+// confirmation for `peer_domain_id`. It disables splitting onto affected auxiliary routers. The drain excludes
+// packets already in the owner's receive relay.
+//
+// Each wave requires one count per chip. The host supplies the exit chip's count only. A retry resumes pending
+// waves. Drops after confirmation require a new wave.
+//
+// Each forced router gets its own `timeout`. A timeout throws std::runtime_error and stops the scan at that port.
+// Marker waits share a separate `timeout`. Completed waves retain their recorded counts when cleanup throws
+// std::runtime_error listing ports with missing markers.
+//
+// Stops new requests toward the peer on `handlers` (stop_inter_domain_requests) before it touches a router; a handler
+// not named is not stopped.
+std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t peer_domain_id,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30),
+    std::span<const InterDomainRequestHandler> handlers = {});
 
 // Read on device with WorkerToFabricEdmSender::build_from_args.
 void append_inter_domain_connection_rt_args(

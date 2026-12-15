@@ -471,13 +471,17 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
 std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,
-    std::chrono::milliseconds timeout) {
+    std::chrono::milliseconds timeout,
+    std::span<const InterDomainRequestHandler> handlers) {
     TT_FATAL(
         mesh_device.is_parent_mesh(),
         "inter-domain: drain towards domain {} needs a root mesh device, not a submesh of {} chips; nothing was "
         "changed",
         peer_domain_id,
         mesh_device.num_devices());
+    if (!handlers.empty()) {
+        stop_inter_domain_requests(mesh_device, peer_domain_id, handlers);
+    }
     // The exit chip contributes the initial count because the host writes the whole line. Other chips must
     // contribute only after initialization.
     const auto target = static_cast<uint32_t>(mesh_device.num_devices());

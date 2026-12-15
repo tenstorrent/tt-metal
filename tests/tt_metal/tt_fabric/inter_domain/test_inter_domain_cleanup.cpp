@@ -372,7 +372,8 @@ public:
         uint32_t failed_peer,
         bool mock_markers = true,
         std::chrono::milliseconds timeout = std::chrono::seconds(30),
-        std::chrono::milliseconds marker_delay = std::chrono::milliseconds(0)) const {
+        std::chrono::milliseconds marker_delay = std::chrono::milliseconds(0),
+        bool stop_requests = false) const {
         std::vector<std::thread> mockers;
         if (mock_markers && device_of.size() > 1) {
             for (const auto& port : ports) {
@@ -383,7 +384,8 @@ public:
         std::vector<InterDomainPort> out;
         std::exception_ptr error;
         try {
-            out = force_disconnect_inter_domain_peer(*mesh, failed_peer, timeout);
+            const auto stopped = stop_requests ? handlers() : std::vector<InterDomainRequestHandler>{};
+            out = force_disconnect_inter_domain_peer(*mesh, failed_peer, timeout, stopped);
         } catch (...) {
             error = std::current_exception();
         }
@@ -596,6 +598,18 @@ std::set<std::pair<FabricNodeId, chan_id_t>> keys(const Domain& d, const std::ve
         out.emplace(d.ports[i].node, d.ports[i].eth_chan);
     }
     return out;
+}
+
+// Whether no chip's exit table holds an open exit toward the peer.
+bool exits_stopped(const Domain& d) {
+    for (const auto& [_, handler] : d.handler_of) {
+        for (const auto& entry : get_inter_domain_exit_table(*d.mesh, handler).entries) {
+            if (entry.domain_id == d.peer && inter_domain_exit_open(entry.exit)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void expect_confirmed(const Domain& d, const std::vector<size_t>& cables) {
@@ -1101,6 +1115,55 @@ TEST(InterDomain, DisconnectTimeoutNotifiesTheHost) {
     d.close();
 }
 
+// The cleanup stops new requests toward the failed domain before it forces a router: a request after it is rejected
+// and sends nothing, so the confirmed drop counts stay and the next connect is accepted.
+TEST(InterDomain, CleanupStopsNewRequests) {
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    d.connect_all(cables);
+    d.step("connected");
+    if (!d.is_failed()) {
+        d.start_senders(cable, 0, true);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the first batch never finished";
+    }
+    d.step("sent");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::PAUSE);
+    }
+    d.step("hung");
+    if (!d.is_failed()) {
+        const auto& handler = d.handler_of.at(d.mine[cable].asic);
+        EXPECT_EQ(
+            keys(d.cleanup(d.peer, true, std::chrono::seconds(30), std::chrono::milliseconds(0), true)),
+            keys(d, cables));
+        expect_confirmed(d, cables);
+        EXPECT_TRUE(exits_stopped(d)) << "the cleanup left an exit open";
+        const auto start = get_inter_domain_exit_table(*d.mesh, handler);
+        d.start_senders(cable, 1, true, {.open_exit = false});
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a rejected request did not end the run";
+        const auto t = get_inter_domain_exit_table(*d.mesh, handler);
+        EXPECT_EQ(t.accepted, start.accepted) << "a request after the cleanup was accepted";
+        EXPECT_EQ(t.rejected, start.rejected + 1);
+        expect_confirmed(d, cables);
+    }
+    d.step("cleaned");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
+        expect_confirmed(d, cables);
+    }
+    d.step("both-clean");
+    d.connect_all(cables);
+    d.step("reconnected");
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
 TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -1113,9 +1176,10 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     d.step("connected");
     if (!d.is_failed()) {
         const size_t stuck = *std::min_element(cables.begin(), cables.end());
+        d.open_exit(cables.front());
         d.set_routers({stuck}, RouterCommand::PAUSE);
         EXPECT_THAT(
-            error_of([&] { d.cleanup(d.peer, false, std::chrono::seconds(3)); }),
+            error_of([&] { d.cleanup(d.peer, false, std::chrono::seconds(3), std::chrono::milliseconds(0), true); }),
             HasSubstr(fmt::format(
                 "{} eth channel {}: forced router did not go back to DRAIN",
                 d.ports[stuck].node,
@@ -1131,6 +1195,7 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
                 EXPECT_EQ(c.marker_target, 0u) << d.ports[i].node << ": given a wave after the stuck one";
             }
         }
+        EXPECT_TRUE(exits_stopped(d)) << "the cleanup did not stop requests before it forced a router";
         // RUNNING is optional here because the pending force request takes precedence over resuming service.
         FabricCommandInterface(MetalContext::instance().get_control_plane())
             .issue_command_to_router(d.ports[stuck].node, d.ports[stuck].eth_chan, RouterCommand::RUN);
