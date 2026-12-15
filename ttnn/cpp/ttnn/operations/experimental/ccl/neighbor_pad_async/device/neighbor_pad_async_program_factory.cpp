@@ -52,21 +52,23 @@ void emplace_u32_runtime_args(KernelDescriptor& kernel, const CoreCoord& core, c
 // the padded one only, so a shape-free program keeps them (see
 // neighbor_pad_async_is_shape_free).
 struct NeighborPadLayout {
-    uint32_t num_links = 0;       // H fabric links, capped so the fabric cores
-                                  // fit the grid width
+    uint32_t num_links = 0;       // H fabric links, capped so the fabric cores fit the grid width
     uint32_t pad2_num_links = 0;  // W fabric links, capped the same way
     uint32_t num_h_fabric_cores = 0;
     uint32_t num_w_fabric_cores = 0;
-    uint32_t outer_dim_size = 1;           // product of the dims before the
-                                           // padded one
-    uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim;
-                                           // splits the work only for dim 0
-    CoreRangeSet worker_core_ranges;       // H fabric cores
+    uint32_t outer_dim_size = 1;           // product of the dims before the padded one
+    uint32_t num_sticks_per_halo_dim = 1;  // sticks per row of the padded dim; splits the work only for dim 0
+    // The H fabric cores, on row 0, that get work. Each core in core_group_1
+    // takes dims_per_core_group_1 units, and each of the others one unit fewer,
+    // dims_per_core_group_2.
+    CoreRangeSet worker_core_ranges;
     CoreRangeSet core_group_1;
     uint32_t dims_per_core_group_1 = 0;
     uint32_t dims_per_core_group_2 = 0;
-    CoreRangeSet w_fabric_core_range;
-    CoreRangeSet local_copy_cores;  // the rest of the grid
+    CoreRangeSet w_fabric_core_range;  // W fabric cores, on row 0 after the H ones
+    // The rest of the grid. These cores copy the input into the output's
+    // interior while the fabric cores exchange the halos.
+    CoreRangeSet local_copy_cores;
 };
 
 NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_attributes, const Tensor& input_tensor) {
@@ -127,8 +129,6 @@ NeighborPadLayout neighbor_pad_layout(const NeighborPadAsyncParams& operation_at
     return layout;
 }
 
-// Returns the number of dims of the padded dim's outer split that the H fabric
-// core on (core_x, 0) handles.
 uint32_t h_core_dims(const NeighborPadLayout& layout, uint32_t core_x) {
     return layout.core_group_1.contains(CoreCoord(core_x, 0)) ? layout.dims_per_core_group_1
                                                               : layout.dims_per_core_group_2;
@@ -149,17 +149,11 @@ std::pair<uint32_t, uint32_t> w_link_t_range(
 struct NeighborPadShapeValues {
     uint32_t input_halo_dim_size = 0;             // padded dim, input
     uint32_t output_halo_dim_size = 0;            // padded dim, output
-    uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the
-                                                  // padded dim, input
-    uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by
-                                                  // the W padding for 2D)
-    uint32_t t_front_pad_stick_offset = 0;        // output sticks before the
-                                                  // first input T batch
-    uint32_t mask_device_h_offset = 0;            // global index of this
-                                                  // device's first row, for
-                                                  // logical_h masking
-    uint32_t local_copy_units = 0;                // rows the local-copy cores
-                                                  // split
+    uint32_t num_sticks_per_halo_dim = 0;         // sticks per row of the padded dim, input
+    uint32_t output_num_sticks_per_halo_dim = 0;  // the same, output (wider by the W padding for 2D)
+    uint32_t t_front_pad_stick_offset = 0;        // output sticks before the first input T batch
+    uint32_t mask_device_h_offset = 0;            // global index of this device's first row, for logical_h masking
+    uint32_t local_copy_units = 0;                // rows the local-copy cores split
 };
 
 NeighborPadShapeValues neighbor_pad_shape_values(
