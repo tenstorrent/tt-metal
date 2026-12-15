@@ -905,7 +905,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
         // Load the PCH before any other force-included header emits C++ tokens.
         defines.insert(defines.begin(), {"-include", pch});
         // Warn if GCC rejects the PCH, while allowing textual fallback.
-        cflags += " -Winvalid-pch -Wno-error=invalid-pch";
+        cflags += " -Winvalid-pch -Werror=invalid-pch";
     }
 
     // Per-TU half of the structural descriptor id (STREAMING profiler only; the DRAM profiler's 16-bit
