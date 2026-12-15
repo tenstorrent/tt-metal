@@ -66,30 +66,24 @@ from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_powe
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 MODES = ("untraced", "traced")
-# Host time of one chunk forward through device synchronization, in ms, per case: (warm untraced, warm traced, long
-# untraced, long traced), run as the CI jobs run them (LOGURU_LEVEL=ERROR, one pytest process per
-# model). Each run's measurement is the fastest untraced sample and the traced replay. Galaxy 4x4: the tray-half stage
-# on the Galaxy CI hosts; K3.1 runs there in CI, GLM-5.3 has no CI leg. Galaxy 4x4 subtorus: GLM-5.3 on the GLM
-# chunked perf leg's 14 kW CI hosts; K3.1 has no CI leg, measured on a subtorus-cabled Galaxy. GLM-5.3 Galaxy 4x4 and
-# K3.1 Galaxy 4x4 subtorus: estimates scaled from one Galaxy. LoudBox: estimates from a dev LoudBox, scaled by the
-# K3.1 CI / dev LoudBox ratio per mode (1.02 untraced, 1.04 traced). Galaxy boxes' long entries with an indexer: full
-# layers dispatch from the model's cutoff, so each is the gather-only value, sourced as above, times that case and
-# mode's dispatch / gather-only time from both builds run back to back on one Galaxy.
+# Host time in ms through device synchronization for one chunk. Each tuple contains
+# warm untraced, warm traced, long untraced and long traced times, in that order.
+# Untraced uses the fastest sample. Traced uses the replay time.
 _TARGETS_MS = {
     "Galaxy": {
-        "kimi_k3_1": (2.13, 1.76, 3.82, 3.49),
-        "glm_5_3": (2.37, 1.73, 4.08, 3.44),
-        "glm_5_3-no_indexer": (1.52, 1.11, 1.52, 1.16),
+        "kimi_k3_1": (1.84, 1.61, 3.55, 3.38),
+        "glm_5_3": (1.84, 1.62, 3.36, 3.22),
+        "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (2.01, 1.80, 3.82, 3.54),
+        "kimi_k3_1": (1.91, 1.69, 3.82, 3.65),
         "glm_5_3": (2.49, 2.16, 3.97, 3.56),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
     },
     "Galaxy 4x4 subtorus": {
         "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
         "glm_5_3": (2.01, 1.71, 3.75, 3.43),
-        "glm_5_3-no_indexer": (1.32, 1.08, 1.35, 1.10),
+        "glm_5_3-no_indexer": (1.23, 0.99, 1.25, 1.02),
     },
     "LoudBox": {
         # With a populated, seeded synthetic prefix.
@@ -98,28 +92,25 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.24, 1.23, 2.16, 2.16),
     },
 }
-# Cases whose run-to-run spread on CI exceeds MARGIN[mode]: (case, box, scenario, mode) -> margin. GLM-5.3 shared layer,
-# subtorus long, untraced: the fastest of 10 measured 1.901 and 2.138 ms in two runs of the same commit's chunked perf leg.
-# GLM-5.3 full layer, subtorus: CI hosts differ by more than MARGIN (up to ~13% apart); its targets start from the mean
-# across hosts.
+# Subtorus cases with host or run variation above the default margin, keyed by
+# (case, box, scenario, mode).
 MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untraced"): 0.10} | {
     ("glm_5_3", "Galaxy 4x4 subtorus", scenario, mode): 0.08 for scenario in ("warm", "long") for mode in MODES
 }
-# Real-data cases, gated on Galaxy 8x4 (the subtorus only reports), per case and layer: (untraced, traced) at 64k and
-# 512k; 128k and 256k only report. Sourced like the case's Galaxy entries of _TARGETS_MS: 64k like warm, 512k like long.
+# Galaxy 8x4 gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
 REAL_GATED = ("64k", "512k")
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.51, 1.93, 4.75, 4.05),
-        "L42-max": (2.51, 2.02, 6.01, 5.33),
+        "L58-median": (2.03, 1.82, 4.00, 3.80),
+        "L42-max": (2.15, 1.91, 5.24, 5.07),
     },
     "glm_5_3-no_indexer": {
-        "L58-median": (1.58, 1.19, 1.69, 1.23),
-        "L42-max": (1.65, 1.23, 2.34, 1.95),
+        "L58-median": (1.47, 1.11, 1.68, 1.21),
+        "L42-max": (1.59, 1.22, 2.28, 1.93),
     },
     "kimi_k3_1": {
-        "L31-median": (2.26, 1.96, 4.52, 4.16),
-        "L11-max": (2.38, 1.99, 5.06, 4.66),
+        "L31-median": (2.04, 1.84, 4.03, 3.82),
+        "L11-max": (2.07, 1.89, 4.47, 4.26),
     },
 }
 PERF_TARGETS_MS = {

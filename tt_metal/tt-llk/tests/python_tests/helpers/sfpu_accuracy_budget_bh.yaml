@@ -1412,8 +1412,12 @@ SfpuElwmul:
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 75k lanes'}
 SfpuElwpow:
 - {output: Float16, metric: TOLERANCE, rtol: 0.15}
-- {output: Float16_b, metric: TOLERANCE, rtol: 0.15}
-- {output: Float32, metric: TOLERANCE, rtol: 0.15}
+- {output: Float16_b, metric: TOLERANCE, rtol: 0.02, note: fallback for a variant without a dest key; the looser of the two dest rows}
+- {output: Float16_b, dest: 'No', metric: TOLERANCE, rtol: 0.02, note: 'bh: 0.0167 measured, 8 variants, ~20% margin; _sfpu_binary_power_21f_'}
+- {output: Float16_b, dest: 'Yes', metric: TOLERANCE, rtol: 0.01, note: 'bh: 0.0042 measured, 9 variants; the bf16 pack of _sfpu_binary_power_f32_'}
+- {output: Float32, metric: TOLERANCE, rtol: 0.02, note: fallback for a variant without a dest key; the looser of the two dest rows}
+- {output: Float32, dest: 'No', metric: TOLERANCE, rtol: 0.02, note: 'bh: 0.0167 measured, 8 variants, ~20% margin; _sfpu_binary_power_21f_'}
+- {output: Float32, dest: 'Yes', metric: TOLERANCE, rtol: 0.001, note: 'bh: 1.2e-07 measured, 9 variants; _sfpu_binary_power_f32_'}
 SfpuElwrsub:
 - {output: Float16, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP fp16-subnormals flushed (140 unflushed), 22 variants'}
 - {output: Float16_b, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP, 28 variants / 836k lanes'}
