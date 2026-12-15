@@ -21,8 +21,8 @@ whose rings were loaded fails loudly instead of rebuilding from another position
 ``online_expert_swaps`` builds the model with movable experts and runs ``OnlineExpertSwaps`` around every chunk's
 forward: the plan from two chunks back is applied before it, and its route ledger is read and the next plan made
 after it (``expert_placement``). The warm-up builds every move program and then drops its reads and plans, so
-zero-token chunks never place experts. ``expert_replicas`` adds a spare slot per chip to every MoE layer, so the plans
-also copy hot experts into spares.
+zero-token chunks never place experts. ``expert_replicas`` adds that many spare slots per chip to every MoE layer, so
+the plans also copy hot experts into spares.
 A model without MoE layers runs no ``OnlineExpertSwaps``.
 """
 
@@ -46,7 +46,7 @@ from .runners.adapters.ergo import ErgoKvCaches
 
 
 class ErgoPrefillRuntime(TtPrefillRuntime):
-    def __init__(self, *args, online_expert_swaps: bool = True, expert_replicas: bool = True, **kwargs):
+    def __init__(self, *args, online_expert_swaps: bool = True, expert_replicas: int = 1, **kwargs):
         self.online_expert_swaps = online_expert_swaps
         self.expert_replicas = expert_replicas
         super().__init__(*args, **kwargs)

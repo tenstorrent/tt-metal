@@ -28,7 +28,7 @@ A model without MoE layers has no experts to move and builds none of this.
 
 The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, experts] on the host: token row t of
 a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
-them. ``expert_replicas`` adds one spare slot per chip to every MoE layer for such replicas (``moe.py``).
+them. ``expert_replicas`` spare slots per chip are added to every MoE layer for such replicas (``moe.py``).
 """
 
 from functools import partial
@@ -90,7 +90,7 @@ class ErgoModel:
         with_head=True,
         expert_dtype=ttnn.bfloat4_b,
         movable_experts=True,
-        expert_replicas=True,
+        expert_replicas=1,
     ):
         assert movable_experts or not expert_replicas, "expert replicas need movable experts"
         self.mesh_device = mesh_device
