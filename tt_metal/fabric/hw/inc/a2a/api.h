@@ -10,7 +10,7 @@
 
 #include <cstdint>
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
-#include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_a2a_packet_header.hpp"
 
 namespace tt::tt_fabric::a2a::experimental {
 
