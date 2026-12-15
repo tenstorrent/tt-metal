@@ -201,7 +201,7 @@ def check_roles(code):
 
 _STOCH_RND_CALL = re.compile(r"\b(?:TT_OP|TTI|TT)_SFP_STOCH_RND\s*\(")
 _LREG_NAME = re.compile(r"^(?:ckernel::)?p_sfpu::LREG(\d+)$")
-_C_INT = re.compile(r"^(0[xX][0-9a-fA-F]+|\d+)[uUlL]*$")
+_C_INT = re.compile(r"^(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)[uUlL]*$")
 _FLOAT_MOD1_NAME = re.compile(r"^(?:\w+::)*\w*FP32_TO_\w+$")
 
 

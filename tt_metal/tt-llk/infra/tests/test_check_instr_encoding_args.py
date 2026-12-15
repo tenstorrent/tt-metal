@@ -280,6 +280,8 @@ def test_forwarded_constant_is_not_checked(tmp_path, stmt):
         "TTI_SFP_STOCH_RND(0, 0, 0x9, 2, 2, 1u);",
         # not a register this check can name
         "TT_SFP_STOCH_RND(0, 0, vb, 0, 0, 1);",
+        # not a valid C literal (8 is not an octal digit): no finding, no traceback
+        "TTI_SFP_STOCH_RND(0, 0, 08, 2, 2, 1);",
     ],
 )
 def test_stoch_rnd_vb_clean(tmp_path, stmt):
