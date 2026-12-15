@@ -377,21 +377,95 @@
 </h1>
 <span class="target" id="id1"></span><dl class="py function">
 <dt class="sig sig-object py" id="ttnn.roll">
-<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">roll</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shifts</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#ttnn.roll" title="Permalink to this definition"></a>
+<span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">roll</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input_tensor</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shifts</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span> <span class="pre">or</span> <span class="pre">List[int]</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span> <span class="pre">or</span> <span class="pre">List[int]</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.roll" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Performs circular shifting of elements along the specified dimension(s).</p>
+<p>Rolls the elements of <cite>input_tensor</cite> along the given dimensions: each element moves
+<cite>shifts</cite> places along its dimension, and the elements that pass the end of the dimension come back at its start.</p>
+<p><cite>shifts</cite> and <cite>dim</cite> are both ints, or both lists of the same length that pair each shift with a dimension. A
+second form, <code class="docutils literal notranslate"><span class="pre">ttnn.roll(input_tensor,</span> <span class="pre">shifts)</span></code> with an int <cite>shifts</cite> and no <cite>dim</cite>, rolls the tensor as if
+flattened, then gives it back its shape; the input and the output must then be interleaved.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>input_tensor</strong></span><span class="tt-api-param-desc">A tensor whose elements will be rolled. A TILE layout tensor must use the standard 32x32 tile.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>shifts</strong></span><span class="tt-api-param-desc">The number of places by which elements are shifted. Can be an integer or a list of integers (one per dimension).</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>dim</strong></span><span class="tt-api-param-desc">The dimension(s) along which to roll. If shifts is a list, then dim must be a list of the same length as shifts.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input_tensor</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>shifts</strong> (<em>int</em><em> or </em><em>List</em><em>[</em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">the number of places the elements move along each dimension in <cite>dim</cite>. Negative values move them toward the start of the dimension. A value can be larger than the size of its dimension.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em><em> or </em><em>List</em><em>[</em><em>int</em><em>]</em>)</span><span class="tt-api-param-desc">the dimensions to roll. Negative values count from the last dimension.</span></p></li>
+</ul>
+</dd>
+<dt class="field-even">Keyword Arguments<span class="colon">:</span>
+</dt>
+<dd class="field-even">
+<p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output. Defaults to <cite>None</cite>, which keeps the input’s memory configuration.</span></p>
+</dd>
+<dt class="field-odd">Returns<span class="colon">:</span>
+</dt>
+<dd class="field-odd">
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the rolled tensor, with the shape, dtype and layout of <cite>input_tensor</cite>.</span></p>
+</dd>
+</dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>Supported dtypes and layouts:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, FLOAT32, INT32, UINT32</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>UINT8</p></td>
+<td><p>ROW_MAJOR</p></td>
+</tr>
+<tr class="row-even">
+<td><p>BFLOAT8_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>TILE tensors must use the standard 32x32 tile.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> tensors need <cite>dim</cite>, and each rolled dimension among the last two must have a size and a shift
+that are multiples of 32.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input values must not be NaN or -0.0 when <cite>dim</cite> is omitted or includes one of the last two dimensions.</p>
+</div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+<li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED in DRAM. The shard grid must be a single rectangular core range. When a dimension other than the last is rolled, the shard height must be at most the product of the sizes of the dimensions from the rolled one through the second-to-last.</p></li>
 </ul>
 </dd>
 </dl>
+<div class="admonition-example admonition">
+<p class="admonition-title">Example</p>
+<div class="highlight-python notranslate">
+<div class="highlight"><pre><span></span><span class="c1"># Create a 2x4 tensor holding 0 to 7</span>
+<span class="n">input_tensor</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+
+<span class="c1"># Roll the last dimension by one place</span>
+<span class="n">output</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">roll</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Rolled tensor: </span><span class="si">{</span><span class="n">ttnn</span><span class="o">.</span><span class="n">to_torch</span><span class="p">(</span><span class="n">output</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># [[3.0, 0.0, 1.0, 2.0], [7.0, 4.0, 5.0, 6.0]]</span>
+
+<span class="c1"># Roll two dimensions at once</span>
+<span class="n">output</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">roll</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">])</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Rolled tensor: </span><span class="si">{</span><span class="n">ttnn</span><span class="o">.</span><span class="n">to_torch</span><span class="p">(</span><span class="n">output</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># [[5.0, 6.0, 7.0, 4.0], [1.0, 2.0, 3.0, 0.0]]</span>
+
+<span class="c1"># Without a dimension, roll the flattened tensor and keep the shape</span>
+<span class="n">output</span> <span class="o">=</span> <span class="n">ttnn</span><span class="o">.</span><span class="n">roll</span><span class="p">(</span><span class="n">input_tensor</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Rolled tensor: </span><span class="si">{</span><span class="n">ttnn</span><span class="o">.</span><span class="n">to_torch</span><span class="p">(</span><span class="n">output</span><span class="p">)</span><span class="o">.</span><span class="n">tolist</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># [[5.0, 6.0, 7.0, 0.0], [1.0, 2.0, 3.0, 4.0]]</span>
+<span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Rolled tensor shape: </span><span class="si">{</span><span class="n">output</span><span class="o">.</span><span class="n">shape</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>  <span class="c1"># Shape([2, 4])</span>
+</pre></div>
+</div>
+</div>
 </dd>
 </dl>
 

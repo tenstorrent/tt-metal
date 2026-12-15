@@ -424,12 +424,12 @@
 <td><p>ROW_MAJOR</p></td>
 </tr>
 <tr class="row-even">
-<td><p>BFLOAT8_B</p></td>
+<td><p>BFLOAT8_B, BFLOAT4_B</p></td>
 <td><p>TILE</p></td>
 </tr>
 </tbody>
 </table>
-<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> is supported for interleaved tensors of rank 4 or less.</p>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> and <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> are supported for interleaved and sharded tensors of rank 4 or less.</p>
 <p>On Quasar, the input can also be an MX tensor (one of <code class="docutils literal notranslate"><span class="pre">ttnn.MX_DTYPES</span></code>) in TILE layout. MX tensors are
 supported for any rank. Swapping N and C of a rank-4 tensor, and the identity permutation, run natively.
 Every other permutation, including rank &gt; 4, requires interleaved input and output (sharded MX tensors are
@@ -445,6 +445,7 @@ can come out as <code class="docutils literal notranslate"><span class="pre">0.0
 <li><p>Interleaved: DRAM and L1</p></li>
 <li><p>Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED input and output; DRAM-sharded input is also accepted</p></li>
 <li><p>A sharded ROW_MAJOR output, including one whose shard spec the op derives, must have a shard width, in bytes, that is a multiple of the L1 alignment</p></li>
+<li><p>With an L1-sharded <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> or <code class="docutils literal notranslate"><span class="pre">BFLOAT4_B</span></code> input, a permute that keeps dim 0 runs as transposes, and the HC transpose converts to <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> and back on the sharded tensor. That conversion back fails when the tensor has a last dim that is not a multiple of 16 and more than one 2D slice, e.g. <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">2,</span> <span class="pre">1,</span> <span class="pre">3)</span></code> and <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">2,</span> <span class="pre">3,</span> <span class="pre">1)</span></code> on a <code class="docutils literal notranslate"><span class="pre">[4,</span> <span class="pre">1,</span> <span class="pre">64,</span> <span class="pre">50]</span></code> input with the default output; <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">2,</span> <span class="pre">1,</span> <span class="pre">3)</span></code> works with an interleaved output</p></li>
 </ul>
 </dd>
 </dl>

@@ -389,7 +389,7 @@ A second overload takes both a logical and a padded shape: <code class="docutils
 <ul class="simple">
 <li><p>the last dimension does not change</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">memory_config</span></code>, if given, matches the input in being sharded or interleaved and in DRAM or L1 placement</p></li>
-<li><p>for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape</p></li>
+<li><p>for TILE layout, the second-to-last dimension does not change, or it is a multiple of 32 in both the input and the new shape and the input is not padded past the next multiple of 32 in either of its last two dimensions, as <code class="docutils literal notranslate"><span class="pre">ttnn.tilize_with_val_padding</span></code> can give</p></li>
 </ul>
 </dd>
 </dl>

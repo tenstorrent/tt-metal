@@ -2213,7 +2213,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.roll.html#ttnn.roll" title="ttnn.roll"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.roll</span></code></a></p>
-<p class="tt-api-card-desc">Performs circular shifting of elements along the specified dimension(s).</p>
+<p class="tt-api-card-desc">Rolls the elements of <cite>input_tensor</cite> along the given dimensions: each element moves <cite>shifts</cite> places along its dimension, and the elements that pass the end of the dimension come back at its start.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.scatter.html#ttnn.scatter" title="ttnn.scatter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.scatter</span></code></a></p>
@@ -2261,7 +2261,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.tilize_with_zero_padding.html#ttnn.tilize_with_zero_padding" title="ttnn.tilize_with_zero_padding"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.tilize_with_zero_padding</span></code></a></p>
-<p class="tt-api-card-desc">Changes data layout of input tensor to TILE.</p>
+<p class="tt-api-card-desc">Changes the layout of the input tensor from ROW_MAJOR to TILE, padding its last two dimensions with zeros up to multiples of 32.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.transpose.html#ttnn.transpose" title="ttnn.transpose"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.transpose</span></code></a></p>
@@ -2285,7 +2285,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.view.html#ttnn.view" title="ttnn.view"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.view</span></code></a></p>
-<p class="tt-api-card-desc">This is a 0 cost view operation that returns the same tensor that was passed to it but with a new shape</p>
+<p class="tt-api-card-desc">Returns a tensor with a new shape that shares the input tensor's device buffer, without copying or moving data.</p>
 </div>
 </div>
 </section>
