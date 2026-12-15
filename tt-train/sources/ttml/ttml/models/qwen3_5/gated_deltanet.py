@@ -7,7 +7,8 @@
 in_proj_qkv -> causal depthwise conv + SiLU (``ttml.ops.conv.qkv_causal_conv1d_silu``) -> L2-normalised q, k
 (``ttml.ops.rmsnorm.rmsnorm`` per head with gamma 1/sqrt(K) and eps/K, which is x / sqrt(sum(x^2) + eps)) ->
 ``ttml.ops.chunk_gated_delta_rule`` with gate g = -exp(A_log) * softplus(a + dt_bias) and beta = sigmoid(b) ->
-per-head gated RMSNorm with z (``ttml.ops.rmsnorm.gated_rmsnorm``) -> out_proj.
+per-head gated RMSNorm with z (``ttml.ops.rmsnorm.gated_rmsnorm``) -> out_proj. b and a come from one projection,
+``in_proj_ba`` = [HF in_proj_b | HF in_proj_a].
 """
 
 from __future__ import annotations
@@ -45,8 +46,7 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
 
         self.in_proj_qkv = _linear(h, conv_dim)
         self.in_proj_z = _linear(h, self.value_dim)
-        self.in_proj_b = _linear(h, self.num_v_heads)
-        self.in_proj_a = _linear(h, self.num_v_heads)
+        self.in_proj_ba = _linear(h, 2 * self.num_v_heads)  # [b | a]: one read of the hidden state for both
         self.out_proj = _linear(self.value_dim, h)
         # Depthwise conv taps: tap_j multiplies x[t - 3 + j] (= HF conv1d.weight[:, 0, j]).
         self.conv_tap0 = Parameter(ttml.init.zeros()((1, 1, 1, conv_dim)))
@@ -107,8 +107,10 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
         if conv_keep is not None:
             qkv = ttml.ops.binary.mul(qkv, conv_keep)
         z = self.in_proj_z(hidden_states)
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        ba = self.in_proj_ba(hidden_states)
+        hv = self.num_v_heads
+        b = ttml.ops.reshape.slice(ba, 3, 0, hv)
+        a = ttml.ops.reshape.slice(ba, 3, hv, 2 * hv)
 
         q, k, v = ttml.ops.conv.qkv_causal_conv1d_silu(
             qkv,

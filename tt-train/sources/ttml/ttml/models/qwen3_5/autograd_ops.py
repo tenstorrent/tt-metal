@@ -2,22 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Autograd ops Qwen3.5 needs that ttml does not ship.
-
-Slice/concat/split/sigmoid are reused from the DeepSeek port. The two new ops are
-the Gated DeltaNet decay gate and a last-dim L2 norm (both match HF Qwen3.5).
+"""Autograd ops Qwen3.5 needs that ttml does not ship: the Gated DeltaNet decay gate and an fp32 sigmoid for its
+beta (both match HF Qwen3.5).
 """
 
 from __future__ import annotations
 
 import ttml
 import ttnn
-from ttml.models.deepseek.autograd_ops import autograd_concat, autograd_sigmoid, autograd_split
 
 __all__ = [
-    "autograd_concat",
-    "autograd_sigmoid",
-    "autograd_split",
     "deltanet_decay",
     "sigmoid_fp32",
 ]

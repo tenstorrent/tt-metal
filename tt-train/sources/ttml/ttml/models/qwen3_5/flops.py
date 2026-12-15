@@ -26,7 +26,7 @@ def calculate_flops_per_token(config, seq_len: int) -> int:
     # Gated attention: q_proj is twice q_out wide (queries and their output gate), plus q_norm / k_norm.
     attention_params = h * 2 * q_out + 2 * h * kv_out + q_out * h + 2 * head_dim
 
-    # Gated DeltaNet: in_proj_qkv / z / b / a, out_proj, 4 conv taps, A_log, dt_bias, gated-norm weight.
+    # Gated DeltaNet: in_proj_qkv / z / ba, out_proj, 4 conv taps, A_log, dt_bias, gated-norm weight.
     k_dim = config.linear_num_key_heads * config.linear_key_head_dim
     v_dim = config.linear_num_value_heads * config.linear_value_head_dim
     conv_dim = 2 * k_dim + v_dim

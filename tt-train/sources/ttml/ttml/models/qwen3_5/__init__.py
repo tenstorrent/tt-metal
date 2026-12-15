@@ -29,7 +29,6 @@ from ttml.models.qwen3 import Qwen3RopeScalingConfig
 from ttml.models.qwen3.transformer import Qwen3RMSNorm
 from ttml.modules import AbstractModuleBase, Embedding, LinearLayer, ModuleList
 
-from .attention import Qwen3_5GatedAttention
 from .flops import calculate_flops_per_token
 from .gated_deltanet import Qwen3_5GatedDeltaNet
 from .transformer import Qwen3_5Block
@@ -48,6 +47,7 @@ class Qwen3_5Config:
     num_key_value_heads: int = 4
     head_dim: int = 256
     rotary_dim: int = 64
+    attention_bias: bool = False
     linear_num_key_heads: int = 16
     linear_num_value_heads: int = 32
     linear_key_head_dim: int = 128
@@ -116,6 +116,7 @@ def create_qwen3_5_config_from_hf(
         num_key_value_heads=get("num_key_value_heads"),
         head_dim=head_dim,
         rotary_dim=rotary_dim,
+        attention_bias=get("attention_bias", False),
         linear_num_key_heads=get("linear_num_key_heads"),
         linear_num_value_heads=get("linear_num_value_heads"),
         linear_key_head_dim=get("linear_key_head_dim"),
@@ -151,7 +152,9 @@ class Qwen3_5(AbstractModuleBase):
         if config.weight_tying == WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
 
-        rope_params = build_rope_params_from_config(config, config.rotary_dim)
+        rope_params = build_rope_params_from_config(
+            config, config.head_dim
+        )  # RoPE on the first config.rotary_dim channels
         self.blocks = ModuleList([Qwen3_5Block(config, i, rope_params) for i in range(config.num_hidden_layers)])
         self.ln_fc = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -271,7 +274,6 @@ __all__ = [
     "Qwen3_5",
     "Qwen3_5Block",
     "Qwen3_5Config",
-    "Qwen3_5GatedAttention",
     "Qwen3_5GatedDeltaNet",
     "calculate_flops_per_token",
     "create_qwen3_5_config_from_hf",

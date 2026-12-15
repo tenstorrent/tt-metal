@@ -10,6 +10,8 @@ Key differences from Llama's GroupedQueryAttention:
   - Explicit head_dim that can differ from hidden_size / num_heads
     (e.g. Qwen3-0.6B: hidden=1024, heads=16, head_dim=128)
   - Optional attention bias on all projections
+  - Optional sigmoid output gate (``output_gate``, Qwen3.5's gated attention): q_proj also produces a gate per query
+    channel, laid out ``[all queries | all gates]``, and the output is sdpa * sigmoid(gate)
 """
 
 from __future__ import annotations
@@ -34,9 +36,16 @@ class _QKNorm(AbstractModuleBase):
 
 
 class Qwen3Attention(AbstractModuleBase):
-    def __init__(self, config, layer_idx: int, rope_params: ttml.ops.rope.RotaryEmbeddingParams) -> None:
+    def __init__(
+        self,
+        config,
+        layer_idx: int,
+        rope_params: ttml.ops.rope.RotaryEmbeddingParams,
+        output_gate: bool = False,
+    ) -> None:
         super().__init__()
         self.layer_idx = layer_idx
+        self.output_gate = output_gate
         self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -48,7 +57,7 @@ class Qwen3Attention(AbstractModuleBase):
 
         self.q_proj = LinearLayer(
             self.hidden_size,
-            q_out,
+            2 * q_out if output_gate else q_out,
             config.attention_bias,
             weight_init=ttml.init.normal(0.0, 0.02),
             bias_init=ttml.init.zeros(),
@@ -85,6 +94,11 @@ class Qwen3Attention(AbstractModuleBase):
         rope_positions: Optional[ttml.ops.rope.RotaryEmbeddingPositions] = None,
     ):
         q = self.q_proj(hidden_states)
+        gate = None
+        if self.output_gate:
+            q_out = self.num_heads * self.head_dim
+            gate = ttml.ops.multi_head_utils.split_heads(ttml.ops.reshape.slice(q, 3, q_out, 2 * q_out), self.num_heads)
+            q = ttml.ops.reshape.slice(q, 3, 0, q_out)
         # Single fused KV matmul produces the [K | V] tensor directly
         kvs = self.kv_proj(hidden_states)
 
@@ -106,7 +120,7 @@ class Qwen3Attention(AbstractModuleBase):
         if past_key_values is not None:
             key_heads, value_heads = past_key_values.update(self.layer_idx, key_heads, value_heads)
 
-        attn = scaled_dot_product_attention_auto(query_heads, key_heads, value_heads, attention_mask)
+        attn = scaled_dot_product_attention_auto(query_heads, key_heads, value_heads, attention_mask, gate)
 
         attn_output = ttml.ops.multi_head_utils.heads_fusion(attn)
         return self.o_proj(attn_output)

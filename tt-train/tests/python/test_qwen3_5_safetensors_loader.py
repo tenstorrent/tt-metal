@@ -9,31 +9,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from ttml.models.qwen3_5.safetensors_loader import (
-    _deinterleave_rotary_rows,
-    _interleave_rotary_rows,
-    _regroup_q_gate,
-)
+from ttml.common.utils import permute_proj_rows, unpermute_proj_rows
+from ttml.models.qwen3_5.safetensors_loader import _regroup_q_gate
 
 HEADS, HEAD_DIM, ROTARY, HIDDEN = 3, 16, 8, 5
 
 
-def test_rotary_interleave_reorders_only_the_rotated_rows():
-    rows = np.arange(HEADS * HEAD_DIM, dtype=np.float32)
-    out = _interleave_rotary_rows(rows, HEADS, HEAD_DIM, ROTARY).reshape(HEADS, HEAD_DIM)
-    half = ROTARY // 2
-    for h in range(HEADS):
-        base = h * HEAD_DIM
-        expected_rot = [base + j for pair in zip(range(half), range(half, ROTARY)) for j in pair]
-        np.testing.assert_array_equal(out[h, :ROTARY], expected_rot)  # [0, r/2, 1, r/2+1, ...]
-        np.testing.assert_array_equal(out[h, ROTARY:], base + np.arange(ROTARY, HEAD_DIM))  # untouched
-
-
+@pytest.mark.parametrize("rotary_dim", [None, ROTARY], ids=["full", "partial"])
 @pytest.mark.parametrize("shape", [(HEADS * HEAD_DIM,), (HEADS * HEAD_DIM, HIDDEN)], ids=["norm-1d", "proj-2d"])
-def test_rotary_interleave_round_trips(shape):
+def test_permute_proj_rows_inverts_unpermute(shape, rotary_dim):
     w = np.random.default_rng(0).standard_normal(shape).astype(np.float32)
-    back = _deinterleave_rotary_rows(_interleave_rotary_rows(w, HEADS, HEAD_DIM, ROTARY), HEADS, HEAD_DIM, ROTARY)
-    np.testing.assert_array_equal(back, w)
+    moved = unpermute_proj_rows(w, HEADS, rotary_dim)
+    assert not np.array_equal(moved, w)
+    np.testing.assert_array_equal(permute_proj_rows(moved, HEADS, rotary_dim), w)
 
 
 def test_q_gate_regroup_splits_per_head_interleave():

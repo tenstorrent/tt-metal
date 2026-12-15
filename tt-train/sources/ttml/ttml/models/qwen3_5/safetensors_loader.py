@@ -4,11 +4,11 @@
 
 """Load an HF Qwen3.5 checkpoint (``model.language_model.*``) into ``ttml.models.qwen3_5.Qwen3_5``.
 
-Vision (``model.visual.*``) and MTP (``mtp.*``) tensors are skipped. Transforms applied (see transformer.py, attention.py and gated_deltanet.py):
+Vision (``model.visual.*``) and MTP (``mtp.*``) tensors are skipped. Transforms applied (see transformer.py and gated_deltanet.py):
   * zero-centered RMSNorm weights -> 1 + w (input/post-attention/final norms, q_norm, k_norm);
   * q_proj rows: per-head [query | gate] -> [all queries | all gates];
   * q/k rows and q_norm/k_norm: first ``rotary_dim`` dims of each head from half-split to interleaved pairs;
-  * k_proj and v_proj fused into kv_proj = [K | V];
+  * k_proj and v_proj fused into kv_proj = [K | V], linear_attn in_proj_b and in_proj_a into in_proj_ba = [b | a];
   * conv1d.weight [C, 1, 4] -> four taps [C];
   * linear_attn.norm.weight -> norm_weight (plain weight, no +1).
 """
@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 import ttml
-from ttml.common.utils import resolve_padded_load_shape
+from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 from ttml.models import WeightTyingType
 from ttml.sharding import Sharding
 
@@ -43,16 +43,6 @@ def resolve_checkpoint_dir(model) -> Path:
     from huggingface_hub import snapshot_download
 
     return Path(snapshot_download(str(model), allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja"]))
-
-
-def _interleave_rotary_rows(w: np.ndarray, n_heads: int, head_dim: int, rotary_dim: int) -> np.ndarray:
-    """Per head, reorder the first rotary_dim rows [0..r/2-1, r/2..r-1] -> [0, r/2, 1, r/2+1, ...]."""
-    tail = w.shape[1:]
-    v = w.reshape(n_heads, head_dim, *tail).copy()
-    rot = v[:, :rotary_dim]
-    half = rotary_dim // 2
-    v[:, :rotary_dim] = rot.reshape(n_heads, 2, half, *tail).swapaxes(1, 2).reshape(n_heads, rotary_dim, *tail)
-    return v.reshape(w.shape)
 
 
 def _regroup_q_gate(w: np.ndarray, n_heads: int, head_dim: int) -> np.ndarray:
@@ -154,7 +144,7 @@ def load_from_safetensors(model, safetensors_path, config) -> None:
         raise KeyError("checkpoint has no lm_head.weight but the config is untied")
     put(f"{root}/ln_fc/weight", hf.pop(_PREFIX + "norm.weight") + 1.0)
 
-    staged_kv: dict[int, dict[str, np.ndarray]] = {}
+    staged: dict[tuple[int, str], dict[str, np.ndarray]] = {}  # fused projections, built once both halves are read
     for hf_name in hf.keys():
         m = _LAYER_RE.match(hf_name)
         if m is None:
@@ -166,14 +156,16 @@ def load_from_safetensors(model, safetensors_path, config) -> None:
         if rest in _ZERO_CENTERED:
             arr = arr + 1.0
             if rest.startswith("self_attn."):
-                arr = _interleave_rotary_rows(arr, 1, D, R)
+                arr = unpermute_proj_rows(arr, 1, R)
             put(f"{base}/{rest.replace('.', '/')}", arr)
         elif rest == "self_attn.q_proj.weight":
             q_gate = _regroup_q_gate(arr, H, D)
             q, gate = q_gate[: H * D], q_gate[H * D :]
-            put(f"{base}/self_attn/q_proj/weight", np.concatenate([_interleave_rotary_rows(q, H, D, R), gate]))
+            put(f"{base}/self_attn/q_proj/weight", np.concatenate([unpermute_proj_rows(q, H, R), gate]))
         elif rest in ("self_attn.k_proj.weight", "self_attn.v_proj.weight"):
-            staged_kv.setdefault(i, {})[rest.split(".")[1]] = arr
+            staged.setdefault((i, "kv"), {})[rest.split(".")[1]] = arr
+        elif rest in ("linear_attn.in_proj_b.weight", "linear_attn.in_proj_a.weight"):
+            staged.setdefault((i, "ba"), {})[rest.split(".")[1]] = arr
         elif rest == "linear_attn.conv1d.weight":
             for j in range(arr.shape[-1]):
                 put(f"{base}/linear_attn/conv_tap{j}", arr[:, 0, j])
@@ -184,9 +176,12 @@ def load_from_safetensors(model, safetensors_path, config) -> None:
         else:
             put(f"{base}/{rest.replace('.', '/')}", arr)
 
-    for i, kv in staged_kv.items():
-        k = _interleave_rotary_rows(kv["k_proj"], KVH, D, R)
-        put(f"{root}/blocks/{i}/self_attn/kv_proj/weight", np.concatenate([k, kv["v_proj"]]))
+    for (i, kind), w in staged.items():
+        if kind == "kv":
+            k = unpermute_proj_rows(w["k_proj"], KVH, R)
+            put(f"{root}/blocks/{i}/self_attn/kv_proj/weight", np.concatenate([k, w["v_proj"]]))
+        else:
+            put(f"{root}/blocks/{i}/linear_attn/in_proj_ba/weight", np.concatenate([w["in_proj_b"], w["in_proj_a"]]))
 
     missing = [n for n in parameters if n not in loaded]
     if tied:
@@ -198,16 +193,6 @@ def load_from_safetensors(model, safetensors_path, config) -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 # Export: the inverse of load_from_safetensors, gathering FSDP-sharded parameters back to full host arrays.
 # ---------------------------------------------------------------------------------------------------------------------
-
-
-def _deinterleave_rotary_rows(w: np.ndarray, n_heads: int, head_dim: int, rotary_dim: int) -> np.ndarray:
-    """Inverse of _interleave_rotary_rows: interleaved pairs -> HF half-split layout."""
-    tail = w.shape[1:]
-    v = w.reshape(n_heads, head_dim, *tail).copy()
-    rot = v[:, :rotary_dim]
-    half = rotary_dim // 2
-    v[:, :rotary_dim] = rot.reshape(n_heads, half, 2, *tail).swapaxes(1, 2).reshape(n_heads, rotary_dim, *tail)
-    return v.reshape(w.shape)
 
 
 def _gather(param) -> np.ndarray:
@@ -252,20 +237,24 @@ def hf_text_tensors(model, config, *, gradients: bool = False):
             for norm in ("q_norm", "k_norm"):
                 yield (
                     p + f"self_attn.{norm}.weight",
-                    _deinterleave_rotary_rows(get(f"{a}/{norm}/weight") - offset, 1, D, R),
+                    permute_proj_rows(get(f"{a}/{norm}/weight") - offset, 1, R),
                 )
             qg = get(f"{a}/q_proj/weight")
-            q = _deinterleave_rotary_rows(qg[: H * D], H, D, R).reshape(H, 1, D, hid)
+            q = permute_proj_rows(qg[: H * D], H, R).reshape(H, 1, D, hid)
             gate = qg[H * D :].reshape(H, 1, D, hid)
             yield (p + "self_attn.q_proj.weight", np.concatenate([q, gate], axis=1).reshape(2 * H * D, hid))
             kv = get(f"{a}/kv_proj/weight")
-            yield (p + "self_attn.k_proj.weight", _deinterleave_rotary_rows(kv[: KVH * D], KVH, D, R))
+            yield (p + "self_attn.k_proj.weight", permute_proj_rows(kv[: KVH * D], KVH, R))
             yield (p + "self_attn.v_proj.weight", kv[KVH * D :])
             yield (p + "self_attn.o_proj.weight", get(f"{a}/o_proj/weight"))
         else:
             la = f"{b}/linear_attn"
-            for proj in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+            for proj in ("in_proj_qkv", "in_proj_z", "out_proj"):
                 yield (p + f"linear_attn.{proj}.weight", get(f"{la}/{proj}/weight"))
+            ba = get(f"{la}/in_proj_ba/weight")
+            hv = config.linear_num_value_heads
+            yield (p + "linear_attn.in_proj_b.weight", ba[:hv])
+            yield (p + "linear_attn.in_proj_a.weight", ba[hv:])
             taps = [get(f"{la}/conv_tap{j}") for j in range(config.linear_conv_kernel_dim)]
             yield (p + "linear_attn.conv1d.weight", np.stack(taps, axis=-1)[:, None, :])
             yield (p + "linear_attn.norm.weight", get(f"{la}/norm_weight"))
