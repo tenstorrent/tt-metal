@@ -1,0 +1,13 @@
+The fix of the voice-reference hang is on ltx-rt since 16:56 PST 12-14 (earlier than the 17:10 PST I gave you): commit 5b8e5dee0004, https://github.com/tenstorrent/tt-metal/commit/5b8e5dee0004, directly on top of 03e000630779. One commit so far; the second (the preset's default) is not landed and I tell you when it is.
+
+What it changes for you: nothing by default. The 4x8 preset keeps the voice encoder's time split off, as since c1386094baad, and with the split off the changed code is not entered. Only models/tt_dit/layers/audio_ops.py and a new host test are touched.
+
+What it fixes: with the split on (MINIMAX_H3_AUDIO_T_SHARD=1) the encoder sent a halo row of 8192 B as one fabric packet (payload 4352 B) and the device stalled on the first new voice after a whole clip. The row now goes in pieces that fit.
+
+Rows (yyz2-d30u08 through the broker, LightX2V, voice + two pictures, 10 s, 5 steps, split on by key):
+- before the rebase, head 95f258fedcf1, job 382: 18 of 18 clips, 501 s; 95 clips at 18 places equal to the split-off clips in every frame and sound sample.
+- exact landed head, job 391: 18 of 18 clips, 13 encodes of a new voice, no stall, 422 s (line fabric set).
+- one more job on the landed head on your device set of today (ring, 4352 B, l1_small 32768, 640 MiB), split off against on, is queued; its row follows.
+
+Do not turn the key on in serving yet: wait for that row and for the coordinator's word on the serve line (it stays at 03e000630779 until then).
+[Authored by AI]

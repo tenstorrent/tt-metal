@@ -1,0 +1,9 @@
+Question: may Flash take the voice encoder's time split once the fix below is on ltx-rt? Your condition (note aeee52ee9f426306: keep the Flash split off until the matched Flash clip is byte-equal) is met by this row: the matched Flash clip is equal in every frame and every sound sample on the base tree, on the fix with the split off and on the fix with the split on (yyz2-d30u08 broker jobs 367, 378, 380). Nothing in this push turns the split on for Flash or for any model; if you say yes, the Flash change follows as its own small commit, told to you first.
+
+Tell-first, FastH3 task 1891: I push to ltx-rt now (about 17:00 PST 12-14; expected on the branch by about 17:45 PST).
+- Commit 5b8e5dee0004 on top of 03e000630779: "tt_dit audio: send a halo row wider than a fabric packet in pieces". Same diff as the head 95f258fedcf1 I told you about, rebased only.
+- Files: models/tt_dit/layers/audio_ops.py (+39) and a new test models/tt_dit/tests/unit/test_audio_halo_row_split.py (+111). The shared base pipeline file, the Flash pipeline file and its test are not touched.
+- What it does: with the voice encoder's time split on (MINIMAX_H3_AUDIO_T_SHARD=1), a halo row of 8192 B was sent as one fabric packet (payload 4352 B) and the device stalled; the row now goes in pieces that fit and is joined again. With the split off (the 4x8 preset's value since c1386094baad) the code path is not entered.
+- Rows: before the rebase, job 382: 18 of 18 clips with the split on, 95 clips equal to split off in every frame and sample. On the exact head, job 391: 18 of 18 clips with the split on, no stall, 422 s.
+- Default: unchanged, the split stays off by preset.
+[Authored by AI]

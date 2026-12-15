@@ -1158,3 +1158,41 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
 - Then: an update on the tell-first thread to ltx-rt-mac (`--reply e507442db34a726d`), `ttp push --detach --land` from
   tmp/land, the landed note, the serving project (`--reply 7879e336769ab439`), ltx-rt-mac (`--reply aeee52ee9f426306`),
   serve file line 1, box hours (p1r2 501 s, p1r3), `ttp obligation receipt o932`.
+
+## Run 7555, state at 17:00 PST 12-14 (after the landing) — READ THIS ONE FIRST
+
+- LANDED: 5b8e5dee0004c7c90f9bd250b177716c92866490 on ltx-rt since about 16:56 PST 12-14 (03e000630779..5b8e5dee0004,
+  by `ttp push` from tmp/land; marker tt-project/state/pushes/t1891-20261215-005345-1553468.json, status pushed; the
+  push's checks 965 passed, 3 skipped; `ttp checks` before it: 4 passed; ponytail.json of run 7555: pass on that head).
+  The 4x8 preset keeps the split OFF (c1386094baad); `MINIMAX_H3_AUDIO_T_SHARD=1` turns it on.
+- Proof rows: p1r2 (broker job 382, head 95f258fedcf1) rc 0, 501 s, 18 of 18, equal to split off in every frame and
+  sample. p1r3 (broker job 391, the exact landed head, split on by key, line set) rc "0 422": 18 of 18 clips, 17
+  timed, no bad clip, no device timeout, 13 new-voice encodes 0.006-0.119 s, 14.39-14.52 s a clip. An 18-clip job
+  gives NO voice-row hashes (only `try` rows of the f5 form do): p1r3 did not check them, and its clip bytes differ
+  from p1r2 by design (base moved). The same-head off/on comparison is job s1 below.
+- 16:45 PST update (turn 7553.4), five items: (1) rebase, tests, one job, tell-first, land: done. (2) serve line: move
+  /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt line 1 to the landed commit only if a job on the exact landed
+  head held the LightX2V voice + first + last cell on serving's set (ring, 4352 B, l1_small 32768, 640 MiB); write a
+  note starting `ROWS serve line:` either way. (3) Flash row and question are in the tell-first note; do not wait and
+  do not turn the split on for Flash here (follow-up 22285). (4) times note `ROWS hang fix, times:` written (landed
+  16:56 PST, promised 17:45). (5) each commit to the serving project the minute it lands: first one done.
+- Notes sent: ltx-rt-mac tell-first + Flash 972f6c7eb9898fa7; serving 42e51e8fe2605bb6 (reply to 7879e336769ab439;
+  says: default unchanged, do not turn the key on in serving yet, s1's row follows); ltx-rt-mac landed
+  5c12311d99a38a3f; plain notes `landed: 5b8e5dee0004 ...` and `ROWS hang fix, times: ...` (recording not verified:
+  `ttp task FastH3 show 1891 | grep -c "landed:"`); progress key t1891-land; o932 progress 16:53 PST.
+- Box hours added: yyz2-d30u08 1891 501 (job 382) and 422 (job 391). s1's are still to add.
+- Order o944 (user msg 6127, ErosMax fast aliasing): does not touch this task; nothing changed for it.
+- Job s1 = broker job 398 on yyz2-d30u08 (sent 16:55 PST behind jobs 372, 373, 376 of other owners): exact landed
+  head, ring set (mesh serving), task 1916's voice + first + last cell (lx, seed 42), arms `lazy,lazys,first`
+  (lazys/firsts = key =1). Scripts: tt-project/t1891/mks1.sh (makes $L/t1891/bin/job1891s.sh and drive1908s.py from
+  task 1916's, read only there), chains1.sh. Chain `t1891-s1`: log and rc in tt-project/state/runs/7555/t1891-s1.{log,rc};
+  wait: `ttp detach --check .../runs/7555/t1891-s1.rc`. Box: $L/t1891/rc/s1, $L/t1891/out/s1/rows.jsonl, job.log.
+  Expected: every arm's clip row sha cb3e5994dbb07653 and sound_sha 6de36759eb4e705f; arm lazys' pipeline row
+  audio_t_shard true, shard_key "1". Arm `first` starts only with 250 s left (not started = a clean end).
+- NEXT: read s1 -> note `ROWS serve line:` (move line 1 by rename of a temp file only if a split-off ring arm gave the
+  two hashes; else leave 03e000630779 and say so) -> s1's row to serving (`ttp note --reply 7879e336769ab439`) -> box
+  hours -> `ttp obligation receipt o932` -> result.json (no_push naming 5b8e5dee0004; followups: the default-on
+  commit tmp/land2 bc8cee8b9d9e, branch ...-light-land2, 11 host tests, NOT landed since it would turn the split on
+  for Flash too; the #1916 comment/naming fix at pipeline_minimax_h3.py:5396 and transformer_block TILE_SIZE vs
+  WRITE_SLOTS, needs a tell-first note). If s1 hung with the fix in: stop, send nothing, write what the broker
+  shows, no reset, hand off.
