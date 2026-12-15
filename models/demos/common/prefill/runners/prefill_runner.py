@@ -1642,8 +1642,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         f"(ranks {disagreeing} differ from rank 0). This rank ({rank}) has {fingerprint}. "
         f"Each rank prints its own values above — compare PREFILL_MODEL first. "
         f"Fix: pin PREFILL_MODEL (and any other PREFILL_* the run depends on) in the rank binding's "
-        f"global_env, which tt-run applies to EVERY rank. Exporting PREFILL_MANIFEST in the shell only "
-        f"reaches rank 0."
+        f"global_env, which tt-run applies to EVERY rank. Passing it through --mpi-args -x only reaches rank 0."
     )
 
 

@@ -87,9 +87,9 @@ Replace `ens5f0np0` with the interface `recover.sh` reported. `ttrun` writes its
 phase-1 discovery cache to `./generated/ttrun` under the launch directory, so
 run it somewhere writable.
 
-`PREFILL_MANIFEST` must be exported inside the `bash -lc` string. Passed through
-`--mpi-args -x` it reaches only the local rank, and the other ranks fall back to
-defaults — which shows up much later as a D2D chunk plan mismatch.
+Export `PREFILL_MANIFEST` in the launching shell or inside the `bash -lc` string; both
+reach every rank. Passed through `--mpi-args -x` it reaches only the local rank, and the
+other ranks fall back to defaults — which shows up much later as a D2D chunk plan mismatch.
 
 ## 3b. GLM-5.3 from a static rank binding
 
@@ -164,10 +164,9 @@ global_env:
   PREFILL_MIGRATION_DEVICE_MAP_PATH: "/tmp/glm53_device_map"
 ```
 
-`global_env` is the only route that reaches every rank. `ttrun` forwards only
-`TT_*`, `TTNN_*` and a few other prefixes from the launching shell
-(`ENV_PASSTHROUGH_PREFIXES` in `ttrun.py`), so a `PREFILL_*` export reaches
-rank 0 only, and so does `--mpi-args "-x ..."`. Do not write
+`global_env` reaches every rank and wins over the shell. `ttrun` also forwards every
+`PREFILL_*` export from the launching shell to all ranks (`ENV_PASSTHROUGH_PREFIXES` in
+`ttrun.py`), where it wins over the manifest. `--mpi-args "-x ..."` reaches rank 0 only. Do not write
 `"${PREFILL_ENABLE_MIGRATION}"` into `global_env` either: an unset variable
 expands to an empty string, which then shadows the manifest and the runner
 default.

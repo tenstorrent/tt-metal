@@ -3622,6 +3622,7 @@ def legacy_flow(
         - ARCH_*: Architecture variables (e.g., ARCH_NAME)
         - WH_*: Wormhole-specific variables (e.g., WH_ARCH_YAML)
         - TTNN_*: TTNN-specific variables (e.g., TTNN_CONFIG_OVERRIDES)
+        - PREFILL_*: Prefill runner settings (e.g., PREFILL_MANIFEST)
 
         Exception: The following TT_* variables are BLOCKED from automatic pass-through because
         they are managed by tt-run or should only be set via rank binding env_overrides:

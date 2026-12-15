@@ -95,6 +95,7 @@ Environment variables in the launch shell are automatically forwarded when their
 - `TTNN_`
 - `DEEPSEEK_`
 - `MESH_`
+- `PREFILL_`
 
 This is why variables such as `ARCH_NAME`, `TTNN_CONFIG_OVERRIDES`, `DEEPSEEK_V3_HF_MODEL`, and `MESH_DEVICE` are available on remote ranks without manual `-x` wiring.
 

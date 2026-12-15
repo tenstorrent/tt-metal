@@ -363,10 +363,10 @@ PREFILL_MANIFEST: "models/demos/my_model/tt/runners/manifests/my_model.json"
 ```
 
 The manifest's `env` map is applied with `setdefault` before the runner reads its config, so a
-binding `global_env` value still wins. Precedence under `tt-run`: `global_env` > manifest > code
-default — uniform across ranks (model/run config must be identical on every rank). NOTE: a
-shell-exported `PREFILL_*` is NOT an override here — `tt-run` only passes through the
-`TT_/ARCH_/WH_/TTNN_/DEEPSEEK_/MESH_` prefixes, so override via `global_env`, not the shell.
+binding `global_env` value still wins. Precedence under `tt-run`: `global_env` > exported `PREFILL_*` >
+manifest > code default — uniform across ranks (model/run config must be identical on every rank).
+`tt-run` forwards every `PREFILL_*` exported in the launching shell to all ranks, so unset leftovers from
+an earlier run; use `global_env` for settings that belong to the deployment.
 
 This keeps the rank-binding + mesh-graph descriptors model-agnostic shared topology config (under
 `models/demos/common/prefill/runners/topology_configuration/`) — the same binding runs any model by
