@@ -60,8 +60,7 @@ inline void calculate_logsigmoid(
         // float compares are a sign-magnitude total order (-NaN < -Inf < ... < +Inf < +NaN, see
         // ckernel_sfpu_relu.h), so `not (x > 4)` already means x <= 4 for every bit pattern, NaN included.
         v_elseif(x > -4.0f) {
-            // Mid-range: sum d_k x^k = -P(-x), bit-identical to negating x and the result
-            // since negation commutes with every SFPMAD rounding.
+            // Mid-range: -P(-x) evaluated directly in x.
             result = PolynomialEvaluator::eval(
                 x,
                 LOGSIGMOID_D0,
