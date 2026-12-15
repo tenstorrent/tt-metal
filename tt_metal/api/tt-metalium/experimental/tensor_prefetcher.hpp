@@ -38,10 +38,7 @@ namespace experimental {
 struct BlackholeTensorPrefetcherConfig {
     // GDDR Memory Controller Multi-Port Front End (MPFE) weighted round-robin service levels.
     // Higher relative values receive more arbitration service; valid weights are 0 through 7.
-    //
-    // The controller register names use slots P1/P2/P3, which correspond to the Blackhole
-    // DRAM tile names D0/D1/D2, respectively. These config fields name traffic roles rather
-    // than fixed D tiles because each DRAM bank's SoC descriptor assigns those roles:
+    // Each field weights one traffic role, and Metal applies it to that role's DRAM tile in every bank:
     //   - free_sender_mpfe_weight: the unreserved D tile selected for the first prefetch sender.
     //   - noc1_sender_mpfe_weight: the D tile named by worker_endpoint[1].
     //   - ordinary_mpfe_weight: the D tile named by worker_endpoint[0].

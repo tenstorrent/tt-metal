@@ -58,6 +58,32 @@ void validate_placement(const AllToAllMatmulInputs& t) {
     check_on_full_mesh(t.weight, mesh, "weight");
 }
 
+// concat_heads folds the heads into the width, so heads sharded along another mesh axis would land in the width too,
+// in an order no placement label describes. Refused rather than labelled wrong.
+void check_concat_heads_placement(const Tensor& input, uint32_t cluster_axis, uint32_t in_dim) {
+    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
+    const auto gathered =
+        ttnn::operations::ccl::common::all_gather_output_topology(input, cluster_axis, static_cast<int32_t>(in_dim));
+    if (!gathered.has_value()) {
+        return;  // no honest label either way; compute_output_topologies keeps the input's
+    }
+    const auto& placements = gathered->placements();
+    const auto& mesh_shape = input.device()->shape();
+    const int32_t rank = static_cast<int32_t>(input.logical_shape().rank());
+    for (size_t axis = 0; axis < placements.size() && axis < mesh_shape.dims(); ++axis) {
+        const auto* shard = std::get_if<Shard>(&placements[axis]);
+        if (axis == cluster_axis || shard == nullptr || mesh_shape[axis] == 1) {
+            continue;
+        }
+        const int32_t dim = shard->dim < 0 ? shard->dim + rank : shard->dim;
+        TT_FATAL(
+            dim != 1,
+            "all_to_all_matmul: concat_heads needs the heads whole across mesh axis {}, but the input is sharded on "
+            "dim 1 there",
+            axis);
+    }
+}
+
 // Interleaved in DRAM or L1: the reader fetches the attn rows through a TensorAccessor, which addresses either.
 bool is_interleaved_dram_or_l1(const Tensor& t) {
     const MemoryConfig& mc = t.memory_config();
@@ -255,6 +281,10 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& t) {
     validate_placement(t);
     if (attrs.is_converse()) {
+        TT_FATAL(!attrs.core_grid.has_value(), "all_to_all_matmul: core_grid is for the forward (in_dim=1, out_dim=2)");
+        if (attrs.concat_heads) {
+            check_concat_heads_placement(t.input, attrs.cluster_axis, attrs.in_dim);
+        }
         check_converse_support(t.input, t.weight, attrs.cluster_axis, attrs.num_links, attrs.fp32_dest_acc_en);
         return;
     }
@@ -263,11 +293,16 @@ void AllToAllMatmulDeviceOperation::validate_on_program_cache_miss(
         "all_to_all_matmul: (in_dim, out_dim) = ({}, {}) is neither (1, 2) nor (2, 1)",
         attrs.in_dim,
         attrs.out_dim);
+    TT_FATAL(!attrs.concat_heads, "all_to_all_matmul: concat_heads needs the converse (in_dim=2, out_dim=1)");
     // The public entry checked the caller errors and the contract before launching; a direct prim caller has not.
     check_support(attrs, t.input, t.weight);
     auto* mesh_device = t.input.device();
     const MeshTopology& topology = mesh_topology(
-        mesh_device, attrs.cluster_axis, attrs.num_links, attrs.topology == tt::tt_fabric::Topology::Ring);
+        mesh_device,
+        attrs.cluster_axis,
+        attrs.num_links,
+        attrs.topology == tt::tt_fabric::Topology::Ring,
+        attrs.core_grid);
     // Throws on a plan that cannot be built (refused before anything is compiled).
     solve_plan(topology, plan_inputs_of(attrs, topology, t.input, t.weight));
 }
@@ -284,10 +319,12 @@ AllToAllMatmulDeviceOperation::spec_return_value_t AllToAllMatmulDeviceOperation
     const auto& w = t.weight.logical_shape();
     const uint32_t G = t.input.device()->shape()[attrs.cluster_axis];
     if (attrs.is_converse()) {
-        // (1, H, T, L) of every chip of the ring -> (1, H/G, T*G, V) on each: this chip's heads, all tokens
-        return {TensorSpec(
-            ttnn::Shape({1, x[1] / G, x[2] * G, w[3]}),
-            TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE), attrs.output_memory_config))};
+        // (1, H, T, L) of every chip of the ring -> (1, H/G, T*G, V) on each: this chip's heads, all tokens; with
+        // concat_heads, (1, 1, T*G, H/G*V)
+        const ttnn::Shape shape = attrs.concat_heads ? ttnn::Shape({1, 1, x[2] * G, x[1] / G * w[3]})
+                                                     : ttnn::Shape({1, x[1] / G, x[2] * G, w[3]});
+        return {
+            TensorSpec(shape, TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE), attrs.output_memory_config))};
     }
     std::vector<TensorSpec> specs{TensorSpec(
         ttnn::Shape({x[0], w[1], x[2] / G, w[3]}),
@@ -320,7 +357,8 @@ std::vector<tt::tt_metal::TensorTopology> AllToAllMatmulDeviceOperation::compute
             attrs.cluster_axis,
             t.input.device()->shape(),
             static_cast<uint32_t>(t.input.logical_shape().rank()),
-            static_cast<int32_t>(attrs.out_dim)),
+            // concatenated heads are sharded along the width
+            static_cast<int32_t>(attrs.concat_heads ? 3 : attrs.out_dim)),
         t.input,
         attrs.cluster_axis,
         "all_to_all_matmul");

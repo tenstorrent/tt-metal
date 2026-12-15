@@ -50,6 +50,15 @@ pytest --disable-warnings models/demos/vision/classification/vit/blackhole/tests
 ./tools/tracy/profile_this.py -n vit -c "pytest --disable-warnings models/demos/vision/classification/vit/blackhole/tests/test_vit_device_perf.py::test_vit_device_ops"
 ```
 
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
+| Peak DRAM | 96.1 MiB, batch 10 at 224x224 |
+| Layers | full depth: the 2 cores run the whole model, `VIT_NUM_LAYERS` is not needed |
+
 ## Testing
 
 - Use the following command to run every PCC test:
