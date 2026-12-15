@@ -36,6 +36,9 @@ constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
+constexpr uint32_t sched_leader_is_me = get_named_compile_time_arg_val("sched_leader_is_me");
+constexpr uint32_t sched_leader_xy = get_named_compile_time_arg_val("sched_leader_xy");
+constexpr uint32_t sched_ready_sem = get_named_compile_time_arg_val("sched_ready_sem");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
@@ -69,7 +72,12 @@ constexpr uint32_t x_vc = get_named_compile_time_arg_val("x_vc");
 constexpr uint32_t x_arrived_sem = get_named_compile_time_arg_val("x_arrived_sem");
 constexpr uint32_t x_slot_free_sem = get_named_compile_time_arg_val("x_slot_free_sem");
 // x primary relays: the semaphore on the helpers that this primary returns freed landing slots on
-constexpr uint32_t x_credit_sem = get_named_compile_time_arg_val("x_credit_sem");
+constexpr uint32_t x_feeder0_xy = get_named_compile_time_arg_val("x_feeder0_xy");
+constexpr uint32_t x_feeder1_xy = get_named_compile_time_arg_val("x_feeder1_xy");
+constexpr uint32_t x_feeder0_arr_sem = get_named_compile_time_arg_val("x_feeder0_arr_sem");
+constexpr uint32_t x_feeder1_arr_sem = get_named_compile_time_arg_val("x_feeder1_arr_sem");
+constexpr uint32_t x_head0_freed_sem = get_named_compile_time_arg_val("x_head0_freed_sem");
+constexpr uint32_t x_head1_freed_sem = get_named_compile_time_arg_val("x_head1_freed_sem");
 // gate/up cores: the semaphores the x receiver publishes its consumed-block count and its end count in, for the x
 // forwarder on the other RISC
 constexpr uint32_t x_consumed_sem = get_named_compile_time_arg_val("x_consumed_sem");

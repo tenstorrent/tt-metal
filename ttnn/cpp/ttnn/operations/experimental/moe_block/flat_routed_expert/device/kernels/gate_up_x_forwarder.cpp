@@ -59,8 +59,19 @@ void kernel_main() {
     const uint32_t x_ring = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(moe_block_args::arg(2)));
-    const uint32_t rxy = moe_block_args::arg(4);
-    const uint64_t relay_word = get_noc_addr(rxy >> 16, rxy & 0xFFFF, moe_block_args::arg(5));
+    const uint32_t snake_index = moe_block_args::arg(4);  // (0 or 1 on snake heads when pxy == 0)
+    const uint32_t feeder_freed_sem_addr =
+        get_semaphore(snake_index == 0 ? flat_options::x_head0_freed_sem : flat_options::x_head1_freed_sem);
+    const uint64_t feeder_freed[2] = {
+        get_noc_addr(flat_options::x_feeder0_xy >> 16, flat_options::x_feeder0_xy & 0xFFFF, feeder_freed_sem_addr),
+        get_noc_addr(flat_options::x_feeder1_xy >> 16, flat_options::x_feeder1_xy & 0xFFFF, feeder_freed_sem_addr),
+    };
+    volatile tt_l1_ptr uint32_t* feeder_arrived[2] = {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder0_arr_sem)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder1_arr_sem)),
+    };
+    constexpr uint32_t blocks_per_super_block = flat_options::super_block_tiles / flat_options::x_block_k_tiles;
+    uint32_t head_super_blocks = 0;
     const uint64_t s_ring = get_noc_addr(sxy >> 16, sxy & 0xFFFF, x_ring);
     const uint64_t s_xarr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(xarr_id));
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
@@ -69,7 +80,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* xcons = sem(xcons_id);
     volatile tt_l1_ptr uint32_t* xend = sem(xend_id);
     uint32_t iss = 0, fwd = 0, rep = 0;  // pieces issued / acknowledged (+ XARR'd), blocks reported
-    // gate/up weights read from here (gate_up_weight_read.hpp, RT 6..), into the landing slots the receiver (BRISC)
+    // gate/up weights read from here (gate_up_weight_read.hpp, RT 5..), into the landing slots the receiver (BRISC)
     // grants; the loads list comes from the receiver (its mailbox word, then the list in this RISC's half of CB 7)
     GateUpWeightReads gr;
     bool g_done = true;
@@ -81,7 +92,7 @@ void kernel_main() {
             invalidate_l1_cache();
         }
         gr.init(
-            6,
+            5,
             flat_options::gate_up_block_bytes,
             flat_options::gate_up_blocks_per_expert,
             flat_options::gate_up_reads_in_flight,
@@ -107,6 +118,17 @@ void kernel_main() {
     set_np();
     while (true) {
         invalidate_l1_cache();
+        if (pxy == 0) {
+            bool advanced = false;
+            while (*feeder_arrived[head_super_blocks & 1u] >= (head_super_blocks >> 1u) + 1u) {
+                ++head_super_blocks;
+                advanced = true;
+            }
+            if (advanced) {
+                *xarr = head_super_blocks * blocks_per_super_block * xp;
+                asm volatile("fence" ::: "memory");
+            }
+        }
         if (!g_done) {
             g_done = gr.step();
         }
@@ -161,8 +183,16 @@ void kernel_main() {
         const uint32_t cons = *xcons;
         const uint32_t freed = sxy && fwd / xp < cons ? fwd / xp : cons;
         if (freed > rep) {
-            noc_semaphore_inc(pxy ? pred_free : relay_word, freed - rep);
-            rep = freed;
+            if (pxy) {
+                noc_semaphore_inc(pred_free, freed - rep);
+                rep = freed;
+            } else {
+                const uint32_t newly_freed = freed - rep;
+                for (uint32_t feeder = 0; feeder < 2u; ++feeder) {
+                    noc_semaphore_inc(feeder_freed[feeder], newly_freed);
+                }
+                rep = freed;
+            }
         }
         const uint32_t end = *xend;
         if (g_done && end && rep == end - 1 && (!sxy || fwd == (end - 1) * xp)) {

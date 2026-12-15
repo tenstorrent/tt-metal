@@ -70,12 +70,13 @@ layout options.
 
 | Role | Cores | Kernels |
 |---|---|---|
-| x relays: 2 primaries + 2 helpers | the columns east of the bank anchors (1, E + 1) | `x_injector_reader.cpp`, `x_injector_tilize_compute.cpp`, `x_injector_helper_writer.cpp`, `x_injector_writer.cpp` |
+| x feeders: 2 symmetric direct feeders | the columns east of the bank anchors (1, E + 1), row 6 preferred | `x_injector_reader.cpp`, `x_injector_tilize_compute.cpp`, `x_injector_writer.cpp` |
 | gate/up | two full rectangles (64 cores, 48 on DSv4.1-Flash) | `gate_up_core_reader.cpp`, `gate_up_x_forwarder.cpp` (+ `gate_up_weight_read.hpp`), `gate_up_compute.cpp` (+ `glu_faces.hpp`) |
 | down | <= 32 cores, chains of 7 (4 with units) | `down_core_writer.cpp`, `down_weight_reader.cpp`, `down_compute.cpp` (+ `y_row_major.hpp`, `combine_done.hpp`) |
 
-`expert_schedule.hpp` builds the per-call schedule (active experts, sub-blocks, pinning of a dominant expert) identically on
-every core; its kernels are built with the same schedule options (`flat_schedule_options`).
+`expert_schedule.hpp` pulls the token counts from DRAM once on feeder 0 (NOC 0), multicasts `SCHED_READY` to all other
+worker cores for a single L1 pull, and builds the per-call schedule (active experts, sub-blocks, pinning of a dominant
+expert) identically on every core; its kernels are built with the same schedule options (`flat_schedule_options`).
 
 Compile-time configuration is all named: every kernel gets the program's options (`kernels/flat_options.hpp`, one name a
 meaning, shared by every kernel) plus its own named values (CBs, semaphores; each kernel's header lists them); no
@@ -86,9 +87,10 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 
 * The gate/up cores read their own weights; even splits (gate/up: the 2 It weight tiles of a K row over <= 64 cores, pairs where possible, else
   16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
-* x read once by the helper relays, fed along one unicast snake per gate/up rectangle (both rectangles full).
-* Sub-blocks up to 128 rows, the arena under its L1 budget (`arena_bytes`, default the L1 bank): 3 down-core h buffers,
-  then 2, then fewer sub-block rows.
+* x read once by the 2 symmetric direct feeders (half of the super-blocks each) and injected directly into both row-6
+  snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
+* Sub-blocks up to 128 rows (capped at 64 rows for half-sync row-pass models), the arena under its L1 budget
+  (`arena_bytes`, default the L1 bank): 3 down-core h buffers, then 2, then fewer sub-block rows.
 
 | | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
 |---|---|---|---|---|---|---|---|---|
