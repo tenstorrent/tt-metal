@@ -211,23 +211,7 @@ void HorizonA2AUnicastCommon(
     EXPECT_EQ(result[0], 1u) << "a2a checker failed: 0x" << std::hex << result[0];
 }
 
-}  // namespace
-
-// ── Unicast write ─────────────────────────────────────────────────────────────
-
-TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AUnicastWriteStateless) {
-    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE);
-    }
-}
-
-// ── Scatter write ─────────────────────────────────────────────────────────────
-
-TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AScatterWriteStateless) {
-    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
-        HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE);
-    }
-}
+// ── Mcast helper ─────────────────────────────────────────────────────────────
 void HorizonA2AMcastCommon(
     distributed::MeshDevice& src_device,
     distributed::MeshDevice& tgt_device,
@@ -347,6 +331,24 @@ void HorizonA2AMcastCommon(
     std::vector<uint32_t> result(1, 0);
     cluster.read_core(result.data(), sizeof(uint32_t), tt_cxy_pair(tgt_chip, tgt_virt), result_buf->address());
     EXPECT_EQ(result[0], 1u) << "a2a mcast checker failed: 0x" << std::hex << result[0];
+}
+
+}  // namespace
+
+// ── Unicast write ─────────────────────────────────────────────────────────────
+
+TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AUnicastWriteStateless) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_WRITE);
+    }
+}
+
+// ── Scatter write ─────────────────────────────────────────────────────────────
+
+TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AScatterWriteStateless) {
+    for (auto [src, dst] : {std::pair{0, 1}, std::pair{1, 0}}) {
+        HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE);
+    }
 }
 
 // ── Multicast unicast write ───────────────────────────────────────────────────
