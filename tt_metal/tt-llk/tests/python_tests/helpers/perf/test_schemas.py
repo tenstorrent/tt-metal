@@ -15,11 +15,14 @@ from this catalog.
 
 PERF_TEST_SCHEMAS = {
     "perf_bcast": {
-        "version": 1,
+        "version": 4,
         "columns": [
+            "block_ct_dim",
+            "block_rt_dim",
             "broadcast_type",
             "dest_acc",
             "dest_sync",
+            "exact_col_bcast",
             "face_c_dim",
             "face_r_dim",
             "formats.input_A",
@@ -29,6 +32,8 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_src",
             "formats.sfpu_dst",
+            "full_ct_dim",
+            "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
             "loop_factor",
@@ -44,13 +49,42 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "reinit_per_tile",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_bcast": "perf_bcast"},
+        # A baseline without the column ran every tile under its one INIT-zone init.
+        "column_defaults": {"reinit_per_tile": False},
     },
     "perf_block_max8": {
+        "version": 4,
+        "columns": [
+            "calls",
+            "dest_acc",
+            "dest_sync",
+            "dst_index",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_dst",
+            "formats.sfpu_src",
+            "inject_denormal",
+            "inject_negative_zero",
+            "loop_factor",
+            "marker",
+            "out_of_place",
+            "tile_cnt",
+            "unpack_to_dest",
+            "valid_scores",
+        ],
+        "aliases": {},
+        "test_name_aliases": {"perf_block_max8": "perf_block_max8"},
+    },
+    "perf_block_max8_phases": {
         "version": 1,
         "columns": [
             "dest_acc",
@@ -67,7 +101,7 @@ PERF_TEST_SCHEMAS = {
             "unpack_to_dest",
         ],
         "aliases": {},
-        "test_name_aliases": {"perf_block_max8": "perf_block_max8"},
+        "test_name_aliases": {"perf_block_max8_phases": "perf_block_max8_phases"},
     },
     "perf_csa_index_remap": {
         "version": 1,
@@ -162,9 +196,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_eltwise_add_scalar": "perf_eltwise_add_scalar"},
     },
     "perf_eltwise_bcast_col_custom": {
-        "version": 4,
+        "version": 5,
         "columns": [
+            "bcast_compensated",
             "bcast_preserve",
+            "bcast_reinit_per_block",
             "block_ct_dim",
             "block_rt_dim",
             "broadcast_type",
@@ -200,6 +236,11 @@ PERF_TEST_SCHEMAS = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {
             "perf_eltwise_bcast_col_custom": "perf_eltwise_bcast_col_custom"
+        },
+        # A baseline without these columns ran the reuse op with the inits in INIT only.
+        "column_defaults": {
+            "bcast_compensated": False,
+            "bcast_reinit_per_block": False,
         },
     },
     "perf_eltwise_binary": {
@@ -251,6 +292,56 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_eltwise_binary": "perf_eltwise_binary",
             "perf_eltwise_binary_fpu": "perf_eltwise_binary",
+        },
+    },
+    "perf_eltwise_binary_reuse_dest": {
+        "version": 1,
+        "columns": [
+            "acc_to_dest",
+            "block_ct_dim",
+            "block_rt_dim",
+            "broadcast_type",
+            "dest_acc",
+            "dest_sync",
+            "enable_direct_indexing",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "full_ct_dim",
+            "full_rt_dim",
+            "in0_face_c_dim",
+            "in0_face_r_dim",
+            "in1_face_c_dim",
+            "in1_face_r_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
+            "loop_factor",
+            "marker",
+            "math_fidelity",
+            "mathop",
+            "num_blocks",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
+            "reuse_dest_type",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+            "unpack_transpose_within_face",
+        ],
+        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "test_name_aliases": {
+            "perf_eltwise_binary_reuse_dest": "perf_eltwise_binary_reuse_dest"
         },
     },
     "perf_eltwise_binary_broadcast": {
@@ -508,7 +599,11 @@ PERF_TEST_SCHEMAS = {
             "unpack_transpose_within_face",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_eltwise_unary_sfpu": "perf_eltwise_unary_sfpu"},
+        "test_name_aliases": {
+            "perf_eltwise_unary_sfpu": "perf_eltwise_unary_sfpu",
+            "perf_vif_equiv_sweep": "perf_eltwise_unary_sfpu",
+            "perf_vif_targets": "perf_eltwise_unary_sfpu",
+        },
     },
     "perf_fast_tilize": {
         "version": 4,
@@ -620,10 +715,11 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_fast_untilize": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "configure_remap",
             "dest_acc",
             "dest_sync",
             "formats.input_A",
@@ -843,7 +939,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_pack_rows_to_addr": "perf_pack_rows_to_addr"},
     },
     "perf_sdpa_bcast_col_srca_srcb_reuse": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -856,12 +952,18 @@ PERF_TEST_SCHEMAS = {
             "loop_factor",
             "marker",
             "math_fidelity",
+            "mathop",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "sdpa_bcast_num_tiles",
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {
+            "mathop": "MathOperation.Elwmul",
+            "sdpa_bcast_num_tiles": 1,
+        },
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srca_srcb_reuse": "perf_sdpa_bcast_col_srca_srcb_reuse"
@@ -1016,7 +1118,7 @@ PERF_TEST_SCHEMAS = {
         "aliases": {},
         "test_name_aliases": {"perf_sum_reduce_scalar": "perf_sum_reduce_scalar"},
     },
-    "perf_rmsnorm_clear_product_tile": {
+    "perf_mul_reduce_scalar_clear_product_tile": {
         "version": 1,
         "columns": [
             "capacity",
@@ -1037,7 +1139,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {
-            "perf_rmsnorm_clear_product_tile": "perf_rmsnorm_clear_product_tile"
+            "perf_mul_reduce_scalar_clear_product_tile": "perf_mul_reduce_scalar_clear_product_tile",
+            "perf_rmsnorm_clear_product_tile": "perf_mul_reduce_scalar_clear_product_tile",
         },
     },
     "perf_mul_reduce_scalar_chunked": {
@@ -1067,11 +1170,17 @@ PERF_TEST_SCHEMAS = {
             "perf_mul_reduce_scalar_chunked": "perf_mul_reduce_scalar_chunked"
         },
     },
-    "perf_rmsnorm_bcast_scalar_dest_reuse": {
-        "version": 1,
+    "perf_bcast_dest_reuse": {
+        "version": 2,
         "columns": [
+            "bcast_clobber_unpa_x_end",
+            "bcast_dest_reuse_num_faces",
+            "bcast_dest_reuse_num_tiles",
+            "bcast_dest_reuse_type",
+            "bcast_preserve_src_zero_flag",
             "clear_dest",
             "dest_acc",
+            "dest_sync",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1083,17 +1192,19 @@ PERF_TEST_SCHEMAS = {
             "marker",
             "math_fidelity",
             "mathop",
-            "rmsnorm_clobber_unpa_x_end",
-            "rmsnorm_num_faces",
-            "rmsnorm_num_tiles",
-            "rmsnorm_preserve_src_zero_flag",
             "tile_cnt",
             "unpack_full_transpose",
             "unpack_to_dest",
         ],
-        "aliases": {},
+        "aliases": {
+            "rmsnorm_clobber_unpa_x_end": "bcast_clobber_unpa_x_end",
+            "rmsnorm_num_faces": "bcast_dest_reuse_num_faces",
+            "rmsnorm_num_tiles": "bcast_dest_reuse_num_tiles",
+            "rmsnorm_preserve_src_zero_flag": "bcast_preserve_src_zero_flag",
+        },
         "test_name_aliases": {
-            "perf_rmsnorm_bcast_scalar_dest_reuse": "perf_rmsnorm_bcast_scalar_dest_reuse"
+            "perf_bcast_dest_reuse": "perf_bcast_dest_reuse",
+            "perf_rmsnorm_bcast_scalar_dest_reuse": "perf_bcast_dest_reuse",
         },
     },
     "perf_rope": {
@@ -1128,7 +1239,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_rope": "perf_rope"},
     },
     "perf_sdpa_bcast_col_srcb_reuse": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -1148,10 +1259,12 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "sdpa_bcast_dense",
             "sdpa_bcast_num_tiles",
             "tile_cnt",
             "unpack_to_dest",
         ],
+        "column_defaults": {"sdpa_bcast_dense": False},
         "aliases": {},
         "test_name_aliases": {
             "perf_sdpa_bcast_col_srcb_reuse": "perf_sdpa_bcast_col_srcb_reuse"
@@ -1179,7 +1292,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_zero_pad": "perf_sfpu_zero_pad"},
     },
     "perf_top32_rm": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "datum_bytes",
             "dest_acc",
@@ -1190,6 +1303,7 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_dst",
             "formats.sfpu_src",
+            "held_addrmod",
             "loop_factor",
             "marker",
             "row_elements",
@@ -1229,7 +1343,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_topk_xl": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1237,6 +1351,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1267,7 +1382,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_topk_xl": "perf_topk_xl"},
     },
     "perf_topk_xl_split": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "blaze_compat",
             "chunk_base",
@@ -1275,6 +1390,7 @@ PERF_TEST_SCHEMAS = {
             "core_id",
             "dest_acc",
             "dest_sync",
+            "first_chunk",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1305,7 +1421,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_topk_xl_split": "perf_topk_xl_split"},
     },
     "perf_transpose_dest": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "dest_acc",
             "dest_sync",
@@ -1316,8 +1432,18 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_src",
             "formats.sfpu_dst",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
+            "loop_factor",
             "marker",
             "math_transpose_faces",
+            "num_blocks",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
             "tile_cnt",
             "unpack_to_dest",
             "unpack_transpose_faces",
@@ -1358,7 +1484,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_matmul": "perf_matmul"},
     },
     "perf_pack_l1_acc": {
-        "version": 6,
+        "version": 8,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1376,6 +1502,7 @@ PERF_TEST_SCHEMAS = {
             "input_num_blocks",
             "input_num_tiles_in_block",
             "l1_acc",
+            "l1_acc_dst",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -1385,6 +1512,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_reconfig",
             "tile_cnt",
             "tilize",
             "unpack_to_dest",
@@ -1393,6 +1521,11 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_pack_dest_bank": "perf_pack_l1_acc",
             "perf_pack_l1_acc": "perf_pack_l1_acc",
+        },
+        # A baseline without these columns ran PackReconfig.No and PackL1AccDst.PerTile, so the perf gate matches it there.
+        "column_defaults": {
+            "pack_reconfig": "PackReconfig.No",
+            "l1_acc_dst": "PackL1AccDst.PerTile",
         },
     },
     "perf_pack_rows": {
@@ -1426,7 +1559,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_pack_rows": "perf_pack_rows"},
     },
     "perf_pack": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -1453,6 +1586,7 @@ PERF_TEST_SCHEMAS = {
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
+            "pack_reconfig",
             "relu_config",
             "relu_type",
             "tile_cnt",
@@ -1461,6 +1595,8 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack": "perf_pack"},
+        # A baseline without the column ran the loop as PackReconfig.No, so the perf gate matches it there.
+        "column_defaults": {"pack_reconfig": "PackReconfig.No"},
     },
     "perf_pack_tiny_tile_block": {
         "version": 1,
@@ -1537,12 +1673,15 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_pack_untilize": {
-        "version": 6,
+        "version": 8,
+        "column_defaults": {"face_r_dim": 16, "face_c_dim": 16},
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
             "dest_acc",
             "dest_sync",
+            "face_c_dim",
+            "face_r_dim",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1558,6 +1697,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces_A",
             "num_faces_B",
             "pack_untilize_benchmark",
+            "tile_cnt",
             "tile_dst_ct_offset",
             "unpack_to_dest",
         ],
@@ -1606,10 +1746,12 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_reduce": "perf_reduce"},
     },
     "perf_reduce_block_max": {
-        "version": 1,
+        "version": 2,
+        "column_defaults": {"dest_sync": "DestSync.Half", "reduce_rows_per_dest": 1},
         "columns": [
             "clobber_op",
             "dest_acc",
+            "dest_sync",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -1625,6 +1767,7 @@ PERF_TEST_SCHEMAS = {
             "num_faces_r_dim_B",
             "overlap_first_half",
             "reduce_block_ct_dim",
+            "reduce_rows_per_dest",
             "reinit_mode",
             "respect_trigger",
             "tile_cnt",
@@ -1635,7 +1778,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_reduce_block_max": "perf_reduce_block_max"},
     },
     "perf_sfpu_binop_scalar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "approx_mode",
             "binop_mathop",
@@ -1658,12 +1801,15 @@ PERF_TEST_SCHEMAS = {
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
             "value_bits",
+            "vector_mode",
         ],
         "aliases": {
             "formats.sfpu_math": "formats.sfpu_src",
             "mathop": "binop_mathop",
         },
         "test_name_aliases": {"perf_sfpu_binop_scalar": "perf_sfpu_binop_scalar"},
+        # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_sfpu_binary_bcast_layout": {
         "version": 1,
@@ -1878,9 +2024,8 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_sfpu_reduce": {
-        "version": 6,
+        "version": 8,
         "columns": [
-            "approx_mode",
             "block_ct_dim",
             "block_rt_dim",
             "dest_acc",
@@ -1894,18 +2039,61 @@ PERF_TEST_SCHEMAS = {
             "formats.sfpu_dst",
             "full_ct_dim",
             "full_rt_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
             "loop_factor",
             "marker",
             "mathop",
+            "num_blocks",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
             "pool_type",
+            "sfpu_reduce_dispatch",
             "tile_cnt",
             "unpack_to_dest",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_sfpu_reduce": "perf_sfpu_reduce"},
+    },
+    "perf_sfpu_reduce_dispatch": {
+        "version": 1,
+        "columns": [
+            "block_ct_dim",
+            "block_rt_dim",
+            "dest_acc",
+            "dest_sync",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "full_ct_dim",
+            "full_rt_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
+            "loop_factor",
+            "marker",
+            "mathop",
+            "num_blocks",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
+            "pool_type",
+            "sfpu_reduce_dispatch",
+            "tile_cnt",
+            "unpack_to_dest",
+        ],
+        "aliases": {},
+        "test_name_aliases": {"perf_sfpu_reduce_dispatch": "perf_sfpu_reduce_dispatch"},
     },
     "perf_sfpu_reduce_sdpa": {
         "version": 5,
@@ -1980,7 +2168,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_sdpa_fw": "perf_sfpu_sdpa_fw"},
     },
     "perf_sfpu_softmax_k": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dest_sync",
@@ -1994,6 +2182,7 @@ PERF_TEST_SCHEMAS = {
             "loop_factor",
             "marker",
             "softmax_k",
+            "softmax_num_rows",
             "tile_cnt",
             "unpack_to_dest",
         ],
@@ -2001,12 +2190,13 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_softmax_k": "perf_sfpu_softmax_k"},
     },
     "perf_sfpu_ternary": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "clobber_lregs",
             "dest_acc",
             "dest_sync",
+            "fast_interpolate",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2034,41 +2224,6 @@ PERF_TEST_SCHEMAS = {
             "value_bits": "ternary_scalar_bits",
         },
         "test_name_aliases": {"perf_sfpu_ternary": "perf_sfpu_ternary"},
-    },
-    "perf_vif_equiv_sweep": {
-        "version": 3,
-        "columns": [
-            "approx_mode",
-            "clamp_negative",
-            "dest_acc",
-            "dest_sync",
-            "fast_mode",
-            "formats.input_A",
-            "formats.input_B",
-            "formats.output",
-            "formats.register_A",
-            "formats.register_B",
-            "formats.sfpu_src",
-            "formats.sfpu_dst",
-            "fused_sort",
-            "iterations",
-            "loop_factor",
-            "marker",
-            "mathop",
-            "num_faces",
-            "num_faces_A",
-            "num_faces_B",
-            "stable_sort",
-            "tile_cnt",
-            "unpack_to_dest",
-            "unpack_transpose_faces",
-            "unpack_transpose_within_face",
-        ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {
-            "perf_vif_equiv_sweep": "perf_vif_equiv_sweep",
-            "perf_vif_targets": "perf_vif_equiv_sweep",
-        },
     },
     "perf_unpack_a_bcast_eltwise": {
         "version": 4,
@@ -2152,12 +2307,10 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_A_sdpa": "perf_unpack_A_sdpa"},
     },
     "perf_unpack_reduce_col_tilizeA_strided": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "dest_acc",
             "dest_sync",
-            "face_c_dim",
-            "face_r_dim",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2165,6 +2318,10 @@ PERF_TEST_SCHEMAS = {
             "formats.register_B",
             "formats.sfpu_src",
             "formats.sfpu_dst",
+            "in0_face_c_dim",
+            "in0_face_r_dim",
+            "in1_face_c_dim",
+            "in1_face_r_dim",
             "loop_factor",
             "marker",
             "math_fidelity",
@@ -2177,17 +2334,27 @@ PERF_TEST_SCHEMAS = {
             "tile_cnt",
             "unpack_to_dest",
         ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "aliases": {
+            "face_c_dim": "in0_face_c_dim",
+            "face_r_dim": "in0_face_r_dim",
+            "formats.sfpu_math": "formats.sfpu_src",
+        },
         "test_name_aliases": {
             "perf_unpack_reduce_col_tilizeA_strided": "perf_unpack_reduce_col_tilizeA_strided"
         },
+        # A version 1 baseline unpacked the scaler at operand A's face height. A constant default
+        # can only say full face, so the gate matches its full-height shapes here.
+        "column_defaults": {"in1_face_c_dim": 16, "in1_face_r_dim": 16},
     },
     "perf_unpack_tilize": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "data_copy_type",
             "dest_acc",
+            "face_c_dim",
+            "face_r_dim",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2205,6 +2372,10 @@ PERF_TEST_SCHEMAS = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
             "num_tiles_in_block",
             "output_num_blocks",
             "output_num_tiles_in_block",
@@ -2215,7 +2386,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },
     "perf_unpack_transpose": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "dest_acc",
             "formats.input_A",
@@ -2234,6 +2405,7 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "tile_cnt",
+            "unpack_reinit_period",
             "unpack_to_dest",
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
@@ -2242,9 +2414,10 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
     },
     "perf_custom_mm": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
             "dest_layout",
             "dest_sync",
@@ -2328,7 +2501,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_matmul_custom": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -2351,9 +2524,11 @@ PERF_TEST_SCHEMAS = {
             "throttle_level",
             "tile_cnt",
             "unpack_to_dest",
+            "unpack_transpose_faces",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_matmul_custom": "perf_matmul_custom"},
+        "column_defaults": {"unpack_transpose_faces": "Transpose.No"},
     },
     "perf_matmul_in1_column_stride": {
         "version": 1,
@@ -2385,10 +2560,12 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_compressed_custom_mm": {
-        "version": 1,
+        "version": 3,
         "columns": [
             "c_dimm",
+            "clear_src",
             "dest_acc",
+            "dest_layout",
             "formats.input_A",
             "formats.input_B",
             "formats.output",
@@ -2412,6 +2589,7 @@ PERF_TEST_SCHEMAS = {
         ],
         "aliases": {},
         "test_name_aliases": {"perf_compressed_custom_mm": "perf_compressed_custom_mm"},
+        "column_defaults": {"dest_layout": "CustomMmDestLayout.Dense"},
     },
     "perf_matmul_custom_compressed": {
         "version": 1,
@@ -2628,7 +2806,7 @@ PERF_TEST_SCHEMAS = {
 
 PERF_TEST_SCHEMAS_QSR = {
     "perf_eltwise_binary_broadcast_quasar": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "acc_to_dest",
             "block_ct_dim",
@@ -2649,7 +2827,6 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
-            "input_tile_cnt",
             "loop_factor",
             "marker",
             "math_fidelity",
@@ -2670,13 +2847,16 @@ PERF_TEST_SCHEMAS_QSR = {
             "tile_cnt",
             "unpack_to_dest",
         ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "aliases": {
+            "formats.sfpu_math": "formats.sfpu_src",
+            "input_tile_cnt": "tile_cnt",
+        },
         "test_name_aliases": {
             "perf_eltwise_binary_broadcast_quasar": "perf_eltwise_binary_broadcast_quasar"
         },
     },
     "perf_eltwise_binary_quasar": {
-        "version": 9,
+        "version": 10,
         "columns": [
             "acc_to_dest",
             "block_ct_dim",
@@ -2698,7 +2878,6 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
-            "input_tile_cnt",
             "loop_factor",
             "marker",
             "math_fidelity",
@@ -2721,13 +2900,16 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
             "unpack_transpose_within_face",
         ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "aliases": {
+            "formats.sfpu_math": "formats.sfpu_src",
+            "input_tile_cnt": "tile_cnt",
+        },
         "test_name_aliases": {
             "perf_eltwise_binary_quasar": "perf_eltwise_binary_quasar"
         },
     },
     "perf_eltwise_binary_reuse_dest_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -2746,7 +2928,6 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
-            "input_tile_cnt",
             "loop_factor",
             "marker",
             "math_fidelity",
@@ -2763,16 +2944,18 @@ PERF_TEST_SCHEMAS_QSR = {
             "tile_cnt",
             "unpack_to_dest",
         ],
-        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "aliases": {
+            "formats.sfpu_math": "formats.sfpu_src",
+            "input_tile_cnt": "tile_cnt",
+        },
         "test_name_aliases": {
             "perf_eltwise_binary_reuse_dest_quasar": "perf_eltwise_binary_reuse_dest_quasar"
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 5,
+        "version": 7,
         "columns": [
             "approx_mode",
-            "broadcast_type",
             "data_copy_type",
             "dest_acc",
             "dest_sync",
@@ -2791,11 +2974,12 @@ PERF_TEST_SCHEMAS_QSR = {
             "input_format",
             "loop_factor",
             "marker",
+            "mathop",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
-            "op",
             "output_format",
+            "sfpu_bcast_dim",
             "sign_magnitude",
             "src0_tile_idx",
             "src1_tile_idx",
@@ -2806,8 +2990,8 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {
             "formats.sfpu_math": "formats.sfpu_src",
-            # BH/WH emit this column as mathop. Same op, different header name.
-            "mathop": "op",
+            "op": "mathop",
+            "broadcast_type": "sfpu_bcast_dim",
         },
         "test_name_aliases": {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"
@@ -2935,7 +3119,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_fused_quasar": "perf_fused_quasar"},
     },
     "perf_matmul_int4_dequant_quasar": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -2965,6 +3149,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_c_dim_B",
             "num_faces_r_dim_A",
             "num_faces_r_dim_B",
+            "overlapped_workload",
             "r_dimm",
             "tile_cnt",
             "unpack_to_dest",
@@ -3015,7 +3200,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_matmul_quasar": "perf_matmul_quasar"},
     },
     "perf_pack_l1_acc_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3034,6 +3219,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "input_num_blocks",
             "input_num_tiles_in_block",
+            "l1_acc",
             "loop_factor",
             "marker",
             "num_blocks",
@@ -3049,6 +3235,8 @@ PERF_TEST_SCHEMAS_QSR = {
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_pack_l1_acc_quasar": "perf_pack_l1_acc_quasar"},
+        # A baseline without the column ran every block after the first with L1 accumulation on.
+        "column_defaults": {"l1_acc": "L1Accumulation.Yes"},
     },
     "perf_pack_quasar": {
         "version": 7,
@@ -3167,7 +3355,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_reduce_quasar": "perf_reduce_quasar"},
     },
     "perf_sfpu_add_parallel_matmul_quasar": {
-        "version": 3,
+        "version": 4,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -3189,6 +3377,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "overlapped_workload",
             "r_dimm",
             "sfpu_impl",
             "tile_cnt",
@@ -3201,7 +3390,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_sfpu_exp_parallel_matmul_quasar": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "c_dimm",
@@ -3224,6 +3413,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "overlapped_workload",
             "r_dimm",
             "sfpu_impl",
             "tile_cnt",
@@ -3237,6 +3427,41 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {
             "perf_sfpu_exp_parallel_matmul_quasar": "perf_sfpu_exp_parallel_matmul_quasar"
         },
+    },
+    "perf_topk_quasar": {
+        "version": 1,
+        "columns": [
+            "block_ct_dim",
+            "block_rt_dim",
+            "dest_acc",
+            "dest_sync",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_dst",
+            "formats.sfpu_src",
+            "full_ct_dim",
+            "full_rt_dim",
+            "loop_factor",
+            "marker",
+            "tile_cnt",
+            "topk_fused_stable",
+            "topk_k",
+            "topk_matrix_width",
+            "topk_merge_m_iter",
+            "topk_merge_only",
+            "topk_rank_stamped",
+            "topk_sort_direction",
+            "topk_split_phase",
+            "topk_split_phase2",
+            "topk_split_reinit",
+            "topk_stable_sort",
+            "topk_tag_bits",
+            "unpack_to_dest",
+        ],
+        "test_name_aliases": {"perf_topk_quasar": "perf_topk_quasar"},
     },
     "perf_sfpu_reduce_quasar": {
         "version": 2,
@@ -3271,9 +3496,74 @@ PERF_TEST_SCHEMAS_QSR = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_sfpu_reduce_quasar": "perf_sfpu_reduce_quasar"},
     },
-    "perf_sfpu_where_quasar": {
-        "version": 2,
+    "perf_sfpu_binop_scalar_quasar": {
+        "version": 1,
         "columns": [
+            "approx_mode",
+            "binop_mathop",
+            "data_copy_type",
+            "dest_acc",
+            "dest_sync",
+            "dst_index",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "loop_factor",
+            "marker",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpacker_engine_sel",
+            "value_bits",
+        ],
+        "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "test_name_aliases": {
+            "perf_sfpu_binop_scalar_quasar": "perf_sfpu_binop_scalar_quasar"
+        },
+    },
+    "perf_sfpu_ema_quasar": {
+        "version": 1,
+        "columns": [
+            "alpha_bits",
+            "beta_bits",
+            "data_copy_type",
+            "dest_acc",
+            "dest_sync",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_src",
+            "formats.sfpu_dst",
+            "loop_factor",
+            "marker",
+            "math_transpose_faces",
+            "mathop",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpacker_engine_sel",
+        ],
+        "aliases": {},
+        "test_name_aliases": {"perf_sfpu_ema_quasar": "perf_sfpu_ema_quasar"},
+    },
+    "perf_sfpu_ternary_quasar": {
+        "version": 5,
+        "columns": [
+            "approx_mode",
             "data_copy_type",
             "dest_acc",
             "dest_sync",
@@ -3293,13 +3583,17 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces",
             "num_faces_A",
             "num_faces_B",
+            "out_tile",
             "tile_cnt",
             "unpack_to_dest",
             "unpacker_engine_sel",
             "vector_mode",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        "test_name_aliases": {"perf_sfpu_where_quasar": "perf_sfpu_where_quasar"},
+        "test_name_aliases": {
+            "perf_sfpu_where_quasar": "perf_sfpu_ternary_quasar",
+            "perf_sfpu_ternary_quasar": "perf_sfpu_ternary_quasar",
+        },
     },
     "perf_transpose_dest_quasar": {
         "version": 6,

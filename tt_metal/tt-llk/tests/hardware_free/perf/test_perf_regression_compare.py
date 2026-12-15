@@ -141,14 +141,16 @@ def test_unchanged_run_still_compares_every_point(tmp_path):
     assert len(result["records"]) == 2
 
 
-def test_renamed_module_compares_through_schema_alias(tmp_path):
+# a baseline under either old module name compares as perf_eltwise_unary_sfpu.
+@pytest.mark.parametrize("old_module", ["perf_vif_targets", "perf_vif_equiv_sweep"])
+def test_renamed_module_compares_through_schema_alias(tmp_path, old_module):
     baseline = [
         _csv(
             tmp_path,
             "baseline.csv",
             _INIT,
             _TILE_LOOP,
-            module="perf_vif_targets",
+            module=old_module,
         )
     ]
     current = [
@@ -157,7 +159,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
             "current.csv",
             _INIT,
             _TILE_LOOP,
-            module="perf_vif_equiv_sweep",
+            module="perf_eltwise_unary_sfpu",
         )
     ]
 
@@ -166,7 +168,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
     assert len(result["records"]) == 2
     assert not result["new_points"]
     assert {record["test_module"] for record in result["records"]} == {
-        "perf_vif_equiv_sweep"
+        "perf_eltwise_unary_sfpu"
     }
 
 
@@ -225,6 +227,53 @@ def test_column_alias_only_applies_to_its_own_test(tmp_path):
     assert len(result["new_points"]) == 2
 
 
+def _vector_mode_csv(tmp_path, name, modes, tile_loop=_TILE_LOOP, module=None):
+    # perf_sfpu_binop_scalar declares column_defaults {vector_mode: VectorMode.RC}.
+    module = module or "perf_sfpu_binop_scalar"
+    path = tmp_path / name / f"{module}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    columns = {"marker": ["TILE_LOOP"] * max(len(modes), 1)}
+    if modes:
+        columns["vector_mode"] = modes
+    columns["mean(L1_TO_L1)"] = [tile_loop] * max(len(modes), 1)
+    pd.DataFrame(columns).to_csv(path, index=False)
+    return str(path)
+
+
+def test_a_baseline_without_a_defaulted_column_matches_its_default(tmp_path):
+    baseline = [_vector_mode_csv(tmp_path, "b", [])]
+    current = [
+        _vector_mode_csv(
+            tmp_path,
+            "c",
+            ["VectorMode.RC", "VectorMode.R", "VectorMode.C"],
+            tile_loop=_TILE_LOOP * 1.5,
+        )
+    ]
+
+    result = compare_runs(current, baseline)
+
+    # The baseline measured RC, so RC is compared (and regressed); R and C are new.
+    assert [dict(r["config"])["vector_mode"] for r in result["regressions"]] == [
+        "VectorMode.RC"
+    ]
+    assert len(result["new_points"]) == 2 and not result["missing_points"]
+
+
+def test_a_column_default_only_applies_to_its_own_test(tmp_path):
+    baseline = [_vector_mode_csv(tmp_path, "b", [], module="perf_x")]
+    current = [
+        _vector_mode_csv(
+            tmp_path, "c", ["VectorMode.RC", "VectorMode.R"], module="perf_x"
+        )
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert not result["records"]
+    assert len(result["new_points"]) == 2 and len(result["missing_points"]) == 1
+
+
 def test_missing_schema_catalog_stops_the_gate(tmp_path, monkeypatch):
     import regression_compare
 
@@ -274,6 +323,33 @@ def test_full_coverage_leaves_missing_points_empty(tmp_path):
 def test_a_column_one_side_added_keeps_the_other_points_comparable(tmp_path):
     baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
     current = [_csv(tmp_path, "c.csv", _INIT, _TILE_LOOP, extra={"new_knob": "on"})]
+
+    result = compare_runs(current, baseline)
+
+    assert len(result["records"]) == 2
+    assert not result["new_points"] and not result["missing_points"]
+
+
+def test_a_loop_factor_one_side_added_is_not_compared_raw(tmp_path):
+    # perf_transpose_dest gained LOOP_FACTOR=32: 32 times the work, the same per-tile cost.
+    baseline = [_csv(tmp_path, "b.csv", _INIT, _TILE_LOOP)]
+    current = [
+        _csv(tmp_path, "c.csv", _INIT, _TILE_LOOP * 32, extra={"loop_factor": 32})
+    ]
+
+    result = compare_runs(current, baseline)
+
+    assert not result["regressions"] and not result["records"]
+    assert len(result["new_points"]) == 2 and len(result["missing_points"]) == 2
+
+
+@pytest.mark.parametrize("side", ["current", "baseline"])
+def test_a_one_sided_loop_factor_of_one_still_matches(tmp_path, side):
+    plain = _csv(tmp_path, "p.csv", _INIT, _TILE_LOOP)
+    looped = _csv(tmp_path, "l.csv", _INIT, _TILE_LOOP, extra={"loop_factor": 1})
+    current, baseline = (
+        ([looped], [plain]) if side == "current" else ([plain], [looped])
+    )
 
     result = compare_runs(current, baseline)
 

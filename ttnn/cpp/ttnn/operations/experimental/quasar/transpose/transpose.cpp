@@ -12,7 +12,7 @@
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
 #include "ttnn/operations/data_movement/permute/permute.hpp"
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,24 +32,29 @@ using ttnn::operations::experimental::quasar::transpose_op::is_native_transpose_
 // to_memory_config hangs the device moving RM data into or out of a shard wider than the tensor row
 // when the shard row isn't L1 aligned, in L1 and DRAM alike.
 inline void check_stageable_shard_row(
-    const MemoryConfig& mc, uint32_t tensor_width, uint32_t element_size, const char* side) {
+    const MemoryConfig& mc, uint32_t tensor_width, uint32_t element_size, uint32_t l1_alignment, const char* side) {
     if (!mc.shard_spec().has_value()) {
         return;
     }
     const uint32_t shard_width = mc.shard_spec()->shape[1];
     TT_FATAL(
-        shard_width <= tensor_width || (shard_width * element_size) % tt::tt_metal::hal::get_l1_alignment() == 0,
+        shard_width <= tensor_width || (shard_width * element_size) % l1_alignment == 0,
         "Row-major {} shard width {} exceeds the tensor width {} and its row of {} B is not a multiple of the {} B "
         "L1 alignment",
         side,
         shard_width,
         tensor_width,
         shard_width * element_size,
-        tt::tt_metal::hal::get_l1_alignment());
+        l1_alignment);
 }
 
 inline Tensor unshard_for_staging(const Tensor& t) {
-    check_stageable_shard_row(t.memory_config(), t.logical_shape()[-1], t.element_size(), "input");
+    check_stageable_shard_row(
+        t.memory_config(),
+        t.logical_shape()[-1],
+        t.element_size(),
+        tt::tt_metal::experimental::get_device_properties(*t.device()).node_local_mem_alignment(),
+        "input");
     return ttnn::to_memory_config(t, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1), std::nullopt);
 }
 
@@ -60,7 +65,11 @@ inline Tensor reshard_staged_output(
     const MemoryConfig& output_mc,
     const std::optional<MemoryConfig>& normalized_mc = std::nullopt) {
     check_stageable_shard_row(
-        normalized_mc.value_or(output_mc), staged.logical_shape()[-1], staged.element_size(), "output");
+        normalized_mc.value_or(output_mc),
+        staged.logical_shape()[-1],
+        staged.element_size(),
+        tt::tt_metal::experimental::get_device_properties(*staged.device()).node_local_mem_alignment(),
+        "output");
     return ttnn::to_memory_config(staged, output_mc, std::nullopt);
 }
 
@@ -96,8 +105,8 @@ inline Tensor permute_with_subaligned_output(
         if (!mc.has_value() || !mc->is_sharded() || !mc->shard_spec().has_value()) {
             return false;
         }
-        const uint32_t alignment = mc->buffer_type() == BufferType::DRAM ? tt::tt_metal::hal::get_dram_alignment()
-                                                                         : tt::tt_metal::hal::get_l1_alignment();
+        const uint32_t alignment =
+            tt::tt_metal::experimental::get_device_properties(*a.device()).alignment(mc->buffer_type());
         return (mc->shard_spec()->shape[1] * a.element_size()) % alignment != 0;
     };
 
@@ -125,7 +134,7 @@ inline Tensor permute_with_subaligned_output(
                             {.dims = prim_dims, .output_mem_config = effective_mc, .pad_value = pad_value},
                             {.input_tensor = a, .optional_output_tensor = std::nullopt})
                             .memory_config();
-        subaligned_output = has_subaligned_shard_row(*normalized_mc, a.element_size());
+        subaligned_output = has_subaligned_shard_row(a, *normalized_mc, a.element_size());
         // A caller's ND config stays ND; a default or specless output takes the derived spec.
         const bool explicit_nd = output_mem_config.has_value() && output_mem_config->nd_shard_spec().has_value();
         requested_mc = explicit_nd ? output_mem_config : normalized_mc;
@@ -191,7 +200,13 @@ inline Tensor transpose_(
                     auto output_padded_shape = input_padded_shape;
                     std::swap(output_padded_shape[2], output_padded_shape[3]);
                     auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                    if (!adjusted.has_value() ||
+                    // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                    // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                    const bool reuse_ok =
+                        !user_requested_layout ||
+                        (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                         output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                    if (!adjusted.has_value() || !reuse_ok ||
                         (a.layout() == Layout::TILE && (adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                                                         adjusted->shape[1] % tt::constants::TILE_WIDTH != 0))) {
                         shard_derivation_fallback();
@@ -209,7 +224,12 @@ inline Tensor transpose_(
                 output_padded_shape[1] = a.logical_shape()[2];
                 output_padded_shape[2] = tt::round_up(a.logical_shape()[1], tt::constants::TILE_HEIGHT);
                 auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                if (!adjusted.has_value() || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
+                // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                const bool reuse_ok = !user_requested_layout ||
+                                      (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                                       output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                if (!adjusted.has_value() || !reuse_ok || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                     adjusted->shape[1] % tt::constants::TILE_WIDTH != 0) {
                     shard_derivation_fallback();
                 } else {
@@ -241,7 +261,7 @@ inline Tensor transpose_(
     const auto launch_prim = [&](const auto& compute_output_spec, const auto& run) -> ttnn::Tensor {
         if (a.layout() == Layout::ROW_MAJOR && output_mem_constructed.is_sharded()) {
             const auto output_mc = compute_output_spec().memory_config();
-            if (has_subaligned_shard_row(output_mc, a.element_size())) {
+            if (has_subaligned_shard_row(a, output_mc, a.element_size())) {
                 const auto staged = run(MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1));
                 return reshard_staged_output(staged, output_mc);
             }
@@ -300,10 +320,9 @@ inline Tensor transpose_(
                         ttnn::prim::qsr::TransposeParams{
                             .dim = transpose_dim, .output_mem_config = output_mem_constructed, .pad_value = pad_value},
                         ttnn::prim::qsr::TransposeInputs{.input = a});
-                    // HYBRID mode aligns every L1 page to the DRAM alignment, so round each page,
-                    // not just the total, using the larger of the two alignments.
-                    const uint64_t page_alignment = std::max<uint64_t>(
-                        allocator->get_alignment(BufferType::L1), allocator->get_alignment(BufferType::DRAM));
+                    // The default (LOCKSTEP) allocator rounds each L1 page to the L1 alignment; the opt-in
+                    // HYBRID allocator rounds to the DRAM alignment, which this does not model.
+                    const uint64_t page_alignment = allocator->get_alignment(BufferType::L1);
                     required += output_spec.compute_consumed_memory_bytes_per_bank(
                         page_alignment, allocator->get_num_banks(BufferType::L1));
                 }
@@ -369,6 +388,9 @@ ttnn::Tensor transpose_impl(
             return input_tensor;
         }
     }
+    // Every other path runs a device operation, and the staging decisions below read the alignment from the
+    // input's device.
+    TT_FATAL(input_tensor.device() != nullptr, "transpose requires an allocated device tensor");
     {
         // Irregular RM block/width sharded hits a pages_per_shard misread in noc_async_*_sharded, and
         // so does a shard row that isn't a multiple of the buffer alignment (the helpers use the
@@ -379,7 +401,8 @@ ttnn::Tensor transpose_impl(
         const auto& input_logical = input_tensor.logical_shape();
         const bool irregular_hw = input_logical.rank() >= 2 && (input_logical[-1] % tt::constants::TILE_WIDTH != 0 ||
                                                                 input_logical[-2] % tt::constants::TILE_HEIGHT != 0);
-        const bool subaligned_row = has_subaligned_shard_row(input_tensor.memory_config(), input_tensor.element_size());
+        const bool subaligned_row =
+            has_subaligned_shard_row(input_tensor, input_tensor.memory_config(), input_tensor.element_size());
         const uint32_t n1 = input_logical.get_normalized_index(dim1);
         const uint32_t n2 = input_logical.get_normalized_index(dim2);
         if (rm && in_sharded && (irregular_hw || subaligned_row)) {
@@ -401,12 +424,11 @@ ttnn::Tensor transpose_impl(
                     input_tensor,
                     ttnn::Shape(std::move(out_shape_vec)),
                     memory_config_arg->memory_layout(),
+                    memory_config_arg->buffer_type(),
                     input_orientation_hint,
-                    OutputTiling::RowMajor,
-                    memory_config_arg->buffer_type());
-                const uint32_t alignment = memory_config_arg->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                               ? tt::tt_metal::hal::get_dram_alignment()
-                                               : tt::tt_metal::hal::get_l1_alignment();
+                    OutputTiling::RowMajor);
+                const uint32_t alignment = tt::tt_metal::experimental::get_device_properties(*input_tensor.device())
+                                               .alignment(memory_config_arg->buffer_type());
                 const bool subaligned_synth_row = (spec.shape[1] * input_tensor.element_size()) % alignment != 0;
                 auto synthesized_mc = tt::tt_metal::MemoryConfig(
                     memory_config_arg->memory_layout(), memory_config_arg->buffer_type(), std::move(spec));
@@ -427,6 +449,26 @@ ttnn::Tensor transpose_impl(
     const auto& input_shape = input_tensor.logical_shape();
     uint32_t normalized_dim1 = input_shape.get_normalized_index(dim1);
     uint32_t normalized_dim2 = input_shape.get_normalized_index(dim2);
+
+    // MX tiles (shared scale per 32-element block, face order) can only be moved whole. Only the N<->C swap
+    // (prim CN factory: reorders whole tiles, no compute) is MX-correct. H<->W swaps elements inside a tile
+    // through the unpacker transpose + datacopy, and every H/C/N<->H/W permutation moves sub-tile rows; the
+    // unpack-transpose of an MX tile into SrcA is not validated, so those are rejected rather than risked.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) && normalized_dim1 != normalized_dim2) {
+        const uint32_t rank_diff = input_shape.rank() < 4 ? 4 - input_shape.rank() : 0;
+        const uint32_t d1 = normalized_dim1 + rank_diff;
+        const uint32_t d2 = normalized_dim2 + rank_diff;
+        const bool is_cn = input_shape.rank() <= 4 && ((d1 == 0 && d2 == 1) || (d1 == 1 && d2 == 0));
+        TT_FATAL(
+            is_cn,
+            "Quasar transpose on MX tensors ({}) supports only the N<->C swap (dims 0 and 1 of a rank-4 tensor), "
+            "which moves whole tiles. Transposes that touch H or W reorder elements inside tiles, which MX tiles "
+            "(32-element blocks with a shared scale) cannot take. Got dims {} and {} of a rank-{} tensor.",
+            input_tensor.dtype(),
+            dim1,
+            dim2,
+            input_shape.rank());
+    }
 
     Tensor input_unsqueezed = input_tensor;
     uint32_t initial_rank = input_shape.rank();

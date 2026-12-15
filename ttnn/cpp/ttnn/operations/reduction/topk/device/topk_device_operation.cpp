@@ -9,14 +9,17 @@
 #include "ttnn/operations/reduction/topk/device/topk_utils.hpp"
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/device_operation_detail.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <tt_stl/assert.hpp>
 #include "tt-metalium/mesh/allocator.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/operations/math.hpp"
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 
 #include <optional>
 #include <tuple>
+#include <variant>
 
 using namespace tt::tt_metal;
 
@@ -49,10 +52,9 @@ tt::DataFormat index_cb_data_format_for(
                                                                         : tt::DataFormat::UInt32;
 }
 
-// The multi-core factory is built on the ProgramDescriptor API with circular buffers, which Quasar does not
-// run (Quasar firmware sets up only Metal 2.0 dataflow buffers). Quasar always takes the single-core factory,
-// which is built on the Metal 2.0 ProgramSpec API. Shared by select_program_factory and
-// validate_on_program_cache_miss so the two cannot disagree on which factory runs.
+// The multi-core factory has not been brought up on Quasar, which always takes the single-core factory.
+// Shared by select_program_factory and validate_on_program_cache_miss so the two cannot disagree on which
+// factory runs.
 bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != tt::ARCH::QUASAR; }
 }  // namespace
 
@@ -95,7 +97,7 @@ bool multicore_factory_supported_on_arch(const tt::ARCH arch) { return arch != t
  *    - Must be genuinely multi-core beneficial (require > 1 core)
  *
  * 5. ARCHITECTURE: not Quasar (multicore_factory_supported_on_arch)
- *    - The multi-core factory uses the ProgramDescriptor API, which Quasar does not run
+ *    - The multi-core factory has not been brought up on Quasar
  *
  * If any condition fails, falls back to single-core execution.
  *
@@ -170,6 +172,16 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
 
 void TopKDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "TopK", "the input");
+    if (tensor_args.indices.has_value()) {
+        ttnn::prim::validate_reduce_op_default_tile(*tensor_args.indices, "TopK", "the indices");
+    }
+    if (tensor_args.preallocated_outputs.has_value()) {
+        ttnn::prim::validate_reduce_op_default_tile(
+            std::get<0>(*tensor_args.preallocated_outputs), "TopK", "the output values");
+        ttnn::prim::validate_reduce_op_default_tile(
+            std::get<1>(*tensor_args.preallocated_outputs), "TopK", "the output indices");
+    }
     const auto& input_tensor = tensor_args.input;
     const auto& indices_tensor = tensor_args.indices;
     const auto& preallocated_outputs = tensor_args.preallocated_outputs;
@@ -402,6 +414,23 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
 
     // Final check: ensure the operation can be executed with available resources
     TT_FATAL(can_run, "Not enough cores or cache size available to run TopK operation");
+
+    // A Tensor prefetcher op signal is raised by the writer that writes the outputs, and one signal releases one
+    // wait, so exactly one core may write them. The multi-core factory writes from its final core only; the
+    // single-core factory spreads tile rows over cores, so it needs a single tile row (or a single core).
+    if (args.prefetcher_signal_addr.has_value() &&
+        std::holds_alternative<TopKSingleCoreProgramFactory>(select_program_factory(args, tensor_args))) {
+        const uint32_t num_writer_cores =
+            std::get<0>(tt::tt_metal::split_work_to_cores(args.sub_core_grids, num_tile_rows, true));
+        TT_FATAL(
+            num_writer_cores == 1,
+            "TopK prefetcher_signal_id: the signal is raised by the one core that writes the outputs, but this input's "
+            "{} tile rows are written by {} cores; give it a single tile row (at most {} rows) or a one-core "
+            "sub_core_grids",
+            num_tile_rows,
+            num_writer_cores,
+            tile_height);
+    }
 }
 
 // Nothing to check: the default program hash covers TopkParams and every TopkInputs tensor spec, optional ones too.
@@ -446,18 +475,28 @@ TopKDeviceOperation::spec_return_value_t TopKDeviceOperation::compute_output_spe
 
 TopKDeviceOperation::tensor_return_value_t TopKDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // Return preallocated tensors if provided
-    if (tensor_args.preallocated_outputs.has_value()) {
-        return tensor_args.preallocated_outputs.value();
+    // Use preallocated tensors if provided, else create new tensors based on computed specifications
+    const auto [values, indices] = [&]() -> std::tuple<Tensor, Tensor> {
+        if (tensor_args.preallocated_outputs.has_value()) {
+            return tensor_args.preallocated_outputs.value();
+        }
+        const auto output_specs = compute_output_specs(args, tensor_args);
+        return {
+            create_device_tensor(std::get<0>(output_specs), tensor_args.input.device()),  // Values tensor
+            create_device_tensor(std::get<1>(output_specs), tensor_args.input.device()),  // Indices tensor
+        };
+    }();
+
+    // The multi-core factory's final core gathers the local cores' results in L1 tensors of its own, freed after
+    // the call. A command list would replay their addresses after that, so recording this path is rejected.
+    if (std::holds_alternative<TopKMultiCoreProgramFactory>(select_program_factory(args, tensor_args))) {
+        ttnn::device_operation::detail::throw_if_recording_command_list(
+            "topk (multi-core factory: per-call L1 gather tensors)");
+        auto [gathered_values, gathered_indices] =
+            TopKMultiCoreProgramFactory::create_gather_tensors(args, tensor_args, indices);
+        return {values, indices, std::move(gathered_values), std::move(gathered_indices)};
     }
-
-    // Create new tensors based on computed specifications
-    const auto output_specs = compute_output_specs(args, tensor_args);
-
-    return {
-        create_device_tensor(std::get<0>(output_specs), tensor_args.input.device()),  // Values tensor
-        create_device_tensor(std::get<1>(output_specs), tensor_args.input.device()),  // Indices tensor
-    };
+    return {values, indices, std::nullopt, std::nullopt};
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
@@ -471,8 +510,9 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
     const tt::tt_metal::CoreRangeSet& sub_core_grids,
     const std::optional<Tensor>& indices_tensor,
     const std::optional<std::tuple<Tensor, Tensor>>& preallocated_output_tensors,
-    std::optional<uint32_t> output_k) {
-    return ttnn::device_operation::launch<TopKDeviceOperation>(
+    std::optional<uint32_t> output_k,
+    std::optional<uint32_t> prefetcher_signal_addr) {
+    auto [values, indices, gathered_values, gathered_indices] = ttnn::device_operation::launch<TopKDeviceOperation>(
         TopkParams{
             .k = k,
             .output_k = output_k,
@@ -481,8 +521,10 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> topk(
             .sorted = sorted,
             .stable = stable,
             .output_memory_config = memory_config,
-            .sub_core_grids = sub_core_grids},
+            .sub_core_grids = sub_core_grids,
+            .prefetcher_signal_addr = prefetcher_signal_addr},
         TopkInputs{
             .input = input_tensor, .indices = indices_tensor, .preallocated_outputs = preallocated_output_tensors});
+    return {std::move(values), std::move(indices)};
 }
 }  // namespace ttnn::prim

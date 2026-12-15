@@ -6,6 +6,7 @@
 
 #include <mpi.h>
 #include <optional>
+#include <string_view>
 #include "api/tt-metalium/mesh/multihost/distributed_context.hpp"
 
 namespace tt::tt_metal::distributed::multihost {
@@ -57,11 +58,10 @@ class MPIContext : public DistributedContext {
 public:
     // factory (initialises MPI environment once per process)
     static void create(int argc, char** argv);
-    static const ContextPtr& get_current_world();
+    bool is_runtime_initialized() const override;
     /// MPI communicator spanning the full job (`MPI_COMM_WORLD`). Rank/size are global even when
     /// `get_current_world()` was split via `TT_RUN_SUBCONTEXT_ID`. Safe to use for cross-subcontext p2p.
-    static ContextPtr get_world_context();
-    static bool is_initialized();
+    ContextPtr job_world() const override;
 
     [[nodiscard]] std::optional<SubcontextId> subcontext_id() const override;
     [[nodiscard]] int subcontext_count() const override;
@@ -126,17 +126,22 @@ public:
     const MPI_Comm& comm() const { return comm_; }
     const MPI_Group& group() const { return group_; }
 
-    static void set_current_world(const ContextPtr& ctx);
-
 private:
+    // The hooks of the experimental tagged sub-context (tt-metalium/experimental/distributed_context.hpp).
+    [[nodiscard]] ContextPtr create_tagged_sub_context(
+        ttsl::Span<int> ranks, std::string_view string_tag) const override;
+    [[nodiscard]] bool supports_tagged_sub_context() const override;
+
+    // The context of `ranks`, already checked: made with MPI_Comm_create_group under tag 0 on comm_ without
+    // `string_tag`, else with MPI_Comm_create_from_group under it.
+    [[nodiscard]] ContextPtr make_sub_context(ttsl::Span<int> ranks, std::optional<std::string_view> string_tag) const;
+
     MPI_Comm comm_{MPI_COMM_NULL};
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};
     int size_{0};
 
-    // Subcommunicator for this process after optional TT_RUN_SUBCONTEXT_ID split (or duplicate of world).
-    inline static ContextPtr current_world_;
-    // Lazily-created view of MPI_COMM_WORLD (not freed in destructor).
+    // View of MPI_COMM_WORLD, created by create() (not freed in destructor).
     inline static ContextPtr mpi_job_world_;
 };
 

@@ -7,7 +7,7 @@
 import pytest
 import torch
 import ttnn
-from models.common.utility_functions import is_slow_dispatch
+from tt_py_test_utils_common.utility_functions import is_slow_dispatch
 
 OP_TYPE = "SILU_GLU"
 ROUTE_BOARDS = ("blackhole",)

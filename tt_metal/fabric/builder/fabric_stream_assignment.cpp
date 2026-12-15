@@ -130,7 +130,7 @@ std::set<std::string> expected_stream_name_set(bool vc2_forwards) {
             names.insert(fmt::format("VC{}_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_{}_STREAM_ID", vc, compact));
         }
     }
-    for (uint32_t flat = 0; flat < builder_config::num_max_sender_channels; ++flat) {
+    for (uint32_t flat = 0; flat < builder_config::get_max_sender_channel_count(vc2_forwards); ++flat) {
         names.insert(fmt::format("SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", flat));
     }
     names.insert("VC2_RECEIVER_FREE_SLOTS_STREAM_ID");
@@ -232,7 +232,7 @@ std::vector<std::pair<std::string, uint32_t>> StreamAssignment::named_args() con
     emit_flat_table(
         StreamRole::SENDER_FREE_SLOTS,
         "SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID",
-        builder_config::num_max_sender_channels,
+        builder_config::get_max_sender_channel_count(vc2_forwards_),
         out);
 
     // Pinned entries: the pinned id when the consumer is live, else the sentinel.

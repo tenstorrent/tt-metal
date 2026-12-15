@@ -5,10 +5,12 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/vector.h>
 
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/device/matmul_reduce_scatter_prefill_program_factory.hpp"
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/matmul_reduce_scatter_prefill.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill {
 
@@ -20,7 +22,7 @@ const char* schedule_name(detail::ScheduleKind kind) {
         case detail::ScheduleKind::RingUnbalanced: return "ring_unbalanced";
         case detail::ScheduleKind::RingBalanced: return "ring_balanced";
     }
-    return "line";
+    TT_THROW("Unknown schedule kind");
 }
 
 const char* half_split_name(detail::HalfSplit split) {
@@ -29,7 +31,7 @@ const char* half_split_name(detail::HalfSplit split) {
         case detail::HalfSplit::N: return "n";
         case detail::HalfSplit::M: return "m";
     }
-    return "k";
+    TT_THROW("Unknown half split");
 }
 
 // The regime / schedule / grid the last call used ({} before any call); a debugging aid, not part of the op's API.
@@ -89,7 +91,7 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
             num_links (int, optional): fabric links per hop (1 or 2); None uses every usable link, up to 2.
             compute_kernel_config (ttnn.ComputeConfigDescriptor, optional): math fidelity / approx mode; fp32 DEST
                 and full sync are always on. Defaults to HiFi2.
-            memory_config (ttnn.MemoryConfig, optional): interleaved output placement. Defaults to DRAM interleaved.
+            memory_config (ttnn.MemoryConfig, optional): DRAM or L1 interleaved output placement. Defaults to DRAM.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
             l1_headroom (int, optional): bytes of each core's L1 the plan always leaves free. Defaults to 64 KiB.
                 The plan also stays below every L1 tensor live at the call (L1 operands, resident tensors) and leaves
@@ -115,6 +117,43 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
+        nb::arg("l1_headroom") = nb::none(),
+        nb::arg("use_column_major_ccl") = false);
+
+    ttnn::bind_function<"matmul_reduce_scatter_prefill_split", "ttnn.experimental.">(
+        mod,
+        R"doc(
+        ``matmul_reduce_scatter_prefill`` with the output split by columns: returns two tensors, the output's columns
+        [0, split_width) and the rest of each device's output, written directly by the op (no slice). With
+        scatter_dim=-2, two projections of the same input (weights concatenated along N) run as one call.
+
+        Args:
+            input_tensor (ttnn.Tensor): A, as for ``matmul_reduce_scatter_prefill``.
+            weight (ttnn.Tensor): W (K, N), as for ``matmul_reduce_scatter_prefill``.
+            split_width (int): the first output's width, a positive multiple of 32 below the per-device output
+                width (N, or N / group with scatter_dim=-1).
+
+        Keyword Args:
+            As for ``matmul_reduce_scatter_prefill``, without ``output_tensor``; ``memory_config`` places the first
+            output.
+            split_memory_config (ttnn.MemoryConfig, optional): DRAM or L1 interleaved placement of the second output.
+                Defaults to ``memory_config``.
+
+        Returns:
+            list[ttnn.Tensor]: the two bfloat16 TILE outputs.
+        )doc",
+        &ttnn::experimental::matmul_reduce_scatter_prefill_split,
+        nb::arg("input_tensor"),
+        nb::arg("weight"),
+        nb::arg("split_width"),
+        nb::kw_only(),
+        nb::arg("cluster_axis"),
+        nb::arg("scatter_dim") = -2,
+        nb::arg("topology") = ttnn::ccl::Topology::Linear,
+        nb::arg("num_links") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("split_memory_config") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
         nb::arg("use_column_major_ccl") = false);
 
