@@ -106,3 +106,23 @@ Next steps:
 
 Temp files outside the task folder (delete, list in hand-off): /dev/shm/.t1930-build.cpp, /dev/shm/.t1930-genfiles.cpp (blx04);
 on the box /dev/shm/.t1930-l and $T/tmp/job/.t1930-h were written and removed in the same commands.
+
+## Run 7599, after the 6th compaction: the mechanism, and the one device job
+
+- Why the custom folders are shared: `Kernel::compute_hash` (kernel.cpp:919) hashes the caller-supplied source name, and
+  `process_include_paths` (kernel.cpp:457-467, hashed at 932-940) adds the parent folder of the RESOLVED source file.
+  A standard kernel resolves under the root (`<root>/ttnn/cpp/...`), so its folder hash differs by root. A tt_dit custom
+  kernel resolves under TT_METAL_KERNEL_PATH, the same under every root, so its folder hash is the same.
+- Why the entry is then invalid: `build_state_hash_` (build.cpp:698-721) hashes compiler path, cflags, defines,
+  `includes_` (`-I<root>...`, build.cpp:529-542), lflags (`-L<root>/tt_metal/hw/toolchain/`, 592), linker script
+  (`<root>...`, 646), srcs (`<root>+src`, 667). All carry the root. `build_key_` (548-563) does not.
+- Warm capture-first on one root (task 1925's rows, kernel root a29, trees 704f0b9454e0 and c43101b15110):
+  arm 230 s and 246 s with 5001/5001 hits; lazy 99-112 s. So task 1926's 390 s = about 240 s warm order + about 150 s recompile.
+- Device job 1 of 3: sent 22:5x PST 12-14 with `ttp detach t1930-kroot` (log and rc in the run folder 7599):
+  `send.sh run yyz2-d30u08 1930 kroot-a29 570 ... -- bash $Q/bin/job1930.sh $T/t1926/tree-c17e9ede81bb c17e9ede81bb
+  $T/build-91b739f8f40b first voice serving lx 0 0 $T/build-a29b7b89691c` (task 1926's tree and arm, kernel root a29).
+  Before the send all 88 aa_snake_reader folders held state 15528304103617559540 (a29). Prediction: 0 compiled, arm about 240 s.
+  Result on the box: $T/t1930/out/kroot-a29/job.log; rc in $T/t1930/rc/kroot-a29. Box load before: 29.8.
+- Ledger entry #10741 for $T/t1930 (undo: rm -rf, ends in 6 days).
+- Next: read the job's rows (`grep "=== arm\|JIT cache stats\|ends after" job.log`, count `compiled ` lines in the run log),
+  `bin/fasth3-box-hours add` if send.sh did not book it, two ROWS notes, result.json.
