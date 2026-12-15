@@ -584,7 +584,7 @@ cleanup() {
       || echo "no drafter PCC lines -- were the dflash_* configs in the table?"
   fi
   mkdir -p "${EVIDENCE_DIR}"
-  for path in "${PCC_DIR}" "${RANKLOGS}" "${PRODUCER_LOG}" "${BINDING:-}" "${CRASH_FLAG}" "${STALL_FLAG}"; do
+  for path in "${MR_DIR}/clocks" "${PCC_DIR}" "${RANKLOGS}" "${PRODUCER_LOG}" "${BINDING:-}" "${CRASH_FLAG}" "${STALL_FLAG}"; do
     [ -n "${path}" ] && [ -e "${path}" ] && cp -r "${path}" "${EVIDENCE_DIR}/" || true
   done
   # A failed request leaves the Inspector's dump (written on a dispatch timeout) on each host's
@@ -726,7 +726,7 @@ setsid python3 "${TTRUN_PY}" \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
-    ${SC4_LEG_ENV} export PYTHONUNBUFFERED=1; \
+    ${SC4_LEG_ENV} export PYTHONUNBUFFERED=1; export FINE_DIR='${MR_DIR}/clocks'; \
     export PREFILL_MANIFEST='${MANIFEST}'; \
     export PREFILL_CHUNK_SIZE=${CHUNK_SIZE}; \
     export PREFILL_ENABLE_MIGRATION=0; \

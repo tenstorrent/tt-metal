@@ -63,6 +63,6 @@ def post(mon,rank):
         clocks.append(f.astype('<u2'))
     block=np.stack(clocks,axis=1)
     print('FINEINFO',leg,rank,socket.gethostname(),base,block.shape,gaps,flush=True)
-    for j in range(0,len(block),32):
-        b=block[j:j+32].tobytes()
-        print('FREQ1',leg,rank,base+j,len(clocks),base64.b64encode(b).decode(),zlib.crc32(b),flush=True)
+    folder=Path(os.environ["FINE_DIR"])
+    folder.mkdir(exist_ok=True,parents=True)
+    np.savez_compressed(folder/f"{leg}-{rank}.npz",mhz=block,base=base,host=socket.gethostname(),gaps=gaps)
