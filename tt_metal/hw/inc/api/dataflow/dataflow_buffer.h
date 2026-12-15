@@ -210,7 +210,8 @@ public:
     //
     //      STRIDED (e.g. 4Sx1S: stride_in_entries = num_producers):
     //        Global ring is interleaved: physical slot (e, p) = e*P + p.
-    //        Each TC walks its column with stride_size (= entry_size * P):
+    //        Each TC walks its column with the full stride (entry_size * P). On a compute thread with
+    //        several TCs, get_stride_size() is that thread's own entry step (full stride / its TC count):
     //
     //          L1:  [P0@e0][P1@e0][P2@e0][P3@e0][P0@e1][P1@e1]...
     //          TC0:  ^              ^              ^         (every P-th entry)
