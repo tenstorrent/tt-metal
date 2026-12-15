@@ -459,6 +459,13 @@ class VaeConv2d(Module):
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "", "inner")
 
+    def inner_input_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
+        """Return the local height and width of the inner conv's input for an
+        input of local size `hw`: a sharded axis adds its halo."""
+        h = hw[0] + sum(self._h_halo) if self._h_sharded else hw[0]
+        w = hw[1] + sum(self._w_halo) if self._w_sharded else hw[1]
+        return h, w
+
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
         """Return the local height and width of the output for an input of local
         size `hw`."""

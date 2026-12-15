@@ -16,11 +16,12 @@ import torch
 
 import ttnn
 
-from ...layers.conv2d import configure_conv2d
+from ...layers.conv2d import Conv2d, configure_conv2d
+from ...layers.module import Module
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
-from .vae import flat_to_row_major, warm_zero_padding
+from .vae import VaeConv2d, flat_to_row_major, warm_zero_padding
 from .vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 
 SUBFOLDER = "vae"
@@ -40,13 +41,6 @@ GROUP_NORM_MAX_BLOCK_ROWS = 64
 # DRAM slice counts of decoder convs, by mesh shape and per-device input (h, w, in, out). Conv2d picks the slicing of
 # the other convs.
 _DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
-# (in, out) channels of the decoder's 3 x 3 convs per level, from the image's resolution to the latent's
-_DECODER_CONV_CHANNELS_PER_LEVEL = (
-    ((256, 256), (256, 128), (128, 128), (128, 3)),
-    ((512, 512), (512, 256), (256, 256)),
-    ((512, 512),),
-    ((32, 512), (512, 512)),
-)
 # Activation rows per core of decoder convs, by per-device input (h, w, in, out). The other convs take 64.
 _DECODER_CONV_ACT_BLOCK_H = {(130, 258, 512, 512): 128}
 # Decoder convs whose double-buffered program clashes with the resident DiT's L1
@@ -70,20 +64,35 @@ def _out_channel_slices(cin: int, cout: int, pixels: int) -> int:
     return next((n for n in (2, 4, 8, 16) if cout % n == 0 and cout // n >= 32 and _full_k_fits(cin, cout // n)), 1)
 
 
+def _decoder_3x3_convs(modules) -> list[VaeConv2d]:
+    """Every VaeConv2d in `modules`' trees whose inner conv is a 3 x 3 Conv2d."""
+    convs = []
+    for module in modules:
+        if isinstance(module, VaeConv2d):
+            if isinstance(module.inner, Conv2d) and module.inner.kernel_size == (3, 3):
+                convs.append(module)
+        elif isinstance(module, Module):
+            convs.extend(_decoder_3x3_convs(child for _, child in module.named_children()))
+    return convs
+
+
 def _decoder_conv_params(
-    sizes, h_factor: int, w_factor: int
+    decoder: Flux2VaeDecoder, sizes
 ) -> tuple[dict[tuple[int, int, int, int], dict], dict[tuple[int, int, int, int], int]]:
-    """Conv2dConfig fields and output-channel slices of the decoder's convs at square outputs of each size, by
-    per-device input: 64 activation rows per core (_DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
-    activations and weights, and the full inner dimension height-sharded where a conv's full-K weights fit in L1.
-    Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
+    """Conv2dConfig fields and output-channel slices of the decoder's 3 x 3 convs at square outputs of each size, by
+    per-device input as Conv2d looks them up: 64 activation rows per core (_DECODER_CONV_ACT_BLOCK_H has the
+    exceptions), double-buffered activations and weights, and the full inner dimension height-sharded where a conv's
+    full-K weights fit in L1. Where they do not, large inputs run as output-channel slices whose weights fit, small
+    ones block-shard."""
     configs, parts_by_shape = {}, {}
+    levels = decoder._conv_levels()
     for size in sizes:
-        h = w = size
-        for level in _DECODER_CONV_CHANNELS_PER_LEVEL:
-            local_h = h // h_factor + 2 if h_factor > 1 else h
-            local_w = w // w_factor + 2 if w_factor > 1 else w
-            for cin, cout in level:
+        for level, modules in enumerate(levels):
+            side = size >> (len(levels) - 1 - level)
+            local_hw = (side // decoder._ctx.h_factor, side // decoder._ctx.w_factor)
+            for conv in _decoder_3x3_convs(modules):
+                cin, cout = conv.inner.in_channels, conv.inner.out_channels
+                local_h, local_w = conv.inner_input_hw(local_hw)
                 shape = (local_h, local_w, cin, cout)
                 parts = parts_by_shape[shape] = _out_channel_slices(cin, cout, local_h * local_w)
                 full_k = parts > 1 or _full_k_fits(cin, cout)
@@ -97,7 +106,6 @@ def _decoder_conv_params(
                         ttnn.TensorMemoryLayout.HEIGHT_SHARDED if full_k else ttnn.TensorMemoryLayout.BLOCK_SHARDED
                     ),
                 }
-            h, w = h // 2, w // 2
     return configs, {shape: parts for shape, parts in parts_by_shape.items() if parts > 1}
 
 
@@ -179,9 +187,7 @@ class Flux3KleinVae:
 
         parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
         self._decoder = Flux3KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
-        conv_configs, conv_splits = _decoder_conv_params(
-            sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor
-        )
+        conv_configs, conv_splits = _decoder_conv_params(self._decoder, sizes)
         configure_conv2d(
             self._decoder,
             slice_params=_DECODER_SLICE_PARAMS,
