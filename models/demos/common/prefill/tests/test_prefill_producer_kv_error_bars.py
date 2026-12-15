@@ -13,7 +13,7 @@ import torch
 from safetensors.torch import save_file
 
 from models.demos.common.prefill.runners import prefill_producer
-from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars, half_errors
+from models.demos.common.prefill.runners.kv_error_bars import HalfBar, HalfErrors, KvErrorBars, half_errors
 from models.demos.deepseek_v3_d_p.utils.test_utils import interleave_pe
 
 ROWS, KV_LORA, ROPE, LAYERS = 64, 8, 4, 3
@@ -31,6 +31,11 @@ def test_half_errors_of_a_uniform_scale_by_hand():
     # ‖0.98y − y‖ / ‖y‖ = 0.02, whatever y is; a scale leaves PCC at 1.
     assert errors.pcc == pytest.approx(1.0, abs=1e-12)
     assert errors.nrmse == pytest.approx(0.02, abs=1e-12)
+
+
+def test_infinities_fail_even_on_the_passing_side_of_a_bar() -> None:
+    bar = HalfBar(pcc_min=0.9, nrmse_max=0.1)
+    assert bar.breaches(HalfErrors(math.inf, -math.inf)) == ["PCC inf is not finite", "NRMSE -inf is not finite"]
 
 
 def test_pcc_fails_a_swap_that_nrmse_allows(tmp_path):
