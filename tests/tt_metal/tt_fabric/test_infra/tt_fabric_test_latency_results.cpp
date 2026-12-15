@@ -628,17 +628,13 @@ void LatencyResultsManager::load_golden_csv() {
     }
 
     std::ifstream golden_file(golden_path);
-    if (!golden_file.is_open()) {
-        log_error(tt::LogTest, "Failed to open golden latency CSV file: {}", golden_path.string());
-        return;
-    }
-
-    // Look up columns by header name; per_hop_* and tolerance_percent are optional.
+    // Missing golden: skip comparison. Existing but malformed golden: fatal. Columns are looked up by header name.
+    TT_FATAL(golden_file.is_open(), "Failed to open golden latency CSV file: {}", golden_path.string());
     std::string line;
-    if (!std::getline(golden_file, line)) {
-        log_error(tt::LogTest, "Golden latency CSV file is empty: {}", golden_path.string());
-        return;
-    }
+    TT_FATAL(
+        static_cast<bool>(std::getline(golden_file, line)),
+        "Golden latency CSV file is empty: {}",
+        golden_path.string());
     std::unordered_map<std::string, size_t> column_index;
     {
         std::istringstream header_ss(line);
@@ -647,7 +643,11 @@ void LatencyResultsManager::load_golden_csv() {
             if (!column.empty() && column.back() == '\r') {
                 column.pop_back();
             }
-            column_index[column] = i;
+            TT_FATAL(
+                column_index.emplace(column, i).second,
+                "Golden latency CSV {} has duplicate column '{}'",
+                golden_path.string(),
+                column);
         }
     }
     const std::vector<std::string> required_columns = {
@@ -670,15 +670,20 @@ void LatencyResultsManager::load_golden_csv() {
         "raw_min_ns",
         "raw_max_ns",
         "raw_avg_ns",
-        "raw_p99_ns"};
+        "raw_p99_ns",
+        "per_hop_min_ns",
+        "per_hop_max_ns",
+        "per_hop_avg_ns",
+        "per_hop_p99_ns"};
     for (const auto& column : required_columns) {
-        if (!column_index.contains(column)) {
-            log_error(tt::LogTest, "Golden latency CSV {} is missing column '{}'", golden_path.string(), column);
-            return;
-        }
+        TT_FATAL(
+            column_index.contains(column),
+            "Golden latency CSV {} is missing column '{}'",
+            golden_path.string(),
+            column);
     }
 
-    while (std::getline(golden_file, line)) {
+    for (size_t line_number = 2; std::getline(golden_file, line); line_number++) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
@@ -691,20 +696,14 @@ void LatencyResultsManager::load_golden_csv() {
         while (std::getline(ss, token, ',')) {
             tokens.push_back(token);
         }
-        if (tokens.size() != column_index.size()) {
-            log_error(
-                tt::LogTest,
-                "Invalid row in golden latency CSV {}: expected {} fields, got {}",
-                golden_path.string(),
-                column_index.size(),
-                tokens.size());
-            continue;
-        }
+        TT_FATAL(
+            tokens.size() == column_index.size(),
+            "Invalid row in golden latency CSV {} line {}: expected {} fields, got {}",
+            golden_path.string(),
+            line_number,
+            column_index.size(),
+            tokens.size());
         auto field = [&](const char* name) -> const std::string& { return tokens[column_index.at(name)]; };
-        auto optional_double = [&](const char* name, double default_value) {
-            auto it = column_index.find(name);
-            return it == column_index.end() ? default_value : std::stod(tokens[it->second]);
-        };
 
         GoldenLatencyEntry entry;
         entry.test_name = field("test_name");
@@ -731,11 +730,12 @@ void LatencyResultsManager::load_golden_csv() {
         entry.raw_avg_ns = std::stod(field("raw_avg_ns"));
         entry.raw_p99_ns = std::stod(field("raw_p99_ns"));
 
-        entry.per_hop_min_ns = optional_double("per_hop_min_ns", 0.0);
-        entry.per_hop_max_ns = optional_double("per_hop_max_ns", 0.0);
-        entry.per_hop_avg_ns = optional_double("per_hop_avg_ns", 0.0);
-        entry.per_hop_p99_ns = optional_double("per_hop_p99_ns", 0.0);
-        entry.tolerance_percent = optional_double("tolerance_percent", 10.0);
+        entry.per_hop_min_ns = std::stod(field("per_hop_min_ns"));
+        entry.per_hop_max_ns = std::stod(field("per_hop_max_ns"));
+        entry.per_hop_avg_ns = std::stod(field("per_hop_avg_ns"));
+        entry.per_hop_p99_ns = std::stod(field("per_hop_p99_ns"));
+        entry.tolerance_percent =
+            column_index.contains("tolerance_percent") ? std::stod(field("tolerance_percent")) : 10.0;
         golden_latency_entries_.push_back(entry);
     }
 
