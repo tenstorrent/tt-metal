@@ -648,7 +648,11 @@ def parse(argv=None):
         default="model",
         help="mesh drafter: share model.parts.emb.table or upload its own replicated copy",
     )
-    ap.add_argument("--fused", default="v3", help="FusedOpts spec of the draft ranks (dflash2f.FusedOpts.from_spec)")
+    ap.add_argument(
+        "--fused",
+        default=os.environ.get("QWEN4_DRAFT_FUSED", "v3"),
+        help="FusedOpts spec of the draft ranks (dflash2f.FusedOpts.from_spec); default: env QWEN4_DRAFT_FUSED (D-749: the window passes the drafter flags this way)",
+    )
     ap.add_argument(
         "--trace-draft",
         action="store_true",
