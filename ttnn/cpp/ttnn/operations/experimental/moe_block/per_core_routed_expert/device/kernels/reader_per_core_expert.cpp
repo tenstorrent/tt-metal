@@ -96,8 +96,10 @@ void kernel_main() {
     CircularBuffer cbqueue(cb_queue);
     cbqueue.reserve_back(1);
     const uint32_t slots_l1 = cbqueue.get_write_ptr();
+    // the dealer's finished-unit counters: one per batch, or per group in group order
+    constexpr uint32_t COUNTERS = GROUPED ? (BATCHES - 1) + (GROUP_RING / 2 + 1) : BATCHES;
     if (dealer) {
-        work_queue::clear_slots(slots_l1, num_cores, BATCHES);
+        work_queue::clear_slots(slots_l1, num_cores, COUNTERS);
     }
 
     // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles,
