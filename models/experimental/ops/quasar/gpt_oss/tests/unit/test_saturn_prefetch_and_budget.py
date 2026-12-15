@@ -846,3 +846,97 @@ def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_erro
         mem_cfg = get_kv_memory_config(dev, max_local_batch_size=4, num_local_kv_heads=8, head_dim=64)
         assert mem_cfg.shard_spec.grid.num_cores() == expected_cores
         assert tuple(mem_cfg.shard_spec.shape) == (32, 64)
+
+
+def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
+    """Verify zero-sync sparse_matmul orders masks with op signals + persistent slots and zero host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "3")
+
+    events = []
+    allocated_slots = []
+
+    class _FakeSlot:
+        def __init__(self, idx, shape, dtype):
+            self.idx = idx
+            self.shape = shape
+            self.dtype = dtype
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in zero-sync prefetch mode")
+
+    def _fake_from_torch(t, *, device, dtype, layout, memory_config):
+        slot = _FakeSlot(len(allocated_slots), tuple(t.shape), dtype)
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_copy(src, dst):
+        events.append(("copy", getattr(dst, "idx", None)))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_stop(dev):
+        events.append(("stop",))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", getattr(sparsity, "idx", None)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "stop_tensor_prefetcher", _fake_stop, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.zero_sync_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # Run 4 calls across a 3-slot ring: allocates exactly 3 slots once, wraps 0 -> 1 -> 2 -> 0, 0 host syncs.
+    for _ in range(4):
+        prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+
+    assert len(allocated_slots) == 3
+    assert events == [
+        ("copy", 0), ("signal", 0), ("wait", 0, True), ("sparse_mm", 0),
+        ("copy", 1), ("signal", 0), ("wait", 0, True), ("sparse_mm", 1),
+        ("copy", 2), ("signal", 0), ("wait", 0, True), ("sparse_mm", 2),
+        ("copy", 0), ("signal", 0), ("wait", 0, True), ("sparse_mm", 0),
+    ]
+
+    prefetch.stop(dev)
+    assert all(not s.is_allocated() for s in allocated_slots)
+
+    # Opt-out flag cleanly disables zero-sync mode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "0")
+    assert prefetch.zero_sync_enabled() is False
