@@ -1530,7 +1530,36 @@ class TestWrite:
         assert hf_v4["rope_theta"] == 10000.0
         assert hf_v4["rope_scaling"] is None
 
-    def test_refuses_narrowing_cast_overflow_to_non_finite(self, tmp_path, expect_error):
+        # Dual-key config (both rope_parameters and rope_scaling): both stay in sync and stale rope_scaling is cleared.
+        hf_both = {
+            "model_type": "llama",
+            "rope_theta": 10000.0,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 4.0,
+                "high_freq_factor": 2.0,
+                "low_freq_factor": 1.0,
+                "original_max_position_embeddings": 4096,
+            },
+        }
+        cfg_v5.patch_hf_config(hf_both)
+        assert hf_both["rope_parameters"]["factor"] == 8.0
+        assert hf_both["rope_scaling"] == {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+        }
+        cfg_default.patch_hf_config(hf_both)
+        assert hf_both["rope_parameters"] == {"rope_type": "default", "rope_theta": 10000.0}
+        assert hf_both["rope_scaling"] is None
+
+        # hf_spec() reuses the bound config.patch_hf_config method so chain_config_patchers deduplicates it.
+        assert cfg_v5.hf_spec().patch_hf_config == cfg_v5.patch_hf_config
+
+    def test_refuses_narrowing_cast_overflow_to_non_finite(self, tmp_path, expect_error, monkeypatch):
         layout = {"a": HfTensors((HfTensor("a.weight", (2, 2)),))}
         be_bf16 = np.array([[1e5, -7e4], [1.0, 2.0]], dtype=ml_dtypes.bfloat16).astype(
             np.dtype(ml_dtypes.bfloat16).newbyteorder(">")
@@ -1566,9 +1595,30 @@ class TestWrite:
         from ttml.distributed_checkpointing.formats.hf import _writer as writer_mod
 
         bf16_vals = np.array([-0.0, np.nan, np.inf, -np.inf, 65280.0, -65280.0], dtype=ml_dtypes.bfloat16)
-        assert writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32)).dtype == np.float32
+        real_range = writer_mod._finite_range_f32_blocks
+        monkeypatch.setattr(
+            writer_mod,
+            "_finite_range_f32_blocks",
+            lambda _v: (_ for _ in ()).throw(AssertionError("safe widening must not scan range")),
+        )
+        cast_f32 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32))
+        assert cast_f32.dtype == np.float32
+        assert np.signbit(cast_f32[0]) and cast_f32[0] == 0.0
+        assert np.isnan(cast_f32[1]) and np.isposinf(cast_f32[2]) and np.isneginf(cast_f32[3])
+        assert cast_f32[4] == 65280.0 and cast_f32[5] == -65280.0
+
+        monkeypatch.setattr(writer_mod, "_finite_range_f32_blocks", real_range)
         cast_f16 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float16))
         assert cast_f16.dtype == np.float16
+        assert np.signbit(cast_f16[0]) and cast_f16[0] == 0.0
+        assert np.isnan(cast_f16[1]) and np.isposinf(cast_f16[2]) and np.isneginf(cast_f16[3])
+        assert cast_f16[4] == 65280.0 and cast_f16[5] == -65280.0
+
+        # Non-contiguous strided bf16 view exercises the flat-iterator fallback in _finite_range_f32_blocks.
+        strided = np.broadcast_to(bf16_vals[:, None], (6, 3))[::1, ::-2]
+        assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
+        cast_strided = writer_mod._cast_for_export("w", strided, np.dtype(np.float16))
+        assert cast_strided.dtype == np.float16 and cast_strided.shape == strided.shape
         # bf16 rounds 65504 up to 65536, which overflows float16.
         with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
             writer_mod._cast_for_export(
@@ -1665,22 +1715,25 @@ class TestWrite:
         v5_src = tmp_path / "v5_src"
         v5_src.mkdir()
         (v5_src / "config.json").write_text(json.dumps({"dtype": "bfloat16"}), encoding="utf-8")
-        v5_out = hf_format.write(
-            [("a", a), ("b", b)], self.LAYOUT, tmp_path / "v5_out", dtype=np.float32, hf_source_dir=v5_src
-        )
+        with pytest.warns(UserWarning, match="no patch_hf_config was provided") as w_v5:
+            v5_out = hf_format.write(
+                [("a", a), ("b", b)], self.LAYOUT, tmp_path / "v5_out", dtype=np.float32, hf_source_dir=v5_src
+            )
+        assert Path(w_v5[0].filename).name == Path(__file__).name
         v5_cfg = json.loads((v5_out / "config.json").read_text(encoding="utf-8"))
         assert v5_cfg == {"dtype": "float32"}
 
         nodtype_src = tmp_path / "nodtype_src"
         nodtype_src.mkdir()
         (nodtype_src / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
-        nodtype_out = hf_format.write(
-            [("a", a), ("b", b)],
-            self.LAYOUT,
-            tmp_path / "nodtype_out",
-            dtype=ml_dtypes.bfloat16,
-            hf_source_dir=nodtype_src,
-        )
+        with pytest.warns(UserWarning, match="no patch_hf_config was provided"):
+            nodtype_out = hf_format.write(
+                [("a", a), ("b", b)],
+                self.LAYOUT,
+                tmp_path / "nodtype_out",
+                dtype=ml_dtypes.bfloat16,
+                hf_source_dir=nodtype_src,
+            )
         assert json.loads((nodtype_out / "config.json").read_text(encoding="utf-8")) == {
             "model_type": "llama",
             "torch_dtype": "bfloat16",
@@ -1929,8 +1982,9 @@ class TestWrite:
                 ("a", np.zeros((1, 1, 4, 2), dtype=np.float32))
             ],
         )
-        with pytest.warns(UserWarning, match="no patch_hf_config was provided"):
+        with pytest.warns(UserWarning, match="no patch_hf_config was provided") as w_off:
             hf_format.export_from_checkpoint(ckpt, layout, tmp_path / "offline_warn", hf_source_dir=src)
+        assert Path(w_off[0].filename).name == Path(__file__).name
 
         # Offline export_from_checkpoint with provider + kwarg chains both patchers in order.
         out_off = hf_format.export_from_checkpoint(
