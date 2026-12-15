@@ -214,7 +214,7 @@ void check_forward(uint32_t batch, uint32_t seq, uint32_t inner) {
 
 void check_backward(uint32_t batch, uint32_t seq, uint32_t inner) {
     const auto in = make_inputs({batch, 1U, seq, inner}, 200U + inner);
-    const auto grads = ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, std::nullopt, std::nullopt, swigluoai());
+    const auto grads = ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai());
     ASSERT_EQ(grads.dL_dlinear1.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
     ASSERT_EQ(grads.dL_dgate.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
     expect_backward(grads, in, "backward");
@@ -275,7 +275,8 @@ constexpr size_t kNaNGatesPerSet = 2U * 127U;
 // ============================================================================
 // Section 1: accuracy against a float64 oracle
 // ============================================================================
-// I/32 of 1, 3 and 16 makes block sizes 1, 3 and 4; the last shape has batch > 1.
+// A row goes through the kernels in blocks of four tiles. I/32 of 1 and 3 is a short block alone, 16 is full blocks
+// alone with batch > 1, and 40 x 150 is a full block followed by a short one in a shape that is not whole tiles.
 
 TEST_F(SwigluOaiOpTest, Forward_MatchesReference_1x256x32) {
     check_forward(1U, 256U, 32U);
@@ -289,6 +290,10 @@ TEST_F(SwigluOaiOpTest, Forward_MatchesReference_2x64x512) {
     check_forward(2U, 64U, 512U);
 }
 
+TEST_F(SwigluOaiOpTest, Forward_MatchesReference_1x40x150) {
+    check_forward(1U, 40U, 150U);
+}
+
 TEST_F(SwigluOaiOpTest, Backward_MatchesReference_1x256x32) {
     check_backward(1U, 256U, 32U);
 }
@@ -299,6 +304,10 @@ TEST_F(SwigluOaiOpTest, Backward_MatchesReference_1x128x96) {
 
 TEST_F(SwigluOaiOpTest, Backward_MatchesReference_2x64x512) {
     check_backward(2U, 64U, 512U);
+}
+
+TEST_F(SwigluOaiOpTest, Backward_MatchesReference_1x40x150) {
+    check_backward(1U, 40U, 150U);
 }
 
 // Every one of the 65536 bf16 bit patterns as the gate, next to each up value: ordinary ones, the limit on either
@@ -376,7 +385,7 @@ TEST_F(SwigluOaiOpTest, Backward_EveryBf16Gate) {
     const auto gate = every_gate(ups.size());
     const auto up = per_set(ups);
     const auto dh = per_set(dhs);
-    const auto grads = metal::swiglu_elemwise_bw(gate, up, dh, std::nullopt, std::nullopt, swigluoai());
+    const auto grads = metal::swiglu_elemwise_bw(gate, up, dh, swigluoai());
     const auto got_dgate = core::to_vector(grads.dL_dlinear1);
     const auto got_dup = core::to_vector(grads.dL_dgate);
     const auto gate_stored = core::to_vector(gate);
@@ -475,14 +484,14 @@ TEST_F(SwigluOaiOpTest, Backward_SiluAndSwigluOaiKeepSeparatePrograms_TwoCoreGro
 
     const auto b = make_inputs(shape, 51U);
     entries = device.num_program_cache_entries();
-    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, std::nullopt, std::nullopt, swigluoai());
+    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, swigluoai());
     EXPECT_GT(device.num_program_cache_entries(), entries) << "swigluoai must not reuse SiLU's program";
     expect_backward(b_grads, b, "swigluoai");
 
     // Same specs as launch B, new values, every earlier tensor still alive.
     const auto c = make_inputs(shape, 61U);
     entries = device.num_program_cache_entries();
-    const auto c_grads = metal::swiglu_elemwise_bw(c.gate, c.up, c.dh, std::nullopt, std::nullopt, swigluoai());
+    const auto c_grads = metal::swiglu_elemwise_bw(c.gate, c.up, c.dh, swigluoai());
     EXPECT_EQ(device.num_program_cache_entries(), entries) << "launch C must reuse launch B's program";
     expect_new_buffers(
         {b.gate, b.up, b.dh, b_grads.dL_dlinear1, b_grads.dL_dgate},
@@ -490,9 +499,12 @@ TEST_F(SwigluOaiOpTest, Backward_SiluAndSwigluOaiKeepSeparatePrograms_TwoCoreGro
         "launch C");
     expect_backward(c_grads, c, "swigluoai (cache hit)");
 
+    // SiLU reads neither constant, so a SiLU launch with other values runs on launch A's program too.
     const auto d = make_inputs(shape, 71U);
     entries = device.num_program_cache_entries();
-    const auto d_grads = metal::swiglu_elemwise_bw(d.gate, d.up, d.dh);
+    const metal::GluActivation silu_with_other_constants{
+        .kind = metal::GluActivationKind::Silu, .alpha = 3.0F, .limit = 2.0F};
+    const auto d_grads = metal::swiglu_elemwise_bw(d.gate, d.up, d.dh, silu_with_other_constants);
     EXPECT_EQ(device.num_program_cache_entries(), entries) << "launch D must reuse launch A's program";
     expect_silu_backward(d_grads, d, "SiLU (cache hit)");
 }
@@ -504,12 +516,12 @@ TEST_F(SwigluOaiOpTest, Backward_OtherConstantsCompileTheirOwnProgram) {
     const Constants other{.alpha = 0.5F, .limit = 3.0F};
 
     const auto a = make_inputs(shape, 81U);
-    const auto a_grads = metal::swiglu_elemwise_bw(a.gate, a.up, a.dh, std::nullopt, std::nullopt, swigluoai());
+    const auto a_grads = metal::swiglu_elemwise_bw(a.gate, a.up, a.dh, swigluoai());
     expect_backward(a_grads, a, "the model's constants");
 
     const auto b = make_inputs(shape, 91U);
     const auto entries = device.num_program_cache_entries();
-    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, std::nullopt, std::nullopt, swigluoai(other));
+    const auto b_grads = metal::swiglu_elemwise_bw(b.gate, b.up, b.dh, swigluoai(other));
     EXPECT_GT(device.num_program_cache_entries(), entries) << "other constants must not reuse the program";
     expect_backward(b_grads, b, "alpha 0.5, limit 3", other);
 }
@@ -518,7 +530,7 @@ TEST_F(SwigluOaiOpTest, Backward_OtherConstantsCompileTheirOwnProgram) {
 // Section 3: where the results are written
 // ============================================================================
 
-TEST_F(SwigluOaiOpTest, Forward_WritesIntoAPreallocatedOutputAndOverGate) {
+TEST_F(SwigluOaiOpTest, Forward_WritesIntoAPreallocatedOutputAndOverAnInput) {
     using namespace ttml;
     const std::vector<uint32_t> shape = {1U, 1U, 64U, 96U};
     const Constants c;
@@ -533,16 +545,33 @@ TEST_F(SwigluOaiOpTest, Forward_WritesIntoAPreallocatedOutputAndOverGate) {
     EXPECT_EQ(h_over_gate.buffer()->address(), in.gate.buffer()->address());
     expect_forward(in.gate, in, "over gate");
     expect_unchanged(in.up, in.up_stored, "up");
+
+    const auto other = make_inputs(shape, 121U);
+    const auto h_over_up = metal::swigluoai_elemwise_fw(other.gate, other.up, c.alpha, c.limit, other.up);
+    EXPECT_EQ(h_over_up.buffer()->address(), other.up.buffer()->address());
+    expect_forward(other.up, other, "over up");
+    expect_unchanged(other.gate, other.gate_stored, "gate");
 }
 
 // How the expert op calls it: the gate gradient replaces gate.
 TEST_F(SwigluOaiOpTest, Backward_WritesTheGateGradientOverGate) {
     using namespace ttml;
     const auto in = make_inputs({1U, 1U, 64U, 96U}, 111U);
-    const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, in.gate, std::nullopt, swigluoai());
+    const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(), in.gate);
     EXPECT_EQ(grads.dL_dlinear1.buffer()->address(), in.gate.buffer()->address());
     expect_backward(grads, in, "over gate");
     expect_unchanged(in.up, in.up_stored, "up");
+    expect_unchanged(in.dh, in.dh_stored, "dL/dh");
+}
+
+// Each gradient replaces the input it is taken over.
+TEST_F(SwigluOaiOpTest, Backward_WritesBothGradientsOverTheirInputs) {
+    using namespace ttml;
+    const auto in = make_inputs({1U, 1U, 64U, 96U}, 131U);
+    const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(), in.gate, in.up);
+    EXPECT_EQ(grads.dL_dlinear1.buffer()->address(), in.gate.buffer()->address());
+    EXPECT_EQ(grads.dL_dgate.buffer()->address(), in.up.buffer()->address());
+    expect_backward(grads, in, "over gate and up");
     expect_unchanged(in.dh, in.dh_stored, "dL/dh");
 }
 
@@ -558,24 +587,90 @@ TEST_F(SwigluOaiOpTest, ForwardRejectsAnUpOfAnotherShape) {
         ThrowsMessage<std::runtime_error>(HasSubstr("up shape")));
 }
 
-TEST_F(SwigluOaiOpTest, RejectsConstantsThatAreNotPositive) {
+// alpha outside [kSwigluOaiMinAlpha, kSwigluOaiMaxAlpha] would run past what the SFPU routines are built for; a NaN
+// is outside every range.
+TEST_F(SwigluOaiOpTest, RejectsConstantsOutsideTheirRange) {
     const auto tensor = zeros_on_device({1U, 1U, 32U, 32U});
+    const std::vector<float> bad_alphas = {
+        0.0F,
+        -1.702F,
+        std::nextafter(ttml::metal::kSwigluOaiMinAlpha, 0.0F),
+        std::nextafter(ttml::metal::kSwigluOaiMaxAlpha, kFloatInf),
+        65.0F,
+        kFloatInf,
+        kFloatNaN};
+    for (const float alpha : bad_alphas) {
+        EXPECT_THAT(
+            [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, alpha, 7.0F); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be in")))
+            << "forward, alpha " << alpha;
+        EXPECT_THAT(
+            [&] { (void)ttml::metal::swiglu_elemwise_bw(tensor, tensor, tensor, swigluoai({.alpha = alpha})); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be in")))
+            << "backward, alpha " << alpha;
+    }
+    for (const float limit : {0.0F, -1.0F, kFloatInf, kFloatNaN}) {
+        EXPECT_THAT(
+            [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 1.702F, limit); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")))
+            << "forward, limit " << limit;
+        EXPECT_THAT(
+            [&] { (void)ttml::metal::swiglu_elemwise_bw(tensor, tensor, tensor, swigluoai({.limit = limit})); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")))
+            << "backward, limit " << limit;
+    }
+}
+
+// Both ends of the alpha range, and a limit that is not a bf16 value, stay within the tolerance. At alpha 8 the
+// routines switch to their 2^64-scaled products at gate -8, inside the random gates, and results reach below the
+// smallest normal, where zero is accepted (see matches()).
+TEST_F(SwigluOaiOpTest, NIGHTLY_AlphaRangeEndsAndALimitThatIsNotBf16) {
+    using namespace ttml;
+    const std::vector<uint32_t> shape = {1U, 1U, 32U, 64U};
+    const std::vector<Constants> constants = {
+        {.alpha = metal::kSwigluOaiMinAlpha}, {.alpha = metal::kSwigluOaiMaxAlpha}, {.limit = 7.3F}};
+    for (const auto& c : constants) {
+        const auto in = make_inputs(shape, 141U);
+        const auto h = core::to_vector(metal::swigluoai_elemwise_fw(in.gate, in.up, c.alpha, c.limit));
+        const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(c));
+        const auto dgate = core::to_vector(grads.dL_dlinear1);
+        const auto dup = core::to_vector(grads.dL_dgate);
+        ASSERT_EQ(h.size(), in.gate_stored.size());
+
+        size_t mismatches = 0;
+        std::ostringstream first_mismatches;
+        for (size_t i = 0; i < h.size(); ++i) {
+            const double g = in.gate_stored.data()[i];
+            const double u = in.up_stored.data()[i];
+            const double d = in.dh_stored.data()[i];
+            const double expected_h = forward_reference(g, u, c);
+            const auto expected = backward_reference(g, u, d, c);
+            const bool ok =
+                matches(h[i], expected_h) && matches(dgate[i], expected.dgate) && matches(dup[i], expected.dup);
+            if (!ok && mismatches++ < 8U) {
+                first_mismatches << "\n  gate " << g << ", up " << u << ", dL/dh " << d << ": h " << h[i]
+                                 << " (expected " << expected_h << "), dgate " << dgate[i] << " (expected "
+                                 << expected.dgate << "), dup " << dup[i] << " (expected " << expected.dup << ")";
+            }
+        }
+        EXPECT_EQ(mismatches, 0U) << "alpha " << c.alpha << ", limit " << c.limit << ": results beyond " << kMaxUlp
+                                  << " bf16 ULP or of the wrong class" << first_mismatches.str();
+    }
+}
+
+TEST(GluActivationTest, FromNameTakesTheConstantsForSwigluOaiOnly) {
+    using namespace ttml::metal;
+    const auto silu = glu_activation_from_name("silu", 3.0F, 2.0F);
+    EXPECT_EQ(silu.kind, GluActivationKind::Silu);
+    EXPECT_EQ(silu.alpha, kSwigluOaiDefaultAlpha);
+    EXPECT_EQ(silu.limit, kSwigluOaiDefaultLimit);
+
+    const auto swigluoai = glu_activation_from_name("swigluoai", 3.0F, 2.0F);
+    EXPECT_EQ(swigluoai.kind, GluActivationKind::SwigluOai);
+    EXPECT_EQ(swigluoai.alpha, 3.0F);
+    EXPECT_EQ(swigluoai.limit, 2.0F);
+
     EXPECT_THAT(
-        [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 0.0F, 7.0F); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be positive")));
-    EXPECT_THAT(
-        [&] { (void)ttml::metal::swigluoai_elemwise_fw(tensor, tensor, 1.702F, -1.0F); },
-        ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")));
-    EXPECT_THAT(
-        [&] {
-            (void)ttml::metal::swiglu_elemwise_bw(
-                tensor, tensor, tensor, std::nullopt, std::nullopt, swigluoai({.alpha = 0.0F}));
-        },
-        ThrowsMessage<std::runtime_error>(HasSubstr("alpha must be positive")));
-    EXPECT_THAT(
-        [&] {
-            (void)ttml::metal::swiglu_elemwise_bw(
-                tensor, tensor, tensor, std::nullopt, std::nullopt, swigluoai({.limit = kFloatInf}));
-        },
-        ThrowsMessage<std::runtime_error>(HasSubstr("limit must be positive")));
+        [] { (void)glu_activation_from_name("gelu", 1.702F, 7.0F); },
+        ThrowsMessage<std::invalid_argument>(HasSubstr("Unknown activation 'gelu'")));
 }

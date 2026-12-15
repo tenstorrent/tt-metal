@@ -847,8 +847,8 @@ void py_module(nb::module_& m) {
             &ttml::metal::swigluoai_elemwise_fw,
             nb::arg("gate"),
             nb::arg("up"),
-            nb::arg("alpha"),
-            nb::arg("limit"),
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
             nb::arg("preallocated_output") = nb::none(),
             "swigluoai activation of two tensors of one shape: h = (clamp(up, -limit, limit) + 1) * g * "
             "sigmoid(alpha * g), g = min(gate, limit).");
@@ -861,22 +861,17 @@ void py_module(nb::module_& m) {
                const float alpha,
                const float limit) {
                 const auto result = ttml::metal::swiglu_elemwise_bw(
-                    gate,
-                    up,
-                    dL_dh,
-                    std::nullopt,
-                    std::nullopt,
-                    ttml::metal::glu_activation_from_name(activation, alpha, limit));
+                    gate, up, dL_dh, ttml::metal::glu_activation_from_name(activation, alpha, limit));
                 return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
             },
             nb::arg("gate"),
             nb::arg("up"),
             nb::arg("dL_dh"),
             nb::arg("activation") = "silu",
-            nb::arg("alpha") = 1.702F,
-            nb::arg("limit") = 7.0F,
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
             "Gradients of h = act(gate, up) for the upstream gradient dL_dh -> [dL/dgate, dL/dup], for act \"silu\" "
-            "or \"swigluoai\".");
+            "or \"swigluoai\". alpha and limit are read for \"swigluoai\" only.");
         py_metal.def(
             "rmsnorm_fw",
             &ttml::metal::rmsnorm_fw,

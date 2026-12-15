@@ -5,11 +5,12 @@
 // One SFPU pass for the swigluoai activation, from two BF16 DEST tiles: gate at idst and up at idst + 1.
 // It overwrites gate with the result:
 //   h = (clamp(up, -limit, limit) + 1) * g * s(alpha * g),   g = min(gate, limit),   s(x) = 1 / (1 + exp(-x))
-// s comes from one exp and one reciprocal, the core that swiglu_gate_bw_sfpu.h uses, with alpha folded into the
-// exp's constant. The product is evaluated in fp32 registers and rounded to BF16 once.
+// s comes from one exp and one reciprocal, the core that swiglu_gate_bw_sfpu.h uses (sigmoid_core_sfpu.h), with alpha
+// folded into the exp's constant. The product is evaluated in fp32 registers and rounded to BF16 once.
 //
-// `Constants` gives the activation's two numbers as `static constexpr float alpha` (positive) and
-// `static constexpr float limit` (positive, a BF16 value).
+// `Constants` gives the activation's two numbers as `static constexpr float alpha` (in [kSwigluOaiMinAlpha,
+// kSwigluOaiMaxAlpha], see glu_activation_common.hpp) and `static constexpr float limit` (positive; the bounds on
+// up + 1 in the comments below are those of a BF16 limit).
 //
 // A NaN gate or up gives NaN. gate = -inf gives NaN, as -inf * 0 does; gate = +inf and up = +-inf are clamped.
 //
@@ -21,6 +22,8 @@
 #include <limits>
 
 #include "api/compute/common_globals.h"
+#include "tt-train/sources/ttml/metal/common/glu_activation_common.hpp"
+#include "tt-train/sources/ttml/metal/common/sigmoid_core_sfpu.h"
 
 #ifdef TRISC_MATH
 #include "llk_assert.h"
@@ -35,6 +38,9 @@ namespace ttml::metal::sfpu {
 template <class Constants, int ITERATIONS = 32>
 inline void calculate_swigluoai_fw() {
     using namespace sfpi;
+    static_assert(
+        Constants::alpha >= kSwigluOaiMinAlpha && Constants::alpha <= kSwigluOaiMaxAlpha,
+        "swigluoai: alpha is outside the range the routine's 2^64-scaled products are built for");
     constexpr int kTile = 32;  // SFPU rows per 32x32 tile
     constexpr float limit = Constants::limit;
     // From this gate down the product is formed at 2^64 times its value (see below). The switch point is a whole
@@ -43,47 +49,12 @@ inline void calculate_swigluoai_fw() {
     // The SFPU has few LRegs: gate and up are read from DEST where they are used rather than held.
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        // es = exp(-alpha * |g|) * 2^64, from 2^t with t = -alpha * |g| / ln 2 split into an integer and a polynomial
-        // in the rest.
+        // es = exp(-alpha * |g|) * 2^64 and, for e = exp(-alpha * |g|), P = 1 / (1 + e) and N = e * P
+        // (sigmoid_core_sfpu.h). s(alpha * g) is P for g >= 0 and N for g < 0.
         vFloat es;
-        {
-            vFloat a = setsgn(sfpi::min(vFloat(dst_reg[d]), limit), 0);
-            vFloat core_t = (-a) * vConstFloatPrgm0;  // alpha * log2(e); core_t <= 0
-            v_if(core_t < -191.0f) {
-                core_t = -191.0f;
-            }
-            v_endif;
-            vFloat core_f = core_t + 12582912.0f;
-            vFloat core_n = core_f - 12582912.0f;
-            vInt core_k = as<vInt>(core_f) - 1262485504;
-            vFloat core_r = core_t - core_n;
-            vFloat core = vConstFloatPrgm1 * core_r + vConstFloatPrgm2;
-            core = core * core_r + 0.24024108052253723f;
-            core = core * core_r + 0.6931241750717163f;
-            core = core * core_r + 1.0f;
-            vInt core_e = exexp(core, ExponentMode::Biased) + core_k + 64;
-            v_if(core_e <= 0) {
-                core = 0.0f;
-            }
-            v_else {
-                core = setexp(core, core_e);
-            }
-            v_endif;
-            es = core;
-        }
-
-        // P = 1 / (1 + e), e = exp(-alpha * |g|): the hardware's 7-bit reciprocal and two Newton steps.
-        // s(alpha * g) is P for g >= 0 and e * P for g < 0.
         vFloat P;
         vFloat N;
-        {
-            vFloat e = es * 5.421010862427522e-20f;
-            vFloat denominator = e + 1.0f;
-            P = approx_recip(denominator);
-            P = P * (-denominator * P + 2.0f);
-            P = P * (-denominator * P + 2.0f);
-            N = e * P;
-        }
+        sigmoid_core(setsgn(sfpi::min(vFloat(dst_reg[d]), limit), 0), es, P, N);
 
         vFloat g = sfpi::min(vFloat(dst_reg[d]), limit);
         vFloat S = P;
@@ -140,12 +111,10 @@ inline void calculate_swigluoai_fw() {
     }
 }
 
-// Three constants of calculate_swigluoai_fw that are neither BF16 nor FP16, which would take two loads each.
+// The constants of sigmoid_core, for a sigmoid of alpha * g.
 template <class Constants>
 inline void swigluoai_fw_init() {
-    sfpi::vConstFloatPrgm0 = Constants::alpha * 1.4426950216293335f;  // alpha * log2(e)
-    sfpi::vConstFloatPrgm1 = 0.00958237424492836f;  // the two highest coefficients of 2^r on [-0.5, 0.5]
-    sfpi::vConstFloatPrgm2 = 0.05590646713972092f;
+    sigmoid_core_init(Constants::alpha);
 }
 
 #endif  // TRISC_MATH

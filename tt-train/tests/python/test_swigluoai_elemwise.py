@@ -36,10 +36,20 @@ MAX_ULP = 1.0
 BF16_MAX = 3.3895313892515355e38
 BF16_MIN_NORMAL = 2.0**-126
 
-# (batch, S, I). I/32 of 1..4 covers one block and a partial one; I=512 adds a row spanning many blocks;
-# (2, 2048, 128) is the only case with batch > 1; 131 tile-rows of I=32 are split unevenly over the cores of an
-# 11x10 and a 13x10 grid, so both compute groups run.
-SHAPES = [(1, 32, 32), (1, 64, 64), (1, 32, 96), (1, 128, 128), (1, 64, 512), (2, 2048, 128), (1, 4192, 32)]
+# (batch, S, I). A row goes through the kernels in blocks of four tiles: I/32 of 1..3 is a short block alone, 4 a
+# full one, I=512 many full ones, and (1, 40, 150) a full block followed by a short one in a shape that is not whole
+# tiles; (2, 2048, 128) is the only case with batch > 1; 131 tile-rows of I=32 are split unevenly over the cores of
+# an 11x10 and a 13x10 grid, so both compute groups run.
+SHAPES = [
+    (1, 32, 32),
+    (1, 64, 64),
+    (1, 32, 96),
+    (1, 128, 128),
+    (1, 64, 512),
+    (1, 40, 150),
+    (2, 2048, 128),
+    (1, 4192, 32),
+]
 
 
 def reference(gate, up, alpha=ALPHA, limit=LIMIT):
@@ -285,11 +295,26 @@ class TestValidation:
         with expect_error(RuntimeError, "up shape"):
             ttml.ops.metal.swigluoai_elemwise_fw(gate, up, ALPHA, LIMIT)
 
-    @pytest.mark.parametrize("alpha,limit,message", [(0.0, LIMIT, "alpha must be positive"), (ALPHA, -1.0, "limit")])
-    def test_rejects_constants_that_are_not_positive(self, alpha, limit, message, expect_error):
+    @pytest.mark.parametrize(
+        "alpha,limit,message",
+        [(0.0, LIMIT, "alpha must be in"), (65.0, LIMIT, "alpha must be in"), (ALPHA, -1.0, "limit must be positive")],
+    )
+    def test_rejects_constants_outside_their_range(self, alpha, limit, message, expect_error):
         tensor = to_device(np.zeros((1, 1, 32, 32))).get_value()
         with expect_error(RuntimeError, message):
             ttml.ops.metal.swigluoai_elemwise_fw(tensor, tensor, alpha, limit)
+        with expect_error(RuntimeError, message):
+            ttml.ops.metal.swiglu_elemwise_bw(tensor, tensor, tensor, "swigluoai", alpha, limit)
+
+    def test_rejects_an_unknown_activation(self, expect_error):
+        tensor = to_device(np.zeros((1, 1, 32, 32))).get_value()
+        with expect_error(ValueError, "Unknown activation 'gelu'"):
+            ttml.ops.metal.swiglu_elemwise_bw(tensor, tensor, tensor, "gelu")
+
+    def test_the_constants_default_to_the_models(self):
+        gate, up = inputs(1, 32, 64, seed=9)
+        h = ttml.ops.metal.swigluoai_elemwise_fw(to_device(gate).get_value(), to_device(up).get_value())
+        assert_forward(to_host(h), gate, up, "fw default constants")
 
     def test_rejects_fp32_inputs(self, expect_error):
         gate = to_device(np.zeros((1, 1, 32, 32)), dtype="fp32").get_value(ttml.autograd.PreferredPrecision.NATIVE)

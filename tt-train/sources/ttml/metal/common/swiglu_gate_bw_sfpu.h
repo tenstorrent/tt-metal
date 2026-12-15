@@ -18,6 +18,7 @@
 #include <limits>
 
 #include "api/compute/common_globals.h"
+#include "tt-train/sources/ttml/metal/common/sigmoid_core_sfpu.h"
 
 #ifdef TRISC_MATH
 #include "llk_assert.h"
@@ -36,45 +37,12 @@ inline void calculate_swiglu_gate_bw() {
     // The SFPU has few LRegs: x, dL/dh and up are read from DEST where they are used rather than held.
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {
-        // es = exp(-|x|) * 2^64, from 2^t with t = -|x| / ln 2 split into an integer and a polynomial in the rest.
+        // es = exp(-|x|) * 2^64 and, for e = exp(-|x|), P = 1 / (1 + e) and N = e * P (sigmoid_core_sfpu.h).
+        // s(x) and s(-x) are P and N in the order of x's sign.
         vFloat es;
-        {
-            vFloat a = setsgn(vFloat(dst_reg[d]), 0);
-            vFloat core_t = (-a) * vConstFloatPrgm0;  // log2(e); core_t <= 0
-            v_if(core_t < -191.0f) {
-                core_t = -191.0f;
-            }
-            v_endif;
-            vFloat core_f = core_t + 12582912.0f;
-            vFloat core_n = core_f - 12582912.0f;
-            vInt core_k = as<vInt>(core_f) - 1262485504;
-            vFloat core_r = core_t - core_n;
-            vFloat core = vConstFloatPrgm1 * core_r + vConstFloatPrgm2;
-            core = core * core_r + 0.24024108052253723f;
-            core = core * core_r + 0.6931241750717163f;
-            core = core * core_r + 1.0f;
-            vInt core_e = exexp(core, ExponentMode::Biased) + core_k + 64;
-            v_if(core_e <= 0) {
-                core = 0.0f;
-            }
-            v_else {
-                core = setexp(core, core_e);
-            }
-            v_endif;
-            es = core;
-        }
-        // P = 1 / (1 + e), e = exp(-|x|): the hardware's 7-bit reciprocal and two Newton steps, an error of about
-        // 2^-28 on 1 + e in [1, 2]. s(x) and s(-x) are P and N = e * P in the order of x's sign.
         vFloat P;
         vFloat N;
-        {
-            vFloat e = es * 5.421010862427522e-20f;
-            vFloat denominator = e + 1.0f;
-            P = approx_recip(denominator);
-            P = P * (-denominator * P + 2.0f);
-            P = P * (-denominator * P + 2.0f);
-            N = e * P;
-        }
+        sigmoid_core(setsgn(vFloat(dst_reg[d]), 0), es, P, N);
         vFloat x = dst_reg[d];
         vFloat S = P;
         vFloat T = N;
@@ -143,11 +111,9 @@ inline void calculate_swiglu_gate_bw() {
     }
 }
 
-// Three constants of calculate_swiglu_gate_bw that are neither BF16 nor FP16, which would take two loads each.
+// The constants of sigmoid_core, for a sigmoid of x itself.
 inline void swiglu_gate_bw_init() {
-    sfpi::vConstFloatPrgm0 = 1.4426950216293335f;   // log2(e)
-    sfpi::vConstFloatPrgm1 = 0.00958237424492836f;  // the two highest coefficients of 2^r on [-0.5, 0.5]
-    sfpi::vConstFloatPrgm2 = 0.05590646713972092f;
+    sigmoid_core_init(1.0f);
 }
 
 #endif  // TRISC_MATH
