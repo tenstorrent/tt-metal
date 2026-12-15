@@ -3154,6 +3154,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                 if sampling_enable_trace and self.trace_inputs_decode[True]
                 else None
             )
+            debug=qg_inputs(sampling_module,logits_i)
             sampled_outputs.append(
                 sampling_module.sample(
                     logits=logits_i,
@@ -3163,6 +3164,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     grammar_bitmask=grammar_chunks[i],
                 )
             )
+            qg_reference(getattr(sampling_module.tt_sampling,"ttnn_sampler",None),logits_i,sampled_outputs[-1][0],sampling_enable_trace,debug)
         return sampled_outputs
 
     @staticmethod
@@ -4551,3 +4553,77 @@ def create_submeshes(mesh_device, data_parallel):
         return mesh_device.create_submeshes(_galaxy_data_parallel_submesh_shape(num_devices // data_parallel))
 
     return mesh_device.create_submeshes(ttnn.MeshShape(1, num_devices // data_parallel))
+
+def reference(scores, params, uniforms):
+    """Draw in descending score order, breaking ties by ascending token ID."""
+    if len(scores) != len(params) or len(params) != len(uniforms):
+        raise ValueError("Supply one parameter tuple and one uniform per row")
+    result = []
+    for logits, (k, p, temperature, min_p), uniform in zip(scores, params, uniforms):
+        p, temperature, min_p = torch.tensor([p, temperature, min_p], dtype=torch.float32).tolist()
+        u = float(uniform)
+        if not (0 <= u < 1 and 0 < p <= 1 and 0 <= min_p <= 1 and temperature >= 0):
+            raise ValueError("Invalid sampling parameter or uniform")
+        x = logits.double()
+        maximum, winner = x.max(dim=0)
+        if not torch.isfinite(maximum):
+            raise ValueError("Expected finite scores or negative infinity with at least one valid token")
+        if temperature == 0 or k == 1:
+            result.append(int(winner))
+            continue
+        weights = torch.exp((x - maximum) / temperature)
+        valid = torch.where(torch.isfinite(x) & (weights >= min_p))[0]
+        # torch.where emits ascending IDs. The stable sort preserves that order for equal logits.
+        ids = valid[torch.argsort(x[valid], descending=True, stable=True)]
+        if 1 < k < len(ids):
+            ids = ids[x[ids] >= x[ids[k - 1]]]
+        cdf = weights[ids].cumsum(0)
+        if p < 1:
+            end = int(torch.searchsorted(cdf, cdf[-1] * p, right=False))
+            cdf = cdf[: end + 1]
+        index = int(torch.searchsorted(cdf, cdf[-1] * u, right=True))
+        result.append(int(ids[index]))
+    return torch.tensor(result, dtype=torch.int64)
+
+def draws(word: int, count: int) -> float:
+    """Reconstruct the uniform in math.hpp from the pre-draw state."""
+    mask = 2**32 - 1
+    x = (word + count * 0x9E3779B9) & mask
+    x = ((x ^ (x >> 16)) * 0x7FEB352D) & mask
+    x = ((x ^ (x >> 15)) * 0x846CA68B) & mask
+    return (x ^ (x >> 16)) / 2**32
+
+def qg_reference(wide, logits, tokens, trace,debug):
+    if wide is None or abs(wide.temperature[0]-.71875)>1e-5:
+        return
+    shards=[ttnn.to_torch(x).reshape(32,-1) for x in ttnn.get_device_tensors(logits)]
+    scores=torch.cat(shards,dim=-1)[0:1,:wide.state._vocab]
+    pages=[ttnn.to_torch(x).reshape(-1,16).long()[:32] % 2**32 for x in ttnn.get_device_tensors(wide.state.controls)]
+    w=pages[0][0]
+    u=draws(int(w[4]),int(w[5])-1)
+    m=getattr(wide,"min_p",[0])[0]
+    want=reference(scores,[(wide.k[0],.9,.71875,m)],[u])
+    copies=ttnn.get_device_tensors(tokens)
+    ok=len(copies)==len(pages)==len(shards)==wide.state._chips and all(torch.equal(x,pages[0]) for x in pages)
+    ok=ok and w[13]==0 and w[7]==0 and all(int(ttnn.to_torch(x).flatten()[0])==int(want[0]) for x in copies)
+    raw,adjusted,seen=debug
+    def ref(x):return int(reference(x,[(wide.k[0],wide.p[0],wide.temperature[0],m)],[u])[0])
+    actual=[int(ttnn.to_torch(x).flatten()[0]) for x in copies]
+    print("QG_DETAIL",wide.k[0],wide.p[0],wide.temperature[0],m,"mask",seen,"different",int((raw!=scores).sum()),int((adjusted!=scores).sum()),"raw",ref(raw),"adjusted",ref(adjusted),"after",int(want[0]),"actual",actual,"words",w.tolist(),"same",all(torch.equal(x,pages[0]) for x in pages),flush=True)
+    ok=len(copies)==len(pages)==len(shards)==wide.state._chips and all(torch.equal(x,pages[0]) for x in pages) and w[13]==0 and w[7]==0 and all(i==ref(adjusted) for i in actual)
+    print(f"QG_REF {wide.k[0]} {int(wide.state.short)} {m:.5f} {int(bool(trace))} {int(ok)}",flush=True)
+
+def qg_inputs(module,logits):
+    wide=getattr(module.tt_sampling,"ttnn_sampler",None)
+    if wide is None or abs(wide.temperature[0]-.71875)>1e-5:
+        return
+    def read(x):
+        return torch.cat([ttnn.to_torch(d).reshape(32,-1)[0:1].clone() for d in ttnn.get_device_tensors(x)],dim=-1)[:,:wide.state._vocab]
+    raw=read(logits)
+    if module._penalties_active:
+        penalty=module.tt_penalties
+        mask=(read(penalty.prompt_mask).long()+read(penalty.output_mask).long())>0
+        scale=torch.where(raw>0,1.0/1.05,1.05).bfloat16()
+        adjusted=torch.where(mask,(raw*scale).bfloat16(),raw)
+        return raw,adjusted,int(mask.sum())
+    return raw,raw,0
