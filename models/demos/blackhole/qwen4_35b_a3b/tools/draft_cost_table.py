@@ -4,7 +4,7 @@
 per-layer = difference) and the real shapes. Modelled microseconds are [E]: 12 us per program (the plan's dispatch-bound convention for tiny tensors: ~250-300 programs = 3-4 ms) plus the
 DRAM-bound excess of the big weight reads (460 GB/s per chip, the measured lm_head rate: 127 MB bf8 in 276 us). Fused-op scenarios replace measured stock programs by one program each.
 
-    python tools/draft_cost_table.py OPCOUNT_L1.json OPCOUNT_L2.json [FUSED_L1.json FUSED_L2.json] > DRAFT_COST.md
+    python tools/draft_cost_table.py OPCOUNT_L1.json OPCOUNT_L2.json [FUSED_L1.json FUSED_L2.json ...] > DRAFT_COST.md
 
 The optional pair is ``draft_op_count.py ... LAYERS all`` (``DraftFused``): its MEASURED programs replace the modelled S2 row.
 """
@@ -40,6 +40,9 @@ LAUNCH = (
     "to_layout",
     "fused_dyn_conv",
     "fused_draft_ring",
+    "fused_head_shuffle",
+    "scaled_dot_product_attention",
+    "addcmul",
 )
 
 
@@ -58,7 +61,7 @@ def measured(f1, f2):
     return out, a, b
 
 
-def main(f1, f2, g1=None, g2=None):
+def main(f1, f2, *gs):
     a, b = json.load(open(f1)), json.load(open(f2))
     out = []
     P = out.append
@@ -118,11 +121,14 @@ def main(f1, f2, g1=None, g2=None):
     ):
         ms = t(n, extra)
         P(f"| {name} | {n} | {ms:.2f} ms | {'STOP (> 6.0)' if ms > 6 else 'above gate' if ms > 4 else 'inside gate'} |")
-    if g1:
+    AR_US = 15.38  # stock all_reduce [32, 2048] bf16 on the 1x4 ring, measured (TARGETS.md D-CCL, b0/ccl_p4_ring.jsonl) [M]; 10 per round (2 per layer x 5)
+    for g1, g2 in zip(gs[0::2], gs[1::2]):
         m, ga, gb = measured(g1, g2)
         n = sum(pre + LAYERS * per for pre, per in m.values()) + walk
+        tag = g1.rsplit("/", 1)[-1].replace("ke_opcount_", "").replace("_L1.json", "")
+        ms = t(n, base_ex)
         P(
-            f"| S2m MEASURED `DraftFused` conv + ring (draft_op_count on ttsim: D5 {m['append'][0]} + {LAYERS} x {m['append'][1]}, D6 {m['block'][0]} + {LAYERS} x {m['block'][1]}, selector {m['selector'][0]}, walk 1) | {n} | {t(n, base_ex):.2f} ms | {'inside gate' if t(n, base_ex) <= 4 else 'above gate'} |"
+            f"| MEASURED `DraftFused` `{tag}` (draft_op_count on ttsim: D5 {m['append'][0]} + {LAYERS} x {m['append'][1]}, D6 {m['block'][0]} + {LAYERS} x {m['block'][1]}, selector {m['selector'][0]}, walk 1) | {n} | {ms:.2f} ms (+ 10 AR {10 * AR_US / 1e3:.2f} = **{ms + 10 * AR_US / 1e3:.2f} ms**) | {'inside gate' if ms + 10 * AR_US / 1e3 <= 4 else 'above gate'} |"
         )
     sel_ms = t(sel + walk, ex(135.5))
     serial = (
@@ -141,4 +147,4 @@ def main(f1, f2, g1=None, g2=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:])
