@@ -81,6 +81,8 @@ __attribute__((noinline)) void restart_worker_channels(
             reset_connection<CH>(connection_semaphores, producer_cursors);
             init_ptr_val<SenderChannel<CH>::free_slots_stream>(SENDER_NUM_BUFFERS_ARRAY[CH]);
             SenderChannelInterfaces::start_one<CH>(connection_semaphores);
+            carried_workers.template get<CH>() = SenderChannelState<CH>{};
+            WorkerChannel<CH>::dropped = 0;
         }
     });
 }
@@ -94,11 +96,11 @@ FORCE_INLINE void run_routing_now_and_then(uint32_t& polls) {
 
 static_assert(
     !is_inter_domain_router || !is_teardown_master || is_sender_role,
-    "the inter-domain life cycle's ERISC drains the forwarding channels");
+    "the inter-domain life cycle's ERISC drains the sender channels");
 
-// Forwarding channels share a circular buffer with the upstream router across sessions. Both ends must
-// account for discarded slots to keep their positions and credits in sync.
-__attribute__((noinline, cold)) void drop_held_packets(
+// Sender channels share a circular buffer with their producer across sessions. Both ends must
+// account for discarded slots to keep their positions and credits in sync. Returns the packets dropped.
+__attribute__((noinline, cold)) uint32_t drop_held_packets(
     uint32_t free_slots_stream,
     uint32_t num_slots,
     uint32_t first_slot_addr,
@@ -109,10 +111,11 @@ __attribute__((noinline, cold)) void drop_held_packets(
         NOC_STREAM_READ_REG(free_slots_stream, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX) & stream_count_mask;
     const uint32_t n = (num_slots - free_slots) & stream_count_mask;
     if (n == 0) {
-        return;
+        return 0;
     }
     increment_local_update_ptr_val(free_slots_stream, n);
-    if (upstream_free_slots_addr != 0) {  // 0: no upstream router connected (a channel forced on by trimming)
+    // 0: a worker channel, or no upstream router connected (a channel forced on by trimming)
+    if (upstream_free_slots_addr != 0) {
         noc_inline_dw_write<InlineWriteDst::REG, true>(
             upstream_free_slots_addr,
             pack_value_for_inc_on_write_stream_reg_write(n),
@@ -125,9 +128,35 @@ __attribute__((noinline, cold)) void drop_held_packets(
     }
     progress.next_slot_addr = slot;
     inter_domain_control()->sender_drained_packets += n;
+    return n;
 }
 
-FORCE_INLINE void drop_forwarded_packets() {
+// Worker channel CH in DRAIN, on the state the next session starts from: its held packets dropped and credited, then
+// its connection served, so a worker on this chip can open, send and close without stalling. The channel is not
+// restarted: only the packets its free-slots register counts, as the service loop counts them, are consumed.
+template <size_t CH>
+__attribute__((noinline, cold)) void drop_worker_packets() {
+    auto& state = carried_workers.template get<CH>();
+    const uint32_t n = drop_held_packets(
+        SenderChannel<CH>::free_slots_stream,
+        SenderChannel<CH>::num_slots,
+        SenderChannel<CH>::first_slot_addr,
+        SenderChannel<CH>::last_slot_addr,
+        state.progress,
+        0);
+    if (n != 0) {
+        WorkerChannel<CH>::dropped += n;
+        const bool connected = WorkerChannel<CH>::connected(state);
+        if (connected) {
+            WorkerChannel<CH>::preset_credit();  // the base firmware may have used the command buffer
+        }
+        WorkerChannel<CH>::credit(0, connected);
+    }
+    WorkerChannel<CH>::check_connection(
+        state, *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(WorkerChannel<CH>::connection_semaphore_addr));
+}
+
+FORCE_INLINE void drop_sender_packets() {
     for_each_index<NUM_SENDER_CHANNELS>([](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (((SenderChannels::forwarding_channels >> CH) & 1u) != 0) {
@@ -138,17 +167,19 @@ FORCE_INLINE void drop_forwarded_packets() {
                 SenderChannel<CH>::last_slot_addr,
                 carried_forwarding.template get<CH>().progress,
                 ForwardingChannel<CH>::upstream_free_slots_addr());
+        } else if constexpr (((SenderChannels::worker_channels >> CH) & 1u) != 0) {
+            drop_worker_packets<CH>();
         }
     });
 }
 
-// Forwarding traffic needs credits even in DRAIN so upstream routers can finish outstanding sends.
+// Producers need credits even in DRAIN so upstream routers and workers can finish outstanding sends.
 FORCE_INLINE uint32_t drain() {
     auto* c = inter_domain_control();
     set_inter_domain_state(InterDomainState::DRAIN);
     uint32_t polls = 0;
     while (!terminating()) {
-        drop_forwarded_packets();
+        drop_sender_packets();
         const uint32_t request = inter_domain_request();
         if (inter_domain_request_pending(request, c->command_ack)) {
             if (inter_domain_command_of(request) == InterDomainCommand::CONNECT) {

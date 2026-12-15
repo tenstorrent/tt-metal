@@ -64,7 +64,9 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // fails to connect, clean up the other end.
 //
 // Requires a live router in DRAIN, matching layout fingerprints, no outstanding request and a confirmed
-// drain if a wave exists. Drops after confirmation require another cleanup for the recorded peer.
+// drain if a wave exists. Drops after confirmation require another cleanup for the recorded peer. Drops count the
+// packets the router discards in DRAIN on its forwarding channels and on its worker channels, which take a worker on
+// its chip.
 // Precondition failures throw std::runtime_error without modifying the port.
 //
 // On timeout the call requests ABORT and waits up to 5 s for acknowledgment. An unanswered ABORT throws
