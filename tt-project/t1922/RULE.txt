@@ -1,0 +1,52 @@
+Task 1922 reading rule. Written 17:08 PST 12-14, before the job is sent and before any clip of it is opened. Not rewritten.
+
+Question: the ex1 Flash clip leaves its wide start shot (task 1918's served-job clip and task 1919's no-voice clip at
+seed 42: a move to a close shot over frames 17-87; the served job at seed 43: one hard cut at frame 49). Does that come
+with how the reference kind takes the start picture (task ref2va, the start picture as a picture reference anchored
+first), or does the plain start-picture kind (task t2va with image=, the fl2va Flash weights, one first keyframe) leave
+the wide shot too? Rows and a look. No quality verdict, no fix.
+
+Clips (one broker job, Flash on base H3, 6 forwards, 10 s 1344x768, the keys, tree, build and noise rule of tasks
+1918 and 1919; ex1 start picture + ex1 prompt, no voice anywhere):
+  plain-s42        plain start-picture kind, seed 42
+  plain-s43        plain start-picture kind, seed 43
+  ref-novoice-s43  reference kind, start picture as the anchored picture reference, no voice, seed 43
+Read beside them, from records (not rendered again): served-job s42 (task 1918), no-voice s42 and seed-43 (served job
+at seed 43) of task 1919.
+
+Measure: tt-project/t1918/dense1918.py as it is (grey 336x192 area scale, mean absolute difference), frames 0-120,
+each new clip beside served-job, no-voice and seed-43 read in the same run. Strip: frames 16-80.
+
+1. The look decides the class of a clip (strip of frames 16-80 and frames 0 / 22 / 40 / 80 / 120), task 1919's classes:
+   HOLDS    the framing of the start picture is kept to frame 120 (subject about the same size and place; motion
+            inside the shot is allowed)
+   PUSH-IN  the subject grows in the frame with no cut; the framing at frames 80-120 is clearly tighter than frame 0
+   CUT      another shot from one frame to the next, or a dissolve over a few frames, to a framing that is not the
+            start picture's
+   OTHER    said in words (a pan, a pull-out, a new scene by drift)
+   A clip "keeps the start shot" when its class is HOLDS, and "leaves it" with any other class.
+2. Rows, like for like with served-job (d0-120 66.4; steps >= 4 on frames 17-87; peak 16.8 at 58): frame 0 against
+   22 / 40 / 80 / 120, the run of frames with step >= 4, the peak step and its frame, the packed line, and (the
+   serving project's reads) the frame steps at 18, 22 and 26.
+   Row word, task 1919's thresholds: "ends as far from the start as served-job" when d0-120 >= 46.5 (0.7 x 66.4);
+   "stays near the start" when d0-120 <= 26.6 (0.4 x 66.4); between: "partly". Where look and row disagree the look
+   decides and the disagreement is said. The steps at 18, 22 and 26 are rows only: no class is read from them.
+3. What is concluded, fixed now:
+   a. plain-s42 and plain-s43 both leave the start shot: leaving the wide shot does not need the reference kind; it
+      comes with the plain start-picture kind too, so with scene, prompt and model.
+   b. plain-s42 and plain-s43 both HOLD, while the reference kind leaves at the same seed (no-voice s42 of task 1919;
+      ref-novoice-s43 of this job): it comes with how the reference kind takes the start picture.
+   c. One plain clip HOLDS and the other leaves: the plain kind leaves the shot too, at one seed of two; it is given
+      seed by seed beside the reference kind at that seed, and "depends on the seed" is said.
+   d. ref-novoice-s43 against seed-43 (served job, voice, hard cut at 49): same class: at seed 43 the class does not
+      need the voice; another class: said as it is. ref-novoice-s43 HOLDS while both plain clips HOLD: seed 43 without
+      a voice keeps the shot in both kinds, and b then stands on seed 42 only.
+   e. How a clip leaves (PUSH-IN against CUT, and at which frames) is given per clip; a plain clip and a reference
+      clip at the same seed that both leave but in another way are "both leave, in another way", not counted as b.
+   f. Any other mix is given as it is, clip by clip, with "not separated" where the clips do not separate it.
+4. Limits said with the result: one clip a cell, two seeds (what these clips show, not a rate); the plain kind runs
+   other weights (fl2va_bf16) than the reference kind (ref2va_bf16), so a difference between the kinds is the kind
+   as a whole (weights and how the picture is taken together), not one of the two; a clip whose noise row says hooked
+   false, or whose video-noise hash differs from the reference kind's at the same seed (seed 42 86f4a49fd5b0211e64e8,
+   seed 43 bf2f6280ec4b79603aa1, task 1919's rows), is flagged as not like for like; a clip that did not run is
+   "not run", never read from another clip.
