@@ -129,10 +129,12 @@ def test_vae_flux2_decoder(
 )
 @pytest.mark.parametrize("split", ["tp_h", "h_w"])
 def test_vae_flux2_decoder_new_size_adds_no_programs(*, mesh_device: ttnn.Device, split: str) -> None:
-    """After a decode at one size, the decoder's forward at unseen sizes (on 4x8 with padded latent rows, and with
-    padded rows and columns) adds no program-cache entries, and the output stays correct."""
+    """After a decode at one size, the decoder's forward at unseen sizes (1088x1184 splits evenly, 1040x1040 pads its
+    latent rows on 4x8, and its columns too with h_w) adds no program-cache entries, and the output stays correct.
+    This holds for sizes whose latent tile rows per device reach the group norm's largest reduction grid: below it
+    the grid, and so the program, follows the size (272x1040 on 4x8 builds two)."""
     torch.manual_seed(0)
-    sizes = [(1024, 1024), (1088, 1184), (272, 1040)]
+    sizes = [(1024, 1024), (1088, 1184), (1040, 1040)]
     torch_model = _load_pruned_torch_model()
     tt_model, parallel_config = _decoder(mesh_device, torch_model, split)
     tt_model.warm_sdpa(sizes)
