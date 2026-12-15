@@ -26,10 +26,6 @@ namespace ttnn::experimental::prim {
 namespace {
 // Writer slots: 1-9 are named fields, then the per-dim block (3 * num_dims words), then padding_width_ntiles.
 constexpr uint32_t kSliceWriteTiledShardedWriterPerDimArgsIdx = 10;
-const TensorParamName INPUT{"input"};
-const TensorParamName OUTPUT{"output"};
-const KernelSpecName READER{"reader"};
-const KernelSpecName WRITER{"writer"};
 
 SliceWriteRuntimeArgs get_slice_write_runtime_args_tiled_sharded_input(
     const Tensor& input_tensor,
@@ -224,8 +220,8 @@ ProgramRunArgs tiled_sharded_input_run_args(
     const auto all_runtime_args = get_slice_write_runtime_args_tiled_sharded_input(
         input, output, operation_attributes.slice_start, operation_attributes.slice_end, iter_cores, clip);
 
-    KernelRunArgs reader_run_args{.kernel = READER};
-    KernelRunArgs writer_run_args{.kernel = WRITER};
+    KernelRunArgs reader_run_args{.kernel = KernelSpecName{"reader"}};
+    KernelRunArgs writer_run_args{.kernel = KernelSpecName{"writer"}};
     for (uint32_t i = 0; i < iter_cores.size(); i++) {
         const auto& core = iter_cores[i];
         const auto& r = all_runtime_args[i].first;
@@ -257,7 +253,8 @@ ProgramRunArgs tiled_sharded_input_run_args(
 
     ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
-    run_args.tensor_args = {{INPUT, input.mesh_tensor()}, {OUTPUT, output.mesh_tensor()}};
+    run_args.tensor_args = {
+        {TensorParamName{"input"}, input.mesh_tensor()}, {TensorParamName{"output"}, output.mesh_tensor()}};
     return run_args;
 }
 
@@ -337,6 +334,10 @@ ttnn::device_operation::ProgramArtifacts tiled_sharded_input_artifacts(
         output_data_format);
 
     const DFBSpecName IN_DFB{"in"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
 
     // The input shard's own L1 buffer backs the DFB (borrowed memory), so the tiles are already resident: the
     // reader only marks them ready and the writer drains them to the output.
