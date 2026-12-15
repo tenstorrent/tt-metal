@@ -413,10 +413,12 @@ class MtpWideModel(MtpVkModel):
             self.mesh
         )  # K-G: the five tap slots, allocated BEFORE any capture (D-177 / D-315); None unless QWEN4_DFL_TAPS=1
         self.expert_log = None
-        self.ple_rows2 = self.ple_lane = self.ple_batch = None
+        self.ple_rows2 = self.ple_lane = self.ple_batch = self.commit_batch = None
         self.ple_rows_k = []
         if self.uses_ple:
-            batch = WF.ple_batch()  # D-732: ONE PLE pass over the compact rows (default off)
+            batch = (
+                WF.ple_batch()
+            )  # D-732: ONE PLE pass over the compact rows (QWEN4_WIDE_PLE_BATCH, unset = on, 0 = the per-call path)
             self.ple_rows_k = [self.ple_rows] + (
                 [] if batch else [self.parts.alloc_ple_rows() for _ in range(w - 1)]
             )  # the batched pass reads the ONE compact tensor: no per-call buffers (L1)
@@ -434,8 +436,26 @@ class MtpWideModel(MtpVkModel):
             if batch:
                 from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import PleBatch
 
-                self.ple_batch = PleBatch(self.mesh, self.ple_lane, B, w, lambda: self.vk.w)
+                cbatch = (
+                    WF.commit_batch()
+                )  # D-734: the commit's ring write as one gather matmul + one where (default on since D-737)
+                if cbatch:
+                    from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatch
+
+                    self.commit_batch = CommitBatch(self.mesh, self.ple_lane, B, w)
+                self.ple_batch = PleBatch(
+                    self.mesh,
+                    self.ple_lane,
+                    B,
+                    w,
+                    lambda: self.vk.w,
+                    xn_keep=None if self.commit_batch is None else self.commit_batch.xn,
+                )
                 self.parts.ple.lane_hook = self.ple_batch  # the commit keeps the ring object (write masks, where chain)
+            elif WF.commit_batch_explicit():  # unset (the default) with the PLE batch off = no commit batch, no error
+                raise ValueError(
+                    f"{WF.ENV_COMMIT_BATCH}=1 needs {WF.ENV_PLE_BATCH}=1 (the commit gathers from the compact xn of the batched PLE pass)"
+                )
         self._absorb = bool(
             os.environ.get(ENV_ABSORB, "0") == "1"
             and o.hc_absorb
@@ -477,7 +497,8 @@ class MtpWideModel(MtpVkModel):
         return self.widths
 
     feed_mode = "off"  # class default: the host tests build the model with ``__new__``
-    ple_batch = None  # D-732: the batched PLE pass (``wide_ple_batch.PleBatch``) when QWEN4_WIDE_PLE_BATCH=1
+    commit_batch = None  # D-734: ``wide_ple_batch.CommitBatch`` under QWEN4_WIDE_COMMIT_BATCH=1
+    ple_batch = None  # D-732: the batched PLE pass (``wide_ple_batch.PleBatch``) unless QWEN4_WIDE_PLE_BATCH=0 (None here: the class default of the host tests that build the model with ``__new__``)
     _rot_derived = False
 
     def _ple(self, R):
@@ -500,7 +521,9 @@ class MtpWideModel(MtpVkModel):
         """D-732: all ``vk.w`` calls in ONE ``PleDevice.step`` over the compact rows (the stash / taps by ``PleBatch``).  The dev feed still derives the rotated masks the COMMIT trace reads (``derive_taps``)."""
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import ple_batched
 
-        if self.feed_mode == "dev" and not self._rot_derived:
+        if (
+            self.feed_mode == "dev" and not self._rot_derived and self.commit_batch is None
+        ):  # the rotated masks only feed the where-chain's write masks
             self.ple_lane.derive_taps()
             self._rot_derived = True
         return ple_batched(self.parts.ple, self.ple_batch, self.ple_pack.packed, R, self.vk.w)
@@ -581,6 +604,8 @@ class MtpWideModel(MtpVkModel):
             self.ple_batch is not None
         ):  # D-732: ONE carrier slot row (the masks are derived in the trace) + the lane slot row / write mask of row 0 the commit reads
             self.ple_batch.set_slots(pos, w)
+            if self.commit_batch is not None:  # D-734: the commit's masks are fed after the verdict (``_feed_writes``)
+                return
             if self.feed_mode == "dev":
                 self.ple_lane.set_slots(pos)
             else:
@@ -597,6 +622,11 @@ class MtpWideModel(MtpVkModel):
     def _feed_writes(self, pos, adv, w):
         """Commit side: the advance (dev) / the write masks of rows 1 .. w - 1 (the row-0 mask was fed at the launch unless the commit's positions differ)."""
         ring = self.ple_lane
+        if (
+            self.commit_batch is not None
+        ):  # D-734: two small masks (any write per slot / lane, the gather row) instead of W write masks / adv32
+            self.commit_batch.set_masks(pos, adv, w)
+            return
         stale = self._write0_pos is None or not np.array_equal(self._write0_pos, pos)
         if self.feed_mode == "dev":
             if (
@@ -736,7 +766,9 @@ class MtpWideModel(MtpVkModel):
         else:
             for layer in self.layers:
                 layer.commit_vk(k=w - 1)
-        if self.ple_lane is not None:
+        if self.commit_batch is not None:
+            self.commit_batch.commit(w)
+        elif self.ple_lane is not None:
             self.ple_lane.commit(w)
 
     def commit_wide(self, pos, adv, live=None):

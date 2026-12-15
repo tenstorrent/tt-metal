@@ -13,7 +13,7 @@ the value the per-call path computes (the same program, the same row values: bit
                     ``(slot + j + 3 i) % 9`` while ``j + 3 i < 9``); plus the same-round part ``S_back @ xn`` (``wide_feed.shift_back_matrix``; only the taps with ``9 - 3 i < w``: i = 2 from W = 4, i = 1 from W = 7).
 * ``stash(xn)``     ``stash_buf[c]`` (the commit's ``where`` chain is UNCHANGED) = ``S_c @ xn`` for c = 1 .. w - 1 (one batched matmul each, written in place), ``stash_buf[0]`` = ``xn``.
 * the dead rows (>= w B) of the result are zeroed like the per-call path does (``live``).
-The commit trace, the write masks, the ring layout, the hc taps and the per-layer PLE rows are untouched.  Not covered by a numeric device test in the host suite (the host tests prove the numpy models equal the per-call taps /
+The commit trace, the write masks, the ring layout, the hc taps and the per-layer PLE rows are untouched (``CommitBatch``, D-734, is the opt-in change of the commit's ring write).  Not covered by a numeric device test in the host suite (the host tests prove the numpy models equal the per-call taps /
 stash / ring state); the ttsim gate ``tests/perf/wide/ple_batch_sim.py`` and the G1 v5 window's cross-flag id gate are the checks.
 """
 from __future__ import annotations
@@ -31,15 +31,20 @@ class PleBatch:
 
     wants_xn = True  # ``PleDevice.step`` hands the current ``xn`` to the hook before the taps
 
-    def __init__(self, mesh, ring, B: int, W: int, get_w):
+    def __init__(self, mesh, ring, B: int, W: int, get_w, xn_keep=None):
         if W * B > ROWS:
             raise ValueError(f"{B} users x {W} rows exceed the {ROWS} compact rows")
         self.mesh, self.ring, self.B, self.W, self.get_w = mesh, ring, B, W, get_w
+        self.xn_keep = (
+            xn_keep  # D-734: the compact xn kept for ``CommitBatch`` (the per-call stash buffers are then not written)
+        )
         self.slot9c = _dev(mesh, torch.full((SLOTS, 1, ROWS, 1), -1.0))
         self.consts = [_dev(mesh, WF.tap_const(i, B)) for i in range(3)]
         rep = lambda m, *lead: _dev(mesh, m.float().reshape(1, 1, ROWS, ROWS).expand(*lead, ROWS, ROWS))  # noqa: E731
         self.bc = rep(WF.bcast_matrix(B), SLOTS, STREAMS)  # [9, 4, 32, 32]: batch-matched to the ring
-        self.up = [None] + [rep(WF.select_matrix(c, B), 1, STREAMS) for c in range(1, W)]  # [1, 4, 32, 32]
+        self.up = [None] + [
+            rep(WF.select_matrix(c, B), 1, STREAMS) for c in range(1, W) if xn_keep is None
+        ]  # [1, 4, 32, 32]
         self.shift = {i: rep(WF.shift_back_matrix(SLOTS - WF.DIL * i, B), 1, STREAMS) for i in WF.same_round_taps(W)}
         self.live = {w: _dev(mesh, WF.live_col(w * B)) for w in range(1, W + 1) if w * B < ROWS}
         self.ckc = ttnn.init_device_compute_kernel_config(
@@ -85,13 +90,16 @@ class PleBatch:
         return g
 
     def stash(self, xn):
-        ttnn.copy(
-            xn, self.ring.stash_buf[0]
-        )  # call 0: the lanes 0 .. B - 1 are rows 0 .. B - 1 (the other rows are never written: the write mask is zero there)
-        for c in range(1, self.get_w()):
-            self._mm(
-                self.up[c], xn, out=self.ring.stash_buf[c]
-            )  # rows c B .. c B + B - 1 -> lanes 0 .. B - 1, in place
+        if self.xn_keep is not None:  # D-734: the commit gathers from the compact xn itself
+            ttnn.copy(xn, self.xn_keep)
+        else:
+            ttnn.copy(
+                xn, self.ring.stash_buf[0]
+            )  # call 0: the lanes 0 .. B - 1 are rows 0 .. B - 1 (the other rows are never written: the write mask is zero there)
+            for c in range(1, self.get_w()):
+                self._mm(
+                    self.up[c], xn, out=self.ring.stash_buf[c]
+                )  # rows c B .. c B + B - 1 -> lanes 0 .. B - 1, in place
         for t in self._tmp:
             ttnn.deallocate(t)
         self._tmp.clear()
@@ -115,3 +123,48 @@ def ple_batched(ple, hook: PleBatch, packed, h, w: int):
     h_new, delta = ple.step(packed, h)
     ttnn.deallocate(delta)
     return hook.finish(h_new, w)
+
+
+class CommitBatch:
+    """K-H (D-734) ``QWEN4_WIDE_COMMIT_BATCH=1`` (needs the batched PLE pass): the commit trace's PLE ring write as THREE ops instead of W ``where`` passes over the 4.7 MB ring (~39 us each, 580 us of the commit trace at W = 8).
+
+    Call j of lane u writes the compact row ``j B + u`` of ``xn`` into the slot ``(pos[u] + j) % 9`` of lane u when ``j < adv[u]``; the slots of one lane are distinct (W <= 8 < 9), so the whole write is a one-hot GATHER:
+        ``G[s, k, l, r] = BcT[l, r] * wrow[s, r]``     (one ``multiply``, [9, 4, 32, 32]: ``BcT[l, r] = (r % B == l)`` constant, ``wrow`` [9, 1, 1, 32] the host's per-round row: ``wrow[s, j B + u] = 1`` iff call j writes slot s of lane u)
+        ``U = G @ xn``                                   (one matmul, [9, 4, 32, 32] @ [1, 4, 32, 2048], b broadcast over the slots: one 1.0 product per element, exact)
+        ``ring = where(anyc, U, ring)``                  (one ``where`` in place; ``anyc`` [9, 1, 32, 1] = any call writes slot s of lane u)
+    The ring layout, the write slots and the values are the where-chain's (host tests: ``wide_feed.batched_commit`` == the chain; ttsim gate ``tests/perf/wide/ple_batch_sim.py --commit-batch``: bit-equal); the other inputs of the commit trace (the GDN
+    committer's advance table, ``vk.derive_masks``) and its outputs are untouched.  ``xn`` is the compact normalised PLE row tensor the PLE pass keeps (``PleBatch(xn_keep=...)``); the two per-round masks replace the W write masks
+    (feed off / host) or the ``adv32`` + rotated masks (feed dev: ``derive_taps`` / ``derive_writes`` are not needed any more).
+    """
+
+    def __init__(self, mesh, ring, B: int, W: int):
+        if W * B > ROWS:
+            raise ValueError(f"{B} users x {W} rows exceed the {ROWS} compact rows")
+        self.mesh, self.ring, self.B, self.W = mesh, ring, B, W
+        self.xn = _dev(mesh, torch.zeros(1, STREAMS, ROWS, WF.HIDDEN))
+        self.wrow = _dev(mesh, torch.zeros(SLOTS, 1, 1, ROWS))
+        self.anyc = _dev(mesh, torch.zeros(SLOTS, 1, ROWS, 1))
+        self.bct = _dev(mesh, WF.bcast_t_matrix(B).float().reshape(1, 1, ROWS, ROWS).expand(SLOTS, STREAMS, ROWS, ROWS))
+        self.ckc = ttnn.init_device_compute_kernel_config(
+            mesh.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+
+    def set_masks(self, pos, adv, w: int):
+        """Commit side, once per round (after the verdict): the two small masks of the advance."""
+        wrow, anyc = WF.commit_masks_host(pos, adv, w)
+        _upload(wrow, self.wrow)
+        _upload(anyc, self.anyc)
+
+    def commit(self, w=None):
+        """Inside the commit trace.  ``w`` is accepted for the where-chain's signature: the masks are zero for the calls that do not write."""
+        g = ttnn.multiply(self.bct, self.wrow, memory_config=DRAM)
+        u = ttnn.matmul(
+            g, self.xn, compute_kernel_config=self.ckc, memory_config=self.ring.tap_mem, dtype=ttnn.bfloat16
+        )
+        ttnn.deallocate(g)
+        ttnn.where(self.anyc, u, self.ring.ring, output_tensor=self.ring.ring)
+        ttnn.deallocate(u)

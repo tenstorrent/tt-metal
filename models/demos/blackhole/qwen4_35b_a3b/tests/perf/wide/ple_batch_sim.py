@@ -26,7 +26,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.hcdense_consts import BRANCHES, C
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import SLOTS, _dev, _upload
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_vk import ple_vk
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_wide import PleLaneRingW, RowShiftW
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import PleBatch, ple_batched
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch import CommitBatch, PleBatch, ple_batched
 
 ROWS = 32
 
@@ -92,11 +92,12 @@ def per_call(ple, mesh, B, W, C, rows, h, ring0, pos, adv):
     return got, stash, to_t(pc.ring)
 
 
-def batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv, slot_shift=0):
+def batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv, slot_shift=0, cb=False):
     bt = PleLaneRingW(mesh, B, C)
     _upload(ring0, bt.ring)
     bt.slot_offset = slot_shift  # the negative control: the carrier slot row is off by this many slots (the commit masks use ``set_write``'s own slots: keep them right)
-    hook = PleBatch(mesh, bt, B, C, lambda: W)
+    cbatch = CommitBatch(mesh, bt, B, C) if cb else None  # D-734: the commit as one gather matmul + one where
+    hook = PleBatch(mesh, bt, B, C, lambda: W, xn_keep=None if cbatch is None else cbatch.xn)
     hook.set_slots(pos, W)
     bt.slot_offset = 0
     pk = FD.PleRowsPacked(mesh, B, C, HIDDEN, select=False)
@@ -104,6 +105,10 @@ def batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv, slot_shift=0):
     ple.lane_hook = hook
     out = ple_batched(ple, hook, pk.packed, _dev(mesh, h), W)
     got = to_t(out)
+    if cbatch is not None:  # the per-call stash buffers are not written in this mode
+        cbatch.set_masks(pos + slot_shift, adv, W)  # (the negative control moves the write slots)
+        cbatch.commit(W)
+        return got, None, to_t(bt.ring)
     stash = [to_t(bt.stash_buf[c]) for c in range(W)]
     bt.set_writes(pos, adv, W)
     bt.commit(W)
@@ -121,6 +126,11 @@ def main():
     ap.add_argument("--wdtype", default="bf16")
     ap.add_argument("--mid", default="l1", choices=["l1", "dram"])
     ap.add_argument("--no-mutate", action="store_true")
+    ap.add_argument(
+        "--commit-batch",
+        action="store_true",
+        help="D-734: the batched pass keeps xn and the commit is ``CommitBatch`` (one gather matmul + one where): compare the rows and the post-commit ring with the per-call path",
+    )
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
@@ -153,14 +163,23 @@ def main():
                 pos=pos.tolist(),
                 adv=adv.tolist(),
             )
-            got, stash, ring = batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv)
+            got, stash, ring = batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv, cb=a.commit_batch)
+            if a.commit_batch:
+                tag = "cb:" + tag
             cmp(f"{tag}:rows_all32", got, ref)
-            for c in range(W):
+            for c in range(W if stash is not None else 0):
                 cmp(f"{tag}:stash{c}_lanes<B", stash[c], ref_stash[c], live=B)
             cmp(f"{tag}:ring_after_commit", ring, ref_ring)
             if i == 0 and not a.no_mutate:
-                bad, _, bad_ring = batched(ple, mesh, B, W, C, rows, h, ring0, pos, adv, slot_shift=1)
-                rec(f"{tag}:negative_control_differs", not torch.equal(bad, ref), pcc=round(pcc(bad, ref), 6))
+                bad, _, bad_ring = batched(
+                    ple, mesh, B, W, C, rows, h, ring0, pos, adv, slot_shift=1, cb=a.commit_batch
+                )
+                rec(
+                    f"{tag}:negative_control_differs",
+                    not torch.equal(bad, ref) or not torch.equal(bad_ring, ref_ring),
+                    pcc=round(pcc(bad, ref), 6),
+                    ring_pcc=round(pcc(bad_ring, ref_ring), 6),
+                )
     finally:
         ttnn.close_mesh_device(mesh)
     ok = all(results)

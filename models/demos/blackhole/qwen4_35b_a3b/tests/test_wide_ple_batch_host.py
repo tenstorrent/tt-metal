@@ -134,7 +134,10 @@ def test_same_round_taps_are_the_taps_with_a_stash_row(w):
 
 
 def test_ple_batch_flag(expect_error):
-    assert WF.ple_batch({}) is False and WF.ple_batch({WF.ENV_PLE_BATCH: "0"}) is False
+    assert (
+        WF.ple_batch({}) is True and WF.ple_batch({WF.ENV_PLE_BATCH: ""}) is True
+    )  # the wide default since the G1 v5 window
+    assert WF.ple_batch({WF.ENV_PLE_BATCH: "0"}) is False and WF.ple_batch({WF.ENV_PLE_BATCH: "off"}) is False
     assert WF.ple_batch({WF.ENV_PLE_BATCH: "1"}) is True and WF.ple_batch({WF.ENV_PLE_BATCH: "ON"}) is True
     with expect_error(ValueError, match="0 or 1"):
         WF.ple_batch({WF.ENV_PLE_BATCH: "2"})
@@ -247,5 +250,129 @@ def test_ple_routes_to_the_batched_pass(monkeypatch):
     assert m._ple("R") == "out" and m.ple_lane.calls == []  # off / host: nothing to derive
 
 
-def test_the_default_model_is_the_per_call_path():
-    assert mtp_wide.MtpWideModel.ple_batch is None
+def test_a_model_built_with_new_has_no_batch_hook_until_init_sets_it():
+    assert (
+        mtp_wide.MtpWideModel.ple_batch is None
+    )  # __init__ sets it from WF.ple_batch() (default on); the fake-model tests above set it by hand
+
+
+# ---- QWEN4_WIDE_COMMIT_BATCH (D-734): the commit's ring write as one gather matmul + one where -------------------------------------------------------------------
+def compact_xn(P_rows, h, w, B):
+    Pc = torch.zeros(ROWS, H)
+    Pc[: w * B] = P_rows[: w * B]
+    return rowwise(Pc, h)
+
+
+@pytest.mark.parametrize("B,w", CONFIGS)
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_the_gather_commit_equals_the_where_chain(B, w, seed):
+    g = torch.Generator().manual_seed(200 * seed + 10 * B + w)
+    h = torch.randn(4, ROWS, H, generator=g)
+    ring = torch.randn(9, 4, ROWS, H, generator=g)
+    ring[:, :, B:] = 0  # the model's ring: lanes >= B are never written
+    P_rows = torch.randn(ROWS, H, generator=g)
+    rng = np.random.default_rng(seed)
+    pos = rng.integers(0, 2000, size=B)
+    adv = rng.integers(1, w + 1, size=B)
+    adv[0] = w  # a full advance in every case, and one lane that commits only row 0
+    if B > 1:
+        adv[1] = 1
+    _, _, want = per_call(P_rows, h, ring, pos, adv, w, B)  # the where chain
+    wrow, anyc = WF.commit_masks_host(pos, adv, w)
+    got = WF.batched_commit(ring, compact_xn(P_rows, h, w, B), wrow, anyc, B)
+    assert torch.equal(got, want)  # every slot / stream / lane of the ring after the commit
+
+
+@pytest.mark.parametrize("B,w", CONFIGS)
+def test_the_commit_masks_are_the_union_and_the_row_form_of_the_write_masks(B, w):
+    rng = np.random.default_rng(B * 10 + w)
+    pos, adv = rng.integers(0, 500, size=B), rng.integers(1, w + 1, size=B)
+    wrow, anyc = WF.commit_masks_host(pos, adv, w)
+    old = WF.onehot_batch(WF.write_slots(w, pos, adv)).float()  # [w, 9, 1, 32, 1]: the masks the where chain reads
+    assert wrow.shape == (9, 1, 1, 32) and anyc.shape == (9, 1, 32, 1)
+    assert torch.equal(
+        anyc.float(), old.sum(0).clamp(max=1)
+    )  # the slots of one lane are distinct: the union is the sum
+    assert old.sum(0).max() <= 1
+    for c in range(w):
+        assert torch.equal(
+            wrow.float()[:, 0, 0, c * B : (c + 1) * B], old[c][:, 0, :B, 0]
+        )  # row j B + u = call j of lane u
+    assert not wrow.float()[..., w * B :].any()  # the dead compact rows gather nothing
+
+
+def test_commit_masks_refuse_more_than_32_rows(expect_error):
+    with expect_error(ValueError, match="exceed"):
+        WF.commit_masks_host(np.zeros(5, dtype=np.int64), np.ones(5, dtype=np.int64), 7)
+
+
+def test_commit_batch_flag(expect_error):
+    # D-737: ON by default (the G1 v6 window, D-736); =0 / off is the escape hatch
+    assert WF.COMMIT_BATCH_DEFAULT is True
+    assert WF.commit_batch({}) is True and WF.commit_batch({WF.ENV_COMMIT_BATCH: ""}) is True
+    assert (
+        WF.commit_batch({WF.ENV_COMMIT_BATCH: "0"}) is False and WF.commit_batch({WF.ENV_COMMIT_BATCH: "off"}) is False
+    )
+    assert WF.commit_batch({WF.ENV_COMMIT_BATCH: "1"}) is True and WF.commit_batch({WF.ENV_COMMIT_BATCH: "on"}) is True
+    with expect_error(ValueError, match="0 or 1"):
+        WF.commit_batch({WF.ENV_COMMIT_BATCH: "yes"})
+
+
+def test_only_an_explicit_commit_batch_request_is_refused_without_the_ple_batch():
+    # MtpWideModel.__init__ raises on commit_batch_explicit() with the PLE batch off: unset must NOT (QWEN4_WIDE_PLE_BATCH=0 alone is the old per-call path)
+    assert WF.commit_batch_explicit({}) is False and WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: ""}) is False
+    assert WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "0"}) is False
+    assert (
+        WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "1"}) is True
+        and WF.commit_batch_explicit({WF.ENV_COMMIT_BATCH: "on"}) is True
+    )
+    assert (
+        WF.ple_batch({WF.ENV_PLE_BATCH: "0"}) is False
+    )  # the escape hatch of the PLE batch alone leaves the commit flag unset
+
+
+class FakeCommit:
+    def __init__(self):
+        self.calls = []
+
+    def set_masks(self, pos, adv, w):
+        self.calls.append(("masks", np.asarray(pos).tolist(), np.asarray(adv).tolist(), w))
+
+    def commit(self, w=None):
+        self.calls.append(("commit", w))
+
+
+@pytest.mark.parametrize("mode", ["off", "host", "dev"])
+def test_the_commit_batch_round_feeds_two_masks_and_runs_one_commit(mode):
+    m = batch_model(mode)
+    m.commit_batch = FakeCommit()
+    m._commit_body = lambda w: m.commit_batch.commit(
+        w
+    )  # (the real body also runs the GDN committer: K-A's seam, tested there)
+    prompts = prompts_of(4, 9)
+    n, K = 12, 7
+    ref = [greedy(p, n + 10) for p in prompts]
+    res = m.generate_wide(prompts, n, draft_hook=oracle(ref, K, corrupt="random", rng=np.random.default_rng(5)))
+    assert res.tokens == [r[:n] for r in ref]  # the ids do not depend on the commit form
+    rounds = m.stats["steps"]
+    kinds = [c[0] for c in m.commit_batch.calls]
+    assert kinds.count("masks") == rounds and kinds.count("commit") == rounds
+    assert m.ple_lane.calls == []  # none of the where-chain's feeds: no slot row, adv32, write masks, derive
+    assert m.ple_lane.committed == []  # the chain's commit is not run
+    assert [c[0] for c in m.ple_batch.calls] == [
+        "slots"
+    ] * rounds  # the PLE pass's carrier slot row, as without the flag
+
+
+def test_commit_batch_does_not_derive_the_rotated_masks_in_the_dev_stage(monkeypatch):
+    import models.demos.blackhole.qwen4_35b_a3b.ttnn.wide_ple_batch as PB
+
+    m = batch_model("dev")
+    m.commit_batch = FakeCommit()
+    m.vk.w, m.parts.ple = 6, "ple"
+    monkeypatch.setattr(PB, "ple_batched", lambda *a: "out")
+    assert m._ple("R") == "out" and m.ple_lane.calls == []
+
+
+def test_a_model_built_with_new_has_no_commit_batch_until_init_sets_it():
+    assert mtp_wide.MtpWideModel.commit_batch is None
