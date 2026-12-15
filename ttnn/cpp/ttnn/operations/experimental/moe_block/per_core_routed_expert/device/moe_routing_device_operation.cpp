@@ -222,9 +222,11 @@ uint64_t fused_footprint(uint32_t d_tiles, uint32_t expert_tiles, uint32_t top_k
 
 }  // namespace
 
+// The fused router's top-k selection split over both data-movement cores by default; MOE_ROUTER_SPLIT_SELECT=0 keeps
+// it on the writer alone.
 bool router_split_select_requested() {
     const char* v = std::getenv("MOE_ROUTER_SPLIT_SELECT");
-    return v != nullptr && std::string_view(v) == "1";
+    return v == nullptr || std::string_view(v) != "0";
 }
 
 bool router_topk_fused_supported(

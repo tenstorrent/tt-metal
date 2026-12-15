@@ -80,11 +80,12 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate) {
 
 namespace {
 
-// MOE_ROUTER_FUSED_TOPK=1: packed routing with sigmoid scores from one program (scores, top-k and weights; the scores
-// stay in L1) where the shape allows it (router_topk_fused_supported); read per call, the choice is an op attribute.
+// Default (MOE_ROUTER_FUSED_TOPK unset or 1): packed routing with sigmoid scores from one program (scores, top-k and
+// weights; the scores stay in L1) where the shape allows it (router_topk_fused_supported); MOE_ROUTER_FUSED_TOPK=0
+// keeps the separate top-k and weights ops. Read per call, the choice is an op attribute.
 bool fused_topk_requested() {
     const char* v = std::getenv("MOE_ROUTER_FUSED_TOPK");
-    return v != nullptr && std::strcmp(v, "1") == 0;
+    return v == nullptr || std::strcmp(v, "0") != 0;
 }
 
 // The router: scores, ttnn.topk of the biased scores (top k + 1; the weights op puts ties in expert order and
