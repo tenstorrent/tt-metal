@@ -24,6 +24,13 @@ void kernel_main() {
 #ifdef UNPAD_INPUT_WIDTH
     const uint32_t padding_width_ntiles = get_arg(args::padding_width_ntiles);
 #endif
+#ifdef CLIP_SLICE
+    // The slice's tile columns and rows inside the output; id_per_dim[1] and
+    // id_per_dim[2] are the current tile's column and row within the slice. The
+    // tiles past them are not written.
+    const uint32_t valid_w_tiles = get_arg(args::valid_w_tiles);
+    const uint32_t valid_h = get_arg(args::valid_h);
+#endif
 
 #ifdef DEBUG
     DPRINT("output_stick_size: {}\n", output_stick_size);
@@ -70,23 +77,28 @@ void kernel_main() {
 
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
             sticks_read++;
+#ifdef CLIP_SLICE
+            if (id_per_dim[1] < valid_w_tiles && id_per_dim[2] < valid_h)
+#endif
+            {
 #ifdef UNPAD_INPUT_WIDTH
-            if ((id_per_dim[0] + padding_width_ntiles + 1) <= num_unpadded_sticks[0]) {
+                if ((id_per_dim[0] + padding_width_ntiles + 1) <= num_unpadded_sticks[0]) {
+                    noc.async_write(
+                        batch_src,
+                        s0,
+                        noc_write_size,
+                        {.offset_bytes = src_offset},
+                        {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
+                }
+#else
                 noc.async_write(
                     batch_src,
                     s0,
                     noc_write_size,
-                    {.offset_bytes = src_offset},
+                    {.offset_bytes = src_offset + page_offset},
                     {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
-            }
-#else
-            noc.async_write(
-                batch_src,
-                s0,
-                noc_write_size,
-                {.offset_bytes = src_offset + page_offset},
-                {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
 #endif
+            }
 #ifdef DEBUG
             DPRINT(
                 "SRC L1 : {} Dst Stick ID {} sticks_read: {} Coord {}, {}, {}, {}\n",
