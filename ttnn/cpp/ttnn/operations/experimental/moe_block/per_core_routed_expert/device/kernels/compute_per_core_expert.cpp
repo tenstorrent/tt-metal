@@ -49,6 +49,9 @@ constexpr bool GLU_PAIRS = get_named_compile_time_arg_val("glu_pairs") != 0;  //
 // buffer protocol (no tilize, matmul, activation, pack or untilize), i.e. the op's data-movement time.
 constexpr bool NO_ACT = get_named_compile_time_arg_val("study_no_act") != 0;
 constexpr bool NO_MATH = get_named_compile_time_arg_val("study_no_math") != 0;
+// Gate / up with the pack thread pipelined over the two dest halves: the packer packs acquire a-1's hidden tiles and
+// half a-1 is released while the SFPU already runs acquire a's activation (the default SwiGLU-OAI only).
+constexpr bool PACK_PIPE = get_named_compile_time_arg_val("pack_pipe") != 0 && SWIGLU_OAI && !NO_MATH && !NO_ACT;
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -95,12 +98,43 @@ FORCE_INLINE uint32_t share(uint32_t v) {
     return v;
 }
 
+#if defined(TRISC_PACK)
+// PACK_PIPE, pack thread, gate / up acquire a (hidden tiles 2a, 2a + 1). For a > 0 the activation of acquire a-1 is
+// issued and its dest half still held: its hidden tiles are packed while the SFPU starts on acquire a, and the half is
+// released between acquire a's two activation tiles (by then the packer is done with it), so the math thread can start
+// acquire a+1 while the SFPU finishes acquire a. The thread issues in order, so each wait sits where its condition is
+// already (or about to be) met.
+FORCE_INLINE void pipe_acquire(uint32_t a) {
+    using namespace ckernel;
+    // acquire a committed: MATH_PACK still counts acquire a-1, so the math thread posts FPU_SFPU per commit as well
+    t6_semaphore_wait_on_zero<p_stall::STALL_TDMA | p_stall::STALL_SYNC>(semaphore::FPU_SFPU);
+    t6_semaphore_get(semaphore::FPU_SFPU);
+    if (a > 0) {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+        pack_tile<true>(0, cb_hidden, 2 * a - 2);
+        pack_tile<true>(2, cb_hidden, 2 * a - 1);
+    }
+    // the packer's dest offset still selects half a-1 (a > 0), or half a (a == 0)
+    const uint32_t half = a > 0 ? DEST_REGISTER_HALF_SIZE - packer::get_packer_dest_offset()
+                                : packer::get_packer_dest_offset();
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, half);
+    routed_expert_glu_pair<true>(0);
+    if (a > 0) {
+        tile_regs_release();  // half a-1: waits for the packer, clears the half, flips the packer to half a
+    }
+    routed_expert_glu_pair<false>(2);
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate_up, cb_hidden);
     clear_dest();
     PACK((ckernel::routed_expert_glu_init<SWIGLU_OAI>()));
+    if constexpr (PACK_PIPE) {
+        MATH((ckernel::t6_semaphore_init(ckernel::semaphore::FPU_SFPU, 0, 2)));
+    }
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
@@ -188,6 +222,9 @@ void kernel_main() {
             PACK((llk_pack_reconfig_l1_acc(0)));
             matmul_block_init(cb_x, cb_gate_up, 0, 4, 1, DT);
             cbh.reserve_back(H_MAX);
+            if constexpr (PACK_PIPE) {
+                PACK((ckernel::routed_expert_glu_block_begin()));
+            }
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
@@ -198,6 +235,11 @@ void kernel_main() {
                     }
                     MATH(fine_add(9));
                     tile_regs_commit();
+                    if constexpr (PACK_PIPE) {
+                        MATH((ckernel::t6_semaphore_post(ckernel::semaphore::FPU_SFPU)));
+                        PACK((pipe_acquire(m * (NB / 2) + s)));
+                        continue;
+                    }
                     tile_regs_wait();
                     fine_mark();
                     if constexpr (!NO_MATH && !NO_ACT) {
@@ -219,6 +261,14 @@ void kernel_main() {
                     PACK(fine_add(11));
                     tile_regs_release();
                 }
+            }
+            if constexpr (PACK_PIPE) {
+                // the last acquire: its activation, pack and release
+                PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+                pack_tile<true>(0, cb_hidden, mt * NB - 2);
+                pack_tile<true>(2, cb_hidden, mt * NB - 1);
+                tile_regs_release();
+                PACK((ckernel::routed_expert_glu_block_end()));
             }
             cbh.push_back(H_MAX);
             pc.mark();

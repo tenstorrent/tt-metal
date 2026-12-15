@@ -236,5 +236,33 @@ inline void routed_expert_glu_pairs(uint32_t pairs) {
     sfpu::routed_expert_glu_restore_constants();
 }
 
+// The default SwiGLU-OAI split for a pipelined caller: begin() loads the constants and records the slice (addresses
+// relative to a pair's base tile) once for many pairs, pair<WAIT>(base) runs one pair (out tile base = act(gate base,
+// up base + 1)) on the dest half the caller's SETC16 selected, end() restores LReg[12]. WAIT: the C4 wait before the
+// first SFPLOAD, needed after a SETC16 of the dest offset; without it the pair does not wait for this thread's
+// Matrix Unit instructions (e.g. a ZEROACC of the other half) or, conservatively, the math thread's. Same instructions
+// per slice as routed_expert_glu_tile, so the same bits.
+inline void routed_expert_glu_block_begin() {
+    sfpu::routed_expert_glu_load_constants();
+    sfpu::routed_expert_glu_record_slice(0, 1, 0);
+}
+
+template <bool WAIT>
+inline void routed_expert_glu_pair(uint32_t base_tile) {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(base_tile);
+    if constexpr (WAIT) {
+        TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+    }
+#pragma GCC unroll 0
+    for (int f = 0; f < 4; f++) {
+        sfpu::calculate_routed_expert_glu_replayed<8>();
+        math::inc_dst_addr<8>();
+        math::inc_dst_addr<8>();
+    }
+    math::clear_dst_reg_addr();
+}
+
+inline void routed_expert_glu_block_end() { sfpu::routed_expert_glu_restore_constants(); }
+
 }  // namespace ckernel
 #endif
