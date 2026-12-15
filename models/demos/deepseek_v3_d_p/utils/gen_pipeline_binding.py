@@ -61,10 +61,8 @@ def probe_submeshes(shape, count):
         ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
         None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        create_fabric_router_config(max_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+        router_config=create_fabric_router_config(max_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
     )
     md = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(8, 4))
     try:
