@@ -82,6 +82,7 @@ from models.experimental.ops.quasar.tests.vad_variant_ops.op_utils import (  # n
     uint32_dtype,
     with_default_mesh,
     with_mesh_l1small,
+    xfail_bf16_mx_activation_on_quasar,
     xfail_bf8_on_quasar,
     xfail_on_quasar,
     xfail_uint32_on_quasar,
