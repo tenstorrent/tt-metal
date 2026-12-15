@@ -44,11 +44,9 @@ static_assert(
     "calculate_tiled_prod: the recording, the replays and the tail must store every element once");
 
 inline void tiled_prod_init() {
-    // ADDR_MOD_6: dest += SFP_DESTREG_STRIDE, one SFPU row. calculate_tiled_prod's SFPSTOREs name it
-    // directly (Blackhole has no addr_mod base), so each store advances the Dest counter; its SFPLOADs
-    // keep ADDR_MOD_7 (no increment). ADDR_MOD_6 is not reserved: each SFPU op that advances Dest
-    // through it (comparison, unary max/min, typecast, ...) programs its own increment in its init, and
-    // llk_math_eltwise_unary_sfpu_init runs that init on every op switch.
+    // ADDR_MOD_6: dest += SFP_DESTREG_STRIDE, one SFPU row (main's ADDR_MOD_6 invariant). The SFPSTOREs of
+    // calculate_tiled_prod name it directly (Blackhole has no addr_mod base) so each store advances the Dest
+    // counter; its SFPLOADs keep ADDR_MOD_7 (no increment).
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_DESTREG_STRIDE}}.set(ADDR_MOD_6);
     // The product's 1.0 seed, read by the first SFPMUL (see calculate_tiled_prod).
     vConstFloatPrgm0 = 1.0f;
@@ -90,7 +88,7 @@ inline void calculate_tiled_prod() {
     // The first element is multiplied by 1.0 from vConstFloatPrgm0 (set in tiled_prod_init) rather
     // than by a literal: sfpi folds `1.0f * v` to `v`, which skips the first SFPMUL and stores a
     // -0.0 first element as -0.0 instead of the +0 SFPMUL returns. Reading the constant register
-    // keeps every element's SFPMUL, as the plain loop did, and costs no instruction per call.
+    // keeps every element's SFPMUL and costs no instruction per call.
     //
     // sfpi records repeated instruction sequences into the replay buffer on its own and treats
     // lltt::record as one more instruction, so with back-to-back calls (an unrolled tile loop) it
