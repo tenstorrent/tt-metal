@@ -133,7 +133,7 @@ public:
     SystemMemoryManager& sysmem_manager() override;
     HostCq& host_cq(uint8_t cq_id);
     CqBacking& cq_backing();
-    HWCommandQueue& command_queue(std::optional<uint8_t> cq_id = std::nullopt);
+    HWCommandQueue& command_queue(uint8_t cq_id);
 
     // Metal trace device capture mode
     uint32_t get_trace_buffers_size() const override { return trace_buffers_size_; }

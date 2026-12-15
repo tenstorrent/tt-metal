@@ -487,7 +487,7 @@ protected:
 
     void SetUp() override {
         SystemMeshSuiteFixture::SetUp();
-        if (IsSkipped()) {
+        if (IsSkipped() || HasFatalFailure()) {
             return;
         }
         const uint32_t cp_size = ttml::autograd::ctx().get_parallelism_context().get_cp_size();

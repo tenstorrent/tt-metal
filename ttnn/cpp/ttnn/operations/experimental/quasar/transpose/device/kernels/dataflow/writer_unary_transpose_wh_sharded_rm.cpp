@@ -7,8 +7,11 @@
 // Only instantiated on the staging path (ht>8, or always on Quasar): cb_src (dfb::cb_src) is the
 // compute kernel's tile-staging output; the output shard is written by L1 address obtained from
 // tensor::output (a local TensorAccessor over the resident shard), not a borrowed self-loop CB.
-// The Ht>8 guard is preserved verbatim (always true off Quasar, since the factory only builds this
-// kernel there when ht>8).
+// The Ht>8 guard is preserved verbatim off Quasar (always true there, since the factory only builds this
+// kernel when ht>8). Quasar always stages, so it always copies.
+//
+// Quasar copies the rows with iDMA. ttsim (TT_METAL_TTSIM) doesn't model iDMA or its address generator, so
+// ttsim builds copy them with the plain NoC write instead, at the same output row pitch.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -42,21 +45,38 @@ void kernel_main() {
     uint32_t dst_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
 
 #ifdef ARCH_QUASAR
-    // Copy the valid H datums of each padded row (l1_read_offset_bytes apart) into the dense output shard.
+    // Each output row sits at the shard buffer's aligned page size, which is wider than stick_size_bytes when a row
+    // isn't a multiple of the buffer alignment. The Quasar row copies write at that pitch.
+    constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
+#endif
+
+#if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
+    // Copy the valid H datums of each padded row (l1_read_offset_bytes apart) into the output shard.
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {
             cb_src.wait_front(Ht);
             uint32_t W_curr = w == Wt - 1 ? W_per_tile_last : W_per_tile;
-            experimental::idma_copy_rows(
-                cb_src.get_read_ptr(), l1_read_offset_bytes, dst_addr, stick_size_bytes, W_curr);
-            dst_addr += W_curr * stick_size_bytes;
+            experimental::idma_copy_rows_strided(
+                cb_src.get_read_ptr(),
+                l1_read_offset_bytes,
+                dst_addr,
+                output_row_pitch_bytes,
+                stick_size_bytes,
+                W_curr);
+            dst_addr += W_curr * output_row_pitch_bytes;
             cb_src.pop_front(Ht);
         }
     }
 #else
     Noc noc;
-    // temporary fix until pack_untilze is fully fixed
-    if constexpr (Ht > 8) {
+#ifdef ARCH_QUASAR
+    constexpr bool copy_rows = true;  // Quasar has no narrow-row pack and always stages
+    const uint32_t dst_row_pitch_bytes = output_row_pitch_bytes;
+#else
+    constexpr bool copy_rows = Ht > 8;  // temporary fix until pack_untilze is fully fixed
+    const uint32_t dst_row_pitch_bytes = stick_size_bytes;
+#endif
+    if constexpr (copy_rows) {
         noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
             UnicastEndpoint{},
             stick_size_bytes,
@@ -75,7 +95,7 @@ void kernel_main() {
                         {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
                          .noc_y = (uint32_t)my_y[noc.get_noc_id()],
                          .addr = dst_addr});
-                    dst_addr += stick_size_bytes;
+                    dst_addr += dst_row_pitch_bytes;
                 }
                 noc.async_writes_flushed();
                 cb_src.pop_front(Ht);
