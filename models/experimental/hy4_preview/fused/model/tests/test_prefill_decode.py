@@ -48,6 +48,23 @@ MAX_SEQ = int(os.environ.get("HY4_PD_MAX_SEQ", "8192"))
 APPEND = os.environ.get("HY4_PD_APPEND", "truncate")
 SCALE = os.environ.get("HY4_PD_LATENT_SCALE", "1.0430")
 SCALE = float(SCALE) if SCALE else None
+
+
+def append_and_scale(kvpe_caches) -> tuple:
+    """(append, latent_scale) of the decode model on the prefill stack's caches: HY4_PD_APPEND / HY4_PD_LATENT_SCALE
+    when set, else the form those caches' FP8 rounding calls for (prefill_decode_model.append_form: truncate + 1.0430,
+    or nearest and no scale), as the serving model builds it. A fixed truncate + 1.0430 on nearest-rounded rows would
+    over-scale the prompt rows by about 4 % with nothing failing."""
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import append_form
+
+    append, scale = append_form(kvpe_caches)
+    if "HY4_PD_APPEND" in os.environ:
+        append = os.environ["HY4_PD_APPEND"]
+    if "HY4_PD_LATENT_SCALE" in os.environ:
+        scale = float(os.environ["HY4_PD_LATENT_SCALE"]) if os.environ["HY4_PD_LATENT_SCALE"] else None
+    return append, scale
+
+
 PREFILL_LAYOUT = os.environ.get("HY4_PD_PREFILL", "")
 
 
@@ -102,6 +119,7 @@ def test_prefill_then_decode(mesh_device, monkeypatch):
     try:
         if is_mock():
             stores = mock_stores(mesh, n)
+            append, scale = APPEND, SCALE
         else:
             select_prefill_layout(monkeypatch)
             t0 = time.perf_counter()
@@ -117,6 +135,7 @@ def test_prefill_then_decode(mesh_device, monkeypatch):
             mark("3 prefill weights released", t0)
             assert bridge.kv_caches.index is not None
             stores = (bridge.kv_caches.kvpe.storage, bridge.kv_caches.index)
+            append, scale = append_and_scale([bridge.kv_caches.kvpe])
         t0 = time.perf_counter()
         model = DecodeModel(
             mesh,
@@ -126,8 +145,8 @@ def test_prefill_then_decode(mesh_device, monkeypatch):
             keep_logits=True,
             check_every=TD.CHECK_EVERY,
             mlp_split=TD.SPLIT,
-            append=APPEND,
-            latent_scale=SCALE,
+            append=append,
+            latent_scale=scale,
             stores=stores,
         )
         mark("4 decode model built on the stack's caches", t0)

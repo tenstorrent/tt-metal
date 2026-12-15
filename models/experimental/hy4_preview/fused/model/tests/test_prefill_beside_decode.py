@@ -97,6 +97,7 @@ def test_prefill_beside_decode(mesh_device, monkeypatch):
     try:
         if is_mock():
             stores = PD.mock_stores(mesh, n)
+            append, scale = PD.APPEND, PD.SCALE
         else:
             import models.demos.common.prefill.adapter as AD
             from models.experimental.hy4_preview.fused.kv_store.engine import StackPrefill
@@ -111,6 +112,7 @@ def test_prefill_beside_decode(mesh_device, monkeypatch):
             monkeypatch.setattr(AD, "PrefillRunParams", params)
             mark("a prefill stack built in trace mode, warmed", t0)
             stores = (bridge.kv_caches.kvpe.storage, bridge.kv_caches.index)
+            append, scale = PD.append_and_scale([bridge.kv_caches.kvpe])
         # b. the reserve
         t0 = time.perf_counter()
         reserve = RS.DramReserve(mesh, RESERVE // banks)
@@ -146,8 +148,8 @@ def test_prefill_beside_decode(mesh_device, monkeypatch):
             keep_logits=True,
             check_every=TD.CHECK_EVERY,
             mlp_split=TD.SPLIT,
-            append=PD.APPEND,
-            latent_scale=PD.SCALE,
+            append=append,
+            latent_scale=scale,
             stores=stores,
         )
         mark("e1 decode model built beside the prefill stack", t0)
