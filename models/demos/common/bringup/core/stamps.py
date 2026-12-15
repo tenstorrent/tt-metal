@@ -582,14 +582,8 @@ def semantic_py_hash(text: str) -> str:
 _TEST_FILE = re.compile(r"(^|.*/)test_[^/]*\.py$")
 
 
-def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False, tests=None):
-    """F169: the content of the model's own code and tests (models/demos/<model>/ without its bring-up records: of
-    bringup/ only the Python, e.g. hooks.py), the forks and ttnn / tt_metal (ttnn/, tt_metal/), the paths the task
-    (and a fix job's gate tasks) may change, and the goldens. A passed unit stays passed for its task while this key is
-    unchanged (gate --continue). with_bytes (F175): also the byte-for-byte key of the same files, which records made
-    before F173 carry (an identical tree is the same code: they stay valid). tests (F349, owner 2026-12-07): the gate's
-    test arguments (gate.gate_tests): a test module (test_*.py) none of them runs is left out, so editing another test
-    file (a probe, a perf test) no longer makes every passed unit stale; helpers and conftest.py always count."""
+def _under_test_keep(repo: Path, spec, paths=(), tests=None):
+    """(the model's own folder, keep(path)): the files under_test_key covers (F169, F349)."""
     try:
         own = str(Path(spec.model_dir).resolve().relative_to(Path(repo).resolve())).rstrip("/") + "/"
     except ValueError:  # a model outside the repo
@@ -606,6 +600,32 @@ def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False, tests=N
             return p.endswith(".py")
         return p.startswith(own) or any(p == r or p.startswith(r if r.endswith("/") else r + "/") for r in roots)
 
+    return own, keep
+
+
+def under_test_files(repo: Path, spec, paths=(), tests=None) -> list[Path]:
+    """F356: the files under_test_key covers (those on disk), and the goldens' records it hashes: what `gate
+    --adopt-cut` checks by modification time when a cut run recorded no key."""
+    _, keep = _under_test_keep(repo, spec, paths, tests)
+    out = [Path(repo) / p for p in sorted(_file_map(repo, keep))]
+    try:
+        root = spec.golden_root
+        if root.is_dir():
+            out += [f for f in sorted(root.glob("*/*.json")) if f.name != GOLDEN_MIRROR_FILE]
+    except Exception:  # a spec without golden paths
+        pass
+    return [f for f in out if f.is_file()]
+
+
+def under_test_key(repo: Path, spec, paths=(), with_bytes: bool = False, tests=None):
+    """F169: the content of the model's own code and tests (models/demos/<model>/ without its bring-up records: of
+    bringup/ only the Python, e.g. hooks.py), the forks and ttnn / tt_metal (ttnn/, tt_metal/), the paths the task
+    (and a fix job's gate tasks) may change, and the goldens. A passed unit stays passed for its task while this key is
+    unchanged (gate --continue). with_bytes (F175): also the byte-for-byte key of the same files, which records made
+    before F173 carry (an identical tree is the same code: they stay valid). tests (F349, owner 2026-12-07): the gate's
+    test arguments (gate.gate_tests): a test module (test_*.py) none of them runs is left out, so editing another test
+    file (a probe, a perf test) no longer makes every passed unit stale; helpers and conftest.py always count."""
+    own, keep = _under_test_keep(repo, spec, paths, tests)
     files = _file_map(repo, keep)
     gk = goldens_key(spec)
     raw = sha16("\n".join(f"{p}\0{h}" for p, h in sorted(files.items())) + "\n" + gk)

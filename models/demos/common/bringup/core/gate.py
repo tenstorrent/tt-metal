@@ -1110,17 +1110,119 @@ def run_units(
                     groups[u] = g
     shared: dict[str, dict] = dict(pre or {})  # unit -> its result in a group's batch process (rc, metrics, files, ...)
     loads = {"n": 0, "seen": False}  # FIX.29: model loads of this gate's processes (gate_model_loads)
+    # F356 (owner, binding: "a failed or cut unit costs only itself"): a group's units are recorded (stamp store and
+    # delta) as soon as its process returns, not when the loop reaches them in plan order (MW.1, 2026-12-15: the
+    # F285 performance group finished, the node was lost in the accuracy group and none of its 7 units was kept)
+    recorded: dict[
+        str, dict
+    ] = {}  # unit -> {verdict, dv (the delta's), rc (after a waiver), extra (log lines), s, why}
+    cmds = {x[0]: x[1] for x in plan}
+    ngroups = [0]
+
+    def run_group(g, f):
+        """FIX.29 / F356: one group's process (its own plan file, plan.<n>.json), then its units recorded."""
+        ngroups[0] += 1
+        names = [u for u, _ in g]
+        stx, un = {}, ("", "")
+        if store is not None:  # F170: the stamps as the tree is when the group starts
+            stx = {x[0]: (x[2], x[3]) for x in unit_stamps(spec, task, env, tasks)}
+        if delta is not None:
+            un = stamps.under_test_key(
+                spec.repo, spec, under_test_paths(task, tasks), with_bytes=True, tests=gate_tests(task, tasks)
+            )
+        side = {  # F356: what `gate --adopt-cut` checks if this process is cut before the gate records it
+            "task": tid,
+            "log": str(log),
+            "under_test": list(un),
+            "units": {
+                u: {
+                    "cmd": stamps.sha16(cmds[u]),
+                    "env": stamps.unit_env_key(cmds[u], dict(env, **{M.TASK_ENV: unit_base(u)}), spec.repo),
+                    "sid": (stx.get(u) or (None, None))[1],
+                    "stamp": (stx.get(u) or (None, None))[0],
+                }
+                for u in names
+            },
+        }
+        unit_env = lambda x: {M.TASK_ENV: unit_base(x)}  # noqa: E731
+        shared.update(_run_group(spec, g, env, log, results, tid, f, unit_env, n=ngroups[0], side=side))
+        if store is not None:
+            record_group(names, stx, un[0])
+
+    def record_group(names, stx, und):
+        """F356: the units of a group whose process returned, recorded as the loop records a unit (verdict, waiver,
+        hang dump, STOPPED on an infrastructure stop, FIX.30's NOT RUN after the group's first failure)."""
+        first_bad = None
+        for u in [x[0] for x in plan if x[0] in set(names)]:
+            r, cmd = shared[u], cmds[u]
+            st, sid = stx[u]
+            uenv = dict(env, **{M.TASK_ENV: unit_base(u)})
+            rc, text, extra, waived = r["rc"], r["text"], "", None
+            t = time.strftime("%Y-%m-%dT%H:%M:%S")
+            if first_bad is not None and rc != 0:  # FIX.30: never reached by the process
+                why = f"not run: the shared process stopped at {first_bad[0]} (rc {first_bad[1]}) before reaching it"
+                nrec = {"stamp": st, "verdict": NOT_RUN, "rc": rc, "s": 0.0, "metrics": {}}
+                store.put(u, sid, dict(nrec, by=tid, t=t, why=why), [], tid)
+                if delta is not None:
+                    delta.put(u, dict(_delta_rec(NOT_RUN, und, cmd, uenv, sid, {}, 0.0, spec.repo), why=why))
+                recorded[u] = {"verdict": NOT_RUN, "dv": NOT_RUN, "rc": rc, "extra": "", "s": 0.0, "why": why}
+                continue
+            hang = rc == SAFE_HANG_RC and _uses_safe_runner(cmd)
+            if hang:  # F204: before the next process's mesh open wipes it
+                kept = hangdump.keep(spec.repo, hangdump.dest_for(log, u))
+                extra += f"\n# {u}: HANG; triage + inspector kept in {kept}\n"
+            elif rc != 0:
+                if not INFRA_STOP.search(text):
+                    waived = waived_failures(text, stamps.unit_waivers(spec, cmd))
+                if waived is not None:  # F225
+                    extra += (
+                        f"\n# {u}: WAIVED (owner, tests.unit_waivers): every failure matches the waiver: {waived}\n"
+                    )
+                    rc = 0
+            got = dict(r["metrics"])
+            if r.get("first"):
+                loads["n"] += r["loads"]
+                loads["seen"] = True
+            if loads["seen"]:
+                gl = {"value": loads["n"], "t": t}
+                got[batch.GATE_LOADS_METRIC] = gl
+                _merge_metrics(results, tid, {batch.GATE_LOADS_METRIC: gl})
+            ok = unit_ok(limits, got, len(plan) == 1)
+            outs = [
+                p for p in outputs_in(results, task) if p.exists() and p.name != f"{tid}.json" and p.name in r["files"]
+            ]
+            verdict = "PASS" if rc == 0 and ok else ("HANG" if hang else "FAIL")
+            secs = round(float(r.get("s") or 0.0), 1)
+            rec = {"stamp": st, "verdict": verdict, "rc": rc, "s": secs, "metrics": got, "cmd_text": cmd}
+            if waived is not None:
+                rec["waived"] = waived
+            store.put(u, sid, dict(rec, by=tid, t=t), outs, tid)
+            sids[u] = sid
+            dv = verdict
+            if delta is not None:
+                infra = rc != 0 and bool(INFRA_STOP.search(text))
+                dv = "STOPPED" if infra else ("PASS" if verdict == "PASS" else "FAIL")
+                delta.put(u, _delta_rec(dv, und, cmd, uenv, sid, got, secs, spec.repo))
+            recorded[u] = {"verdict": verdict, "dv": dv, "rc": rc, "extra": extra, "s": secs}
+            if first_bad is None and (rc != 0 or (delta is not None and verdict != "PASS")):
+                first_bad = (u, rc)
+
     with open(log, "a" if only else "w") as f:
         f.write(f"$ {gate_command(task, tasks)}\n")
         for g in early:  # F285
             f.write(f"# F285: the performance units {', '.join(u for u, _ in g)} first (executed layers)\n")
-            shared.update(_run_group(spec, g, env, log, results, tid, f, lambda x: {M.TASK_ENV: unit_base(x)}))
+            run_group(g, f)
         for k, (u, cmd, st, sid) in enumerate(plan, 1):
             if only is not None and u not in only:
                 continue
             uenv = dict(env, **{M.TASK_ENV: unit_base(u)})  # F166: a split unit runs as its task
             d = delta.get(u) if delta is not None and not fresh and u not in rerun else None
-            if only is None and _kept(d, unders, cmd, uenv, limits, len(plan) == 1, aliases, spec.repo):
+            # (F356: a unit recorded with its group this gate is this gate's run, never a kept one)
+            if (
+                only is None
+                and u not in recorded
+                and _kept(d, unders, cmd, uenv, limits, len(plan) == 1, aliases, spec.repo)
+            ):
                 _merge_metrics(results, tid, d["metrics"])
                 srec = store.get(u, d.get("sid")) if store is not None and d.get("sid") else None
                 if srec:
@@ -1150,7 +1252,7 @@ def run_units(
                 reused.append(u)
                 note(k, n, u, "KEPT", 0.0)
                 continue
-            if k > 1 and (store is not None or delta is not None):
+            if k > 1 and (store is not None or delta is not None) and u not in recorded:
                 # F170 (audit item 15): the unit's stamp as the tree is when it starts, not as it was at the gate's start
                 # (an edit mid-gate filed later units under the old key: re-runs, or a reuse that was never measured)
                 if store is not None:
@@ -1172,9 +1274,7 @@ def run_units(
                 for gu, _ in groups[u]:  # FIX.31: a unit that asked for the precompile pass joins on demand
                     for note_line in batch.launch_form(cmds[gu])[1]:
                         f.write(f"# {gu}: {note_line}\n")
-                shared.update(
-                    _run_group(spec, groups[u], env, log, results, tid, f, lambda x: {M.TASK_ENV: unit_base(x)})
-                )
+                run_group(groups[u], f)  # F356: its units recorded as soon as it returns
             if u in shared:
                 r = shared[u]
                 where = (
@@ -1184,7 +1284,7 @@ def run_units(
                 f.write(r["text"])
                 f.flush()
                 rc = r["rc"]
-                if r.get("first"):
+                if r.get("first") and u not in recorded:  # (F356: a recorded group's loads counted when it returned)
                     loads["n"] += r["loads"]
                     loads["seen"] = True
             else:
@@ -1226,71 +1326,85 @@ def run_units(
                         rc = rc or 1
                 else:
                     rc = proc(cmd)
-            if rc == SAFE_HANG_RC and _uses_safe_runner(cmd):  # F204: before the next unit's mesh open wipes it
-                kept = hangdump.keep(spec.repo, hangdump.dest_for(log, u))
-                f.write(f"\n# {u}: HANG; triage + inspector kept in {kept}\n")
+            if u in recorded:  # F356: recorded when its group's process returned; its log lines at its turn
+                ru = recorded[u]
+                f.write(ru["extra"])
                 f.flush()
-            waived = None
-            if rc != 0 and not (rc == SAFE_HANG_RC and _uses_safe_runner(cmd)):
-                f.flush()
-                with open(log, errors="replace") as lf:
-                    lf.seek(start)
-                    seg = lf.read()
-                if not INFRA_STOP.search(seg):
-                    waived = waived_failures(seg, stamps.unit_waivers(spec, cmd))
-                if waived is not None:  # F225: the owner waived exactly these failures; reported, never silent
-                    f.write(
-                        f"\n# {u}: WAIVED (owner, tests.unit_waivers): every failure matches the waiver: {waived}\n"
-                    )
-                    rc = 0
-            if u in shared:
-                got = dict(shared[u]["metrics"])
-                if shared[u].get(PRE_RUN):  # FIX.31: run before this gate (which reset its results): put them back
-                    _merge_metrics(results, tid, got)
-                    for src, name in shared[u].get("restore") or []:
-                        if Path(src).exists():
-                            shutil.copy2(src, results / name)
+                rc = ru["rc"]
+                if store is not None and delta is not None:
+                    stop = ru["verdict"] != "PASS"  # F169
+                    note(k, n, u, ru["dv"], ru["s"])
             else:
-                got = {k: v for k, v in M.load(tid, results).items() if before.get(k) != v}
-                if batch.LOADS_METRIC in got:  # FIX.29: the model loads of the unit's processes (a running total)
-                    t0_loads = int((before.get(batch.LOADS_METRIC) or {}).get("total") or 0)
-                    loads["n"] += int(got[batch.LOADS_METRIC].get("total") or 0) - t0_loads
-                    loads["seen"] = True
-            if loads["seen"]:  # FIX.29: the model loads of this gate's processes so far
-                gl = {"value": loads["n"], "t": time.strftime("%Y-%m-%dT%H:%M:%S")}
-                got[batch.GATE_LOADS_METRIC] = gl
-                _merge_metrics(results, tid, {batch.GATE_LOADS_METRIC: gl})
-            if store is not None:
-                ok = unit_ok(limits, got, len(plan) == 1)
-                hang = rc == SAFE_HANG_RC and _uses_safe_runner(cmd)
-                outs = [
-                    p
-                    for p in outputs_in(results, task)
-                    if p.exists()
-                    and p.name != f"{tid}.json"
-                    and (p.name in shared[u]["files"] if u in shared else seen.get(p) != p.stat().st_mtime_ns)
-                ]
-                verdict = "PASS" if rc == 0 and ok else ("HANG" if hang else "FAIL")
-                rec = {"stamp": st, "verdict": verdict, "rc": rc, "s": round(time.time() - t0, 1), "metrics": got}
-                rec["cmd_text"] = cmd  # FIX.31: another task's gate finds the same runs by it (_lookup)
-                if waived is not None:
-                    rec["waived"] = waived
-                store.put(u, sid, dict(rec, by=tid, t=time.strftime("%Y-%m-%dT%H:%M:%S")), outs, tid)
-                sids[u] = sid
-                if delta is not None:
+                if rc == SAFE_HANG_RC and _uses_safe_runner(cmd):  # F204: before the next unit's mesh open wipes it
+                    kept = hangdump.keep(spec.repo, hangdump.dest_for(log, u))
+                    f.write(f"\n# {u}: HANG; triage + inspector kept in {kept}\n")
+                    f.flush()
+                waived = None
+                if rc != 0 and not (rc == SAFE_HANG_RC and _uses_safe_runner(cmd)):
                     f.flush()
                     with open(log, errors="replace") as lf:
                         lf.seek(start)
-                        infra = rc != 0 and bool(INFRA_STOP.search(lf.read()))
-                    dv = "STOPPED" if infra else ("PASS" if verdict == "PASS" else "FAIL")
-                    delta.put(u, _delta_rec(dv, under, cmd, uenv, sid, got, round(time.time() - t0, 1), spec.repo))
-                    stop = verdict != "PASS"  # F169: a unit whose metrics missed stops the gate here too
-                    note(k, n, u, dv, round(time.time() - t0, 1))
+                        seg = lf.read()
+                    if not INFRA_STOP.search(seg):
+                        waived = waived_failures(seg, stamps.unit_waivers(spec, cmd))
+                    if waived is not None:  # F225: the owner waived exactly these failures; reported, never silent
+                        f.write(
+                            f"\n# {u}: WAIVED (owner, tests.unit_waivers): every failure matches the waiver: {waived}\n"
+                        )
+                        rc = 0
+                if u in shared:
+                    got = dict(shared[u]["metrics"])
+                    if shared[u].get(PRE_RUN):  # FIX.31: run before this gate (which reset its results): put them back
+                        _merge_metrics(results, tid, got)
+                        for src, name in shared[u].get("restore") or []:
+                            if Path(src).exists():
+                                shutil.copy2(src, results / name)
+                else:
+                    got = {k: v for k, v in M.load(tid, results).items() if before.get(k) != v}
+                    if batch.LOADS_METRIC in got:  # FIX.29: the model loads of the unit's processes (a running total)
+                        t0_loads = int((before.get(batch.LOADS_METRIC) or {}).get("total") or 0)
+                        loads["n"] += int(got[batch.LOADS_METRIC].get("total") or 0) - t0_loads
+                        loads["seen"] = True
+                if loads["seen"]:  # FIX.29: the model loads of this gate's processes so far
+                    gl = {"value": loads["n"], "t": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                    got[batch.GATE_LOADS_METRIC] = gl
+                    _merge_metrics(results, tid, {batch.GATE_LOADS_METRIC: gl})
+                if store is not None:
+                    ok = unit_ok(limits, got, len(plan) == 1)
+                    hang = rc == SAFE_HANG_RC and _uses_safe_runner(cmd)
+                    outs = [
+                        p
+                        for p in outputs_in(results, task)
+                        if p.exists()
+                        and p.name != f"{tid}.json"
+                        and (p.name in shared[u]["files"] if u in shared else seen.get(p) != p.stat().st_mtime_ns)
+                    ]
+                    verdict = "PASS" if rc == 0 and ok else ("HANG" if hang else "FAIL")
+                    rec = {"stamp": st, "verdict": verdict, "rc": rc, "s": round(time.time() - t0, 1), "metrics": got}
+                    rec["cmd_text"] = cmd  # FIX.31: another task's gate finds the same runs by it (_lookup)
+                    if waived is not None:
+                        rec["waived"] = waived
+                    store.put(u, sid, dict(rec, by=tid, t=time.strftime("%Y-%m-%dT%H:%M:%S")), outs, tid)
+                    sids[u] = sid
+                    if delta is not None:
+                        f.flush()
+                        with open(log, errors="replace") as lf:
+                            lf.seek(start)
+                            infra = rc != 0 and bool(INFRA_STOP.search(lf.read()))
+                        dv = "STOPPED" if infra else ("PASS" if verdict == "PASS" else "FAIL")
+                        delta.put(u, _delta_rec(dv, under, cmd, uenv, sid, got, round(time.time() - t0, 1), spec.repo))
+                        stop = verdict != "PASS"  # F169: a unit whose metrics missed stops the gate here too
+                        note(k, n, u, dv, round(time.time() - t0, 1))
             if rc != 0 or stop:
                 # FIX.30: the units of this unit's shared process that the process never reached are NOT RUN in this
                 # gate (the delta, the stamp store, the summary), never left with an older PASS
                 for k2, (u2, cmd2, st2, sid2) in enumerate(plan, 1):
                     if k2 <= k or u2 not in shared or shared[u2]["rc"] == 0:
+                        continue
+                    if u2 in recorded:  # F356: recorded with its group (NOT RUN there, or its own verdict)
+                        if recorded[u2]["verdict"] == NOT_RUN:
+                            f.write(f"# {u2}: {NOT_RUN} ({recorded[u2]['why']}, FIX.30)\n")
+                            note(k2, n, u2, NOT_RUN, 0.0)
                         continue
                     why = f"not run: the shared process stopped at {u} (rc {rc}) before reaching it"
                     f.write(f"# {u2}: {NOT_RUN} ({why}, FIX.30)\n")
@@ -1306,12 +1420,17 @@ def run_units(
     return rc, reused, sids
 
 
-def _run_group(spec: Spec, group: list, env: dict, log: Path, results: Path, tid: str, f, unit_env) -> dict:
+def _run_group(
+    spec: Spec, group: list, env: dict, log: Path, results: Path, tid: str, f, unit_env, n: int = 0, side=None
+) -> dict:
     """FIX.29: the gate units of ``group`` [(unit, command)] in ONE batch process (core/batch.gate_entries,
     testing/batch.run_plan): the mesh opened and the model loaded once. Each unit's output goes to its own log, then
     into the gate log at the unit's turn. {unit: {"rc", "metrics", "files", "text", "s", "loads", "first"}}: rc as the
     unit's own process would give it (a hang: SAFE_HANG_RC for the run it hung in; a unit the process never reached:
-    1, the reason in its text); ``loads`` the process's model loads, on the group's first unit (``first``)."""
+    1, the reason in its text); ``loads`` the process's model loads, on the group's first unit (``first``).
+    F356: the n-th group of the gate has its own plan (plan.<n>.json, its results beside it) and process log, so a
+    later group never overwrites an earlier one's results; ``side``: what the gate knows of the units (keys, command
+    and env hashes), written beside the plan (<plan>.gate.json, with the start time) for `gate --adopt-cut`."""
     d = log.parent / f"{log.stem}.shared"
     d.mkdir(parents=True, exist_ok=True)
     names = [u for u, _ in group]
@@ -1319,10 +1438,15 @@ def _run_group(spec: Spec, group: list, env: dict, log: Path, results: Path, tid
     for u, c in group:
         logs[u].write_text(f"$ {c}\n# FIX.29: in one process with {', '.join(x for x in names if x != u)}\n")
     entries = batch.gate_entries(group, env, {u: unit_env(u) for u in names}, logs)
-    plan = batch.write_plan(d / "plan.json", entries, stop_on_fail=True, one_load=one_load(spec))  # F283
+    tag = f".{n}" if n else ""
+    plan = batch.write_plan(d / f"plan{tag}.json", entries, stop_on_fail=True, one_load=one_load(spec))  # F283
+    side_f = Path(f"{plan}{GROUP_SIDE}")
+    side_f.unlink(missing_ok=True)
+    if side is not None:
+        side_f.write_text(json.dumps(dict(side, t0=time.time()), indent=1, sort_keys=True) + "\n")
     hint = batch.hints([r for _, c in group for r in batch.parse_all(c)], spec)
     cmd = batch.command(plan)
-    blog = d / "process.log"
+    blog = d / f"process{tag}.log"
     f.write(
         f"# FIX.29: units {', '.join(names)} in one process (tests.one_process)\n$ {cmd}\n# its own output: {blog}\n"
     )
@@ -1382,6 +1506,9 @@ def _run_group(spec: Spec, group: list, env: dict, log: Path, results: Path, tid
     f.write(f"# FIX.29: the shared process of {', '.join(names)}: rc {prc}, {time.time() - t0:.0f} s\n")
     f.flush()
     return out
+
+
+GROUP_SIDE = ".gate.json"  # F356: <plan>.gate.json, beside a gate group's plan
 
 
 def _delta_rec(verdict: str, under: str, cmd: str, uenv: dict, sid, metrics: dict, secs: float, repo=None) -> dict:
@@ -1454,6 +1581,308 @@ def delta_status(spec: Spec, ledger: Ledger, tid: str) -> list[tuple[str, str]]:
         else:
             out.append((u, f"{d.get('verdict')} at {d.get('t')}"))
     return out
+
+
+# F356 (owner, binding: "A measurement is a set of units, each checkpointed and kept: a failed or cut unit costs only
+# itself, never the units beside it"). DeepSeek-V4.1 MW.1, 2026-12-15: the node was lost in the accuracy group's deep
+# sweep; the 7 performance units (finished 07:32) and 3 accuracy units (rc 0 in the plan's results) were never recorded.
+# `gate <task> --adopt-cut` (overseer only) records the units of such a cut run whose evidence is complete.
+PYTEST_SUMMARY = re.compile(r"^=+ (.+?) in [\d.]+s(?: \([\d:]+\))? =+$")
+_PLAN_FILE = re.compile(r"^plan(\.\d+)?\.json$")
+_TFMT = "%Y-%m-%dT%H:%M:%S"
+
+
+def _pytest_passed(text: str, nruns: int) -> str | None:
+    """F356: None when a unit's log ends with a pytest summary line and has one per run, every one with N passed and
+    no failed / error; else why not."""
+    lines = [x.strip() for x in text.splitlines() if x.strip()]
+    if not lines or not PYTEST_SUMMARY.match(lines[-1]):
+        return "its log does not end with a pytest summary line (cut mid-run, or never run)"
+    sums = [m.group(1) for m in (PYTEST_SUMMARY.match(x) for x in lines) if m]
+    if len(sums) < nruns:
+        return f"its log has {len(sums)} pytest summary line(s) for {nruns} run(s)"
+    for x in sums:
+        if re.search(r"\b(failed|errors?|xpassed)\b", x) or not re.search(r"\b[1-9]\d* passed\b", x):
+            return f"pytest summary '{x}'"
+    return None
+
+
+def _epoch(t) -> float | None:
+    try:
+        return time.mktime(time.strptime(str(t), _TFMT))
+    except (TypeError, ValueError):
+        return None
+
+
+def _cut_runs(spec: Spec, ledger: Ledger, tid: str) -> list[dict]:
+    """F356: the gate runs of ``tid`` (gate and gate --check) with a shared-process folder: {log, dir, start, live,
+    plans: [(plan, its results, its side record or None)]}, the newest start first. start: the live record's (the gate
+    process's start), else the earliest group start recorded beside a plan, else the earliest plan file's mtime."""
+    logs = log_dir(spec, ledger)
+    live_dir = spec.run_dir(run_name(ledger)) / "live"
+    out = []
+    for lg in (logs / f"{tid}.log", logs / f"{tid}.check.log"):
+        d = logs / f"{lg.stem}.shared"
+        if not d.is_dir():
+            continue
+        lives = []
+        for p in sorted(live_dir.glob("gate-*.json")) if live_dir.is_dir() else []:
+            try:
+                info = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if info.get("log") == str(lg):
+                lives.append(info)
+        plans = []
+        for p in sorted(d.iterdir()):
+            if not _PLAN_FILE.match(p.name):
+                continue
+            side_f = Path(f"{p}{GROUP_SIDE}")
+            try:
+                side = json.loads(side_f.read_text()) if side_f.exists() else None
+                plans.append((p, json.loads(p.read_text()), batch.load_results(p), side))
+            except (OSError, ValueError):
+                continue
+        live = max(lives, key=lambda i: float(i.get("t") or 0)) if lives else None
+        sides = [float(s["t0"]) for _, _, _, s in plans if s and s.get("t0")]
+        start = (
+            float(live["t"])
+            if live and live.get("t")
+            else (min(sides) if sides else (min(p.stat().st_mtime for p, *_ in plans) if plans else None))
+        )
+        out.append({"log": lg, "dir": d, "start": start, "live": live, "lives": lives, "plans": plans})
+    return sorted(out, key=lambda r: r["start"] or 0, reverse=True)
+
+
+def _resident_env(spec: Spec, d: Path) -> dict | None:
+    """F356: the environment a resident runner request of this gate run carried (its plan in ``d``), or None."""
+    from models.demos.common.bringup import resident
+
+    try:
+        rd = resident.state_dir(spec)
+    except Exception:
+        return None
+    for sub in ("active", "queue", "done"):
+        for p in sorted((rd / sub).glob("*.json"), reverse=True) if (rd / sub).is_dir() else []:
+            try:
+                req = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            if req.get("env") and str(req.get("plan") or "").startswith(str(d) + "/"):
+                return req["env"]
+    return None
+
+
+def adopt_cut(spec: Spec, ledger: Ledger, tid: str) -> tuple[int, list[str]]:
+    """F356: ``gate <task> --adopt-cut`` (overseer only): the units of the task's newest interrupted gate run (gate or
+    gate --check) whose evidence is complete are recorded in the task's delta (and the stamp store when the run
+    recorded the units' stamps) as the gate would have recorded them. A unit is adopted only if ALL hold:
+    (a) it finished with rc 0: every run of it in its group's plan results (none 'running'), or, when the entry is
+        gone, its log in the run's shared folder ends with pytest summaries of N passed, no failed / error;
+    (b) its metrics meet every gate limit (unit_ok): the entry's metrics, or, without them, every limit-matching
+        metric of results/<task>.json written during the run (the unit's own are not known then; said so);
+    (c) the code under test is the run's: the key recorded beside its plan equals today's, or, with no key recorded,
+        no file the key covers changed (mtime) since the run started (said so);
+    (d) the same command and environment as today's unit: the hashes recorded beside its plan, or the plan's entries
+        / the log's command line and the environment of the run's resident-runner request.
+    Returns (rc, lines): one line per unit, ADOPTED or NOT ADOPTED with the reason."""
+    if os.environ.get(M.TASK_ENV):
+        return 2, [f"  REFUSED: --adopt-cut is the overseer's (this shell runs task {os.environ[M.TASK_ENV]})"]
+    tasks = ledger.tasks()
+    task = tasks[tid]
+    runs = [r for r in _cut_runs(spec, ledger, tid) if r["start"] is not None]
+    if not runs:
+        return 1, [f"  nothing to adopt: no gate run of {tid} with a shared-process folder and a start time"]
+    run = runs[0]
+    from models.demos.common.bringup import resident
+
+    busy = [i for i in run["lives"] if resident.alive(i.get("pid"))]
+    if busy:
+        return 2, [f"  REFUSED: the gate run is still going (pid {busy[0].get('pid')}, {run['log']})"]
+    start, d = run["start"], run["dir"]
+    run_dir = spec.run_dir(run_name(ledger))
+    delta, store = stamps.Delta(run_dir, tid), stamps.Store(run_dir)
+    units = gate_units(task, tasks)
+    limits, whole = gate_limits(task, tasks), len(units) == 1
+    env = gate_env(spec, ledger, tid)
+    paths, tests = under_test_paths(task, tasks), gate_tests(task, tasks)
+    unders = stamps.under_test_key(spec.repo, spec, paths, with_bytes=True, tests=tests)
+    aliases = store.aliases()
+    states = dict(delta_status(spec, ledger, tid))
+    end = max([p.stat().st_mtime for p in d.iterdir()] + [start])
+    when = time.strftime(_TFMT, time.localtime(start))
+    lines = [f"  F356: adopting from the gate run of {run['log'].name} started {when} (shared folder {d})"]
+    newer = []  # (c) by mtime, once: [the files the key covers changed since the run started]
+
+    def changed_since() -> list:
+        if not newer:
+            newer.append(
+                [f for f in stamps.under_test_files(spec.repo, spec, paths, tests) if f.stat().st_mtime > start]
+            )
+            new = newer[0]
+            lines.insert(
+                1,
+                "  code under test checked by mtime (no key was recorded with this run): "
+                + (
+                    f"{len(new)} file(s) changed since the run started, e.g. "
+                    + ", ".join(str(f.relative_to(spec.repo)) for f in new[:3])
+                    if new
+                    else "no file it covers changed since the run started (a deleted file is not seen this way)"
+                ),
+            )
+        return newer[0]
+
+    renv = None
+    code_now = None
+    results_m = M.load(tid, ledger.results_dir)
+    adopted = 0
+    for u, cmd in units:
+        uenv = dict(env, **{M.TASK_ENV: unit_base(u)})
+        cur = delta.get(u)
+        if states.get(u, "").startswith("kept"):
+            lines.append(f"  {u}: NOT ADOPTED: already kept {states[u][len('kept '):]}")
+            continue
+        if cur and (_epoch(cur.get("t")) or 0) >= int(start):
+            lines.append(f"  {u}: NOT ADOPTED: the gate recorded it itself ({cur.get('verdict')} at {cur.get('t')})")
+            continue
+        mine = [x for x in run["plans"] if any(e.get("unit") == u for e in x[1].get("entries") or [])]
+        mine = [x for x in mine if x[0].stat().st_mtime >= int(start)]  # (a plan of an earlier run: not this one's)
+        plan_p, plan_d, res, side = max(mine, key=lambda x: x[0].stat().st_mtime) if mine else (None, {}, {}, None)
+        sides = [s for *_, s in run["plans"] if s and u in (s.get("units") or {})]
+        side = side if side and u in (side.get("units") or {}) else (sides[0] if sides else None)
+        entries = [e for e in plan_d.get("entries") or [] if e.get("unit") == u]
+        why, got, how, secs, files, t_end = None, {}, "", 0.0, [], end
+        rr = [(res.get("runs") or {}).get(e["name"]) for e in entries]
+        if any(e["name"] == res.get("running") for e in entries):
+            why = f"its run {res.get('running')} was running when the gate was cut ({plan_p.name})"
+        elif entries and all(r and r.get("rc") is not None for r in rr):
+            bad = [(e["name"], r["rc"]) for e, r in zip(entries, rr) if r["rc"] != 0]
+            if bad:
+                why = f"its run {bad[0][0]} ended rc {bad[0][1]} ({plan_p.name})"
+            else:
+                for r in rr:
+                    got.update(r.get("metrics") or {})
+                    files += r.get("files") or []
+                    secs += float(r.get("s") or 0)
+                how = f"rc 0 in {plan_p.name}'s results; its own metrics"
+                t_end = (
+                    Path(f"{plan_p}.results.json").stat().st_mtime if Path(f"{plan_p}.results.json").exists() else end
+                )
+                # (d) the command: the plan's runs are today's command's runs
+                byname = sorted(entries, key=lambda e: int(e["name"].rsplit(".", 1)[1]))
+                if not any(
+                    len(want) == len(entries)
+                    and all(
+                        e.get("args") == w.get("args")
+                        and all((e.get("env") or {}).get(k) == v for k, v in w["env"].items())
+                        for e, w in zip(byname, want)
+                    )
+                    for want in (batch.parse_all(cmd) or [], batch.parse_all(batch.launch_form(cmd)[0]) or [])
+                ):
+                    why = f"its runs in {plan_p.name} are not today's command's runs"
+        else:  # (a) the entry is gone (or never written): the unit's log in the shared folder
+            lp = d / f"{re.sub(r'[^A-Za-z0-9_.-]', '_', u)}.log"
+            if not lp.exists():
+                why = "no plan results entry and no log of it in this run"
+            elif lp.stat().st_mtime < start:
+                why = f"its log {lp.name} is from an earlier run"
+            else:
+                text = lp.read_text(errors="replace")
+                first = text.split("\n", 1)[0]
+                if first not in (f"$ {cmd}", f"$ {batch.launch_form(cmd)[0]}"):
+                    why = f"its log {lp.name} is of another command ({first[:80]})"
+                else:
+                    why = _pytest_passed(text, len(batch.parse_all(cmd) or [None]))
+                    if why:
+                        why = f"{lp.name}: {why}"
+                t_end = lp.stat().st_mtime
+                if not why:  # (b) without the unit's own metrics: every limit-matching one of results/<task>.json
+                    match = {
+                        k: v
+                        for k, v in results_m.items()
+                        if any(fnmatch.fnmatchcase(k, g) for g in limits)
+                        or any(
+                            fnmatch.fnmatchcase(k[: -len(s)], g)
+                            for g in limits
+                            for s in ("_limit", "_waived")
+                            if k.endswith(s)
+                        )
+                    }
+                    old = [
+                        k
+                        for k, v in match.items()
+                        if not (int(start) <= (_epoch((v or {}).get("t")) or 0) <= end + 120)
+                    ]
+                    if old:
+                        why = f"results/{tid}.json's {old[0]} was not written during this run"
+                    got = match
+                    how = (
+                        f"{lp.name} ends with pytest passed; metrics: the run kept none of its own, so every "
+                        f"limit-matching metric of results/{tid}.json ({len(match)}) must pass"
+                    )
+        if not why:  # (b)
+            ok, ml = check_metrics(limits if whole else measured_only(limits, got), got)
+            if not ok:
+                why = (
+                    "metrics miss a gate limit: "
+                    + "; ".join(x.strip() for x in ml if not x.strip().startswith(("ok", "WAIVED")))[:300]
+                )
+        rec_side = (side or {}).get("units", {}).get(u) if side else None
+        if not why:  # (c)
+            if side and side.get("under_test"):
+                if not set(side["under_test"]) & set(unders) and side["under_test"][0] not in {
+                    k for k, v in (aliases.get("under_test") or {}).items() if v in unders
+                }:
+                    was, now = side["under_test"][0][:8], unders[0][:8]
+                    why = f"the code under test changed since the run (key {was}, now {now})"
+                else:
+                    how += "; code under test: the key recorded with the run"
+            elif changed_since():
+                why = f"the code under test may have changed since the run (by mtime: {len(newer[0])} file(s) newer)"
+            else:
+                how += "; code under test checked by mtime"
+        if not why:  # (d)
+            if rec_side:
+                if rec_side.get("cmd") != stamps.sha16(cmd):
+                    why = "another command than today's unit"
+                elif rec_side.get("env") != stamps.unit_env_key(cmd, uenv, spec.repo):
+                    why = "another environment than today's unit (recorded env key differs)"
+            else:
+                renv = _resident_env(spec, d) if renv is None else renv
+                if not renv:
+                    why = "the run's environment was not recorded (no key beside its plan, no resident runner request)"
+                elif stamps.unit_env_key(
+                    cmd, dict(renv, **{M.TASK_ENV: unit_base(u)}), spec.repo
+                ) != stamps.unit_env_key(cmd, uenv, spec.repo):
+                    why = "another environment than today's unit (the run's resident-runner request)"
+        if why:
+            lines.append(f"  {u}: NOT ADOPTED: {why}")
+            continue
+        t = time.strftime(_TFMT, time.localtime(t_end))
+        note = f"adopted (F356) from the cut gate run of {run['log'].name} started {when}: {how}"
+        sid = None
+        if rec_side and rec_side.get("sid") and rec_side.get("stamp"):
+            code_now = code_now or stamps.code_key(spec.repo, spec)
+            if rec_side["stamp"].get("code") == code_now:
+                sid = rec_side["sid"]
+                outs = [
+                    p
+                    for p in outputs_in(ledger.results_dir, task)
+                    if p.exists()
+                    and p.name in files
+                    and p.name != f"{tid}.json"
+                    and start <= p.stat().st_mtime <= end + 120
+                ]
+                rec = {"stamp": rec_side["stamp"], "verdict": "PASS", "rc": 0, "s": round(secs, 1), "metrics": got}
+                store.put(u, sid, dict(rec, cmd_text=cmd, by=tid, t=t, adopted=note), outs, tid)
+        delta.put(
+            u, dict(_delta_rec("PASS", unders[0], cmd, uenv, sid, got, round(secs, 1), spec.repo), t=t, adopted=note)
+        )
+        adopted += 1
+        store_note = "stamp store too" if sid else "delta only (the run recorded no stamp of today's code key)"
+        lines.append(f"  {u}: ADOPTED ({how}; {store_note})")
+    lines.append(f"  {adopted} unit(s) adopted; `gate {tid} --status` shows them kept, `gate {tid}` runs the rest")
+    return 0, lines
 
 
 # F315 (2026-12-01, DeepSeek-V4.1 GE.1): F300 keeps an agent's results/<task>_*.md in memory while the gate runs and

@@ -15,6 +15,8 @@ test is kept. After a failure: fix it, then
     (a plain `gate P2.3` does the same and commits a PASS, F239; --no-commit keeps it uncommitted)
     python -m models.demos.common.bringup gate P2.3 --spec S --rerun <u,u>   run these passed units again too
     python -m models.demos.common.bringup gate P2.3 --spec S --status        each unit: kept / failed / stopped / not run
+    python -m models.demos.common.bringup gate P2.3 --spec S --adopt-cut     F356 (overseer): keep the finished units of a
+                                                                             cut gate run whose evidence is complete
     python -m models.demos.common.bringup gate P2.3 --spec S --check         F170: an agent's run of its gate: kept per
                                                                              unit (the orchestrator's gate then runs
                                                                              only the rest); no state, no commit
@@ -102,6 +104,12 @@ def cmd_gate(a):
         for u, st in delta_status(spec, led, a.task):
             print(f"  {u}: {st}")
         return 0
+    if a.adopt_cut:  # F356 (overseer only): the units of a cut gate run whose evidence is complete
+        from models.demos.common.bringup.core.gate import adopt_cut
+
+        rc, lines = adopt_cut(spec, led, a.task)
+        print("\n".join(lines))
+        return rc
     if a.commit_only:
         res = commit_only(spec, led, a.task)
     elif a.unit:
@@ -523,6 +531,11 @@ def build_parser(extra=None) -> argparse.ArgumentParser:
     )
     ap.add_argument("--rerun", action="append", help="gate: run these passed units again too (F169)")
     ap.add_argument("--status", action="store_true", help="gate: each unit kept / failed / stopped / not run (F169)")
+    ap.add_argument(
+        "--adopt-cut",
+        action="store_true",
+        help="gate (overseer only): record the units of an interrupted gate run whose evidence is complete (F356)",
+    )
     ap.add_argument(
         "--rerun-passed", help="gate --check: why every already-passed unit must be measured again (F348; logged)"
     )

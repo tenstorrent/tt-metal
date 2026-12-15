@@ -3518,3 +3518,30 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   verified, the stash patch reverses cleanly). Cost: IX.4's whole gate ran again (~75 min). PENDING fix (daytime):
   key each unit on the test modules IT runs (plus helpers / conftest), keeping the whole-gate key as an alias so
   existing stamps stay valid.
+
+## F356: a group's units are kept as soon as its process returns; `gate --adopt-cut` (owner rule, binding; 2026-12-15, DeepSeek-V4.1 MW.1)
+- Owner: "A measurement is a set of units, each checkpointed and kept: a failed or cut unit costs only itself, never
+  the units beside it." MW.1's gate --check ran the F285 performance group first (7 units, finished 07:32), then the
+  accuracy group; the node was lost at 08:05 (Slurm upgrade) in its deep sweep. run_units recorded a shared unit only
+  when its plan-order loop reached it, after the accuracy group's first unit, so none of the 7 (nor the 3 accuracy units
+  with rc 0 in the plan's results) was kept: `gate MW.1 --status` showed all 12 'not run'. Both groups also wrote
+  `<log>.shared/plan.json`: the accuracy plan overwrote the performance group's results.
+- core/gate.run_units: `run_group` records a group's units (stamp store + delta: rc, waiver, hang dump, STOPPED on an
+  infrastructure stop, unit_ok, FIX.30's NOT RUN after the group's first failure) the moment its process returns, early
+  (F285) and in-loop groups alike; the loop writes their log text at their turn and never records them again (nor
+  takes them as kept). Each group has its own plan.<n>.json (+ results) and process.<n>.log, and beside the plan
+  plan.<n>.json.gate.json: its start time, the under-test key and each unit's command / env hashes and stamp.
+- `gate <task> --adopt-cut` (overseer only; refused in a shell with BRINGUP_TASK, and while the run's gate process is
+  alive): for the task's newest cut gate run (gate or --check), each unit ADOPTED or NOT ADOPTED with the reason. All of:
+  rc 0 for every run in its group's plan results (none 'running'), or, with the entry gone, its shared-folder log ends
+  with pytest summaries of N passed and no failed / error; its metrics meet the gate limits (the entry's own, else every
+  limit-matching metric of results/<task>.json written during the run, said so); the under-test key recorded with the
+  run equals today's, else no file the key covers is newer than the run's start (said so; a deletion is not seen);
+  today's command and env (the recorded hashes, else the plan entries / the log's `$` line and the env of the run's
+  resident-runner request). Adopted units get a delta record (`adopted: ...`) and, when the run recorded a stamp of
+  today's code key, a store record. Selftests: test_gate_cut.py (a lost node in the second group keeps the first
+  group's units; a killed second group; separate plan results; adopt / refuse: running, metrics, code change, agent,
+  live gate, a pre-F356 run by logs + results + resident env + mtime).
+- MW.1 (a pre-F356 run: no keys recorded): the model's and forks' working files have mtime 10:11:18, two seconds
+  after the ledger commit at 10:11:16 (its pre-commit stash / restore, as in F355), so the mtime check refuses its
+  units; the run's resident request (active/20261215-073259-e918ef) carries its env.
