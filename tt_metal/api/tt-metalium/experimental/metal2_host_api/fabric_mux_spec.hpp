@@ -19,58 +19,66 @@ namespace tt::tt_metal::experimental {
 //  FabricMuxSpec API
 // ============================================================================
 //
-// A fabric mux service is a program-scope service that allows multiple kernel instances to share one
-// fabric connection (and so one fabric router).
+// A fabric mux is a program-scope resource that allows multiple kernel instances to share one fabric
+// connection (and so one fabric router).
 //
-// A program-scope service is a piece of runtime-managed work that user supplied kernels can interact
-// with during the lifetime of a program. A program's lifetime ends when all user supplied kernel
-// instances as well as all program-scope services end. A service can stay active after all user kernels
-// end (e.g. to clean up), therefore misuse of a program-scope service may cause unexpected hangs.
+// Like other program-scope resources:
+//   1. The runtime manages the lifetime and the allocation of the fabric mux.
+//   2. The fabric mux has the same lifetime as its program.
+//   3. The user interacts with the fabric mux through kernel bindings and kernel constructs.
 //
-// A FabricMuxSpec describes one fabric mux service. Fabric mux service has two parts: one mux server,
-// and one or more mux clients.
+// Unlike other program-scope resources, a fabric mux also assumes exclusive ownership of the compute
+// and NOC resources of a given node.
+//
+// A FabricMuxSpec describes one fabric mux. A fabric mux has two parts: one mux server, and one or more
+// mux clients.
+//
+//   +-----------------+    +------------+
+//   | kernel instance |--->| mux client |---+
+//   +-----------------+    +------------+   |
+//   +-----------------+    +------------+   |    +------------+    +---------------+
+//   | kernel instance |--->| mux client |---+--->| mux server |--->| fabric router |
+//   +-----------------+    +------------+   |    +------------+    +---------------+
+//   +-----------------+    +------------+   |
+//   | kernel instance |--->| mux client |---+
+//   +-----------------+    +------------+
 //
 // ////////////////////////////////////////////////////////////////////////////
 // ///                              Mux Server                              ///
 // ////////////////////////////////////////////////////////////////////////////
 //
-// The mux server is a runtime managed piece of work that serializes and forwards traffic from multiple
-// mux clients through a single fabric connection. Mux server runs on and assumes exclusive access to a
-// node of user's choice. A Mux server can only be accessed via a Mux client.
+// The mux server forwards fabric traffic from multiple mux clients through a single fabric connection.
+// Users do not interact with the mux server directly.
 //
 // INSTANCING: One mux server for each FabricMuxSpec.
 //
-// PLACEMENT: One node as supplied in the spec. The mux server assumes exclusive access to compute, NOC
-//   and program-scope allocation of the node. Users are not allowed to specify work units or
-//   program-local memory resource (dfb, scratchpad, etc...) onto this node.
+// PLACEMENT: One node as supplied in the spec.
 //
-// FABRIC ROUTER: The mux server assumes it holds the exclusive right to talk to the given fabric router.
+// EXCLUSIVE USE: The mux server assumes exclusive use of:
+//   - The compute and NOC resources of its node. The user must not place work units or program-local
+//     memory resources (DFBs, scratchpads, etc.) on this node.
+//   - The fabric router of its fabric connection.
 //
-// LIFETIME: Starts when the program starts. Ends when all its mux clients have ended.
+// LIFETIME: The combined lifetime of all its mux clients (at most the lifetime of its program).
 //
 // ////////////////////////////////////////////////////////////////////////////
 // ///                              Mux Client                              ///
 // ////////////////////////////////////////////////////////////////////////////
 //
-// A mux client is a kernel instance that sends fabric packets through the mux. It is created implicitly
-// when a kernel binds the fabric mux. The kernel accesses the mux via the device-side sender, built from
-// the binding token:
-//   // V1 mux, N = token.num_buffers_per_client()
-//   tt::tt_fabric::build_connection_to_program_local_fabric_mux<N>(fabric_mux::v1::<accessor_name>)
-//   // V2 mux
-//   tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(fabric_mux::v2::<accessor_name>)
+// A mux client, by interacting with the mux server, provides an ingress point for a kernel instance to
+// share a fabric connection with other kernel instances. The kernel accesses its mux client through a
+// device-side sender, built from the binding token.
 //
-// INSTANCING: For each kernel that binds the mux, one mux client per node where the kernel runs.
+// INSTANCING: One mux client for each kernel instance of a kernel that binds the mux. A fabric mux has
+//   at most 64 mux clients.
 //
-// PLACEMENT: Derived from the kernels that bind the mux.
+// PLACEMENT: The node of its kernel instance.
 //
-// LIFETIME: Starts when the program starts. Ends when the kernel instance ends it explicitly, or when the
-//   kernel instance returns, whichever comes first. When a kernel instance returns, the runtime ends each
-//   of its mux clients that it did not end, including bindings that were not used by the kernel instance.
+// LIFETIME: The same as its program by default. It can be ended early through an explicit call. A kernel
+//   instance must not interact with a mux client after its lifetime ends.
 //
-// KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings,
-//   at most once per mux. More than one KernelSpec may bind the same FabricMuxSpec: each of their
-//   kernel instances is its own mux client.
+// KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings.
+//   More than one KernelSpec may bind the same FabricMuxSpec.
 //
 // ============================================================================
 
@@ -107,50 +115,44 @@ struct FabricMuxSpec {
 
     // ---- Version-specific configs ----
 
-    // A V1 fabric mux.
-    //   - It has at most 64 mux clients.
-    //   - A mux client uses the mux through a WorkerToFabricMuxSender
-    //     (N is token.num_buffers_per_client()):
-    //       auto mux =
-    //           tt::tt_fabric::build_connection_to_program_local_fabric_mux<N>(fabric_mux::v1::<accessor_name>);
-    //       tt::tt_fabric::fabric_client_connect(mux);
-    //       ...
-    //       tt::tt_fabric::fabric_client_disconnect(mux);
-    //       tt::tt_fabric::fabric_endpoint_terminate(fabric_mux::v1::<accessor_name>);
-    //   - A mux client ends with fabric_endpoint_terminate. If the kernel instance does not call it,
-    //     the mux client ends when the kernel instance returns.
-    //   - A V1 mux has one requirement for its lifetime to be properly managed:
-    //       - The spec must name one mux client as the termination master (see termination_master).
+    // Specifies a V1 fabric mux.
+    //
+    // A mux client of a V1 fabric mux can be constructed using:
+    //   constexpr auto& token = fabric_mux::v1::<accessor_name>;
+    //   constexpr auto N = token.num_buffers_per_client();
+    //   auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<N>(token);
+    //
+    // A kernel instance can end the lifetime of its mux client using:
+    //   tt::tt_fabric::fabric_endpoint_terminate(token);
+    //
+    // (V1 only) One mux client must be chosen as the termination master (see termination_master).
     struct V1Config {
         // The NOC that the mux server uses.
         tt::tt_metal::NOC noc = tt::tt_metal::NOC::NOC_0;
 
-        // The termination master is the mux client instance that performs the bookkeeping to allow
-        // proper lifetime management of the mux server.
+        // The termination master is the mux client that terminates the mux server.
+        // The termination master waits until all other mux clients end before terminating the mux server.
+        // Any mux client can be the termination master.
         struct TerminationInstance {
-            // This struct identifies the kernel instance.
-
-            // The referenced KernelSpec can have at most one thread, so that the kernel and the node
-            // identify exactly one kernel instance.
+            // The kernel and the node of the kernel instance that uses the termination master.
+            // The kernel must have only one thread. Then the kernel and the node identify one kernel
+            // instance.
             KernelSpecName kernel;
             NodeCoord node;
         };
         TerminationInstance termination_master;
     };
 
-    // A V2 fabric mux.
-    //   - It has at most 64 mux clients.
-    //   - A mux client uses the mux through a FabricMuxV2Sender
-    //     (N is token.num_buffers_per_client()):
-    //       auto mux =
-    //           tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(fabric_mux::v2::<accessor_name>);
-    //       mux.open();
-    //       ...
-    //       mux.close();
-    //   - A mux client ends with close. If the kernel instance does not call it, the mux client ends
-    //     when the kernel instance returns. Packets that an eager-staging sender (EAGER_STAGING = true)
-    //     has not flushed by then are lost.
-    //   - Unlike V1, a V2 mux does not need a designated termination master.
+    // Specifies a V2 fabric mux.
+    //
+    // A mux client of a V2 fabric mux can be constructed using:
+    //   constexpr auto& token = fabric_mux::v2::<accessor_name>;
+    //   constexpr auto N = token.num_buffers_per_client();
+    //   auto mux = tt::tt_fabric::FabricMuxV2Sender<false, N>::build_from_binding(token);
+    //   mux.open();
+    //
+    // A kernel instance can end the lifetime of its mux client using:
+    //   mux.close();
     struct V2Config {
         // The NOC on which the mux server sends packets to the fabric router.
         tt::tt_metal::NOC forwarder_noc = tt::tt_metal::NOC::NOC_0;
