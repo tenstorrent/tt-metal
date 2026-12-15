@@ -906,6 +906,13 @@ inline void configure_unpack_AB(
         cfg[THCON_SEC1_REG2_Out_data_format_ADDR32 + i] = config.val[i];
     }
 
+    // REG10 is a second input wraparound that context 1 applies when Unpack_limit_address_en is set.
+    // Zeroing the fifo_size word also clears the enable bit.
+    cfg[THCON_SEC0_REG10_Unpack_limit_address_ADDR32] = 0;
+    cfg[THCON_SEC0_REG10_Unpack_fifo_size_ADDR32]     = 0;
+    cfg[THCON_SEC1_REG10_Unpack_limit_address_ADDR32] = 0;
+    cfg[THCON_SEC1_REG10_Unpack_fifo_size_ADDR32]     = 0;
+
     // Program base address for all 2 sections (each section address is loaded to corresponding context)
     // Load dummy data to unused location if face height is 0
     const std::uint32_t Dest_cntx0_address         = unpA_face_r_dim == 0 ? 22 * 16 : 4 * 16;
