@@ -30,9 +30,10 @@ protected:
     void create_devices() override { AnyDispatchMeshDeviceSingleCardFixture::create_devices({0, 1}); }
 
     void SetUp() override {
-        if (std::getenv("TT_METAL_SIMULATOR") == nullptr ||
+        if (MetalContext::instance().get_cluster().arch() != tt::ARCH::QUASAR ||
+            std::getenv("TT_METAL_SIMULATOR") == nullptr ||
             MetalContext::instance().get_cluster().number_of_devices() < 2) {
-            GTEST_SKIP() << "needs horizon_x2 emulator with both chips visible";
+            GTEST_SKIP() << "needs Quasar arch with horizon_x2 emulator and both chips visible";
         }
         auto mgd_path = (std::filesystem::path(MetalContext::instance().rtoptions().get_root_dir()) /
                          "tt_metal/fabric/mesh_graph_descriptors/horizon_x2_mesh_graph_descriptor.textproto")
@@ -45,7 +46,16 @@ protected:
         QuasarMeshDeviceSingleCardFixture::SetUp();
     }
 
-    void TearDown() override { QuasarMeshDeviceSingleCardFixture::TearDown(); }
+    void TearDown() override {
+        for (auto& device : devices_) {
+            device->close();
+        }
+        id_to_device_.clear();
+        devices_.clear();
+        QuasarMeshDeviceSingleCardFixture::TearDown();
+        tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::DISABLED);
+        MetalContext::instance().set_default_fabric_topology();
+    }
 };
 
 namespace {
