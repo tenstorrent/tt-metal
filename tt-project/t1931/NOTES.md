@@ -116,4 +116,14 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
   the base LightX2V 2+2 result; the earlier "second encode" candidate withdrawn (one encode a job); the ErosMax
   path not run. Then result.json (cells control-10s, short-windows, uneven-length, repeated-encode, answer-sent;
   `message` = the chat answer with the table; no_push). If a fault shows: rows and cause only, the fix is a follow-up.
+- Run 7635 (01:55 PST): the detached send of run 7622 ended rc 75 at 01:49 PST ("55 minutes and broker job 494 has
+  not ended: probe and collect later"): not a job failure, the route was down. The Mac bridge route to every yyz2 box
+  is down since about 01:04 PST (loopback forward 127.0.0.1:2251 refused; `ttp machines outage`, owner ttproject).
+  Coordinator update 01:56 PST: no retry loop, no route of my own; one times note, then wait on
+  `timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 yyz2-d30u08 true || exit 1`. Times note sent 02:00 PST.
+  Job 494 is unread; `broker/two.job` is still there (no collect yet, no box-hours row yet).
+- `collect.sh` (the wait's on_pass_cmd, model-free, read-only, safe to run twice): `send.sh collect` for tag two,
+  then the rc file, the job log's tail and `cmp1931.py` for off/on, off/off2, on/off2 into `collect-two.txt`, and
+  `rows.jsonl` into `rows-two.jsonl`; commits them; exits 3 so the task wakes. On the wake read `collect-two.txt`
+  first (if it is missing or its ssh failed, run the read lines of "Job two" by hand).
 - Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).
