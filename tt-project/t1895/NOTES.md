@@ -518,3 +518,8 @@ Next wake:
   with a new detach name (`...t`), put the name and this run's number in the probe list, ledger entry, new dates.
   When `rows/final/FINAL.txt` exists: the `ROWS a-fl acceptance author:` note, its copy to ltx-rt-mac
   (`--reply ea34e6db1dfd6bb1`), `ttp obligation receipt o937`, hand-off done with all seven cells.
+- 05:27 PST (run 7658), coordinator update of 05:24 PST: the box was power-cycled twice by its own broker 05:13-05:16
+  PST; no FastH3 job caused it. Checked after it: ex4-s45 files intact on the project host (SHA256 ok) and on
+  yyz2-d30u08 (R with 243 frames, calib1-3, eps.json); swap job `ref-ex4-s46d`, `calib-watch3`, `final-wait` running;
+  ex5 pair at forward 5 block 40/50. Note `ROWS a-fl acceptance author, times:` sent, its copy to ltx-rt-mac by
+  `--reply ea34e6db1dfd6bb1`. The wake stays on the probe (cap 20:30 PST 12-15).
