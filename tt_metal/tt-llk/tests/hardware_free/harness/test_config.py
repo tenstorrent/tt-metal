@@ -40,6 +40,7 @@ from helpers.perf.core import PerfConfig, PerfReport
 from helpers.test_config import BuildMode, CoverageBuild, TestConfig
 from helpers.test_variant_parameters import (
     COMPRESSED_META,
+    DEST_INDEX,
     DEST_SYNC,
     LOOP_FACTOR,
     QUASAR_VARIANT,
@@ -126,11 +127,11 @@ def test_runtime_parameter_order_changes_the_variant_id():
         configuration.generate_variant_hash()
         return configuration.variant_id
 
-    assert runtime_variant_id([LOOP_FACTOR(1), TILE_COUNT(8)]) != runtime_variant_id(
-        [TILE_COUNT(8), LOOP_FACTOR(1)]
+    assert runtime_variant_id([DEST_INDEX(1), TILE_COUNT(8)]) != runtime_variant_id(
+        [TILE_COUNT(8), DEST_INDEX(1)]
     )
-    assert runtime_variant_id([TILE_COUNT(8), LOOP_FACTOR(1)]) == runtime_variant_id(
-        [TILE_COUNT(1), LOOP_FACTOR(4)]
+    assert runtime_variant_id([TILE_COUNT(8), DEST_INDEX(1)]) == runtime_variant_id(
+        [TILE_COUNT(1), DEST_INDEX(4)]
     ), "runtime values alone must keep sharing one ELF"
 
 
@@ -138,6 +139,12 @@ def template_variant_id(templates) -> str:
     configuration = TestConfig(DRIVER, templates=templates, skip_build_header=True)
     configuration.generate_variant_hash()
     return configuration.variant_id
+
+
+def test_loop_factor_changes_the_template_variant_id():
+    assert template_variant_id([LOOP_FACTOR(1)]) != template_variant_id(
+        [LOOP_FACTOR(2)]
+    )
 
 
 def test_report_only_templates_do_not_change_the_variant_id():
@@ -907,7 +914,14 @@ def test_a_constant_no_trisc_uses_reuses_the_trisc(build_trisc, tmp_path):
         (BuildMode.PRODUCE, "", "1", CoverageBuild.No, True),
         (BuildMode.DEFAULT, "", "1", CoverageBuild.No, True),
         (BuildMode.CONSUME, "", "1", CoverageBuild.No, False),
-        (BuildMode.PRODUCE, "-save-temps=obj", "1", CoverageBuild.No, False),
+        # disable address error as -save-temps macro expansion makes it trigger
+        (
+            BuildMode.PRODUCE,
+            "-save-temps=obj  -Wno-error=address",
+            "1",
+            CoverageBuild.No,
+            False,
+        ),
         (BuildMode.PRODUCE, "", "0", CoverageBuild.No, False),
         (BuildMode.PRODUCE, "", "1", CoverageBuild.Yes, False),
     ],

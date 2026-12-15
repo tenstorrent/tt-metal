@@ -34,14 +34,15 @@ GSM8K_QUESTION = (
 )
 
 
+@pytest.mark.requires_device
+@pytest.mark.multi_device
 @pytest.mark.timeout(0)
-def test_16_greedy_completions_are_identical():
+def test_16_greedy_completions_are_identical(skip_if_host_too_small):
     import ttnn
 
     from _ttt_sampler_utils import _TRACE_REGION_SIZE, build_sampler
 
-    if len(ttnn.get_device_ids()) < MESH_SHAPE[0] * MESH_SHAPE[1]:
-        pytest.skip(f"needs >= {MESH_SHAPE[0] * MESH_SHAPE[1]} chips")
+    skip_if_host_too_small(MESH_SHAPE, "the data-parallel sampler")
 
     # BH rejects DispatchCoreType.ETH, so let ttnn pick the arch default here
     # (WORKER + COL on Blackhole).

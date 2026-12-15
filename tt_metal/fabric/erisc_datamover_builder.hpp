@@ -153,6 +153,8 @@ struct FabricEriscDatamoverConfig {
     static constexpr std::size_t buffer_alignment = 32;
     static constexpr std::size_t eth_word_l1_alignment = 16;
     static constexpr uint32_t default_iterations_between_ctx_switch_and_teardown_checks = 32;
+    // Longer rounds on Blackhole compute routers to reduce latency jitter from the per-round overhead.
+    static constexpr uint32_t blackhole_iterations_between_ctx_switch_and_teardown_checks = 512;
     static_assert(((buffer_alignment - 1) & buffer_alignment) == 0);
 
     // Global
@@ -304,6 +306,9 @@ struct FabricRiscConfig {
     tt::tt_metal::NOC get_configured_noc() const { return noc_; };
 
     void set_configured_noc(tt::tt_metal::NOC noc) { noc_ = noc; };
+    void set_iterations_between_ctx_switch_and_teardown_checks(size_t iterations) {
+        iterations_between_ctx_switch_and_teardown_checks_ = iterations;
+    }
     bool telemetry_enabled() const { return telemetry_enabled_; }
     void set_telemetry_enabled(bool enabled) { telemetry_enabled_ = enabled; }
     uint8_t telemetry_stats_mask() const { return telemetry_stats_mask_; }
@@ -486,11 +491,8 @@ public:
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_fabric_channel(uint32_t channel_id) const override;
     [[nodiscard]] SenderWorkerAdapterSpec build_connection_to_fabric_channel(uint32_t vc, uint32_t ds_edm) const;
 
-    struct CompileTimeArgs {
-        std::vector<uint32_t> positional;
-        std::unordered_map<std::string, uint32_t> named;
-    };
-    [[nodiscard]] CompileTimeArgs get_compile_time_args(uint32_t risc_id) const;
+    // The router kernel's compile-time args.
+    [[nodiscard]] std::unordered_map<std::string, uint32_t> get_compile_time_args(uint32_t risc_id) const;
 
     // The length of each VC's downstream arrays in the kernel (VC0_DOWNSTREAM_EDM_SIZE and VC1_DOWNSTREAM_EDM_SIZE).
     // Note: This is only valid once the router's downstream connections are made.
@@ -507,11 +509,16 @@ public:
     // reads it back from them, and it sizes the router's runtime args.
     [[nodiscard]] RouterShape get_router_shape() const;
 
+    // The roles of ERISC risc_id, as the kernel derives them from the IS_SENDER_CHANNEL_<i>_SERVICED /
+    // IS_RECEIVER_CHANNEL_<i>_SERVICED args get_compile_time_args emits.
+    [[nodiscard]] RouterRoles get_router_roles(uint32_t risc_id) const;
+
     // Every runtime-arg value, before packing. The counts say how much of each block is packed.
     [[nodiscard]] RouterRuntimeArgValues get_runtime_arg_values() const;
 
-    // The runtime args as words, in the order the router reads them.
-    [[nodiscard]] std::vector<uint32_t> get_runtime_args() const;
+    // The runtime args of the router on ERISC risc_id as words, in the order it reads them: only the blocks its roles
+    // read.
+    [[nodiscard]] std::vector<uint32_t> get_runtime_args(uint32_t risc_id) const;
 
     void connect_to_downstream_edm(FabricDatamoverBuilderBase* downstream_builder);
 

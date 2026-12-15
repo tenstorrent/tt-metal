@@ -748,6 +748,15 @@ def test_loaders_fall_back_to_the_served_checkpoint(served_checkpoint, monkeypat
     assert torch.equal(state_dict["model.language_model.probe.weight"], torch.ones(2, 2))
     vision = load_vision_state_dict(str(empty))
     assert list(vision) == [vision_key]
+    # vLLM passes the hub id; on a warm-cache boot the hub cache holds only the config and tokenizer, and
+    # huggingface_hub 1.x raises for that snapshot (IncompleteSnapshotError): the served checkpoint still serves
+    import huggingface_hub
+
+    def incomplete_snapshot(*args, **kwargs):
+        raise RuntimeError("1 file(s) are missing (model.safetensors)")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", incomplete_snapshot)
+    assert list(load_vision_state_dict("google/gemma-4-test")) == [vision_key]
 
 
 def test_vision_loader_still_fails_loudly_without_a_checkpoint(served_checkpoint, expect_error):

@@ -16,18 +16,18 @@
 // Per unit the gather load is SPLIT ACROSS BOTH RISCs: the reader (BRISC) owns unit rows
 // [0, 8) and the writer (NCRISC) rows [8, 16). Each side reads its own <=8 RM u32
 // index-stick segments into private scratch, zero-fills ITS row ranges of the two staging
-// halves (one CB page each; the two row ranges touch disjoint 32 B face rows, so both RISCs
-// may fill the same page concurrently — see topk_route_finish_gather_common.hpp), and
+// halves (one DFB entry each; the two row ranges touch disjoint 32 B face rows, so both RISCs
+// may fill the same entry concurrently — see topk_route_finish_gather_common.hpp), and
 // gathers each selected bf16 element with a 64 B NoC read from the source tile's face-row
 // into a rotating bounce slot. Gather reads are issued in 32-deep waves tagged with
 // alternating NoC transaction ids (trids 1/2); each wave is retired with a per-trid barrier
 // while the next wave's reads are in flight, so extraction overlaps flight instead of every
 // wave paying a full-drain stall. The writer computes unit u's staging address from its own
 // (never-blocking) read pointer BEFORE wait_front — safe because its own pop of unit u-2
-// freed that page — gathers its rows, THEN wait_fronts (reader's rows done) and blasts each
+// freed that entry — gathers its rows, THEN wait_fronts (reader's rows done) and blasts each
 // staged half contiguously into the output tile page at offset half * (page_size/2).
-// Handshake = the two staging CBs themselves (2 pages each): the reader's push means
-// "rows [0,8) + their zero fill done", the writer's pop means "page drained". The RISC
+// Handshake = the two staging DFBs themselves (2 entries each): the reader's push means
+// "rows [0,8) + their zero fill done", the writer's pop means "entry drained". The RISC
 // split adds no blocking edge beyond that single producer/consumer pair (the full
 // protocol + termination argument lives at the top of the writer kernel). No compute
 // kernel: values are copied bit-exact from the TILE source (see the canonicalization note
@@ -39,10 +39,12 @@
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <limits>
 
@@ -51,13 +53,6 @@ using namespace tt::constants;
 namespace ttnn::operations::reduction::topk_route_finish::program {
 
 namespace {
-
-constexpr uint32_t reader_stick_cb_index = tt::CBIndex::c_0;   // reader-private index-stick staging
-constexpr uint32_t reader_bounce_cb_index = tt::CBIndex::c_1;  // reader-private gather bounce slots
-constexpr uint32_t writer_stick_cb_index = tt::CBIndex::c_2;   // writer-private index-stick staging
-constexpr uint32_t writer_bounce_cb_index = tt::CBIndex::c_3;  // writer-private gather bounce slots
-constexpr uint32_t values_cb_index = tt::CBIndex::c_16;        // staged value face-pairs, reader -> writer
-constexpr uint32_t indices_cb_index = tt::CBIndex::c_17;       // staged index face-pairs, reader -> writer
 
 // The sizing constants below must mirror topk_route_finish_gather_common.hpp — keep the
 // two files in sync.
@@ -100,71 +95,72 @@ FinishWorkSplit compute_work_split(const Tensor& input, const Tensor& indices) {
     return split;
 }
 
-// (Re)computes every runtime arg from the tensors. Called by create() and, on cache hits, by
-// override_runtime_arguments(); the program hash pins every structural input (core partition,
-// K_t/W_t, page sizes, index dtype), so only addresses and the logical-R/k_rounded clamps can
-// differ here.
-void set_runtime_args(
-    tt::tt_metal::Program& program,
-    const TopkRouteFinishSharedVariables& shared,
-    const Tensor& input,
-    const Tensor& indices,
-    const Tensor& values_out,
-    const Tensor& indices_out) {
+const tt::tt_metal::TensorParamName INPUT{"input"};
+const tt::tt_metal::TensorParamName INDICES{"indices"};
+const tt::tt_metal::TensorParamName VALUES_OUT{"values_out"};
+const tt::tt_metal::TensorParamName INDICES_OUT{"indices_out"};
+const tt::tt_metal::KernelSpecName READER{"reader"};
+const tt::tt_metal::KernelSpecName WRITER{"writer"};
+
+// Every runtime arg, from the tensors. Used by create_program_artifacts and, on cache hits, by
+// override_runtime_arguments; the program hash pins every structural input (core partition,
+// K_t/W_t, page sizes, index dtype), so only addresses and the logical-R clamp can differ on a hit.
+tt::tt_metal::ProgramRunArgs make_run_args(
+    const Tensor& input, const Tensor& indices, const Tensor& values_out, const Tensor& indices_out) {
     const auto split = compute_work_split(input, indices);
     const auto grid = input.device()->compute_with_storage_grid_size();
     const auto unit_split = ttnn::split_blocks_for_tilize(CoreCoord(grid.x, grid.y), split.total_units);
 
     const uint32_t logical_rows = input.logical_shape()[-2];
 
+    tt::tt_metal::KernelRunArgs reader_run_args{.kernel = READER};
+    tt::tt_metal::KernelRunArgs writer_run_args{.kernel = WRITER};
+
+    // split_blocks_for_tilize(CoreCoord, ...) places core i at (i % grid.x, i / grid.x), cliff
+    // last; enumerate in that exact order so the contiguous unit partition lines up.
     uint32_t start_unit = 0;
-    for (uint32_t i = 0; i < shared.cores.size(); ++i) {
-        const CoreCoord& core = shared.cores[i];
-        const bool is_cliff = unit_split.nblocks_per_core_cliff > 0 && i + 1 == shared.cores.size();
+    for (uint32_t i = 0; i < unit_split.ncores; ++i) {
+        const CoreCoord core{i % grid.x, i / grid.x};
+        const bool is_cliff = unit_split.nblocks_per_core_cliff > 0 && i + 1 == unit_split.ncores;
         const uint32_t nunits_this_core = is_cliff ? unit_split.nblocks_per_core_cliff : unit_split.nblocks_per_core;
 
-        tt::tt_metal::SetRuntimeArgs(
-            program,
-            shared.reader_kernel_id,
-            core,
-            {input.mesh_buffer().address(),    // src_addr (TILE bf16 logits)
-             indices.mesh_buffer().address(),  // idx_addr (RM u32 sticks)
-             start_unit,
-             nunits_this_core,
-             logical_rows,               // R (per-unit valid-row clamp)
-             split.row_tiles_per_batch,  // R_p / 32 (unit -> batch decomposition)
-             split.k_rounded});          // per-unit valid-column clamp
-
-        tt::tt_metal::SetRuntimeArgs(
-            program,
-            shared.writer_kernel_id,
-            core,
-            {values_out.mesh_buffer().address(),   // dst values
-             indices_out.mesh_buffer().address(),  // dst indices
-             start_unit,
-             nunits_this_core,
-             input.mesh_buffer().address(),    // src_addr (TILE bf16 logits, writer's gather rows)
-             indices.mesh_buffer().address(),  // idx_addr (RM u32 sticks, writer's gather rows)
-             logical_rows,                     // R (per-unit valid-row clamp)
-             split.row_tiles_per_batch,        // R_p / 32 (unit -> batch decomposition)
-             split.k_rounded});                // per-unit valid-column clamp
+        // Both RISCs gather: the reader rows [0, 8) of each unit, the writer rows [8, 16).
+        for (auto* kernel_run_args : {&reader_run_args, &writer_run_args}) {
+            tt::tt_metal::AddRuntimeArgsForNode(
+                kernel_run_args->runtime_arg_values,
+                core,
+                {{"start_unit", start_unit},
+                 {"num_units", nunits_this_core},
+                 {"logical_rows", logical_rows},                      // R (per-unit valid-row clamp)
+                 {"row_tiles_per_batch", split.row_tiles_per_batch},  // R_p / 32 (unit -> batch decomposition)
+                 {"k_rounded", split.k_rounded}});                    // per-unit valid-column clamp
+        }
 
         start_unit += nunits_this_core;
     }
+
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input.mesh_tensor()},
+        {INDICES, indices.mesh_tensor()},
+        {VALUES_OUT, values_out.mesh_tensor()},
+        {INDICES_OUT, indices_out.mesh_tensor()}};
+    return run_args;
 }
 
 }  // namespace
 
-TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::create(
+ttnn::device_operation::ProgramArtifacts TopkRouteFinishProgramFactory::create_program_artifacts(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
+    using namespace tt::tt_metal;
+
     const auto& input = tensor_args.input_tensor;
     const auto& indices = tensor_args.indices_tensor;
     const Tensor& values_out = std::get<0>(tensor_return_value);
     const Tensor& indices_out = std::get<1>(tensor_return_value);
-
-    auto program = tt::tt_metal::CreateProgram(*input.device());
 
     const auto split = compute_work_split(input, indices);
     const auto grid = input.device()->compute_with_storage_grid_size();
@@ -177,98 +173,124 @@ TopkRouteFinishProgramFactory::cached_program_t TopkRouteFinishProgramFactory::c
     const uint32_t idx_half_bytes = (TILE_HW / 2) * idx_elem_bytes;  // 512 elements per face-pair
     const tt::DataFormat idx_format = split.index_is_u32 ? tt::DataFormat::UInt32 : tt::DataFormat::UInt16;
 
-    // Per-RISC private scratch (a stick-stage + bounce pair for EACH data-movement RISC),
-    // allocated as 1-page CBs (never pushed/popped, so the write pointer stays at the
-    // base). CB bases are aligned to the DRAM alignment (64 B) by the program CB
-    // allocator, which the 64 B bounce slots and 128 B stick rows rely on.
-    constexpr uint32_t stick_cb_bytes = stick_rows_per_risc * stick_segment_bytes;
-    for (const auto stick_cb_index : {reader_stick_cb_index, writer_stick_cb_index}) {
-        const auto stick_stage_cb_config =
-            tt::tt_metal::CircularBufferConfig(stick_cb_bytes, {{stick_cb_index, tt::DataFormat::UInt32}})
-                .set_page_size(stick_cb_index, stick_cb_bytes);
-        tt::tt_metal::CreateCircularBuffer(program, all_cores, stick_stage_cb_config);
-    }
+    // Per-RISC private scratch (a stick-stage + bounce pair for EACH data-movement RISC).
+    // Scratchpad bases are aligned to the DRAM alignment (64 B), which the 64 B bounce slots
+    // and 128 B stick rows rely on.
+    const ScratchpadSpecName READER_STICKS{"reader_sticks"};
+    const ScratchpadSpecName READER_BOUNCE{"reader_bounce"};
+    const ScratchpadSpecName WRITER_STICKS{"writer_sticks"};
+    const ScratchpadSpecName WRITER_BOUNCE{"writer_bounce"};
+    constexpr uint32_t stick_scratch_bytes = stick_rows_per_risc * stick_segment_bytes;
+    constexpr uint32_t bounce_scratch_bytes = bounce_slots * bounce_slot_bytes;
 
-    for (const auto bounce_cb_index : {reader_bounce_cb_index, writer_bounce_cb_index}) {
-        const auto bounce_cb_config =
-            tt::tt_metal::CircularBufferConfig(
-                bounce_slots * bounce_slot_bytes, {{bounce_cb_index, tt::DataFormat::Float16_b}})
-                .set_page_size(bounce_cb_index, bounce_slots * bounce_slot_bytes);
-        tt::tt_metal::CreateCircularBuffer(program, all_cores, bounce_cb_config);
-    }
-
-    // Reader -> writer staging: one page per face-pair half, double-buffered. The page byte
+    // Reader -> writer staging: one entry per face-pair half, double-buffered. The entry byte
     // layout is EXACTLY the output tile's face-pair range, so the writer issues one
-    // contiguous write per page.
-    const auto values_cb_config =
-        tt::tt_metal::CircularBufferConfig(2 * value_half_bytes, {{values_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(values_cb_index, value_half_bytes);
-    tt::tt_metal::CreateCircularBuffer(program, all_cores, values_cb_config);
+    // contiguous write per entry.
+    const DFBSpecName VALUES_DFB{"values"};
+    const DFBSpecName INDICES_DFB{"indices"};
+    const DataflowBufferSpec values_dfb{
+        .unique_id = VALUES_DFB,
+        .entry_size = value_half_bytes,
+        .num_entries = 2,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+    const DataflowBufferSpec indices_dfb{
+        .unique_id = INDICES_DFB,
+        .entry_size = idx_half_bytes,
+        .num_entries = 2,
+        .data_format_metadata = idx_format,
+    };
 
-    const auto indices_cb_config =
-        tt::tt_metal::CircularBufferConfig(2 * idx_half_bytes, {{indices_cb_index, idx_format}})
-            .set_page_size(indices_cb_index, idx_half_bytes);
-    tt::tt_metal::CreateCircularBuffer(program, all_cores, indices_cb_config);
+    const KernelSpec reader{
+        .unique_id = READER,
+        .source = "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/reader_topk_route_finish_gather.cpp",
+        .dfb_bindings =
+            {DFBBinding{
+                 .dfb_spec_name = VALUES_DFB, .accessor_name = "values", .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = INDICES_DFB, .accessor_name = "indices", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .scratchpad_bindings =
+            {ScratchpadBinding{.scratchpad_spec_name = READER_STICKS, .accessor_name = "sticks"},
+             ScratchpadBinding{.scratchpad_spec_name = READER_BOUNCE, .accessor_name = "bounce"}},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"},
+             TensorBinding{.tensor_parameter_name = INDICES, .accessor_name = "idx"}},
+        .compile_time_args =
+            {{"k_tiles", split.k_tiles},
+             {"width_tiles", split.width_tiles},
+             {"index_is_u32", split.index_is_u32 ? 1u : 0u}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"start_unit", "num_units", "logical_rows", "row_tiles_per_batch", "k_rounded"}},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
-    std::vector<uint32_t> reader_compile_args = {
-        split.k_tiles,
-        split.width_tiles,
-        reader_stick_cb_index,
-        reader_bounce_cb_index,
-        values_cb_index,
-        indices_cb_index,
-        split.index_is_u32 ? 1u : 0u};
-    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(reader_compile_args);
-    auto reader_kernel = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/reader_topk_route_finish_gather.cpp",
-        all_cores,
-        tt::tt_metal::ReaderDataMovementConfig(reader_compile_args));
+    const KernelSpec writer{
+        .unique_id = WRITER,
+        .source = "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/writer_topk_route_finish_tiles.cpp",
+        .dfb_bindings =
+            {DFBBinding{
+                 .dfb_spec_name = VALUES_DFB, .accessor_name = "values", .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = INDICES_DFB, .accessor_name = "indices", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .scratchpad_bindings =
+            {ScratchpadBinding{.scratchpad_spec_name = WRITER_STICKS, .accessor_name = "sticks"},
+             ScratchpadBinding{.scratchpad_spec_name = WRITER_BOUNCE, .accessor_name = "bounce"}},
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = VALUES_OUT, .accessor_name = "values_out"},
+             TensorBinding{.tensor_parameter_name = INDICES_OUT, .accessor_name = "indices_out"},
+             TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"},
+             TensorBinding{.tensor_parameter_name = INDICES, .accessor_name = "idx"}},
+        .compile_time_args =
+            {{"k_tiles", split.k_tiles},
+             {"width_tiles", split.width_tiles},
+             {"value_half_bytes", value_half_bytes},
+             {"index_half_bytes", idx_half_bytes},
+             {"index_is_u32", split.index_is_u32 ? 1u : 0u}},
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"start_unit", "num_units", "logical_rows", "row_tiles_per_batch", "k_rounded"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
-    std::vector<uint32_t> writer_compile_args = {
-        split.k_tiles,
-        split.width_tiles,
-        values_cb_index,
-        indices_cb_index,
-        writer_stick_cb_index,
-        writer_bounce_cb_index,
-        value_half_bytes,
-        idx_half_bytes,
-        split.index_is_u32 ? 1u : 0u};
-    tt::tt_metal::TensorAccessorArgs(*values_out.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices_out.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*input.buffer()).append_to(writer_compile_args);
-    tt::tt_metal::TensorAccessorArgs(*indices.buffer()).append_to(writer_compile_args);
-    auto writer_kernel = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/reduction/topk/device/kernels/dataflow/writer_topk_route_finish_tiles.cpp",
-        all_cores,
-        tt::tt_metal::WriterDataMovementConfig(writer_compile_args));
+    // Logical R (and how the padded rows split into batches) is hash-free, like the runtime args that
+    // carry it, so the tensors bind with a dynamic shape; the hash keys the inputs under the same relaxation.
+    ProgramSpec spec{
+        .name = "topk_route_finish",
+        .kernels = {reader, writer},
+        .dataflow_buffers = {values_dfb, indices_dfb},
+        .scratchpads =
+            {ScratchpadSpec{.unique_id = READER_STICKS, .size_per_node = stick_scratch_bytes},
+             ScratchpadSpec{.unique_id = READER_BOUNCE, .size_per_node = bounce_scratch_bytes},
+             ScratchpadSpec{.unique_id = WRITER_STICKS, .size_per_node = stick_scratch_bytes},
+             ScratchpadSpec{.unique_id = WRITER_BOUNCE, .size_per_node = bounce_scratch_bytes}},
+        .tensor_parameters =
+            {TensorParameter{
+                 .unique_id = INPUT, .spec = input.tensor_spec(), .relaxations = {.dynamic_tensor_shape = true}},
+             TensorParameter{
+                 .unique_id = INDICES,
+                 .spec = indices.tensor_spec(),
+                 .relaxations = {.dynamic_tensor_shape = true, .match_page_size = true}},
+             TensorParameter{
+                 .unique_id = VALUES_OUT,
+                 .spec = values_out.tensor_spec(),
+                 .relaxations = {.dynamic_tensor_shape = true}},
+             TensorParameter{
+                 .unique_id = INDICES_OUT,
+                 .spec = indices_out.tensor_spec(),
+                 .relaxations = {.dynamic_tensor_shape = true}}},
+        .work_units = {WorkUnitSpec{
+            .name = "topk_route_finish", .kernels = {READER, WRITER}, .target_nodes = all_cores}},
+    };
 
-    // split_blocks_for_tilize(CoreCoord, ...) places core i at (i % grid.x, i / grid.x), cliff
-    // last; enumerate in that exact order so the contiguous unit partition lines up.
-    std::vector<CoreCoord> cores;
-    cores.reserve(unit_split.ncores);
-    for (uint32_t i = 0; i < unit_split.ncores; ++i) {
-        cores.push_back(CoreCoord{i % grid.x, i / grid.x});
-    }
-
-    TopkRouteFinishSharedVariables shared{
-        .reader_kernel_id = reader_kernel, .writer_kernel_id = writer_kernel, .cores = std::move(cores)};
-    set_runtime_args(program, shared, input, indices, values_out, indices_out);
-
-    return cached_program_t{std::move(program), std::move(shared)};
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec), .run_params = make_run_args(input, indices, values_out, indices_out)};
 }
 
-void TopkRouteFinishProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
+tt::tt_metal::ProgramRunArgs TopkRouteFinishProgramFactory::override_runtime_arguments(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    set_runtime_args(
-        cached_program.program,
-        cached_program.shared_variables,
+    tensor_return_value_t& tensor_return_value,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_dispatch_coordinate*/) {
+    return make_run_args(
         tensor_args.input_tensor,
         tensor_args.indices_tensor,
         std::get<0>(tensor_return_value),

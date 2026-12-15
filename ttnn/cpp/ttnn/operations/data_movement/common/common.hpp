@@ -43,6 +43,12 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
            dtype == tt::tt_metal::DataType::UINT32;
 }
 
+// A tilize compute kernel on Quasar needs a 32-bit Dest for an INT32 input, which Quasar unpacks only into Dest,
+// and for a FLOAT32 output, since Quasar's packer can't write a 16-bit Dest into a Float32 tile (#68925).
+inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt_metal::DataType output) {
+    return input == tt::tt_metal::DataType::INT32 || output == tt::tt_metal::DataType::FLOAT32;
+}
+
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
 // which reinterprets integer<->float bits instead of converting the value. Only pairs listed here
 // preserve values; others must go through ttnn.typecast's SFPU kernel.
@@ -557,10 +563,11 @@ bool has_subaligned_shard_row(
 bool has_subaligned_split_row(
     const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::TensorSpec& spec);
 
-// True for a ROW_MAJOR tensor whose rows each span several pages when the buffer folds the shard's outer
-// dims into the row's pages, e.g. a BLOCK/WIDTH shard one row high on two or more shard columns. The folded
-// page grid no longer says how many pages a row has, so `noc_async_*_sharded` place every row after the first
-// at the wrong pages (#67023).
+// True for a ROW_MAJOR tensor whose squeezed page grid no longer says how many pages a row has, so
+// `noc_async_*_sharded` place every row after the first at the wrong pages. Either the rows span several pages
+// and the buffer folds the shard's outer dims into them (e.g. a BLOCK/WIDTH shard one row high on two or more
+// shard columns), or a shard as wide as the row leaves the row count as the grid's innermost dim (an ND shard
+// whose height doesn't divide the tensor's).
 bool has_folded_split_row(const tt::tt_metal::TensorSpec& spec);
 
 // True when `noc_async_*_sharded` can't move this tensor's rows correctly: has_subaligned_split_row or
