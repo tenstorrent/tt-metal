@@ -278,6 +278,12 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Check Qwen warmup and reload commands
+        if: ${{ matrix.test-group.sampling-tests }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 -m pytest -q models/common/tests/test_decode_update_contract.py -k 'qwen_vl or decode_warmup_does_not_reset_absent_request_history'
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
