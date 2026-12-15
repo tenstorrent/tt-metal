@@ -324,6 +324,111 @@ struct math_for<op::Exp<APPROXIMATION_MODE>, LAYOUT> {
     using type = ExpAlgo<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
 };
 
+// _sfpu_exp_fp32_accurate_ on one or two Dest rows (TWO), bit for bit: the rows' steps alternate, so no SFPMAD waits
+// on its predecessor and each constant is loaded once for both rows. vConstFloatPrgm0..2 hold three of the polynomial
+// coefficients (_init_exp_fp32_). The input is reloaded for the overflow seed rather than kept live.
+template <bool TWO>
+sfpi_inline void _exp_fp32_rows_() {
+    constexpr int N = TWO ? 2 : 1;
+    sfpi::vFloat a[N], f[N], r[N], y[N];
+    sfpi::vInt i[N];
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        a[k] = sfpi::dst_reg[k];
+    }
+    {
+        const sfpi::vFloat log2e = 1.442695f;
+        const sfpi::vFloat c231 = 12582912.0f;
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            r[k] = a[k] * log2e + c231;
+        }
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            i[k] = sfpi::as<sfpi::vInt>(r[k]) - sfpi::as<sfpi::vInt>(c231);
+            r[k] = r[k] - c231;
+        }
+    }
+    {
+        const sfpi::vFloat ln2_hi = -6.93145752e-1f;
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            f[k] = r[k] * ln2_hi + a[k];
+        }
+    }
+    {
+        const sfpi::vFloat ln2_lo = -1.42860677e-6f;
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            f[k] = r[k] * ln2_lo + f[k];
+        }
+    }
+    {
+        const sfpi::vFloat c6 = 1.37805939e-3f;
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            r[k] = c6 * f[k] + sfpi::vConstFloatPrgm0;
+        }
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        r[k] = r[k] * f[k] + sfpi::vConstFloatPrgm1;
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        r[k] = r[k] * f[k] + sfpi::vConstFloatPrgm2;
+    }
+    {
+        const sfpi::vFloat c2 = 4.99999851e-1f;
+#pragma GCC unroll 2
+        for (int k = 0; k < N; k++) {
+            r[k] = r[k] * f[k] + c2;
+        }
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        r[k] = r[k] * f[k] + 1.0f;
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        r[k] = r[k] * f[k] + 1.0f;
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        i[k] = sfpi::exexp(r[k], sfpi::ExponentMode::Biased) + i[k];
+        y[k] = sfpi::vFloat(sfpi::dst_reg[k]) * std::numeric_limits<float>::infinity();
+    }
+#pragma GCC unroll 2
+    for (int k = 0; k < N; k++) {
+        v_if(i[k] < 255) {
+            y[k] = sfpi::setexp(r[k], i[k]);
+            v_if(i[k] < 1) { y[k] = 0.0f; }
+            v_endif;
+        }
+        v_endif;
+        sfpi::dst_reg[k] = y[k];
+    }
+}
+
+/** @brief The polynomial coefficients _calculate_exp_fp32_ reads from vConstFloatPrgm0..2. */
+inline void _init_exp_fp32_() {
+    sfpi::vConstFloatPrgm0 = 8.37312452e-3f;
+    sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
+    sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
+}
+
+template <int ITERATIONS>
+inline void _calculate_exp_fp32_() {
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        _exp_fp32_rows_<true>();
+        sfpi::dst_reg += 2;
+    }
+    if constexpr (ITERATIONS % 2) {
+        _exp_fp32_rows_<false>();
+        sfpi::dst_reg++;
+    }
+}
+
 /** @brief EXP over a Dest span; macro-path entry, HW-implied layout. */
 template <
     bool APPROXIMATION_MODE,
@@ -337,7 +442,11 @@ void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_f
     LLK_ASSERT(
         exp_base_scale_factor == p_sfpu::kCONST_1_FP16B,
         "Scaling is not supported in the current version of exp on Quasar.");
-    SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+    if constexpr (EN_32BIT_DEST && !APPROXIMATION_MODE) {
+        _calculate_exp_fp32_<ITERATIONS>();
+    } else {
+        SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+    }
 }
 
 template <
@@ -349,6 +458,9 @@ void exp_init() {
     static_assert(scale == 0x3F800000, "Non-default scale not supported in Quasar exp");
     static_assert(CLAMP_NEGATIVE == true, "Non-default CLAMP_NEGATIVE not supported in Quasar exp");
     llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>();
+    if constexpr (EN_32BIT_DEST && !APPROXIMATION_MODE) {
+        _init_exp_fp32_();
+    }
 }
 
 #ifndef DISABLE_SFPLOADMACRO

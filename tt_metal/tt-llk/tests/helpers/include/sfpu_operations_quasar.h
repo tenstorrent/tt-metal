@@ -658,6 +658,14 @@ void init_unary_sfpu_operation_quasar()
     {
         init_dropout_quasar<APPROX>(kDropoutSeed);
     }
+    else if constexpr (OPERATION == SfpuType::exponential)
+    {
+        // calculate_exponential's fp32-accurate path reads coefficients that exp_init loads.
+        if constexpr (kComputeApiKernels && is_fp32_dest_acc_en && !APPROX)
+        {
+            _init_exp_fp32_();
+        }
+    }
     // rsub_scalar_int32 is stateless: its compute API init is SFPU_UNARY_INIT(unused).
 }
 
