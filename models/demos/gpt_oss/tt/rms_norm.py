@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import ttnn
 from torch import nn
 
-import ttnn
-from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.demos.gpt_oss.config import MeshConfig, ModeConfig
 from models.demos.gpt_oss.settings import flag
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.demos.gpt_oss.utils.general_utils import get_cache_file_name, get_default_num_links
 
 

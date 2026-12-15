@@ -28,7 +28,6 @@ import struct
 import time
 
 import torch
-
 import ttnn
 from loguru import logger
 

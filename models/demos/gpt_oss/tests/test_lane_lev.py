@@ -11,16 +11,14 @@
     pytest models/demos/gpt_oss/tests/test_lane_lev.py -s
 """
 
-import struct
 
-import numpy as np
 import pytest
 import torch
-
 import ttnn
-from models.demos.gpt_oss.tt.dflash.argmax import lev_qinv
-from models.demos.gpt_oss.tt.dflash.batched import _LaneSample
+
+from models.demos.gpt_oss.tests.test_lane_sample import mesh  # noqa: F401 (the fixture)
 from models.demos.gpt_oss.tests.test_lane_sample import (
+    EXP,
     PER_DEV,
     VOCAB,
     _bf16_key,
@@ -30,9 +28,9 @@ from models.demos.gpt_oss.tests.test_lane_sample import (
     _logits,
     _mix32,
     _rep,
-    mesh,  # noqa: F401 (the fixture)
-    EXP,
 )
+from models.demos.gpt_oss.tt.dflash.argmax import lev_qinv
+from models.demos.gpt_oss.tt.dflash.batched import _LaneSample
 
 ACC_SALT = 0x5BD1E995
 

@@ -12,7 +12,6 @@ o_proj stream reads rows straight from it)."""
 import struct
 
 import torch
-
 import ttnn
 
 from ..fused_decode.boundary import KERNEL_DIR

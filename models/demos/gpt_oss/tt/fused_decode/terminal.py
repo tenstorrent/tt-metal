@@ -25,12 +25,12 @@ the union of the per-core (or per-row) top-32s, and the merges and the greedy pi
 
 
 import torch
+import ttnn
 from loguru import logger
 
-import ttnn
-from models.demos.gpt_oss.tt.topo import hops as _hops
 from models.common.sampling.generator import SamplingGenerator
 from models.common.sampling.tt_sampling import TTSampling
+from models.demos.gpt_oss.tt.topo import hops as _hops
 
 from ..weight_source import dense_rounded_tag
 from .boundary import KERNEL_DIR

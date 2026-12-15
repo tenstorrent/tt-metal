@@ -13,9 +13,8 @@ trace, replayed once per round, after one eager compile pass (capture_traces).
 import time
 
 import torch
-from loguru import logger
-
 import ttnn
+from loguru import logger
 
 from .capture import TargetCapture
 
@@ -344,6 +343,7 @@ class DFlashRunner:
             # (diagnosis, once, before the real captures) the verify pass over its first n layers only: each layer's
             # programs hand over to the next consumer, so a prefix + the LM head is a valid sequence; T(n) per n
             import time as _t
+
             from loguru import logger
 
             self._layer_timed = True
@@ -351,6 +351,7 @@ class DFlashRunner:
             full = v.layers
             res = {}
             import os as _os
+
             import torch as _torch
 
             cases = []

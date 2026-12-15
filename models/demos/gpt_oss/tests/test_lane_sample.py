@@ -11,15 +11,13 @@
     pytest models/demos/gpt_oss/tests/test_lane_sample.py -s
 """
 
-import os
 import struct
 import time
 
-import numpy as np
 import pytest
 import torch
-
 import ttnn
+
 from models.demos.gpt_oss.tt.dflash.batched import _Argmax, _LaneSample
 
 PER_DEV, VOCAB = 50272, 201088

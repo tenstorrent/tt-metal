@@ -16,8 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 import ttnn
+
 import models.demos.gpt_oss.tt.dflash.batched as bm
 from models.demos.gpt_oss.tt.dflash.batched import BatchedDraft, _gu_joint
 

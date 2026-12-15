@@ -1,6 +1,9 @@
 """(diagnosis, DFLASH_OPPROF=1) per-op device time of resumed prefills: every ttnn op called while ACTIVE is
 synchronized before and after (outermost calls only); totals per (op, caller file:line). Logged every N prefills."""
-import os, sys, time, types
+import os
+import sys
+import time
+
 import ttnn
 
 ACTIVE = False

@@ -14,9 +14,8 @@ LEV_DRAFT merge, ACCEPT_JOINT in the two-user SAMPLE verify) on a 1 x 4 mesh, sy
 
 import pytest
 import torch
-
 import ttnn
-from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather, lev_qinv
+
 from models.demos.gpt_oss.tests.test_b1_lev import (
     LEVN,
     MASK,
@@ -31,6 +30,7 @@ from models.demos.gpt_oss.tests.test_b1_lev import (
     _topn,
 )
 from models.demos.gpt_oss.tests.test_lane_sample import _draw, mesh  # noqa: F401 (the fixture)
+from models.demos.gpt_oss.tt.dflash.argmax import LEV_DRAFT_SALT, ArgmaxGather, lev_qinv
 
 UW = 512  # LEV_USER_BYTES / 4
 REC = 4 + 3 * 68  # a 4-row user's stash record: header + 3 draft rows

@@ -15,15 +15,14 @@ Timing: 10 start (end) programs per trace, us per program (the ~5.5 us program f
 
 import os
 import random
-import struct
 import time
 from types import SimpleNamespace
 
 import pytest
 import torch
+import ttnn
 from loguru import logger
 
-import ttnn
 from models.demos.gpt_oss.demo.dflash_demo import parametrize_dflash_mesh
 from models.demos.gpt_oss.tt.dflash import devlook as dl
 

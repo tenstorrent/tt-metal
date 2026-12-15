@@ -21,10 +21,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
 import ttnn
+
 import models.demos.gpt_oss.tt.dflash.batched as bm
-from models.demos.gpt_oss.tt.dflash.batched import BatchedDFlashRunner as R, _Argmax
+from models.demos.gpt_oss.tt.dflash.batched import BatchedDFlashRunner as R
+from models.demos.gpt_oss.tt.dflash.batched import _Argmax
 
 PER_DEV, MASK, ITERS = 50272, 200018, 100
 CASES = [(4, 8), (8, 8), (16, 8), (32, 8), (8, 4)]  # (lane users, block rows): rows 32 .. 256

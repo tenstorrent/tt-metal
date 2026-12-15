@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 """(diagnosis, img_b1) DFLASH_B1_OPPROF=N: on the N-th traced batch-1 drafter round of the server, one EAGER round (draft,
 verify, context passes) with the device profiler on (TT_METAL_DEVICE_PROFILER=1, TT_METAL_PROFILER_MID_RUN_DUMP=1): every
 outermost ttnn op is followed by a device sync and a profiler read, so its programs' device kernel time (lowest chip) is
@@ -121,6 +124,7 @@ def run_look(r, tag, toks, pos):
     device-written next inputs: the caller restores the round's inputs after it."""
     import torch
     from ttnn.decorators import FastOperation
+
     from .draft import ROWS
 
     mesh = r.model.mesh_device

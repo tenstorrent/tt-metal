@@ -21,14 +21,10 @@ past the accepted length sit past every later drafter bound until accepted rows 
 verify built (DFLASH_B1_LOOK16 / DFLASH_B1_K15) the 16-row two-user verify is a view of it (its buffers, no new resident
 L1; DFLASH_B2_R8_OWN=1: its own buffers instead)."""
 
-import copy
 import os
 import time
 
-import os
-
 import torch
-
 import ttnn
 
 from .verify import FusedVerify
@@ -102,9 +98,7 @@ class TwoUserRunner:
         mesh = self.r.model.mesh_device
         if True:
             low0 = mesh.lowest_occupied_compute_l1_address()
-            from .deadspace import DeadSpace
-
-            from .deadspace import leftover
+            from .deadspace import DeadSpace, leftover
 
             self.dead = DeadSpace(mesh)
             before = self.dead.live()

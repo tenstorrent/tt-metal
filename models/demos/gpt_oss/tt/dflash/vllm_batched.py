@@ -30,7 +30,9 @@ cache each row's drafter page table points at (no data moves).
 import os as _gos
 
 if _gos.environ.get("DFLASH_GCLOG", "0") == "1":
-    import gc as _gc, time as _gt, sys as _gsys
+    import gc as _gc
+    import sys as _gsys
+    import time as _gt
 
     _gst = {}
 
@@ -48,8 +50,8 @@ if _gos.environ.get("DFLASH_GCLOG", "0") == "1":
 
     _gc.callbacks.append(_gcb)
 
-import os
 import json as _json_sh
+import os
 import time
 
 import torch
@@ -59,9 +61,9 @@ from loguru import logger
 from models.ttt_compat.tt.common import get_padded_prefill_len
 from models.ttt_compat.tt.generator_vllm import GptOssForCausalLM
 
-from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K, RetainedProposal, _gather_tap
-from . import pf_split as _pfs
 from . import devlook as _dl
+from . import pf_split as _pfs
+from .vllm import DRAFT_WINDOW, TAP_DEFER, GptOssDFlashForCausalLM, K, RetainedProposal, _gather_tap
 
 USERS = 32  # the runner's users per pass (8-row blocks, 256-row passes)
 # lanes: runners of 4 / 8 / 16 / 32 users (8-row blocks: 32- to 256-row passes) sharing the 32-user runner's drafter
@@ -352,7 +354,9 @@ COMPACT = os.environ.get("DFLASH_COMPACT", "1") == "1"  # batched rounds pack th
 def _start_sampler():
     """DFLASH_SAMPLER=DELAY,SECS: in-process stack sampler (py-spy cannot attach here). After DELAY s, sample all
     threads every 2 ms for SECS s; log inclusive/exclusive function counts per thread."""
-    import sys, threading, collections
+    import collections
+    import sys
+    import threading
 
     delay, secs = (float(x) for x in os.environ["DFLASH_SAMPLER"].split(","))
     me = [None]
@@ -400,7 +404,8 @@ def _start_sampler():
 
 def _install_timefn():
     """DFLASH_TIMEFN=mod:Class.meth,...: wrap host functions with cumulative timers; log totals every 30 s."""
-    import importlib, functools
+    import functools
+    import importlib
 
     acc, cnt = {}, {}
     last = [time.perf_counter()]
@@ -1138,6 +1143,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         """DFLASH_BLOCKBENCH=POS[,POS2..]: per (block, users) a fresh lane (the drafter shared), traced, its round timed
         (each round synchronized) at context position POS; logs DFLASH_BLOCKBENCH lines, then raises SystemExit."""
         import time as _t
+
         from .batched import BatchedDFlashRunner
 
         mesh = model.mesh_device
@@ -1147,7 +1153,6 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
         if cmp_:
             cases = [(8, 32), (4, 32)]
         res_ = {}
-        import itertools as _it
         from . import batched as _bmod
 
         abls_ = [x for x in os.environ.get("DFLASH_BLOCKBENCH_ABL", "").split(",")]  # e.g. ",ar,ba,moe,ar+ba"
@@ -2157,7 +2162,8 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
 
     def _collect_b2(self, pending):
         """{row: RetainedProposal} of a two-user round (its event already waited for)."""
-        from .two_user import R as R2, R8_ROWS
+        from .two_user import R8_ROWS
+        from .two_user import R as R2
 
         r8 = bool(pending.get("r8"))  # (DFLASH_B2_R8: [16 block tokens, 16 argmaxes], 8 rows per user)
         if r8:
@@ -3340,6 +3346,7 @@ class GptOssBatchedDFlashForCausalLM(GptOssDFlashForCausalLM):
                         # (DFLASH_SAMPLE_PSEED, measurement only) the stream from a hash of the prompt: the same
                         # request draws the same stream in every run, so A/B arms of an exact change write the same text
                         import zlib as _zl
+
                         import numpy as _npz
 
                         t_ = kwargs["tokens"][i_]

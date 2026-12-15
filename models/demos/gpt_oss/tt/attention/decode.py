@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
+
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..fused_decode.config import (

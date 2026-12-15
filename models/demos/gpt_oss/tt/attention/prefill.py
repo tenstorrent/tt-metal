@@ -3,9 +3,8 @@
 
 import os
 
-from loguru import logger
-
 import ttnn
+from loguru import logger
 
 from ..batched_prefill import fill_batch_idx
 from .config import PREFILL_PROJ_BF16_COMPUTE, AttentionConfig, ProgramConfig

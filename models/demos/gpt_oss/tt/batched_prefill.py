@@ -17,8 +17,8 @@ Every helper keeps each user's rows bit-identical to the batch-1 prefill of that
 """
 
 import torch
-
 import ttnn
+
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.ccl import get_num_links
 

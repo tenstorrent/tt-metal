@@ -24,8 +24,8 @@ import os
 from pathlib import Path
 
 import torch
-
 import ttnn
+
 from models.tt_transformers.tt.load_checkpoints import reverse_permute, reverse_permute_1d
 
 from ..fused_decode.boundary import PendingBoundary, flat_shape
@@ -141,6 +141,7 @@ class FusedDraft:
         self.vmap, _vd = None, draft.vd
         if os.environ.get("DFLASH_DRAFT_VOCAB"):
             import json as _json
+
             from .lm_head import pruned_lm_head
 
             _ids = _json.load(open(os.environ["DFLASH_DRAFT_VOCAB"]))[
@@ -153,8 +154,8 @@ class FusedDraft:
 
         self.rescore_k = 0
         if _os.environ.get("DFLASH_DRAFT_RESCORE", "0") == "1":
-            from .verify import LM_PRESCREEN
             from .lm_rescore import LMRescore
+            from .verify import LM_PRESCREEN
 
             self.rescore_k = LM_PRESCREEN
         lm_kw = dict(out_page_bytes=8 * self.rescore_k) if self.rescore_k else {}

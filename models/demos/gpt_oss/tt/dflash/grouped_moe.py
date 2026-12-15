@@ -27,7 +27,6 @@ per-slot compute); their weights are relaid at init so a unit's tiles are a few 
 """
 
 import torch
-
 import ttnn
 
 from ..fused_decode.boundary import KERNEL_DIR
