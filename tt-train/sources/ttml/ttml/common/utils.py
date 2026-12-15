@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os, random
+from collections.abc import Mapping
 from contextlib import contextmanager
 
 import numpy as np
@@ -26,12 +27,12 @@ def set_seed(seed: int = 42):
 
 
 def build_mesh(device_config) -> "ttml.Mesh":
-    """Construct a named mesh from ``device_config``; axis names follow the C++ ``(dp -> fsdp -> tp)`` order.
+    """Construct a named mesh from ``device_config``; axis names follow the C++ ``(dp -> fsdp -> cp -> tp)`` order.
 
     First enabled name claims axis 0, the next claims axis 1, etc. -- matching PyTorch FSDP2's HSDP
     convention (replicate/``dp`` outermost, shard/``fsdp`` inner) so ``ttml.fsdp.fully_shard`` and
     ``ttml.sync_gradients`` bind to the same physical axes the C++ trainer would. A line mesh
-    (<=1 dim > 1) needs exactly one of enable_ddp/enable_fsdp/enable_tp. HSDP+TP (a full 3D mesh)
+    (<=1 dim > 1) needs exactly one of enable_ddp/enable_fsdp/enable_cp/enable_tp. HSDP+TP (a full 3D mesh)
     is not supported by the dataloader batch sharding in the training scripts.
 
     ``device_config`` is a :class:`ttml.common.config.DeviceConfig` (accessed by duck typing -- it
@@ -42,12 +43,14 @@ def build_mesh(device_config) -> "ttml.Mesh":
     nontrivial = [i for i, s in enumerate(shape) if s > 1]
     is_line = len(nontrivial) <= 1
 
-    # Ordered (dp -> fsdp -> tp): maps mesh axis index -> parallelism name.
+    # Ordered (dp -> fsdp -> cp -> tp): maps mesh axis index -> parallelism name.
     enabled_names: list[str] = []
     if device_config.enable_ddp:
         enabled_names.append("dp")
     if device_config.enable_fsdp:
         enabled_names.append("fsdp")
+    if device_config.enable_cp:
+        enabled_names.append("cp")
     if device_config.enable_tp:
         enabled_names.append("tp")
 
@@ -59,7 +62,7 @@ def build_mesh(device_config) -> "ttml.Mesh":
     if is_line:
         if len(enabled_names) != 1:
             raise ValueError(
-                f"Line mesh {shape} requires exactly one of enable_ddp / enable_fsdp / enable_tp; "
+                f"Line mesh {shape} requires exactly one of enable_ddp / enable_fsdp / enable_cp / enable_tp; "
                 f"got enabled={enabled_names}"
             )
         active = nontrivial[0] if nontrivial else 0
@@ -68,7 +71,7 @@ def build_mesh(device_config) -> "ttml.Mesh":
         if len(enabled_names) != n:
             raise ValueError(
                 f"Mesh {shape} requires {n} parallelisms enabled "
-                f"(any subset of enable_ddp / enable_fsdp / enable_tp); got enabled={enabled_names}"
+                f"(any subset of enable_ddp / enable_fsdp / enable_cp / enable_tp); got enabled={enabled_names}"
             )
         for i, name in enumerate(enabled_names):
             axis_names[i] = name
@@ -167,13 +170,24 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
-def unpermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
+def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
     """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
-    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged."""
+    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
+
+    With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
+    and the other rows keep their place, for models whose RoPE turns only part of each head."""
     rows = w.shape[0]
     if rows % n_heads != 0:
         raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
     per_head = rows // n_heads
+    if rotary_dim is not None and rotary_dim != per_head:
+        if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
+            raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
+        tail = w.shape[1:]
+        heads = w.reshape(n_heads, per_head, *tail)
+        rotated = unpermute_proj_rows(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads)
+        out = np.concatenate([rotated.reshape(n_heads, rotary_dim, *tail), heads[:, rotary_dim:]], axis=1)
+        return out.reshape(w.shape)
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
     return w.reshape(n_heads, 2, per_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
@@ -193,14 +207,61 @@ def initialize_device(yaml_config: dict):
     ttml.autograd.AutoContext.get_instance().open_device(device_config.mesh_shape, device_config.device_ids)
 
 
+_PRECISION_DTYPE_NAMES = {ttnn.DataType.BFLOAT16: "bfloat16", ttnn.DataType.FLOAT32: "float32"}
+
+
+def _precision_block_as_yaml(precision):
+    """``precision`` with each ``ttnn.DataType`` value written as its YAML name, so ``ttnn.DataType.FLOAT32`` and
+    ``"float32"`` mean the same. ``None`` is no block. A block that is not a mapping, or a value that is neither a
+    string, ``None`` nor a bf16/fp32 ``ttnn.DataType``, raises ``TypeError``: converted to YAML it could read as
+    unset."""
+    if precision is None:
+        return None
+    if not isinstance(precision, Mapping):
+        raise TypeError(
+            f'precision must be a dict such as {{"master_dtype": "float32"}} or None, got '
+            f"{type(precision).__name__} {precision!r}"
+        )
+    converted = {}
+    for key, value in precision.items():
+        if isinstance(value, ttnn.DataType):
+            if value not in _PRECISION_DTYPE_NAMES:
+                raise TypeError(f"precision.{key} must be BFLOAT16 or FLOAT32, got {value}")
+            value = _PRECISION_DTYPE_NAMES[value]
+        elif value is not None and not isinstance(value, str):
+            raise TypeError(
+                f'precision.{key} must be "bfloat16", "float32" or a ttnn.DataType, got {type(value).__name__} {value!r}'
+            )
+        converted[key] = value
+    return converted
+
+
+def validate_precision(precision: dict | None) -> None:
+    """Check the YAML's ``training_config.precision`` block, given as a dict, without applying it: the errors
+    ``apply_precision`` would raise, with no model and no device needed. ``None`` means no block."""
+    ttml.core.validate_precision_config({"precision": _precision_block_as_yaml(precision)})
+
+
+def apply_precision(model, precision: dict | None) -> None:
+    """Apply the YAML's ``training_config.precision`` block, given as a dict, to *model*'s parameters with
+    ``ttml.core.apply_precision_config``, as ``create_optimizer`` does with the whole config. ``None`` means no block:
+    the parameters keep their dtype and no reduce dtype is stored, so a value stored earlier in the process is cleared.
+    Values are ``"bfloat16"``/``"float32"`` or the matching ``ttnn.DataType``. Call it once per run, after the model is
+    built and before weights load and the optimizer is created (see ``docs/MIXED_PRECISION.md``)."""
+    ttml.core.apply_precision_config({"precision": _precision_block_as_yaml(precision)}, model.parameters())
+
+
 def create_optimizer(model, yaml_config: dict):
     """Create an optimizer from the optimizer config YAML.
 
     Accepts either a top-level YAML config dict (with training_config.optimizer)
     or the optimizer dict directly (detected by the presence of a "type" key).
     Passes the dict straight to the C++ optimizer factory. With a top-level
-    config, training_config.precision.master_dtype first stores the model's
-    trainable parameters in that dtype, so the optimizer state follows it.
+    config, training_config.precision is applied first: master_dtype stores the
+    model's trainable parameters in that dtype, so the optimizer state follows
+    it, and reduce_dtype (none when unset) becomes the dtype the gradient syncs
+    sum in when a call passes none (ttml.sync_gradients, the FSDP backward hook,
+    C++ synchronize_gradients). An optimizer dict alone applies neither.
 
     Args:
         model: Model to optimize
@@ -216,32 +277,10 @@ def create_optimizer(model, yaml_config: dict):
         optimizer_cfg = tc.get("optimizer")
         if optimizer_cfg is None:
             raise ValueError("training_config must contain an 'optimizer' section")
-        # Under pipeline parallelism each stage's model holds only its own params (tok_emb only on the first stage,
-        # fc only on the last), so a param group can match nothing on some stages.
-        if _is_pipeline_parallel(yaml_config):
-            optimizer_cfg = {**optimizer_cfg, "allow_empty_param_groups": True}
         params = model.parameters()
-        ttml.core.apply_precision_config(tc, params)
+        ttml.core.apply_precision_config({**tc, "precision": _precision_block_as_yaml(tc.get("precision"))}, params)
         return ttml.optimizers.create_optimizer(optimizer_cfg, params)
     return ttml.optimizers.create_optimizer(optimizer_cfg, model.parameters())
-
-
-def _is_pipeline_parallel(yaml_config: dict) -> bool:
-    """Whether the full config enables pipeline parallelism."""
-    from .config import resolve_multihost_config
-
-    return resolve_multihost_config(yaml_config).pipeline_parallel_config is not None
-
-
-def validate_clip_grad_norm(model) -> None:
-    """clip_grad_norm computes a per-device norm with no cross-mesh reduction, so it is only correct
-    when every parameter is replicated. Reject sharded (FSDP/TP) params up front rather than silently
-    clipping by a wrong per-shard norm."""
-    if any(not ttml.Sharding.from_tensor(p).is_fully_replicated for p in model.parameters().values()):
-        raise ValueError(
-            "clip_grad_norm is not supported with sharded parameters (FSDP/TP): each device holds "
-            "only a shard, so the per-shard norm is wrong"
-        )
 
 
 def get_loss_over_devices(loss):
@@ -293,15 +332,22 @@ def scaled_dot_product_attention_auto(query, key, value, mask=None):
 
 
 def build_rope_params_from_config(config, head_dim: int) -> "ttml.ops.rope.RotaryEmbeddingParams":
-    """RoPE tables for a Llama or Qwen3 config."""
+    """RoPE tables for a model config: ``max_position_embeddings`` positions at ``rope_theta``, with the config's
+    ``rope_scaling`` and ``rotary_dim`` (the number of leading channels of each head that rotate) where it has them."""
     scaling = ttml.ops.rope.RopeScalingParams()
-    rs = config.rope_scaling
-    if rs.scaling_factor != 0.0 and rs.original_context_length != 0:
+    rs = getattr(config, "rope_scaling", None)
+    if rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0:
         scaling.scaling_factor = rs.scaling_factor
         scaling.high_freq_factor = rs.high_freq_factor
         scaling.low_freq_factor = rs.low_freq_factor
         scaling.original_context_length = rs.original_context_length
-    return ttml.ops.rope.build_rope_params(config.max_position_embeddings, head_dim, config.rope_theta, scaling)
+    return ttml.ops.rope.build_rope_params(
+        config.max_position_embeddings,
+        head_dim,
+        config.rope_theta,
+        scaling,
+        rotary_dim=getattr(config, "rotary_dim", None),
+    )
 
 
 def deallocate_tensors(tensors) -> None:

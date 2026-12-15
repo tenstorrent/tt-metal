@@ -27,13 +27,9 @@ SKIPPED_OPS = [
     "ttnn.moreh_adam",  # Moreh operation.
     "ttnn.moreh_adamw",  # Moreh operation.
     "ttnn.moreh_arange",  # Moreh operation.
-    "ttnn.moreh_bmm",  # Moreh operation.
     "ttnn.moreh_bmm_backward",  # Moreh operation.
     "ttnn.moreh_clip_grad_norm",  # Moreh operation.
-    "ttnn.moreh_cumsum",  # Moreh operation.
     "ttnn.moreh_cumsum_backward",  # Moreh operation.
-    "ttnn.moreh_dot",  # Moreh operation.
-    "ttnn.moreh_dot_backward",  # Moreh operation.
     "ttnn.moreh_fold",  # Moreh operation.
     "ttnn.moreh_full",  # Moreh operation.
     "ttnn.moreh_full_like",  # Moreh operation.
