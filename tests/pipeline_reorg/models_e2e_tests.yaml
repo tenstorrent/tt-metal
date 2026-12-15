@@ -1330,7 +1330,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1377,7 +1377,7 @@
   skus:
     bh_quietbox_2:
       timeout: 20
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
@@ -1394,7 +1394,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 50
-      tier: 2
+      tier: 3
       release_ready: false
   owner_id: U0ATR08RCQ0 # James Lee
   team: models

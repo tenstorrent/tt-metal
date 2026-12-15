@@ -18,6 +18,9 @@ on:
           - gemma-4-e4b
           - hunyuan-image-3.0
           - panoptic-deeplab
+          - sd35
+          - qwenimage
+          - motif
           - mochi
           - mnist-mlp
           - efficientdet-d0

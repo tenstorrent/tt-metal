@@ -101,10 +101,8 @@ it is classified differently on different systems.
 | Gemma-4-31B | WH LLMBox |
 | Stable Diffusion XL | WH N150, WH N300, BH P150 |
 | ViT | WH N150, WH N300 |
-| Motif-Image-6B | WH LLMBox |
 | Qwen3-TTS-1.7B | WH N150, BH P150 |
 | Qwen3-TTS-0.6B | WH N150, BH P150 |
-| Stable Diffusion 3.5 Large | WH LLMBox |
 ## Tier 3 Models
 | Model | Systems |
 |-------|---------|
@@ -114,6 +112,9 @@ it is classified differently on different systems.
 | BEVFormer | BH P150 |
 | Mochi-1-preview | WH LLMBox, WH Galaxy |
 | HunyuanImage-3.0 | BH QuietBox 2 |
+| Stable Diffusion 3.5 Large | WH LLMBox |
+| Motif-Image-6B | WH LLMBox |
+| Qwen-Image | BH QuietBox 2 |
 | XTTS-v2 | BH P150 |
 | MNIST MLP classifier | WH N150 |
 | EfficientDet-D0 | WH N150 |

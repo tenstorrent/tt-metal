@@ -1746,7 +1746,7 @@
   skus:
     wh_llmbox:
       timeout: 12
-      tier: 2
+      tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1788,7 +1788,7 @@
     bh_quietbox_2:
       # 38 min on job 122853963781 (10-28), with one edit case per checkpoint.
       timeout: 55
-      tier: 2
+      tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
@@ -1805,7 +1805,7 @@
   skus:
     wh_llmbox:
       timeout: 25
-      tier: 2
+      tier: 3
   owner_id: U0ATR08RCQ0 # James Lee
   team: models
   budget_type: unit
