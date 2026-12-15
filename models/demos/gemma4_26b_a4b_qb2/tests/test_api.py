@@ -80,7 +80,8 @@ def test_seeded_page_growth_and_slot_reordering(gemma_server_url):
         assert a["choices"][0]["text"] == b["choices"][0]["text"]
 
 
-def test_mixed_sampling_parameters_are_request_local(gemma_server_url):
+@pytest.mark.parametrize("route", ["device", "host", "mixed"])
+def test_mixed_sampling_parameters_are_request_local(gemma_server_url, route):
     parameters = [
         {"temperature": 0},
         {"temperature": 2.0, "top_k": 32},
@@ -93,10 +94,24 @@ def test_mixed_sampling_parameters_are_request_local(gemma_server_url):
         {"temperature": 0.5, "repetition_penalty": 1.5, "presence_penalty": 1.0, "frequency_penalty": 1.0},
         {"temperature": 1.0, "top_p": 0.5},
     ]
-    requests = [{"prompt": f"Count from {i}: ", "seed": 42 + i, "max_tokens": 5, **p} for i, p in enumerate(parameters)]
-    first = completions(gemma_server_url, requests)
-    second = completions(gemma_server_url, list(reversed(requests)))[::-1]
-    assert [r["choices"][0]["text"] for r in first] == [r["choices"][0]["text"] for r in second]
+    # Penalties force CPU sampling for the whole forward. Reordering can
+    # change which requests share a prefill. The CPU and TTNN use different
+    # random streams, so compare stochastic draws on a fixed sampler.
+    requests = []
+    for i, params in enumerate(parameters):
+        has_penalty = any(key.endswith("_penalty") for key in params)
+        if route == "device" and has_penalty:
+            continue
+        if route == "mixed" and not has_penalty and params["temperature"] != 0 and params.get("top_k") != 1:
+            continue
+        requests.append({"prompt": f"Count from {i}: ", "seed": 42 + i, "max_tokens": 5, **params})
+
+    # On QB2 requesting logprobs pins even a single-row prefill to the CPU.
+    first = completions(gemma_server_url, requests, token_ids=route == "host")
+    second = completions(gemma_server_url, list(reversed(requests)), token_ids=route == "host")[::-1]
+    for a, b in zip(first, second, strict=True):
+        assert a["usage"]["completion_tokens"] == b["usage"]["completion_tokens"] == 5
+        assert a["choices"][0]["text"] == b["choices"][0]["text"]
 
 
 def test_allowed_token_ids(gemma_server_url):
