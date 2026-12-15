@@ -113,4 +113,9 @@ std::string channel_name(const LogicalChannel& channel);
 // in from the router's own side.
 bool is_relay_sender(const LogicalGraph& graph, const LogicalChannel& channel);
 
+// A plane-owning perimeter router's receive relay (scenario 4): its VC0 receiver, otherwise idle on a perimeter router
+// (its peer sends only into VC2), taking what a same-side aux router receives. Its packets are VC2 arrivals: it lands
+// and forwards them like the router's VC2 receiver.
+bool is_receive_relay(const LogicalGraph& graph, const LogicalChannel& channel);
+
 }  // namespace tt::tt_fabric::graph

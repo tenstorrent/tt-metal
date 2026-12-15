@@ -25,7 +25,7 @@ fixed set of hosts can be wired/mapped in more than one way.
 The topology solver already knows how to enumerate these
 (`solve_topology_mapping_n` / `solve_topology_mapping_all` /
 `TopologyMappingEnumerationSession` in
-`tt_metal/api/tt-metalium/experimental/fabric/topology_solver.hpp`), but
+`tt_metal/fabric/topology_solver.hpp`), but
 `generate_rank_bindings` only consumes the single `TopologyMappingResult`
 returned by `map_multi_mesh_to_physical`.
 
