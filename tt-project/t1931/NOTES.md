@@ -129,3 +129,28 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
   `rows.jsonl` into `rows-two.jsonl`; commits them; exits 3 so the task wakes. On the wake read `collect-two.txt`
   first (if it is missing or its ssh failed, run the read lines of "Job two" by hand).
 - Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).
+
+## Run 7647 (04:11 PST 12-15): a watcher for the route windows (the coordinator's update of 04:10 PST)
+- Route still down at 04:15 PST (the loopback forward refuses the connection).
+- Watcher: `tt-project/t1931/watch1931.sh`, detached as t1931-watch of run 7647 at 04:17 PST (pid 1307607; log and
+  rc in tt-project/state/runs/7647/; the rc path is also in `tt-project/t1931/watch.rcpath`). One ssh try about every
+  60 s (BatchMode, ConnectTimeout 8, one connection at a time), until 14:16 PST. In a window: one connection runs
+  fetch-two/remote.sh on the box (cmp1931.py for off-on, off-off2 and on-off2 into $O/cmp-*.txt, a short excerpt of
+  each arm's own log into $O/excerpt-*.txt, then sha256 and size of each file); then one connection a file:
+  `tail -c +N` onto fetch-two/<name>.part (a cut file is kept and continued), sha256 against the box, renamed when
+  whole. Then the kit's collect (the box-hours row), DONE, tp-commit. Written on the box: only those cmp and
+  excerpt files, in our own folder t1931/out/two.
+- Files arrive in `tt-project/t1931/fetch-two/`: DONE (last), manifest.txt (rc file, broker status, ls of the out
+  dir), rc-two.txt, job.log, rows.jsonl, cmp-*.txt, excerpt-*.txt, points-*.jsonl. GAVE-UP: the end time was reached.
+- Wait: `bash tt-project/t1931/wait1931.sh` (no ssh; 0 with DONE or when the watcher ended without it; 1 while it tries).
+- Next step on the wake: `bash tt-project/t1931/read1931.sh` (one screen: job code, log, the stage rows of each arm,
+  equal rows of each pair and the first that differs). Then judge: job code (7 = an arm not started or stopped
+  itself: one more job, only on a route that holds; say so in a ROWS note with times, send nothing into a window of
+  minutes); `handoff.*` and `upscale.*` rows there; (a) enc.audio.* and enc.out.* equal off against on; (b) the first
+  row that differs; off against off2 = run to run. Then the ROWS note, the reply to 2e9756c7506b4bea (under 900
+  characters, ends [Authored by AI]) and result.json done with `message` = the chat answer.
+- If the watcher ended without DONE: read its log, start it again the same way and write the new rc path into
+  watch.rcpath. If the collect did not run (broker/two.job still there): step 1 of collect.sh, or
+  `bin/fasth3-box-hours add yyz2-d30u08 1931 <seconds> <what>`.
+- Dry run of the watcher against a local folder (WATCH1931_TEST=1 WATCH1931_T=<fake box> WATCH1931_F=<folder>):
+  the resume from a cut file and the changed-file path both pass. read1931.sh tried on a made-up folder.
