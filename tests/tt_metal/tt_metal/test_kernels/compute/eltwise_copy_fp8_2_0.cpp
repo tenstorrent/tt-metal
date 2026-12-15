@@ -31,7 +31,7 @@ void kernel_main() {
     using OutOp = experimental::LLKOperand<static_cast<DataFormat>(out_desc.format), out_desc.shape>;
 
     compute_kernel_hw_startup(InOp(in_cb.read_address()), OutOp(out_cb.write_address()));
-    // fp8 input: fully id-free. The 2.0 copy_init now programs the format-driven Src zero-substitution flag
+    // fp8 input: fully id-free. The 2.0 copy_src_to_dest_init now programs the format-driven Src zero-substitution flag
     // (flush fp8, preserve otherwise), matching legacy copy_init, so no legacy CB-id init is needed.
     experimental::copy_src_to_dest_init(InOp(in_cb.read_address()));
 

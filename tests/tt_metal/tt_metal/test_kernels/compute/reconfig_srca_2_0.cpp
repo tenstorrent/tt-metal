@@ -6,7 +6,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/tile_move_copy.h"                   // legacy copy_tile OP (the copy-into-DST op stays CB-id)
-#include "api/compute/experimental/2_0/tile_move_copy.h"  // id-free copy_init
+#include "api/compute/experimental/2_0/tile_move_copy.h"  // id-free copy_src_to_dest_init
 #include "api/compute/experimental/2_0/reconfig_data_format.h"
 #include "api/dataflow/circular_buffer.h"
 #include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"

@@ -10,10 +10,10 @@
 #include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"
 #include "api/dataflow/circular_buffer.h"
 
-// Id-free (2.0) transpose kernel: per tile, unpack+transpose c_0 directly into DST (via
+// Id-free (2.0) transpose kernel: per tile, unpack+transpose c_0 into SrcA, then an FPU copy into DST (via
 // experimental::transpose_src_to_dest_init / _tile), pack -> c_16. IDENTICAL to
 // transpose_legacy.cpp except the transpose init/op calls take an LLKOperand instead of a CB id. pack_tile
-// stays the legacy CB-id API so the differential isolates transpose_init/transpose_tile. Output must be
+// stays the legacy CB-id API so the differential isolates transpose_src_to_dest_init / _tile. Output must be
 // bit-for-bit identical to the legacy kernel.
 void kernel_main() {
     std::uint32_t per_core_tile_cnt = get_compile_time_arg_val(0);

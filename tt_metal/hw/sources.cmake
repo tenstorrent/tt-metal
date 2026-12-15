@@ -145,6 +145,7 @@ set(HW_JIT_API_HEADERS
     inc/api/compute/experimental/2_0/tilize.h
     inc/api/compute/experimental/2_0/transpose.h
     inc/api/compute/experimental/2_0/internal/llk_descriptor.h
+    inc/api/compute/experimental/2_0/internal/op_hooks.h
     inc/api/compute/experimental/add_rsqrt.h
     inc/api/compute/experimental/bcast_dest_reuse.h
     inc/api/compute/experimental/block_max8.h

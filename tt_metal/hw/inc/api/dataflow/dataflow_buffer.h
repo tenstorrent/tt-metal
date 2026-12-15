@@ -443,6 +443,7 @@ public:
             // A stride of several multi-tile entries is not one tile step: only contiguous rings may hold more.
             ASSERT(tiles_per_entry == 1 || dfb.stride_size_tiles == 1);
             tile_idx *= tiles_per_entry;
+            ASSERT(tile_idx <= 0xFFFF);  // LLKOperand::entry_idx is 16 bits
         }
         return Operand{dfb.tc_slots[0].base_addr, tile_idx, dfb.stride_size_tiles};
     }

@@ -29,9 +29,13 @@ void kernel_main() {
     uint32_t dram_page_stride = get_arg(args::dram_page_stride);
 
 #ifdef PAGES_PER_CALL
-    // Any DFB pattern: thread t's call j moves PAGES_PER_CALL entries (a BLOCKED side moves a whole block per
+    // Any DFB pattern (Quasar): thread t's call j moves PAGES_PER_CALL entries (a BLOCKED side moves a whole block per
     // call, a STRIDED side one entry) to/from DRAM pages (j * threads + t) * PAGES_PER_CALL onward.
     constexpr uint32_t ublock_size_tiles = PAGES_PER_CALL;
+#ifndef ARCH_QUASAR
+    // Off Quasar each call moves one entry's bytes (ublock_size_bytes), so a multi-entry call is not wired.
+    static_assert(PAGES_PER_CALL == 1, "PAGES_PER_CALL > 1 is Quasar-only");
+#endif
 #else
     constexpr uint32_t ublock_size_tiles = 1;
 #endif

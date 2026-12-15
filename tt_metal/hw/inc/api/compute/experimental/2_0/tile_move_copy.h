@@ -19,18 +19,18 @@ namespace experimental {
 namespace detail {
 
 // The caller picks the path: Src (unpack to SrcA, then an FPU datacopy into Dest) or direct (unpack straight into
-// Dest). Legality per path, from llk_2_0: SrcA takes the 16-bit float formats only; the unpack-to-dest path is wired
+// Dest). Legality per path, from llk_2_0: SrcA takes Float16_b only; the unpack-to-dest path is wired
 // for Float32 at a 32-bit Dest (all 32 bits land in Dest).
 template <bool direct, DataFormat Format>
 constexpr void copy_check() {
     static_assert(
         direct || llk_2_0::is_supported_format(Format),
-        "copy_src_to_dest (Quasar 2.0): SrcA takes only Float16_b / Float16. For Float32 at a 32-bit Dest use "
+        "copy_src_to_dest (Quasar 2.0): SrcA takes only Float16_b. For Float32 at a 32-bit Dest use "
         "copy_direct_to_dest_*.");
     static_assert(
         !direct || (DST_ACCUM_MODE && Format == DataFormat::Float32),
         "copy_direct_to_dest (Quasar 2.0): unpack-to-dest takes only Float32 at a 32-bit Dest (DST_ACCUM_MODE). For "
-        "Float16_b / Float16 use copy_src_to_dest_*.");
+        "Float16_b use copy_src_to_dest_*.");
 }
 
 template <bool direct, bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
@@ -79,13 +79,13 @@ inline void copy_tiles(LLKOperand<Format, Shape> src, std::uint32_t start_itile,
  * Id-free copy init, Quasar, Src path: unpack to SrcA, then an FPU datacopy into Dest. Unpack TRISC programs an Unp0
  * buffer descriptor at src's base and the unpack-to-SrcA MOP; math TRISC programs the SrcA -> Dest datacopy.
  * src's base is the DFB ring base, so one init serves every front() of the ring. Re-init when another op ran in
- * between (Quasar rule). No uninit. Float16_b / Float16 at either Dest width (static_assert); for Float32 use
+ * between (Quasar rule). No uninit. Float16_b at either Dest width (static_assert); for Float32 use
  * copy_direct_to_dest_init.
  *
  * | Param Type | Name                | Description                                  | Type                   | Valid Range        | Required |
  * |------------|---------------------|----------------------------------------------|------------------------|--------------------|----------|
  * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                    | bool                   | DST_ACCUM_MODE     | False    |
- * | Template   | Format / Shape      | Source L1 format + geometry (deduced)        | DataFormat/TensorShape | Float16_b, Float16 | True     |
+ * | Template   | Format / Shape      | Source L1 format + geometry (deduced)        | DataFormat/TensorShape | Float16_b          | True     |
  * | Function   | src                 | Source operand (e.g. DataflowBuffer::front)  | LLKOperand             | N/A                | True     |
  */
 // clang-format on
@@ -98,7 +98,7 @@ inline void copy_src_to_dest_init(LLKOperand<Format, Shape> src) {
 /**
  * Id-free copy init, Quasar, direct path: the unpacker writes straight into Dest (UNP_DEST MOP), all 32 bits; no math
  * side. Float32 at a 32-bit Dest only (static_assert); full 32x32 tiles only. Re-init when another op ran in between
- * (Quasar rule). No uninit. For Float16_b / Float16 use copy_src_to_dest_init.
+ * (Quasar rule). No uninit. For Float16_b use copy_src_to_dest_init.
  *
  * | Param Type | Name                | Description                                  | Type                   | Valid Range              | Required |
  * |------------|---------------------|----------------------------------------------|------------------------|--------------------------|----------|
@@ -121,7 +121,7 @@ inline void copy_direct_to_dest_init(LLKOperand<Format, Shape> src) {
  * | Param Type | Name                | Description                                 | Type                   | Valid Range            | Required |
  * |------------|---------------------|---------------------------------------------|------------------------|------------------------|----------|
  * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                   | bool                   | DST_ACCUM_MODE         | False    |
- * | Template   | Format / Shape      | Source L1 format + geometry (deduced)       | DataFormat/TensorShape | Float16_b, Float16     | True     |
+ * | Template   | Format / Shape      | Source L1 format + geometry (deduced)       | DataFormat/TensorShape | Float16_b              | True     |
  * | Function   | src                 | Source operand (its base = the init's)      | LLKOperand             | N/A                    | True     |
  * | Function   | itile               | Source tile index within src                | uint32_t               | N/A                    | True     |
  * | Function   | idst                | Dest tile index                             | uint32_t               | < Dest tiles / section | True     |
@@ -162,7 +162,7 @@ inline void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_
  * |------------|---------------------|-------------------------------------------|------------|---------------------------------|----------|
  * | Template   | ct_dim / rt_dim     | Block columns / rows (tiles)              | uint32_t   | ct_dim * rt_dim <= section size | True     |
  * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                 | bool       | DST_ACCUM_MODE                  | False    |
- * | Function   | src                 | Source operand                            | LLKOperand | Float16_b, Float16              | True     |
+ * | Function   | src                 | Source operand                            | LLKOperand | Float16_b                       | True     |
  * | Function   | start_itile         | First source tile within src              | uint32_t   | N/A                             | True     |
  * | Function   | start_idst          | First Dest tile                           | uint32_t   | N/A                             | False    |
  */

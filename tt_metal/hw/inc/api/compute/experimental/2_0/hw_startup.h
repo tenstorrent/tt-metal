@@ -7,6 +7,7 @@
 #ifdef ARCH_QUASAR
 
 #include "api/compute/common.h"                        // ALWI, UNPACK/MATH/PACK, DST_ACCUM_MODE
+#include "api/compute/src_order.h"                     // SrcOrder
 #include "api/compute/experimental/2_0/llk_operand.h"  // LLKOperand
 #include "experimental/2_0/llk_2_0.h"                  // id-free Quasar LLK API
 
@@ -16,21 +17,25 @@ namespace ckernel {
 /**
  * Id-free (2.0) two-input hardware startup, Quasar. Call exactly once, at the top of the kernel, on every thread.
  * Programs the kernel-wide state (Dest 16/32-bit mode, ALU formats, packer input format) and the SrcA/SrcB formats,
- * then sets up the legacy Dest sync (tile_regs_acquire / commit / wait / release). Buffer descriptors are not programmed here: every op init programs its own, so each op's init must still run before the op. The operands'
- * runtime addresses are unused.
+ * then sets up the legacy Dest sync (tile_regs_acquire / commit / wait / release) and, when the kernel binds one, seeds
+ * the compute semaphore (Value 0, Max = its capacity). Buffer descriptors are not programmed here: every op init
+ * programs its own, so each op's init must still run before the op. The operands' runtime addresses are unused.
+ * src_order selects how (in0, in1) map onto SrcA/SrcB (SrcOrder::Reverse for matmul: in0 -> SrcB, in1 -> SrcA).
  *
- * Float16_b / Float16 operands, and Float32 at a 32-bit Dest (copy via unpack-to-dest, pack): register format ==
- * L1 format. Each op's init still checks its own operands (FPU ops take 16-bit formats only).
+ * Float16_b operands, and Float32 at a 32-bit Dest (copy via unpack-to-dest, pack): register format == L1 format.
+ * Float16 is not supported. Each op's init still checks its own operands (FPU ops take Float16_b only).
  *
  * | Param Type | Name                | Description                                    | Type                   | Valid Range        | Required |
  * |------------|---------------------|------------------------------------------------|------------------------|--------------------|----------|
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                      | bool                   |                    | False    |
- * | Template   | FA/SA, FB/SB, FO/SO | in0 / in1 / out L1 format + geometry (deduced) | DataFormat/TensorShape | Float16_b, Float16, Float32 (32-bit Dest) | True     |
- * | Function   | in0 / in1           | Input operands (in0 -> SrcA, in1 -> SrcB)      | LLKOperand             | N/A                | True     |
+ * | Template   | src_order           | (in0,in1) -> SrcA/SrcB mapping (Reverse=matmul)| SrcOrder               | Regular, Reverse   | False    |
+ * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                      | bool                   | DST_ACCUM_MODE     | False    |
+ * | Template   | FA/SA, FB/SB, FO/SO | in0 / in1 / out L1 format + geometry (deduced) | DataFormat/TensorShape | Float16_b, Float32 (32-bit Dest) | True     |
+ * | Function   | in0 / in1           | Input operands (natural order)                 | LLKOperand             | N/A                | True     |
  * | Function   | out                 | Output operand                                 | LLKOperand             | N/A                | True     |
  */
 // clang-format on
 template <
+    SrcOrder src_order = SrcOrder::Regular,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat FA,
     TensorShape SA,
@@ -46,20 +51,24 @@ ALWI void compute_kernel_hw_startup(
         llk_2_0::is_supported_format(FA, is_fp32_dest_acc_en) &&
             llk_2_0::is_supported_format(FB, is_fp32_dest_acc_en) &&
             llk_2_0::is_supported_format(FO, is_fp32_dest_acc_en),
-        "compute_kernel_hw_startup (Quasar 2.0): only Float16_b / Float16 operands, or Float32 at a 32-bit Dest.");
+        "compute_kernel_hw_startup (Quasar 2.0): only Float16_b operands, or Float32 at a 32-bit Dest.");
     static_assert(
         experimental::is_legal_tile_shape(SA) && experimental::is_legal_tile_shape(SB) &&
             experimental::is_legal_tile_shape(SO),
         "compute_kernel_hw_startup: illegal tile shape.");
     static_assert(is_fp32_dest_acc_en == DST_ACCUM_MODE, "compute_kernel_hw_startup: Dest mode is DST_ACCUM_MODE");
-    UNPACK((llk_2_0::unpack_hw_configure<
-            experimental::LLKOperand<FA, SA>::descriptor,
-            experimental::LLKOperand<FB, SB>::descriptor>()));
-    MATH((llk_2_0::math_hw_configure<
-          experimental::LLKOperand<FA, SA>::descriptor,
-          experimental::LLKOperand<FB, SB>::descriptor,
-          is_fp32_dest_acc_en>()));
+    constexpr bool reverse = (src_order == SrcOrder::Reverse);
+    [[maybe_unused]] constexpr experimental::LLKMemDescriptor SRCA =
+        reverse ? experimental::LLKOperand<FB, SB>::descriptor : experimental::LLKOperand<FA, SA>::descriptor;
+    [[maybe_unused]] constexpr experimental::LLKMemDescriptor SRCB =
+        reverse ? experimental::LLKOperand<FA, SA>::descriptor : experimental::LLKOperand<FB, SB>::descriptor;
+    UNPACK((llk_2_0::unpack_hw_configure<SRCA, SRCB>()));
+    MATH((llk_2_0::math_hw_configure<SRCA, SRCB, is_fp32_dest_acc_en>()));
     PACK((llk_2_0::pack_hw_configure<experimental::LLKOperand<FO, SO>::descriptor, is_fp32_dest_acc_en>()));
+#ifdef COMPUTE_SEMAPHORE_MAX
+    // Seed the compute semaphore (host-baked only when the kernel binds one), as the legacy Quasar startup does.
+    PACK((ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK_L1, 0, COMPUTE_SEMAPHORE_MAX)));
+#endif
 }
 
 // clang-format off
@@ -68,15 +77,22 @@ ALWI void compute_kernel_hw_startup(
  *
  * | Param Type | Name                | Description                             | Type                   | Valid Range        | Required |
  * |------------|---------------------|-----------------------------------------|------------------------|--------------------|----------|
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode               | bool                   |                    | False    |
- * | Template   | F/S, FO/SO          | in / out L1 format + geometry (deduced) | DataFormat/TensorShape | Float16_b, Float16, Float32 (32-bit Dest) | True     |
+ * | Template   | src_order           | (in,in) -> SrcA/SrcB mapping            | SrcOrder               | Regular, Reverse   | False    |
+ * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode               | bool                   | DST_ACCUM_MODE     | False    |
+ * | Template   | F/S, FO/SO          | in / out L1 format + geometry (deduced) | DataFormat/TensorShape | Float16_b, Float32 (32-bit Dest) | True     |
  * | Function   | in                  | The single input operand                | LLKOperand             | N/A                | True     |
  * | Function   | out                 | Output operand                          | LLKOperand             | N/A                | True     |
  */
 // clang-format on
-template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat F, TensorShape S, DataFormat FO, TensorShape SO>
+template <
+    SrcOrder src_order = SrcOrder::Regular,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    DataFormat F,
+    TensorShape S,
+    DataFormat FO,
+    TensorShape SO>
 ALWI void compute_kernel_hw_startup(experimental::LLKOperand<F, S> in, experimental::LLKOperand<FO, SO> out) {
-    compute_kernel_hw_startup<is_fp32_dest_acc_en>(in, in, out);
+    compute_kernel_hw_startup<src_order, is_fp32_dest_acc_en>(in, in, out);
 }
 
 }  // namespace ckernel

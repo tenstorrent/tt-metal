@@ -4,7 +4,7 @@
 
 #pragma once
 
-// Id-free (2.0) Quasar LLK API: copy (FPU datacopy and unpack-to-dest), eltwise binary, matmul, pack.
+// Id-free (2.0) Quasar LLK API: copy (FPU datacopy and unpack-to-dest) and pack.
 // New functions only -- the legacy DFB-id LLK API (llk_*_api.h) is untouched. Every function takes the operand's
 // LLKMemDescriptor (L1 format + tile shape) as an NTTP and, where the op reads/writes L1, a buffer-descriptor base
 // (16B units) at init and L1 tile indices relative to it at execute. No DFB id, no host format tables.
@@ -16,8 +16,9 @@
 // Execute functions and the once-per-kernel hw_configure setups (24-52 B) are plain inline.
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so the compute layer
-// restricts 2.0 operands to 16-bit float formats, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and
-// pack, at a 32-bit Dest. With a 32-bit Dest the packer reads Float32.
+// restricts 2.0 operands to Float16_b, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and pack, at a
+// 32-bit Dest. With a 32-bit Dest the packer reads Float32. Float16 is not supported: with one 16-bit float format, a
+// 16-bit Dest always holds the output format the packer reads.
 
 #include <cstdint>
 
@@ -47,8 +48,8 @@ namespace llk_2_0 {
 
 using ckernel::experimental::LLKMemDescriptor;
 
-// Register format == L1 format holds for the 16-bit float formats only (see the header comment).
-constexpr bool is_supported_format(DataFormat f) { return f == DataFormat::Float16_b || f == DataFormat::Float16; }
+// Register format == L1 format holds for Float16_b only (see the header comment).
+constexpr bool is_supported_format(DataFormat f) { return f == DataFormat::Float16_b; }
 
 // Copy (unpack-to-dest) and pack operands also take Float32 at a 32-bit Dest: it never enters SrcA/SrcB.
 constexpr bool is_supported_format(DataFormat f, bool en_32bit_dest) {
@@ -99,7 +100,13 @@ LLK_2_0_NOINLINE void unpack_A_init(const std::uint32_t bd_base) {
     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(D.shape, bd_base, static_cast<std::uint32_t>(D.format));
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_UNP0;
     _llk_unpack_configure_unary_<p_unpacr::UNP_A>(D.format);
-    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*TRANSPOSE_EN*/, EN_32BIT_DEST>(bfd, D.shape, 1);
+    if constexpr (EN_32BIT_DEST) {
+        // At a 32-bit Dest this MOP retags SrcB through unpacker 1, which may still hold a Float32 operand's format
+        // (e.g. from hw_startup); SrcB does not take Float32, so set it to this operand's format (as legacy does).
+        _llk_unpack_configure_unary_<p_unpacr::UNP_B>(D.format);
+    }
+    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*TRANSPOSE_EN*/, EN_32BIT_DEST>(
+        bfd, D.shape, 1 /*num_tiles*/);
 }
 
 /**
@@ -203,8 +210,7 @@ LLK_2_0_NOINLINE void pack_init(const std::uint32_t bd_base) {
     constexpr std::uint8_t bfd = ckernel::trisc::BFD_ID_PACK0;
     _llk_pack_hw_configure_<p_pacr::PACK0, EN_32BIT_DEST>(
         pack_src_format<D, EN_32BIT_DEST>(), RELU ? ckernel::ReluConfig::zero() : ckernel::ReluConfig::none());
-    _llk_pack_set_l1_acc_<p_pacr::PACK0>(false);
-    _llk_pack_init_(bfd, D.shape, 1);
+    _llk_pack_init_(bfd, D.shape, 1 /*num_tiles*/);  // _llk_pack_hw_configure_ turned L1 accumulation off
 }
 
 /** @brief Pack Dest tile `dst_index` to L1 tile `l1_tile` (relative to the init's base `bd_base`). */

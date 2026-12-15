@@ -18,29 +18,37 @@ namespace experimental {
 // Packer ReLU applied by pack_init's packer config: None, or Zero (max(x, 0)).
 enum class Relu : std::uint8_t { None, Zero };
 
+namespace detail {
+// Output operand checks shared by pack_init / pack_tile / pack_block.
+template <bool is_fp32_dest_acc_en, DataFormat Format, TensorShape Shape>
+constexpr void pack_check() {
+    static_assert(
+        llk_2_0::is_supported_format(Format, is_fp32_dest_acc_en),
+        "pack (Quasar 2.0): only Float16_b, or Float32 at a 32-bit Dest.");
+    static_assert(is_legal_tile_shape(Shape), "pack: illegal output tile shape.");
+    static_assert(is_fp32_dest_acc_en == DST_ACCUM_MODE, "pack: Dest mode is kernel-wide (DST_ACCUM_MODE)");
+}
+}  // namespace detail
+
 // clang-format off
 /**
- * Id-free pack init, Quasar. Pack TRISC programs a Pack0 buffer descriptor at out's base, the packer input format
- * (Float32 with a 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is the DFB ring base, so one init serves every back() of the ring. Re-init when another
- * op ran in between (Quasar rule). No uninit. Only 16-bit float operands (Float16_b, Float16).
- * Pack buffer descriptors: the pack TRISC owns 8 (ids 16..23), re-allocated round robin by each pack_init; an op
- * only ever executes on the descriptor its own init programmed, so a kernel may call pack_init any number of times.
+ * Id-free pack init, Quasar. Pack TRISC programs the Pack0 buffer descriptor at out's base, the packer input format
+ * (Float32 with a 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is
+ * the DFB ring base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule)
+ * and before packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the
+ * output base. No uninit. Float16_b, or Float32 at a 32-bit Dest.
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
  * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                         | bool        | DST_ACCUM_MODE     | False    |
  * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero         | False    |
- * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Float16_b, Float16, Float32 (32-bit Dest) | True |
+ * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Float16_b, Float32 (32-bit Dest) | True |
  * | Function   | out                 | Output operand (e.g. DataflowBuffer::back)        | LLKOperand  | N/A                | True     |
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, Relu relu = Relu::None, DataFormat Format, TensorShape Shape>
 inline void pack_init(LLKOperand<Format, Shape> out) {
-    static_assert(
-        llk_2_0::is_supported_format(Format, is_fp32_dest_acc_en),
-        "pack_init (Quasar 2.0): only Float16_b / Float16, or Float32 at a 32-bit Dest.");
-    static_assert(is_legal_tile_shape(Shape), "pack_init: illegal output tile shape.");
-    static_assert(is_fp32_dest_acc_en == DST_ACCUM_MODE, "pack_init: Dest mode is kernel-wide (DST_ACCUM_MODE)");
+    detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
     constexpr bool relu_zero = relu == Relu::Zero;
     PACK((llk_2_0::pack_init<LLKOperand<Format, Shape>::descriptor, is_fp32_dest_acc_en, relu_zero>(out.l1_address)));
 }
@@ -61,7 +69,7 @@ inline void pack_init(LLKOperand<Format, Shape> out) {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE, DataFormat Format, TensorShape Shape>
 inline void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uint32_t ifrom_dst) {
-    static_assert(is_fp32_dest_acc_en == DST_ACCUM_MODE, "pack_tile: Dest mode is kernel-wide (DST_ACCUM_MODE)");
+    detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
     PACK((llk_2_0::pack<LLKOperand<Format, Shape>::descriptor>(out.l1_address, ifrom_dst, out.tile(itile))));
 }
 
@@ -87,6 +95,7 @@ template <
     DataFormat Format,
     TensorShape Shape>
 inline void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std::uint32_t start_out_tile = 0) {
+    detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
     constexpr std::uint32_t ntiles = ct_dim * rt_dim;
     static_assert(ntiles <= detail::dest_section_tiles<is_fp32_dest_acc_en>(), "pack_block: block exceeds Dest");
     LLK_ASSERT(

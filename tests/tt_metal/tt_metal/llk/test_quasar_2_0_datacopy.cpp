@@ -19,6 +19,8 @@
 // _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
 // section deep so it wraps every section. _scratch: S2 (two sections) copied out of a compute Scratchpad the unpack
 // thread fills (Scratchpad::operand as the unpack source). Both Quasar-only.
+// _mix: S7 at 32-bit Dest, in0 Float32 (unpack-to-dest, packed to Float16_b, low halves zero so it is exact) then in1
+// Float16_b (SrcA path) after a startup that set the SrcB unpacker to Float32. Quasar-only.
 
 #include "quasar_2_0_test_common.hpp"
 
@@ -36,6 +38,7 @@ struct CopyCase {
     std::uint32_t pack = 0;  // kernel mode for a pack feature: 20 = ReLU, 21 = L1 accumulation
     bool loop = false;       // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;    // source: a compute Scratchpad (no in DFB)
+    bool mix = false;        // S7 at 32-bit Dest with in0 Float32 (unpack-to-dest) and in1 Float16_b (SrcA)
     int family = -1;         // >= 0: a topology case FAMILIES[family] with threads r / c / w (S is unused)
     std::uint8_t r = 1, c = 1, w = 1;
 };
@@ -64,16 +67,28 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
         return std::string("T_") + FAMILIES[c.family].name + "_r" + std::to_string(c.r) + "c" + std::to_string(c.c) +
                "w" + std::to_string(c.w);
     }
-    return "S" + std::to_string(c.s) + (c.full_sync ? "_full" : "_half") +
-           (c.fp32_in ? "_fp32in"
-            : c.fp32  ? "_fp32"
-                      : "_fp16b") +
-           (c.lta          ? "_lta"
-            : c.pack == 20 ? "_relu"
-            : c.pack == 21 ? "_l1acc"
-            : c.loop       ? "_loop"
-            : c.scratch    ? "_scratch"
-                           : "");
+    std::string name = "S" + std::to_string(c.s) + (c.full_sync ? "_full" : "_half");
+    if (c.fp32_in) {
+        name += "_fp32in";
+    } else if (c.fp32) {
+        name += "_fp32";
+    } else {
+        name += "_fp16b";
+    }
+    if (c.lta) {
+        name += "_lta";
+    } else if (c.pack == 20) {
+        name += "_relu";
+    } else if (c.pack == 21) {
+        name += "_l1acc";
+    } else if (c.loop) {
+        name += "_loop";
+    } else if (c.scratch) {
+        name += "_scratch";
+    } else if (c.mix) {
+        name += "_mix";
+    }
+    return name;
 }
 
 std::vector<CopyCase> copy_cases() {
@@ -107,6 +122,7 @@ std::vector<CopyCase> copy_cases() {
     }
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .loop = true});
     cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .scratch = true});
+    cases.push_back({.s = 7, .full_sync = false, .fp32 = true, .mix = true});
     return cases;
 }
 
@@ -114,7 +130,7 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.pack == 0 && !c.loop && !c.scratch) {
+        if (c.family < 0 && c.s != 7 && c.pack == 0 && !c.loop && !c.scratch) {  // (also drops S7_*_mix)
             cases.push_back(c);
         }
     }
@@ -175,9 +191,13 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         // A compute op covers its whole share of a block: the block on a BLOCKED side and on ALL facing a BLOCKED
         // reader, block / threads on STRIDED facing a BLOCKED DM side, any size (4) between STRIDED / ALL sides.
         const bool dm_blocked = fam->reader == B_ || fam->writer == B_;
-        tps = fam->in == B_ || fam->out == B_ || (fam->in == A_ && fam->reader == B_) ? TOPO_BLOCK
-              : dm_blocked                                                            ? TOPO_BLOCK / c.c
-                                                                                      : 4;
+        if (fam->in == B_ || fam->out == B_ || (fam->in == A_ && fam->reader == B_)) {
+            tps = TOPO_BLOCK;
+        } else if (dm_blocked) {
+            tps = TOPO_BLOCK / c.c;
+        } else {
+            tps = 4;
+        }
         n = 64;
     }
     const bool all = fam && fam->in == A_;
@@ -187,9 +207,12 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     // Skip per run (datacopy_2_0_quasar.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right after it,
     // S14 with Dest left unpacked; the next run is checked. A run with skip != 0 is not checked. Two programs per test:
     // more do not fit one emulator session.
-    const std::vector<std::uint32_t> skips = c.s >= 12  ? std::vector<std::uint32_t>{c.s - 11, 0}
-                                             : c.s == 8 ? std::vector<std::uint32_t>{0, 0}
-                                                        : std::vector<std::uint32_t>{0};
+    std::vector<std::uint32_t> skips{0};
+    if (c.s >= 12) {
+        skips = {c.s - 11, 0};
+    } else if (c.s == 8) {
+        skips = {0, 0};
+    }
     for (std::uint32_t run = 0; run < skips.size(); ++run) {
         const std::uint32_t skip = skips[run];
         ProgramIo io;
@@ -200,7 +223,9 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         io.lta = c.lta;
         io.mid_depth = c.loop ? tps : 0;
         io.scratch_tiles = c.scratch ? n : 0;
-        const std::uint32_t halves = c.fp32_in ? 2 : 1;  // uint16 halves per element
+        io.fp32_in_mask = c.mix ? 1 : 0;
+        // uint16 halves per element of input p
+        auto halves = [&](std::uint32_t p) -> std::uint32_t { return c.fp32_in || (c.mix && p == 0) ? 2 : 1; };
         if (fam) {
             io.threads = c.c;
             io.readers = c.r;
@@ -217,13 +242,27 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         const std::uint32_t pairs = mode == 7 ? 2 : 1;
         for (std::uint32_t p = 0; p < pairs; ++p) {
             // Early returns move only what the kernel consumes and packs: a DFB left with entries hangs the DM kernels.
-            const std::uint32_t in_tiles = skip == 0 ? n / pairs : skip == 3 ? 2 * tps : 0;
-            io.out_tiles.push_back(skip == 0 ? (all ? n * threads : n / pairs) : skip == 3 ? tps : 0);
+            std::uint32_t in_tiles = 0;
+            std::uint32_t out_tiles = 0;
+            if (skip == 0) {
+                in_tiles = n / pairs;
+                out_tiles = all ? n * threads : n / pairs;
+            } else if (skip == 3) {
+                in_tiles = 2 * tps;
+                out_tiles = tps;
+            }
+            io.out_tiles.push_back(out_tiles);
             io.out_depth.push_back(fam ? 32 : 2 * tps);
             if (c.scratch) {
                 continue;  // no in DFB: the kernel fills the scratchpad
             }
-            io.inputs.push_back(random_tiles(halves * in_tiles, 100 * c.s + 10 * run + p));
+            io.inputs.push_back(random_tiles(halves(p) * in_tiles, 100 * c.s + 10 * run + p));
+            if (c.mix && p == 0) {
+                // Float32 in -> Float16_b out: zero low halves make the packer's narrowing exact.
+                for (std::size_t i = 0; i < io.inputs[p].size(); i += 2) {
+                    io.inputs[p][i] = 0;
+                }
+            }
             io.in_depth.push_back(fam ? 32 : 2 * tps);
         }
         const std::vector<Tiles> outs = run_program(device, io);
@@ -240,13 +279,21 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         }
         for (std::uint32_t p = 0; p < pairs; ++p) {
             Tiles want;
-            for (std::size_t k = 0; k < io.inputs[p].size() / TILE_ELEMS / halves; ++k) {
+            const std::uint32_t h = halves(p);
+            for (std::size_t k = 0; k < io.inputs[p].size() / TILE_ELEMS / h; ++k) {
                 for (std::uint32_t t = 0; t < reps; ++t) {
                     want.insert(
                         want.end(),
-                        io.inputs[p].begin() + k * halves * TILE_ELEMS,
-                        io.inputs[p].begin() + (k + 1) * halves * TILE_ELEMS);
+                        io.inputs[p].begin() + k * h * TILE_ELEMS,
+                        io.inputs[p].begin() + (k + 1) * h * TILE_ELEMS);
                 }
+            }
+            if (c.mix && p == 0) {
+                Tiles hi;  // the Float16_b output keeps each element's high half
+                for (std::size_t i = 1; i < want.size(); i += 2) {
+                    hi.push_back(want[i]);
+                }
+                want = hi;
             }
             for (std::uint16_t& v : want) {
                 if (c.pack == 20 && (v & 0x8000)) {

@@ -29,19 +29,6 @@
 namespace ckernel {
 namespace experimental {
 
-// clang-format off
-/**
- * The public id-free operand every 2.0 compute op consumes. Bundles the compile-time "what" (Format + Shape as
- * NTTPs) with the single runtime "where" (l1_address). ::descriptor packs Format+Shape into the LLKMemDescriptor
- * the LLK layer takes as an NTTP. Construct at the call site from an address (e.g. cb_read_address(cb, tile)).
- *
- * | Param Type | Name   | Description                               | Type        | Valid Range | Required |
- * |------------|--------|-------------------------------------------|-------------|-------------|----------|
- * | Template   | Format | Buffer L1 data format                     | DataFormat  | N/A         | True     |
- * | Template   | Shape  | Tile geometry                             | TensorShape | N/A         | True     |
- * | Function   | addr   | Absolute L1 tile base address (16B words) | uint32_t    | N/A         | True     |
- */
-// clang-format on
 #ifdef ARCH_QUASAR
 // clang-format off
 /**
@@ -97,7 +84,20 @@ struct LLKOperand {
         }
     }();
 };
-#else
+#elif defined(ARCH_BLACKHOLE)
+// clang-format off
+/**
+ * The public id-free operand every 2.0 compute op consumes. Bundles the compile-time "what" (Format + Shape as
+ * NTTPs) with the single runtime "where" (l1_address). ::descriptor packs Format+Shape into the LLKMemDescriptor
+ * the LLK layer takes as an NTTP. Construct at the call site from an address (e.g. cb_read_address(cb, tile)).
+ *
+ * | Param Type | Name   | Description                               | Type        | Valid Range | Required |
+ * |------------|--------|-------------------------------------------|-------------|-------------|----------|
+ * | Template   | Format | Buffer L1 data format                     | DataFormat  | N/A         | True     |
+ * | Template   | Shape  | Tile geometry                             | TensorShape | N/A         | True     |
+ * | Function   | addr   | Absolute L1 tile base address (16B words) | uint32_t    | N/A         | True     |
+ */
+// clang-format on
 template <DataFormat Format, TensorShape Shape>
 struct LLKOperand {
     std::uint32_t l1_address;  // runtime "where"; Format/Shape are the compile-time "what"
@@ -106,6 +106,8 @@ struct LLKOperand {
     // The descriptor the LLK APIs accept (buffer L1 format + geometry).
     static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
 };
+#else
+#error "The 2.0 compute API supports Blackhole and Quasar only."
 #endif
 
 #ifndef ARCH_QUASAR  // Quasar addresses tiles through the buffer descriptor programmed at init (base + index).
