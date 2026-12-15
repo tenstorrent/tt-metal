@@ -155,14 +155,12 @@ struct GateUpSvcReads {
         asm volatile("fence" ::: "memory");
 
         const uint32_t loads_bytes = ((n_load * 4u) + 15u) & ~15u;
-        noc_async_write_one_packet_with_trid(
-            staging + 96u, loads_noc, loads_bytes, gate_up_svc::cmd_trid, write_cmd_buf, noc_index);
-        noc_async_write_one_packet_with_trid(
-            staging + 0u, desc_noc + desc_slot_off, 64u, gate_up_svc::cmd_trid, write_cmd_buf, noc_index);
-        noc_async_write_one_packet_with_trid(
-            kc_l1, q_noc + q_off, 24u, gate_up_svc::cmd_trid, write_cmd_buf, noc_index);
-        while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, gate_up_svc::cmd_trid)) {
-        }
+        // Publish all three pieces before ringing the doorbell. This runs
+        // before X forwarding starts, so no pipelined X writes need draining.
+        noc_async_write_one_packet(staging + 96u, loads_noc, loads_bytes);
+        noc_async_write_one_packet(staging, desc_noc + desc_slot_off, 64u);
+        noc_async_write_one_packet(kc_l1, q_noc + q_off, 24u);
+        noc_async_write_barrier();
         noc_inline_dw_write(bell_noc, seq + 1u);
     }
 
