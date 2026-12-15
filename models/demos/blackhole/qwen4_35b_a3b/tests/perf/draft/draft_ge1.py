@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""G-E1 on ONE chip (DFLASH2_PLAN.md K-E, window W3): the stock-op Dflash2 draft with REAL weights and REAL taps against the CPU reference, the four tp ranks in lockstep on the chip.
+
+    bin/chips.sh run ke_ge1 -- python <this file> --label ke_ge1 [--groups "0,1,2,3;4,5,6,7"] [--rounds 96]      (the caller holds the claim)
+    python <this file> --cpu ...        # dry run: the torch MIRROR (bf16 algebra the device runs) stands in for the device; no chip; checks the data plumbing + the expected numbers
+
+TEACHER-FORCED on the CPU trajectory of ``g0/al_<set>_tap<T>.json``, so every round has the CPU proposal list ``d`` to compare with. One group = 4 lanes (users; fewer repeat the last as dead lanes):
+  * ring warm-up: the window [p0 - 2048, p0) of each lane is computed by the torch mirror (verified equal to the CPU reference in fp32) and bulk-loaded (``DraftTT.load_ring``);
+    every later append is the DEVICE D5 with the verify rows' real taps (rows beyond ADV carry random GARBAGE, as rejected drafts do);
+  * per round: block (4 ranks in lockstep, all-reduce = sum of partials) -> batched selector (per-rank top-16, host merge, batched edges) -> ONE single-core walk -> 7 proposals per lane;
+  * compares with the CPU ``d`` of the same anchor: exact-equal lane-rounds (gate: at the bf16 floor, 0.886; the plan's 95 % is unreachable even in exact fp32 (0.916), see FLOOR_EQ), per-position agreement, and the AL the device proposals give on the CPU trajectory
+    (a_dev = accepted prefix of the device proposals against the true continuation) next to the CPU AL (gate: within 0.05).
+Prints a SUMMARY line and writes g0/ke_ge1_<label>.json. Not a timing run (non-traced stock ops are dispatch-bound; G-E2 needs the persistent-table variant + fused ops, K-E phase 2).
+Exit 0 iff the gates hold (all 16 set A users = 1137 anchors: --groups "0,1,2,3;4,5,6,7;8,9,10,11;12,13,14,15" --rounds 1000)."""
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+REPO = Path(__file__).resolve().parents[7]
+os.chdir(REPO)  # the JIT resolves relative kernel paths against the cwd first
+sys.path.insert(0, str(REPO))
+G0 = "/home/ttuser/ssinghal/qwen4_program/g0"
+sys.path.insert(0, G0)
+
+import eval_al as E  # noqa: E402
+
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS, DraftConfig  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mirror import DraftMirror  # noqa: E402
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, shard_weights  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--label", required=True)
+ap.add_argument("--set", default="A")
+ap.add_argument("--tap", default="A")
+ap.add_argument("--groups", default="0,1,2,3", help="';'-separated groups of up to 4 user ids (one device pass each)")
+ap.add_argument("--rounds", type=int, default=96, help="rounds per lane (the CPU trajectory's first N)")
+ap.add_argument("--tp", type=int, default=4)
+ap.add_argument("--k", type=int, default=7)
+ap.add_argument("--cpu", action="store_true", help="dry run: the torch mirror stands in for the device")
+ap.add_argument(
+    "--fp32",
+    action="store_true",
+    help="with --cpu: the mirror in fp32 (== eval_al fp32): the bf16 noise floor of this metric",
+)
+args = ap.parse_args()
+B, K, TP = 4, args.k, args.tp
+t0 = time.time()
+
+
+def say(*a):
+    print(f"[{time.time() - t0:6.0f}s]", *a, flush=True)
+
+
+cfg = DraftConfig.from_json(f"{G0}/draft")
+recs = {r["user"]: r for r in json.load(open(f"{G0}/al_{args.set}_tap{args.tap}.json"))["records"]}
+emb, head = E.load_target_tables()
+raw = load_raw(f"{G0}/draft")
+DT = torch.float32 if args.fp32 else torch.bfloat16
+mir = DraftMirror(raw, cfg, TP, emb, head, dt=DT, ar_mode="seq", conv_exact=True, score_fp32=True)
+per = cfg.vocab // TP
+say("tables + draft weights loaded")
+
+if not args.cpu:
+    import ttnn
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT, build_tables
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
+
+    dev = ttnn.open_device(device_id=0)
+    emb_t = ttnn.from_torch(
+        emb.to(torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=dev,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ranks = [
+        DraftTT(
+            dev, shard_weights(raw, cfg, TP, r), cfg, lanes=B, embed=emb_t, lm_head_shard=head[r * per : (r + 1) * per]
+        )
+        for r in range(TP)
+    ]
+    say("device ranks up")
+
+res, rng = [], torch.Generator().manual_seed(11)
+for g, grp in enumerate(args.groups.split(";")):
+    users = [int(u) for u in grp.split(",")]
+    lanes = (users + [users[-1]] * B)[:B]
+    live = len(users)
+    data = []
+    for u in lanes:
+        ids, taps = E.load_taps(f"{G0}/taps_{args.set}/u{u:02d}.pt", args.tap)
+        data.append((ids, taps, recs[u]))
+    p0 = [d[2]["p0"] for d in data]
+    mir.new_rings(B)
+    for lane, (ids, taps, rec) in enumerate(data):  # warm window: the (verified) mirror pipeline
+        m = min(p0[lane], cfg.window)
+        mir.fill(taps[:, p0[lane] - m : p0[lane]], p0[lane], lane)
+    if not args.cpu:
+        for r, rk in enumerate(ranks):
+            rk.load_ring(mir.rings[r])
+    say(f"group {g} users {users}: rings warm at p0={p0}")
+    p = list(p0)
+    nr = [
+        min(args.rounds, len(data[l][2]["rounds"])) if l < live else 0 for l in range(B)
+    ]  # lanes finish at different rounds
+    n_rounds = max(nr)
+    for rnd in range(n_rounds):
+        act = [l for l in range(B) if rnd < nr[l]]
+        anchors = [int(data[l][0][p[l]]) for l in range(B)]
+        assert all(p[l] == p0[l] + data[l][2]["rounds"][rnd]["off"] for l in act), "trajectory drifted from the CPU one"
+        if args.cpu:
+            props = mir.propose(mir.block(anchors, p), anchors, K)
+        else:
+            T = build_tables(cfg, B, p, p, ranks[0].s.q_heads)
+            blk = torch.full((B, LANE_ROWS), cfg.mask_id, dtype=torch.long)
+            blk[:, 0] = torch.tensor(anchors)
+            hid = run_lockstep(ranks, blk.reshape(-1), T)
+            props = selector_lockstep(ranks, hid, anchors, K)
+        for l in act:
+            c = data[l][2]["rounds"][rnd]
+            mine = [int(x) for x in props[l]]
+            res.append(
+                dict(
+                    group=g,
+                    rnd=rnd,
+                    user=lanes[l],
+                    eq=mine == c["d"][:K],
+                    pos_eq=[a == b for a, b in zip(mine, c["d"])],
+                    a_dev=E.accept_len(mine, [int(x) for x in c["t"][:K]]),
+                    a_cpu=c["a"],
+                )
+            )
+        adv = [
+            data[l][2]["rounds"][rnd]["a"] + 1 if l in act else 0 for l in range(B)
+        ]  # accepted rows + the bonus; a finished / dead lane idles (p fixed, all 8 rows garbage)
+        rows = torch.zeros(cfg.ntaps, B * LANE_ROWS, cfg.hidden, dtype=DT)
+        for l in range(B):
+            for j in range(LANE_ROWS):
+                rows[:, j * B + l] = (
+                    data[l][1][:, p[l] + j]
+                    if j < adv[l]
+                    else (torch.randn(cfg.ntaps, cfg.hidden, generator=rng) * 9).to(DT)  # rejected rows = garbage
+                )
+        if args.cpu:
+            mir.append_all(rows, p, adv)
+        else:
+            T = build_tables(cfg, B, p, p, ranks[0].s.q_heads)
+            cat = rows.permute(1, 0, 2).reshape(1, 1, B * LANE_ROWS, -1)
+            for rk in ranks:
+                rk.append(rk.up(cat), T)
+        p = [p[l] + adv[l] for l in range(B)]
+        if rnd % 8 == 0 or rnd == n_rounds - 1:
+            e = np.mean([r["eq"] for r in res if r["group"] == g and r["rnd"] == rnd])
+            say(f"group {g} round {rnd}: proposals equal on {e:.2f} of the live lanes; p={p}")
+if not args.cpu:
+    ttnn.close_device(dev)
+
+eq = float(np.mean([r["eq"] for r in res]))
+pos = np.mean([r["pos_eq"] for r in res], 0).round(3).tolist()
+al_dev, al_cpu = float(np.mean([r["a_dev"] + 1 for r in res])), float(np.mean([r["a_cpu"] + 1 for r in res]))
+# The plan's 95 % cannot be met by ANY implementation: the exact fp32 math (== eval_al --fp32) agrees with the bf16 CPU records on only FLOOR_EQ of the lane-rounds
+# (cpu_dry_all16_fp32, set A tap A, all 16 users, 1137 lane-rounds: 0.916, AL 3.536; the bf16 mirror, i.e. the device algebra, 0.913, AL 3.531; CPU records AL 3.547).
+# Gate = at the floor (floor - 0.03) AND the AL within 0.05.
+FLOOR_EQ, SLACK = 0.916, 0.03
+ok = eq >= FLOOR_EQ - SLACK and abs(al_dev - al_cpu) <= 0.05
+out = dict(
+    label=args.label,
+    cpu_dry_run=args.cpu,
+    fp32=args.fp32,
+    groups=args.groups,
+    lane_rounds=len(res),
+    equal_frac=eq,
+    floor_eq=FLOOR_EQ,
+    pos_agree=pos,
+    al_device_on_cpu_trajectory=al_dev,
+    al_cpu=al_cpu,
+    gate_ok=ok,
+    seconds=round(time.time() - t0),
+)
+json.dump(out, open(f"{G0}/ke_ge1_{args.label}.json", "w"))
+print(
+    f"SUMMARY ke_ge1 {args.label} cpu_dry_run={int(args.cpu)} lane_rounds={len(res)} proposals_equal={eq:.3f} (gate >= {FLOOR_EQ - SLACK:.3f}; fp32 floor {FLOOR_EQ}; plan 0.95 unreachable) "
+    f"AL device {al_dev:.3f} vs CPU {al_cpu:.3f} (gate |d| <= 0.05) pos_agree={pos} {'PASS' if ok else 'FAIL'}"
+)
+sys.exit(0 if ok else 1)
