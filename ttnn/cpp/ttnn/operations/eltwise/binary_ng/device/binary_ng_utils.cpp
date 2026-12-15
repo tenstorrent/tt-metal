@@ -461,6 +461,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
             if (int_data_format) {
                 return {"add_int_tile_init();", fmt::format("add_int_tile<DataFormat::{}>", *int_data_format)};
             }
+            if (dtype == DataType::UINT8 || dtype == DataType::INT8) {
+                return {"add_int_tile_init();", "add_int_tile<DataFormat::Int32>"};
+            }
             return {"add_binary_tile_init();", fmt::format("add_binary_tile<{}>", kRneDstRoundingMode)};
         case SUB:
             if (int_data_format) {
@@ -475,6 +478,9 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
                 return {
                     fmt::format("mul_int_tile_init<DataFormat::{}>();", *int_data_format),
                     fmt::format("mul_int_tile<DataFormat::{}>", *int_data_format)};
+            }
+            if (dtype == DataType::UINT8 || dtype == DataType::INT8) {
+                return {"mul_int_tile_init<DataFormat::Int32>();", "mul_int_tile<DataFormat::Int32>"};
             }
             return {"mul_binary_tile_init();", "mul_binary_tile"};
         case DIV:

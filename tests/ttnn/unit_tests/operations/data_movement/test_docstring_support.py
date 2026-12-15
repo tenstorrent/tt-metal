@@ -13,6 +13,7 @@ from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     docstring_sharded_params,
 )
 
@@ -234,3 +235,37 @@ def test_dtype_conversions_read_every_clause_and_both_verbs():
 def test_dtype_conversions_that_cannot_be_read_fail(doc, reason, expect_error):
     params = docstring_dtype_conversion_params(fake_op(doc), "input", "output")
     assert_unreadable(params, "dtype changes", reason, expect_error)
+
+
+QUASAR_SENTENCE = (
+    "On Quasar, the input must be a ``BFLOAT16``, ``FLOAT32`` or\n                ``INT32`` tensor, and the output"
+    " must be ``BFLOAT16`` or ``FLOAT32``."
+)
+
+
+def test_quasar_dtypes_read_the_input_and_the_output():
+    op = fake_op(note(QUASAR_SENTENCE))
+    assert docstring_quasar_dtypes(op, "input") == [ttnn.bfloat16, ttnn.float32, ttnn.int32]
+    assert docstring_quasar_dtypes(op, "output") == [ttnn.bfloat16, ttnn.float32]
+
+
+@pytest.mark.parametrize(
+    "doc, tensor, reason",
+    [
+        ("Copies a tensor.", "input", "no 'On Quasar"),
+        (
+            "On Quasar, the input must be a ``BFLOAT16`` tensor, and the output must be ``FLOAT33``.",
+            "output",
+            r"not a ttnn.DataType: \['FLOAT33'\]",
+        ),
+        (
+            "On Quasar, the input must be a BFLOAT16 tensor, and the output must be ``BFLOAT16``.",
+            "input",
+            "no dtype names for the input",
+        ),
+    ],
+    ids=["no-sentence", "unknown-name", "no-names"],
+)
+def test_quasar_dtypes_that_cannot_be_read_fail(doc, tensor, reason, expect_error):
+    with expect_error(AssertionError, reason):
+        docstring_quasar_dtypes(fake_op(doc), tensor)

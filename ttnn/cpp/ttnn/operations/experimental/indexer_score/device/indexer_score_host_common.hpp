@@ -57,6 +57,50 @@ inline DsaQkBatching dsa_qk_batching(uint32_t subblock_basis, uint32_t QC, uint3
     return {qk_batch_heads, qk_col_batch};
 }
 
+// Packer gate (relu path, all heads resident, one k-chunk batch): the gate w is folded into a bf16 copy of q
+// as |w| * q, and each matmul pass of one head over `cols` k-columns relu-packs straight into two
+// L1-accumulated sums -- positive-w rows and negative-w rows -- whose difference is the head-summed score.
+// It replaces the cb_qk staging strip + gate-multiply phase. `cols` divides KC and fits DEST. Below 4
+// columns per pass the per-matmul-call overhead outweighs the removed gate phase. The gated q copy, the two
+// sums and the gate sign tile must fit in the cb_qk strip they replace, and the QC * HB 32-bit sign masks
+// must fit one tile; otherwise the gate multiply stays. A synthesized gate overwrites the sign tile, so it
+// keeps the gate multiply too.
+struct PackerGate {
+    bool enabled;
+    uint32_t cols;  // k-columns per matmul pass
+};
+struct PackerGateShape {
+    bool apply_relu;
+    bool synthesize_gate;
+    bool stream_heads;
+    uint32_t qk_col_batch;
+    uint32_t qk_batch_heads;
+    uint32_t QC;
+    uint32_t KC;
+    uint32_t HB;
+    uint32_t Dt;
+    uint32_t dst_size;
+    uint32_t acc_tile_bytes;
+    uint32_t bf16_tile_bytes;
+};
+inline PackerGate packer_gate_for(const PackerGateShape& s) {
+    uint32_t cols = 1;
+    for (uint32_t c = std::min(s.KC, s.dst_size); c > 1; --c) {
+        if (s.KC % c == 0) {
+            cols = c;
+            break;
+        }
+    }
+    constexpr uint32_t min_cols = 4;
+    const uint64_t gate_bytes =
+        uint64_t{s.HB} * s.QC * s.Dt * s.bf16_tile_bytes + uint64_t{2} * s.KC * s.acc_tile_bytes + s.bf16_tile_bytes;
+    const uint64_t strip_bytes = uint64_t{s.qk_col_batch} * s.qk_batch_heads * s.acc_tile_bytes;
+    const bool signs_fit = uint64_t{s.QC} * s.HB <= s.bf16_tile_bytes / sizeof(uint32_t);
+    const bool enabled = s.apply_relu && !s.synthesize_gate && !s.stream_heads && s.qk_col_batch > 1 &&
+                         cols >= min_cols && gate_bytes <= strip_bytes && signs_fit;
+    return {enabled, cols};
+}
+
 // Shared physical axis tables preserve harvested/non-contiguous coordinates.
 // Both readers reconstruct identical row/column multicast geometry from them.
 template <typename Args>

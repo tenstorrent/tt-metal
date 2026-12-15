@@ -173,8 +173,18 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         !routing_exchange.done || zone_credits_to_forward || (router_done_gates_zone && zone_free_signals)) {
         size_t fabric_arg = args.fabric_connection_arg;
         auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
-        // (packets_per_group data headers, the blocking header, then one a latent destination)
+        // (packets_per_group data headers, the blocking header, then one a latent destination; the routing-exchange,
+        // logits and latent "started" headers come from the pool below: moe_head_port_headers::headers_besides_group)
         constexpr uint32_t max_latent_destinations = moe_head_port_headers::kMaxLatentDestinations;  // 3
+        // (the pool overflows into a spin, not an error: the planner's budget must be the pool's)
+        static_assert(
+            MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE ==
+                moe_head_port_headers::kHeadersPerRisc,
+            "moe_head_port_headers::kHeadersPerRisc must be the packet header pool's per-RISC capacity");
+        static_assert(
+            packets_per_group + moe_head_port_headers::headers_besides_group(0) <=
+                moe_head_port_headers::kHeadersPerRisc,
+            "the port's packet group must leave its other headers");
         volatile tt_l1_ptr PACKET_HEADER_TYPE* packet_headers[packets_per_group + 1 + max_latent_destinations];
         for (uint32_t header = 0; header <= packets_per_group; ++header) {
             packet_headers[header] = PacketHeaderPool::allocate_header();
@@ -244,6 +254,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 if (*router_iterations_done >= args.logits.router_counts_per_iteration * (logits_started_rounds + 1)) {
                     noc_async_writes_flushed();  // (the logits header's last packet left: re-routed here)
                     tell_started(logits_header, logits_started_targets, logits_fence.fence_address);
+                    logits_stream.forget_route();
                     ++logits_started_rounds;
                 }
             } else if (logits_started_rounds + 1 < router_logits_iterations) {
