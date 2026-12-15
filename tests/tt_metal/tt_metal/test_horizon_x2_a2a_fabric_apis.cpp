@@ -228,6 +228,9 @@ TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AScatterWriteStateless) {
         HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE);
     }
 }
+
+namespace {
+
 void HorizonA2AMcastCommon(
     distributed::MeshDevice& src_device,
     distributed::MeshDevice& tgt_device,

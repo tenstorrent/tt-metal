@@ -39,12 +39,12 @@ static constexpr uint32_t MAX_HORIZON_DEVS_PER_MESH = 56;  // (2704-16)/(2*3*8) 
 static constexpr uint32_t MAX_HORIZON_NOC_X = 2;           // from horizon_2x3_att_config.h
 static constexpr uint32_t MAX_HORIZON_NOC_Y = 3;           // from horizon_2x3_att_config.h
 // ATT window constants — from horizon_2x3_att_config.h; update if the ATT config changes.
-static constexpr uint64_t HORIZON_LOCAL_WINDOW_COMPARE = 0x1800000000ULL;   // LOCAL_WINDOW.compare
-static constexpr uint32_t HORIZON_LOCAL_WINDOW_MASK_BITS = 33;              // LOCAL_WINDOW.mask_bits
 static constexpr uint64_t HORIZON_REMOTE_WINDOW_COMPARE = 0x1000000000ULL;  // REMOTE_WINDOW.compare
-static constexpr uint32_t HORIZON_REMOTE_WINDOW_MASK_BITS = 32;             // REMOTE_WINDOW.mask_bits
 static constexpr uint32_t HORIZON_REMOTE_ENDPOINT_SHIFT = 26;               // REMOTE_WINDOW.endpoint_shift
 static constexpr uint32_t HORIZON_ATT_WORKER_GRID_X = 2;                    // ATT_WORKER_GRID_X
+static constexpr uint64_t HORIZON_GLOBAL_WINDOW_COMPARE = 0x20000000000ULL; // GLOBAL_WINDOW.compare
+static constexpr uint32_t HORIZON_GLOBAL_WINDOW_MASK_BITS = 41;             // GLOBAL_WINDOW.mask_bits
+static constexpr uint32_t HORIZON_GLOBAL_EXIT_SHIFT = 40;                   // GLOBAL_WINDOW.endpoint_shift
 
 constexpr std::uint8_t USE_DYNAMIC_CREDIT_ADDR = 255;
 
@@ -1255,7 +1255,9 @@ struct fabric_flat_address_routing_l1_info_t {
     uint8_t my_noc_y = 0;       // 1 B
     uint8_t mesh_ew_dim = 0;    // 1 B: columns in this mesh (ew)
     uint8_t mesh_ns_dim = 0;    // 1 B: rows in this mesh (ns)
-    uint64_t _reserved = 0;     // 8 B (reserved for future offset/window field)
+    // 8 B: added to a cross-chip flat_addr entry, it gives the same L1 word's posted-atomic address, where a
+    // write increments the word by the written value. 0 when the devices have no atomic window.
+    uint64_t atomic_window_offset = 0;
     // ---- routing table: 2688 bytes ----
     uint64_t flat_addr[MAX_HORIZON_MESHES][MAX_HORIZON_DEVS_PER_MESH][MAX_HORIZON_NOC_X][MAX_HORIZON_NOC_Y] = {};
 };
