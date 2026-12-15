@@ -234,3 +234,27 @@ Exact next step: finish the driver (ast check), write `tasks` files `t1936.env`,
 `stage302.sh` (pattern t1713/stage1713d.sh, under `ttp lock om-f3-gbh02 --`), `chain302.sh` (pattern t1713/chain1713e.sh, killscan),
 ledger entry (`ttp machines change add om-f3-gbh02 ... --expires`), start `ttp detach t1936-f302 --idle-ok "waits on the om-f3-gbh02
 broker" --step none -- bash tt-project/t1936/chain302.sh`, ROWS note, `ttp obligation progress o948`, hand off `waiting` by 13:50 PST.
+
+## Run 7688, state at 12:53 PST (after compaction 5)
+
+Done since 12:46 PST:
+- rawwin check settled: `<name>-rawwin.mp4` read through `crop,format=gray` equals a full-frame lossless
+  encode in all four shim.py windows (`rawwin == full: True`); both differ from raw luma only by ffmpeg's
+  tv-to-full range step, the same for served and exported clips. shim.py on rawwin = shim.py on the raw clip.
+- f302 lane route (om-f3-gbh02, blx04 held by a user's stream since before 11:42 PST, still at 12:52 PST):
+  driver `box/drive_flash1936.py`, key files `box/t1936.env`, `t1936b.env` (build), `t1936so.env` (speed-off),
+  `stage302.sh` ran under `ttp lock om-f3-gbh02`: STAGED, hashes equal on box and here. Ledger #10846
+  (expires 2026-12-19). Commit 8bc5954911e1.
+- Nothing submitted to any broker yet. blx04 chain1936 (run 7679) has submitted nothing.
+
+Exact next step:
+1. `chain302.sh` (pattern t1713/chain1713e.sh; `bash -n`, `ttp killscan`), jobs in this order on label `t1936`:
+   plan `build,warm` with `t1936b.env`; plan `base,samp-euler-lcm,samp-lcm-euler,noise-lo,noise-hi` with
+   `t1936.env` (resend under a new tag while STOPPED); plan `base,upscale-plain,refine3,full`; then label
+   `t1936so`, `t1936so.env`, plan `base`. Start:
+   `ttp detach t1936-f302 --idle-ok "waits on the om-f3-gbh02 broker" --step none -- bash tt-project/t1936/chain302.sh`
+2. Once a guest job runs: stop my own blx04 chain1936 by its pid (only if it has submitted nothing).
+3. ROWS note (rule case: no arm clip opened, dated line added 799b75be19cf; proof of scale exact; box
+   om-f3-gbh02; new time), `ttp obligation progress o948`.
+4. Served em2 s43/s44 and our LightX2V Momo clips through shim.py (`fasth3-cpu`, `-I -B`).
+5. probe1936.sh: pass also when the f302 chain ends or new clips are fetched; result.json `waiting` by 13:50 PST.
