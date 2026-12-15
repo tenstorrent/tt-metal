@@ -59,3 +59,42 @@ device-lint; launch chain detached; 4. measures + sheet; ROWS notes.
 - LightX2V Momo clips (exported by serving) for the rule's 25 %: /home/smarton/relayer-momo/momo_h3-lightx2v_s4{2,3,4}.mp4 (read only).
 - Next: data folder + ledger, tree, drive1936.py, run1936.sh, unset.inc, env yaml, blx04-submit.sh, chain1936.sh, collect-only,
   device-lint, `ttp detach chain1936 --idle-ok ...`, hand off waiting; then exports (t1927/box/export1927.py), measures by RULE.txt, ROWS notes, sheet.
+
+## State 11:46 PST 12-15 (run 7679, after compaction 6): kit written, chain launched
+
+- Kit (this folder, copies under /home/smarton/fasth3/data/t1936/job): box/drive1936.py (driver; arms table, per-pass
+  sampler and held noise as driver wraps), run1936.sh (job body, 570 s budget, modes fast | speedoff),
+  env1936.yaml, blx04-submit.sh (the template, names changed, FASTH3_BLX04_REASON set), chain1936.sh, unset.inc.
+- Data folder /home/smarton/fasth3/data/t1936 (ledger #10836): tree/ = git archive of c43101b15110 (models, tests,
+  conftest.py, pytest.ini, tt_py_test_utils_common); build /home/smarton/fasth3/data/builds/91b739f8f40b;
+  dit_cache/minimax-h3 = real folders with 881 links into data/t1707/eros/dit_cache (remove the links first, never
+  follow them, when the folder is cleaned); out/<label>/ = rows.jsonl, frames-<arm>-s<seed>.npy, done-*.json, run logs.
+- Checks before launch: collect-only 1 test; device-lint g15blx04 rc 0; killscan clean.
+- Chain launched 11:44 PST: `ttp detach chain1936 --idle-ok ... chain1936.sh chain1936
+  arms:fast:base,samp-euler-lcm,samp-lcm-euler,samp-lcm,noise-lo,noise-hi,upscale-plain,noise-held,refine3,full:6
+  speedoff:speedoff:base:4`. Log state/runs/7679/chain1936.log, rc file beside it; done marker
+  /home/smarton/fasth3/data/t1936/chain1936.done; steps in data/t1936/chain-steps.log; state file chain1936.state
+  (a relaunch of the same driver adopts a running job).
+- 11:45 PST: blx04 held by a live stream of sulphur (occupancy rc 75); the submit waits by itself, looking every 15 s.
+  No heavy copy, build or suite on the host while it is held (update 11:40 PST).
+- run1936.sh exit codes: 0 done, 7 stopped or out of time or a clip hit the job's time limit (resend), 6 failed, 3 a
+  file is missing.
+- speed-off = second process load (mode speedoff): QKV/FF_UP/SDPA fidelity hifi4, AGMM accurate, VAE tile overlap 64,
+  both passes; its twin is base of the arms job.
+- Seconds (update 11:40 PST): no quiet option on blx04; for refine3 or an arm that passes: device seconds of arm and
+  base from one job with the 1-minute load, not clean above about 8, gap to 8.0 s in the row.
+- Next ROWS note must say: the 33 G free on yyz2-c21u08 was read on /mnt/raid (the coordinator's digest shows 274.5 GB).
+- The reply to sulphur's note c2bc2c99e45f7164 was filed as 0abe54bf1a2e166a (914 characters, over the 900 asked).
+
+## Exact next step
+
+1. `ttp detach --check .../state/runs/7679/chain1936.rc`; read data/t1936/chain-steps.log and out/arms/rows.jsonl
+   (clips per arm and seed, base sha against the records 2b95fd6e88b0892c / 2a02fc31d753a30e / c61d96a189b42f36,
+   the repeat row, samp-euler-lcm against base and samp-lcm-euler against samp-lcm as max frame difference).
+2. Exports of every clip (none + k25) with tt-project/t1927/box/export1927.py through fasth3-cpu.
+3. Measures by RULE.txt: owner's agent's windows from /home/smarton/chat-run (read only, python -I) if they are
+   there, else rows1927.py / region1923.py windows, said as not its measure; LightX2V figure from
+   /home/smarton/relayer-momo/momo_h3-lightx2v_s4{2,3,4}.mp4; base must show the aliasing before any arm is read.
+4. ROWS note to the chat (under 900 characters) and rows to sulphur on thread c2bc2c99e45f7164 (under 860).
+5. Sheet under /home/smarton/fasth3/private/t1936-erosmax-aliasing/.
+6. A passing arm: seconds job (arm + base, one job), fasth3-score --device first read, keys to sulphur.
