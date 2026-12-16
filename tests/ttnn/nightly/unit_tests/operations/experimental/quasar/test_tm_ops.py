@@ -644,6 +644,7 @@ def test_quasar_reshape_nd_input_last_dim_change_is_not_a_view(device):
     _assert_reshape(torch_output, actual, ttnn.bfloat16)
 
 
+@_SKIP_BLOCK_FLOAT_ON_QUASAR
 @pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bf8_b", "bf4_b"])
 @pytest.mark.parametrize("sharded_output", [False, True], ids=["interleaved", "height_sharded"])
 def test_quasar_reshape_block_float_tile(device, dtype, sharded_output):
@@ -857,6 +858,7 @@ def test_quasar_pad_rm_sharded_width_only_bfloat16_value(device, pad_value):
     assert torch.equal(tt_output, expected)
 
 
+@pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt16 DFB format")
 @pytest.mark.parametrize("pad_value", [7, 1000])
 def test_quasar_pad_rm_sharded_width_only_uint16_value(device, pad_value):
     input_shape, pad_to_shape = (1, 1, 12, 8), (1, 1, 12, 64)

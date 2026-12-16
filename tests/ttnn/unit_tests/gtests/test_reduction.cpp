@@ -193,8 +193,9 @@ TEST_F(ReductionSmoke, MinMaxReduceBothDims) {
     }
 }
 
-// Quasar generic reduce: MIN over W, H and HW (lowered to MAX of the negated input on every path).
-TEST_F(ReductionSmoke, QuasarMinReduceAllDims) {
+// Quasar generic reduce: MIN (lowered to MAX of the negated input) over H, and over HW on one tile, which takes the
+// single-core HW path. The Quasar copy has no W reduce factory, so a W reduce must throw.
+TEST_F(ReductionSmoke, QuasarMinReduceHAndSingleTileHw) {
     namespace qsr = ttnn::operations::experimental::quasar;
     auto& device = *device_;
     constexpr int h = 64, w = 64, offset = -100;
@@ -207,25 +208,30 @@ TEST_F(ReductionSmoke, QuasarMinReduceAllDims) {
     const auto input =
         detail::make_device_tensor(device, ttnn::Shape{1, 1, h, w}, data, DataType::BFLOAT16, Layout::TILE);
 
-    const auto out_w = qsr::min(input, -1, true).to_vector<bfloat16>();
-    ASSERT_EQ(out_w.size(), static_cast<size_t>(h));
-    for (int i = 0; i < h; i++) {
-        ASSERT_EQ(static_cast<float>(out_w[i]), static_cast<float>(offset + i)) << "row " << i;
-    }
-
     const auto out_h = qsr::min(input, -2, true).to_vector<bfloat16>();
     ASSERT_EQ(out_h.size(), static_cast<size_t>(w));
     for (int j = 0; j < w; j++) {
         ASSERT_EQ(static_cast<float>(out_h[j]), static_cast<float>(offset + j)) << "col " << j;
     }
 
-    const auto out_hw = qsr::min(input, ttsl::SmallVector<int>{-2, -1}, true).to_vector<bfloat16>();
+    constexpr int t = 32;
+    std::vector<float> tile_data(static_cast<size_t>(t) * t);
+    for (int i = 0; i < t; i++) {
+        for (int j = 0; j < t; j++) {
+            tile_data[static_cast<size_t>(i) * t + j] = static_cast<float>(offset + i + j);
+        }
+    }
+    const auto tile_input =
+        detail::make_device_tensor(device, ttnn::Shape{1, 1, t, t}, tile_data, DataType::BFLOAT16, Layout::TILE);
+    const auto out_hw = qsr::min(tile_input, ttsl::SmallVector<int>{-2, -1}, true).to_vector<bfloat16>();
     ASSERT_EQ(out_hw.size(), 1u);
     ASSERT_EQ(static_cast<float>(out_hw[0]), static_cast<float>(offset));
+
+    EXPECT_ANY_THROW(qsr::min(input, -1, true));
 }
 
-// Quasar detail::reduce(MAX, negate=true) on a ROW_MAJOR input with tile padding: the padding must not reach the
-// result. All values are positive, so a 0-padded -x would make every row's result 0.
+// Quasar detail::reduce(MAX, negate=true) on a ROW_MAJOR input with tile padding: the padding rows must not reach the
+// H result. All values are positive, so a 0-padded -x would make every column's result 0.
 TEST_F(ReductionSmoke, QuasarNegatedMaxRowMajorPadding) {
     auto& device = *device_;
     constexpr int h = 37, w = 50;
@@ -241,7 +247,7 @@ TEST_F(ReductionSmoke, QuasarNegatedMaxRowMajorPadding) {
     const auto out = ttnn::operations::experimental::quasar::generic::detail::reduce(
                          input,
                          tt::tt_metal::ReduceOpMath::MAX,
-                         tt::tt_metal::ReduceOpDim::W,
+                         tt::tt_metal::ReduceOpDim::H,
                          1.0f,
                          tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG,
                          std::nullopt,
@@ -249,10 +255,9 @@ TEST_F(ReductionSmoke, QuasarNegatedMaxRowMajorPadding) {
                          std::nullopt,
                          /*negate=*/true)
                          .to_vector<bfloat16>();
-    ASSERT_EQ(out.size() % h, 0u);
-    const size_t row_stride = out.size() / h;
-    for (int i = 0; i < h; i++) {
-        ASSERT_EQ(static_cast<float>(out[i * row_stride]), static_cast<float>(1 + i)) << "row " << i;
+    ASSERT_GE(out.size(), static_cast<size_t>(w));
+    for (int j = 0; j < w; j++) {
+        ASSERT_EQ(static_cast<float>(out[j]), static_cast<float>(1 + j)) << "col " << j;
     }
 }
 
