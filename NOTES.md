@@ -94,17 +94,42 @@ job: `off` (T1951_FLOOR=0) then `on` (T1951_FLOOR=1). Sent with
 t1946's kernel cache), `home`, `tmp`, `cwd`, `jobs/<tag>`, `out/<tag>/{off,on}`, `job.lock`, and what
 send.sh writes there (`job.sh`, `rc/<tag>`). Nothing else on the box.
 
+## State after the send (written 01:57 PST; the clock times "01:52 PST: kit written" and "Box facts 01:50 PST" above were about 4 min fast)
+
+- Staged on yyz2-c21u08 under `/mnt/raid/smarton/fasth3-c21u08/t1951` (about 01:47 PST): `job.env`, `job/drive1951.py`,
+  `job/job1951c.sh`, `cache/jit-91b739f8f40b` (private 748 MB copy of task 1946's warm kernel cache, same build; the
+  how-to `/home/smarton/fasth3/data/t1946/job/c21u08-staging.txt` lets jobs of this build share task 1946's, a private
+  copy keeps it unwritten). `job1951c.sh x check`: all files there, 32 of 32 chips. Collect-only import check passed.
+  /mnt/raid 171-173 G free.
+- Sender detached about 01:50 PST: `ttp detach t1951-c21 ... send1951c.sh send`, pid 661139, log
+  `/home/smarton/fasth3/tt-metal/tt-project/state/runs/7821/t1951-c21.log`, rc file `.../runs/7821/t1951-c21.rc`.
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7821/t1951-c21.rc`
+  It sends warm-up `w1` (broker job 236), then the timed job `t1` (`BROKER_BOX_QUIET=1`); a job that ends 7 goes once
+  more as `w2` / `t2`. Steps in `/home/smarton/fasth3/data/t1951/chain-steps.log`, send log `.../t1951/c21-send.log`.
+- `ttp obligation progress o973` recorded about 01:50 PST (commit 42f12a76f4f3, the staging). The receipt
+  (`ttp obligation receipt o973 "<evidence>"`) is owed once the rows are in and checked.
+- Measure script written: `/home/smarton/fasth3/data/t1951/job/rows1951.py` (tracked copy `tt-project/t1951/`), not yet
+  run on data. Start picture for it: `/home/smarton/fasth3/data/t1912/in/home.png`.
+- No tree change yet. No rows yet.
+
 ## Next step
 
-1. Stage `$T/t1951` on c21u08 (df first), `bash $T/t1951/job/job1951c.sh x check` there.
-2. `ttp detach t1951-c21 --step none --idle-ok "waits on the yyz2-c21u08 broker" -- bash
-   /home/smarton/fasth3/data/t1951/job/send1951c.sh send`; note tags; `ttp obligation progress o973`.
-3. Hand off waiting on the sender. After it: rows in `/home/smarton/fasth3/data/t1951/out/<tag>/{off,on}`
-   (`rows.jsonl`, `ykeys-<block>-s<seed>.npy`, `clip-<block>-s<seed>.mp4`, `audio-...npy`), the folder
-   named in `/home/smarton/fasth3/data/t1951/timed.final`, QUIET row in `out/<tag>/QUIET`.
-   Measures: luma / detail at frames 0, 8, 24, 120 and last-frame PSNR from the key planes against each
-   clip's own shifted pictures (shift = 10 * block index + seed - 41; `_new_inputs` in the driver),
-   still flicker (`tt-project/t1923/measure1923.py`), background stability
-   (`models/tt_dit/tests/models/ltx/tools/h3_bg_stability.py`, on against off per rung), sound
-   (`tt-project/t1886/rows1886.py sound_stats`). Then the ROWS note, the judge against the pass line,
-   and the landing or the proposal.
+1. When the sender has ended: `cat /home/smarton/fasth3/data/t1951/timed.final` (the folder of the timed job),
+   `cat <folder>/RESULT <folder>/QUIET`, `tail /home/smarton/fasth3/data/t1951/chain-steps.log`.
+   If the timed job did not give `long` in both arms: read `out/<tag>/{off,on}/run.log` tails, fix, send again
+   (c21u08 first; blx04 only while c21u08's broker is busy, until the coordinator says serving's fix is on blx04).
+2. `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python
+   /home/smarton/fasth3/data/t1951/job/rows1951.py <folder>` -> `<folder>/table.json` and the LOAD / SEC / PACKED /
+   SAVED / PIC / PAIR / JUDGE / FAILS lines (seconds by stage and forward, luma / hair / edge at frames 0, 8, 24, 120,
+   last-frame PSNR, on-against-off PSNR and PCC, still flicker, background pair, sound).
+3. `ttp note "ROWS ..."`: box yyz2-c21u08, 1-minute load, chip clock, QUIET row as it reads, seconds a clip and by
+   stage per arm with packed rows and rung, saving against 0.25-0.3 s and 0.31-0.42 s, the picture, background and
+   sound rows. Head line of the luma table: 'luma lines are read on raw clips; the serving host corrects them for users'.
+4. Pass line holds: land branch from origin/ltx-rt; ErosMax floor rungs (only the rungs measured passing) on by
+   default with an env off switch (pattern: `pipeline_minimax_h3_flash.py` FLASH_TABLE_FLOOR_RUNGS and
+   `MINIMAX_H3_AGMM_TABLE_FLOOR`; hook `_table_floor_rungs` in `pipeline_minimax_h3.py:2179-2212`); one no-device test
+   that fails on base; update `test_flash_minimax_h3.py:784-798` (only Flash reads the floor) and
+   `test_minimax_h3_agmm_pins.py:99-107`; `ttp checks`, review, `ttp push`, `ttp note "landed: ..."`,
+   `ttp note --to sulphur`. Does not hold: no tree change, the rows, and a proposal only if still worth it.
+5. `ttp obligation receipt o973`; hand-off with the spec's lines (conclusion, reconcile, gap, ab-check, verdict,
+   background) and the paths written on c21u08.
