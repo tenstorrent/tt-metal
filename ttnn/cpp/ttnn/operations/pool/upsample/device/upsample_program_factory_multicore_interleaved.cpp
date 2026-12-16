@@ -32,9 +32,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     const metal2::TensorParamName INPUT{"input"};
     const metal2::TensorParamName OUTPUT{"output"};
 
-    // The untilize op's Metal 2.0 compute kernel that reads its block count at runtime. Its binding
-    // names (dfb::src / dfb::out) and named args (per_core_block_cnt, per_core_block_tile_cnt) are the
-    // shared interface this factory must match; reused as-is.
+    // Untilize's compute kernel, which reads its block count at runtime.
     constexpr const char* UNTILIZE_METAL2_KERNEL =
         "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
@@ -222,8 +220,6 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         const std::uint32_t num_input_tiles_in_row =
             input.padded_shape()[-1] / input.tensor_spec().tile().get_tile_shape()[1];
 
-        // The block count per core is a runtime arg, so the binary does not
-        // depend on the height.
         spec.kernels.push_back(metal2::KernelSpec{
             .unique_id = COMPUTE,
             .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},
