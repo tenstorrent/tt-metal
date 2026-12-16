@@ -3221,7 +3221,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         geometry, so the VAE encode has to run before the layout -- unlike `fl2va`, where a keyframe's
         geometry is the target's by construction. The conditioning noise is then drawn at those
         resolved shapes, and it is the *first* draw off the request generator, ahead of the video and
-        audio noise.
+        audio noise. When every picture is anchored its shapes are known beforehand and the draw runs on a
+        host thread beside the prompt encode; a free picture or a video draws here, after the encode.
         """
         if reference_resize_mode != MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE:
             raise ValueError(
@@ -3548,8 +3549,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
         Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`
-        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size, and
-        its `lowres_noise`: the stage's start rows, which a host thread cuts from the request's noise).
+        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size). A job
+        whose stage size is known beforehand passes the stage's `lowres_noise`: its start rows, which a host thread
+        cuts from the request's noise.
         A `ref2va` request whose references such a stage can carry passes its `lowres_job` too: the stage's layout
         and the `condition_spec` and `reference_kinds` of its forwards.
         `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
@@ -4883,7 +4885,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
         A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
         size, and gets its full-resolution condition rows back untouched; its `lowres_noise` is the stage's start
-        rows, cut from the request's noise on a host thread, where any other request cuts them here. A `ref2va`
+        rows, cut from the request's noise on a host thread when the request had them cut (a text request, a frame job
+        or a `ref2va` with anchored pictures), else here. A `ref2va`
         request runs it on its `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack
         rows have no size and ride through as they are. Any other request with condition rows (`ref2va` with a free
         picture or a video, a frame job that did not ask for the stage itself) is returned as it came, with the log
