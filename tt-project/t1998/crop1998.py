@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Task 1998: 2x crops of same-noise pairs (pairs1998.py's file): two windows of the left clip (subject: the most detail at frame 8;
-bg: still background, the least change from frame 8 to 24 among the textured windows), shown at 2x (nearest, the clip's own pixels), left | right, with the start picture's window first at frames 8
+bg: still background: with CROP_BG_ROWS=<bgstab.jsonl> the centre of the background-stability tool's own box of that pair (t990/bgstab.py, row key crop), else the least change from frame 8 to 24 among the textured windows), shown at 2x (nearest, the clip's own pixels), left | right, with the start picture's window first at frames 8
 and 24.
 
 python3 crop1998.py PAIRS.tsv OUT_DIR "LEFT LABEL" "RIGHT LABEL" [frame ...]   (default frames 8 24 120)
 Writes OUT_DIR/<tag>-crop2x-f<frame>-<subject|bg>.png and prints one line a file. Run through fasth3-cpu."""
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -50,8 +52,21 @@ def panel(im, box, text, font):
     return np.asarray(p)
 
 
+def bg_boxes(path):
+    """label -> (x, y) of the W x H window at the centre of bgstab.py's static-background box."""
+    out = {}
+    if path and Path(path).exists():
+        for l in open(path):
+            r = json.loads(l)
+            if r.get("crop"):
+                x, y, cw, ch = r["crop"]
+                out[r["label"]] = (max(0, x + (cw - W) // 2), max(0, y + (ch - H) // 2))
+    return out
+
+
 def main():
     pairs, out, ll, rl = sys.argv[1:5]
+    known = bg_boxes(os.environ.get("CROP_BG_ROWS"))
     frames = [int(f) for f in sys.argv[5:]] or [8, 24, 120]
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -63,7 +78,10 @@ def main():
                 continue
             left, right, tag = f[:3]
             pic = Image.open(f[5]).convert("RGB") if len(f) > 5 and f[5] != "-" else None
-            wins = windows(frame(left, 8, tmp), frame(left, 24, tmp))  # the same two windows at every frame
+            first = frame(left, 8, tmp)
+            wins = windows(first, frame(left, 24, tmp))  # the same two windows at every frame
+            if tag in known:
+                wins[1] = ("bg", min(known[tag][0], first.size[0] - W), min(known[tag][1], first.size[1] - H))
             for n in frames:
                 a, b = frame(left, n, tmp), frame(right, n, tmp)
                 if pic is not None and pic.size != a.size:
