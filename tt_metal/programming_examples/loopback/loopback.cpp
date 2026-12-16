@@ -32,7 +32,7 @@ int main() {
     bool pass = true;
 
     try {
-        // Create a 1x1 mesh on device 0 (same API scales to multi-device meshes)
+        // The 1x1 mesh matches the single shard created by HostTensor::from_vector.
         constexpr int device_id = 0;
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 

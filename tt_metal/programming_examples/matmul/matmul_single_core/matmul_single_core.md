@@ -40,8 +40,7 @@ CoreCoord core({0, 0});
 
 ## Create DRAM tensors & Circular buffers
 
-In terms of DRAM tensors, we need two source tensors and one destination tensor.
-Each row of a row-major tensor is one page, so a row of one tile's worth of elements gives a page size of one tile.
+The two input vectors have already been rearranged by `tilize_nfaces`. Here `ROW_MAJOR` describes the sequence of pages, not the original matrix: each row holds one complete tile in the order the kernel expects. Uploading the tensor preserves those bytes. The output uses the same layout, so we call `untilize_nfaces` after reading it back.
 
 ``` cpp
 // MN = MK*KN
@@ -93,15 +92,15 @@ auto cb_output = tt_metal::CreateCircularBuffer(program, core, cb_output_config)
 
 ## Compile-time kernels arguments
 
-We have to declare some compile-time arguments for read/write kernels.
-Some default parameters here will suffice.
+`TensorAccessorArgs` supplies the reader and writer with the page layout and memory placement of each tensor. The compute kernel needs the matrix dimensions in tiles.
 
 ``` cpp
-vector<uint32_t> compute_args = {
-    Mt, // Mt
-    Kt, // Kt
-    Nt // Nt
-};
+std::vector<uint32_t> reader_compile_time_args;
+TensorAccessorArgs(src0_dram_tensor).append_to(reader_compile_time_args);
+TensorAccessorArgs(src1_dram_tensor).append_to(reader_compile_time_args);
+std::vector<uint32_t> writer_compile_time_args;
+TensorAccessorArgs(dst_dram_tensor).append_to(writer_compile_time_args);
+std::vector<uint32_t> compute_args = {Mt, Kt, Nt};
 ```
 
 ## Compute kernel declaration and compile-time defines

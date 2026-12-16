@@ -10,13 +10,13 @@ To build and execute, you may use the following commands:
     ./build_metal.sh --build-programming-examples
     ./build/programming_examples/metal_example_eltwise_binary
 ```
-## New buffers
+## Input and output tensors
 
-In terms of DRAM tensors, We just need a new tensor for a 2nd source, because we have two source tensors (vectors).
+Unlike a unary operation, a binary operation needs two input tensors and one output tensor.
 
 ## Mesh Setup
 
-- **Mesh device**: Create a 1x1 mesh on device 0. The same API scales to larger meshes.
+- **Mesh device**: Create a 1x1 mesh on device 0 to match the single shard created by `HostTensor::from_vector`.
 - **Command queue**: All uploads, downloads, and program executions are enqueued here.
 - **Workload and range**: A workload wraps one or more programs and a device coordinate range to run them on.
 

@@ -43,7 +43,7 @@ TensorSpec l1_tensor_spec(
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
 ```
 
-We configure DRAM and L1 tensors using `TensorSpec`. The `MemoryConfig` selects the buffer type (DRAM or L1), and each row of a row-major tensor is one page, so a row of one integer gives a page size of `buffer_size`. A `MeshTensor` allocated from a `TensorSpec` is replicated across the mesh, which allows the user to seamlessly port the configuration across an arbitrary-sized mesh of devices.
+The two `TensorSpec` objects describe the same data layout, but their `MemoryConfig` objects place the data in different memories: DRAM and L1. Each row of a row-major tensor is one page. Here the only row contains a single `uint32_t`, so the page and the tensor are both four bytes.
 
 ## Create tensors
 
@@ -70,7 +70,7 @@ cq.enqueue_write_tensor(src0_host_tensor, src0_dram_tensor);
 cq.enqueue_write_tensor(src1_host_tensor, src1_dram_tensor);
 ```
 
-We prepare two single-element host vectors, wrap them in `HostTensor`s, and upload them asynchronously to the device. The host tensors must stay alive until the write is done.
+`HostTensor::from_vector` copies each input vector into a host tensor with a single shard, matching our 1x1 mesh. Keep both host tensors alive until the asynchronous writes finish.
 
 ## Create the Data Movement kernel
 

@@ -19,7 +19,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 int main() {
-    // Create a 1x1 mesh device (Mesh API). For multi-device setups, create a larger mesh shape.
+    // HostTensor::from_vector creates a single shard, so the upload below uses a 1x1 mesh.
     std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(0);
 
     // Mesh command queue and program setup

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fmt/core.h>
@@ -433,6 +434,21 @@ int main(int argc, char* argv[]) {
         src0_vec = tilize_nfaces(src0_vec, M, K);
         src1_vec = tilize_nfaces(src1_vec, K, N);
 
+        // The inputs are already tilized. Each row stores one tile verbatim as a single DRAM page.
+        auto make_dram_tensor_spec = [](uint32_t num_tiles) {
+            return TensorSpec(
+                Shape({num_tiles, TILE_HEIGHT * TILE_WIDTH}),
+                TensorLayout(
+                    DataType::BFLOAT16,
+                    PageConfig(Layout::ROW_MAJOR),
+                    MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
+        };
+        const TensorSpec src0_spec = make_dram_tensor_spec(Mt * Kt);
+        const TensorSpec src1_spec = make_dram_tensor_spec(Kt * Nt);
+        const TensorSpec dst_spec = make_dram_tensor_spec(Mt * Nt);
+        const HostTensor src0_host = HostTensor::from_vector(std::move(src0_vec), src0_spec);
+        const HostTensor src1_host = HostTensor::from_vector(std::move(src1_vec), src1_spec);
+
         std::vector<RunReport> summary_reports;
         summary_reports.reserve(test_grids.size());
 
@@ -479,22 +495,6 @@ int main(int argc, char* argv[]) {
             Program program = CreateProgram(*mesh_device);
             constexpr uint32_t single_tile_size = sizeof(bfloat16) * TILE_HEIGHT * TILE_WIDTH;
 
-            // Row-major DRAM tensors with one tile's worth of elements per row: each row is one page,
-            // so the page size is one tile.
-            auto make_dram_tensor_spec = [](uint32_t num_tiles) {
-                return TensorSpec(
-                    Shape({num_tiles, TILE_HEIGHT * TILE_WIDTH}),
-                    TensorLayout(
-                        DataType::BFLOAT16,
-                        PageConfig(Layout::ROW_MAJOR),
-                        MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));
-            };
-
-            // Shapes count tiles; the tensor computes its byte size in 64 bits, so operands of 4 GiB or
-            // more do not wrap.
-            const TensorSpec src0_spec = make_dram_tensor_spec(Mt * Kt);
-            const TensorSpec src1_spec = make_dram_tensor_spec(Kt * Nt);
-            const TensorSpec dst_spec = make_dram_tensor_spec(Mt * Nt);
             MeshTensor src0_dram = MeshTensor::allocate_on_device(*mesh_device, src0_spec);
             MeshTensor src1_dram = MeshTensor::allocate_on_device(*mesh_device, src1_spec);
             MeshTensor dst_dram = MeshTensor::allocate_on_device(*mesh_device, dst_spec);
@@ -623,12 +623,8 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            // The host tensors must stay alive until the uploads complete.
-            // On hosts that support memory pinning, an upload larger than 32 MiB takes a pinned-memory path
-            // that blocks until the upload is done, so in legacy mode such an upload finishes before the
-            // clock starts and is not part of the measured interval.
-            HostTensor src0_host = HostTensor::from_vector(src0_vec, src0_spec);
-            HostTensor src1_host = HostTensor::from_vector(src1_vec, src1_spec);
+            // In legacy mode, pinned uploads can finish before the clock starts. The queue blocks
+            // on a successful pinned write, which it can try for inputs larger than 32 MiB.
             cq.enqueue_write_tensor(src0_host, src0_dram);
             cq.enqueue_write_tensor(src1_host, src1_dram);
             if (!legacy_mode) {

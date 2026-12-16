@@ -53,7 +53,7 @@ The host-side setup for this custom SFPI example follows the standard pattern: m
 
 .. code-block:: cpp
 
-    // Create a 1x1 mesh on device 0 (same API scales to multi-device meshes)
+    // The 1x1 mesh matches the single shard created by HostTensor::from_vector.
     constexpr int device_id = 0;
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
@@ -76,6 +76,10 @@ The host-side setup for this custom SFPI example follows the standard pattern: m
     // DRAM tensors: single input + one output for unary operation
     MeshTensor src0_dram_tensor = MeshTensor::allocate_on_device(*mesh_device, dram_tensor_spec);
     MeshTensor dst_dram_tensor = MeshTensor::allocate_on_device(*mesh_device, dram_tensor_spec);
+
+    // Upload the randomly generated input and keep a_host_tensor alive through Finish(cq).
+    HostTensor a_host_tensor = HostTensor::from_vector(a_data, dram_tensor_spec);
+    cq.enqueue_write_tensor(a_host_tensor, src0_dram_tensor);
 
     // Circular buffers for kernel communication
     CreateCircularBuffer(program, core, /* cb_in0 config */);

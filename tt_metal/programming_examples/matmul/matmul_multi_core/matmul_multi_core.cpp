@@ -81,7 +81,7 @@ void golden_matmul(
  * @param M Number of rows in matrix A and output matrix C
  * @param N Number of columns in matrix B and output matrix C
  * @param K Number of columns in matrix A and rows in matrix B
- * @param mesh_device Target mesh device (1x1 or larger) for computation
+ * @param mesh_device A 1x1 mesh matching the host tensors created from the input vectors
  *
  * @note Matrix dimensions must be divisible by tile size (32x32) for this implementation
  * @note Uses circular buffers with 2 tiles for double-buffering to overlap compute and data movement

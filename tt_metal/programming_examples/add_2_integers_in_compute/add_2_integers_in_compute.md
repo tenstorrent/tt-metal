@@ -36,7 +36,7 @@ TensorSpec dram_tensor_spec(
         MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM}));  // Type of buffer (DRAM or L1(SRAM))
 ```
 
-We define the tile size to fit BFloat16 values before setting up the configuration for the DRAM tensors. Each tile is 32x32 = 1024 bytes; doubling this allows us to tile up BFloat16 values. We specify the data type, the page layout and the type of the buffer in the `TensorSpec`. Each row of a row-major tensor is one page, so a row of one tile's worth of elements gives a page size of one tile. Our DRAM configuration will be interleaved for this example, which makes the data layout row-based. A `MeshTensor` is replicated across all devices in the mesh, which allows the user to seamlessly port a tensor configuration across an arbitrary-sized mesh of devices. Note that our choice of data format and buffer configuration has significant impact on the performance of the application, as we are able to reduce data traffic by packing values.
+A 32×32 tile holds 1,024 `bfloat16` values, or 2,048 bytes. The `TensorSpec` describes that tile as one row of 1,024 elements. With `Layout::ROW_MAJOR`, each row is one page, so the kernel can transfer a whole tile in one page read. `MemoryConfig` places the tensor in interleaved DRAM on our single device.
 
 Next, we allocate a tensor with the specified configuration for each of the input vectors and another tensor for the output vector. The source data will be sent to the corresponding DRAM tensors to be accessed by the cores, and the results of the computation will be sent to the DRAM to be read by the destination vector.
 

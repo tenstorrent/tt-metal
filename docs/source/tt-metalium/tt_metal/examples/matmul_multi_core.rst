@@ -176,7 +176,7 @@ For example, if you need to split 81 output tiles across 11 cores, ``split_work_
 Tensor and Circular Buffer Allocation
 -------------------------------------
 
-Creating DRAM tensors and circular buffers in Metalium is similar to the single core example. For circular buffers, instead of creating them on a single core, you create them on all cores that will be used in the operation.
+The inputs are already tilized. Each row of the ``ROW_MAJOR`` tensor stores one complete tile as a single DRAM page, preserving the element order produced by ``tilize_nfaces``. All cores share the DRAM tensors, but each participating core needs its own circular buffers.
 
 .. code-block:: cpp
 

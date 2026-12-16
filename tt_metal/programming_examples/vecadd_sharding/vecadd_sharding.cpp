@@ -86,17 +86,10 @@ int main(int argc, char** argv) {
     // need for NoC bandwidth. This example demonstrates how to set up sharded L1 buffers and perform vector addition
     // across them.
     //
-    // Sharding is quite precise and requires exact division of the data across the cores. The example tries to
-    // distribute 64 (4x4) tiles across 4 cores. But in different sharding modes:
-    // * height: Shard the tensors across the height dimension
-    // * width: Shard the tensors across the width dimension
-    // * block: Shard the tensors across both height and width dimensions
-    //
-    // In different modes, the data is distributed differently across the cores in different patterns. Each core:
-    // * height: Uses 4 cores in the y direction. Each core gets 1 rows of 4 tiles each.
-    // * width: Uses 4 cores in the x direction. Each core gets 1 column of 4 tiles each.
-    // * block: Uses a 2x2 grid of cores. Each core gets 2 rows and 2 columns of tiles, effectively sharding the tensor
-    // into blocks.
+    // Each of four cores gets four of the 16 tiles. The mode names follow the original buffer layouts:
+    // * height: cores (0,0) through (3,0) each get one full row of tiles.
+    // * width: cores (0,0) through (0,3) also get full rows because the shard dimensions are transposed.
+    // * block: each core in a 2x2 grid gets a 2x2 block of tiles.
 
     // used fixed seed for reproducibility and deterministic results
     int seed = 0x1234567;
@@ -162,7 +155,7 @@ int main(int argc, char** argv) {
     const bool height_sharded = config.layout == TensorMemoryLayout::HEIGHT_SHARDED;
     const uint32_t shard_tiles_y = height_sharded ? num_tiles_per_core_y : num_tiles_per_core_x;
     const uint32_t shard_tiles_x = height_sharded ? num_tiles_per_core_x : num_tiles_per_core_y;
-    // The sharing configuration for the tensor
+    // Each shard spans full pages, so its last dimension must hold one tile's worth of elements.
     NdShardSpec spec{
         // shard_shape: The size of each shard in the tensor, in (rows of tiles, columns of tiles, elements per tile)
         .shard_shape = Shape({shard_tiles_y, shard_tiles_x, tt::constants::TILE_HW}),

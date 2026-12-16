@@ -80,12 +80,10 @@ Before touching the matrix multiplication on the device, the host program perfor
         src0_vec = tilize_nfaces(src0_vec, M, K);
         src1_vec = tilize_nfaces(src1_vec, K, N);
 
-After the device computation, the output data needs to be converted back to a standard format for verification:
-
 DRAM Tensor Allocation
 ----------------------
 
-Three DRAM tensors are allocated: ``src0_dram_tensor`` for the M×K input matrix A, ``src1_dram_tensor`` for the K×N input matrix B, and ``dst_dram_tensor`` for the M×N output matrix C. Each ``TensorSpec`` is row-major with one tile's worth of elements per row, so the page size is ``single_tile_size`` (the size of one 32x32 bfloat16 tile), a common practice for tile-based processing.
+We allocate three DRAM tensors: ``src0_dram_tensor`` for the M×K input matrix A, ``src1_dram_tensor`` for the K×N input matrix B, and ``dst_dram_tensor`` for the M×N output matrix C. The input vectors are already tilized. Here ``ROW_MAJOR`` describes the sequence of pages, not the original matrix. Each row holds one 32×32 tile in the order the kernel expects, so each page is ``single_tile_size`` bytes.
 
 .. code-block:: cpp
 
