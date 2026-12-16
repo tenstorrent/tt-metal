@@ -320,11 +320,12 @@ def test_ldexp_scalar_exponent_format_keys_program_cache(device):
     """An integer exponent runs the bfloat16 body and a fractional one the float32 body, so the two compile different
     programs for the same input."""
     tt_a = to_tt_tensor(torch.ones(1, 32), device)
-    entries = device.num_program_cache_entries()
+    device.clear_program_cache()
     ttnn.ldexp(tt_a, -300.0)
-    after_exact = device.num_program_cache_entries()
+    ttnn.ldexp(tt_a, -200.0)
+    assert device.num_program_cache_entries() == 1
     result = ttnn.to_torch(ttnn.ldexp(tt_a, 0.3))
-    assert device.num_program_cache_entries() == after_exact + 1 > entries
+    assert device.num_program_cache_entries() == 2
     assert torch.equal(result, torch.full((1, 32), 2.0**0.3).bfloat16())
 
 
