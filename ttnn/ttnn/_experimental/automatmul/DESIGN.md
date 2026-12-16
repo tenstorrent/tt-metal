@@ -7911,6 +7911,57 @@ The design below is what NWT-3 builds on:
 - Test: `test_io_batched_weight_l1` (the GDN recurrence with an fp32 / bf16 activation, attention Q K^T with K in L1
   and transpose_b, P V with V L1 HEIGHT_SHARDED one head per core).
 
+#### NWT-3: the batched mode with its second operand in L1 (2026-12-16, in progress)
+
+**Mechanisms found (zone stamps, exabox 286023 / 286127, QB2 qb2-120-p03t06 die 0; one process per arm, tt-metal's
+reuse config in the same job).** Everything in these cells is data movement; compute is a few hundred cycles per batch.
+1. *The per-batch chain on the in1 RISC* (B4 x H8's old pick, pcn 1, 4 batches per core): the in1 RISC writes batch b's
+   output acked (barrier per subblock) before it reserves batch b + 1's first block, so per batch the read, the compute
+   and the write are serial (10.87 us). Whole batches per core with pcn = N (tt-metal's shape): 6.20.
+2. *The die's L1-to-L1 stream saturates the NoC* (B384: 25 MB fp32 weight + 6 MB activation + 6 MB output between
+   random banks; the L1 banks are a shuffled permutation of the cores, l1_banking_allocator). Block reads of 16 KB take
+   2k-20k cycles (heavy tail); the core-count scan at one block in flight per core (TT2) gives 455 / 574 / 660 / 700
+   B/cycle at 32 / 48 / 64 / 96 cores. The exact busiest-link load (every page on its dimension-order route) is 24.2k
+   flits, 2.2x under the measured 52.5k cycles: the network saturates well below its links' capacity. More bytes in
+   flight per core is worse: the 3-slot read-ahead (two blocks in flight) 59.2 us vs 38.9 with two slots; ibw 4 50-89.
+3. *The NoC1 RISC's L1 reads stream at ~10 B/cycle per reader* (I0_READ 16 KB in 1572-1922 cycles, 48 KB in 7545 with
+   SPLIT on B4), slower than the NoC0 reader's ~20 B/cycle on the same die and than tt-metal's NoC1 reader on PV; open
+   (NWT-3b: round 3 tests the transaction ids).
+4. *P V: tt-metal takes the batch-sharded V as its in1 CB* (no in1 read at all); automatmul read it over the NoC.
+
+**The L1 variants** (`Automatmul2DChunk::bl1`, flags in automatmul_program_config.hpp; a DRAM weight / output never
+takes them: its paths, krn's writers included, are unchanged):
+- TT2: tt-metal's in1 read (two slots: read, barrier, push); every L1 weight (no read-ahead, mechanism 2).
+- WFLUSH: the L1 output flushed per subblock, one write barrier at the kernel end (the stock writer's AMM_OUT_WFLUSH).
+- SPLIT: the NoC1 RISC (the in0 sender) reads the odd tiles (h pcn + w odd) of every in1 block into the same slot
+  through ILNOC1's handshake (semaphores 4-6: go, slot address, done), under the in0 block's transaction id. Both NoCs
+  carry the weight stream: B384 38.9 -> 28.6 us. L1 reads only (no DRAM door, no response-VC exposure); one RISC per NoC.
+- INPLACE: a weight L1-sharded by whole batches with one shard column (`WeightLayout::l1_bps`, `l1_shard_cores`) runs
+  on its shard cores (core g = shard g, q = batches per shard, pcn = N) with the shard as the globally allocated in1 CB
+  (IN1_SHARDED + AMM_IN1_INPLACE: every block pushed once); `native_override` re-points the CB at each call's weight
+  buffer (`UpdateDynamicCircularBufferAddress`), so a cached program never reads a moved or freed shard
+  (`test_io_batched_weight_l1_inplace_moves`). The program cache key carries the shard cores.
+- Debug hook `AMM_BL1=mask` (environment, probes only) forces the flags, as `AMM_BATCHED=pcn:G:ibw` forces the shape.
+
+**Price (`plan_batched`, an L1 weight only; the DRAM batched price is unchanged).** Per variant, per core in cycles:
+per block the slowest of the in1 read (TT2: C_ISS1_BLK + L_PAGE_L1 + the block's response flits into the core's port;
+SPLIT: the larger of the in1 RISC's even half on NoC0 and the in0 RISC's activation + odd half at RD1_L1; INPLACE:
+none), the in0 read (its issue or its bytes at RD1_L1) and the compute; per batch its blocks, the last block's compute
+and the output (wr_flits per tile, + an L_PAGE_L1 round trip per subblock unless WFLUSH). Two die-wide bounds:
+`l1_link_flits` (the max-link-load bound: every L1 page of the weight, the activation and the output on its route
+from the allocator's bank map, `WeightLayout::l1_bank_core`, and the die's physical columns; reads and writes as two
+phases per batch, since the in1 RISC writes a batch before it reads the next) and the per-NoC stream at L1_SAT.
+RD1_L1 = 10 B/cycle is Measured (mechanism 3); L1_SAT = 590 B/cycle per NoC is FITTED to 286127's B384 TT2 point
+(mechanism 2's saturation is not derived: NWT-3a). Offline (p03t06 die 0 bank map) against 286127: B384 TT2 41.7 vs
+38.9, SPLIT 25.9 vs 28.6 (picked), G64 41.7 vs 41.4, bf16 TT2 22.0 vs 19.9 / SPLIT 17.3 vs 16.8; B4 4:32:4 5.89 vs 6.13;
+QKt 8:8:4 4.64 vs 4.35; PV INPLACE 4.26 vs 3.91. Planning 10-30 ms. Pick diff over the 830-case set: 0 changed.
+
+**Device (286127, sustained us, amm / tt reuse best, PCC 0.99999 every arm):** B384 SPLIT+WFLUSH 28.59 / 40.66 =
+0.703; B4 x H8 whole batches + WFLUSH 6.131 / 6.387 = 0.960; QKt 8:8:4 WFLUSH 4.351 / 4.361 = 0.998; PV INPLACE +
+WFLUSH 3.907 / 2.922 = 1.34 (the in0 read, mechanism 3). B384 with the weight in DRAM unchanged (95.7 vs tt 115.7).
+The refusal stays (AMM_NWT3=1 lifts it) until PV is at or below tt and the default picks are measured (round 3, job
+286156: PCC through pytest, the default picks, the in0 sender without transaction ids).
+
 #### K % 32 != 0 (coordinator's item 4)
 
 tt-metal compares K in whole tiles of the padded shapes (MDO `validate_matmul_matrix_dimensions`) and computes over the
@@ -10061,6 +10112,12 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **NWT-1 (2026-12-16, §2.43): trb weights priced on the row loop.** [N, K] weights (trb, NAT) run matmul_block (AMM_IN1_TR) but are priced on the row loop's pair cycles
   (cost2d `mm_pair_cycles` with sw >= sh). The mechanism exists (`mmb`); turning it on for trb moves trb picks, so it
   waits for the pricing owner (PRV).
+- **NWT-3a (2026-12-16, §2.43 NWT-3): the L1-to-L1 stream's saturation.** B384's L1 streams run at ~50 % of the exact
+  max-link-load bound and slower with more bytes in flight per core; L1_SAT (590 B/cycle per NoC) is fitted to one
+  point. A derived congestion model (wormhole holds, credit stalls: noc.hpp NOC_LOW) would replace it.
+- **NWT-3b (2026-12-16, §2.43 NWT-3): the NoC1 RISC's L1 reads at ~10 B/cycle per reader** (RD1_L1, Measured), half the
+  NoC0 reader's rate and slower than tt-metal's NoC1 reader on PV; it keeps PV at 1.34x tt and makes SPLIT lose on one
+  batch per core. Round 3 (286156) tests the transaction ids.
 - **NWT-2 (2026-12-16, §2.43): matmul_block's per-call cost at prefill.** Measured (285806): +5.6-11 % over the row
   loop on a compute-bound 2D plan (subblock 1 x 3) where the model prices +3.2 %; +0.4 % when DRAM-bound. Earlier note: 1 x 1 subblock and the unpacker transpose's cost are not measured; R2's device job measures
   them (transposed vs plain tiles, same shapes).
