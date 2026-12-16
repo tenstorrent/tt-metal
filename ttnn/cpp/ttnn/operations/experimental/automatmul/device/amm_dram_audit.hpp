@@ -283,7 +283,14 @@ inline void k_in1_sender_writer(const KCtx& c) {  // mm2d_in1_sender_writer.cpp
     } else if (a1.dram) {
         // tile by tile through the accessor (AMM_IN1_PIPE in1p_read lines 482-503, or the stock loop lines 640 / 962);
         // an L1 weight (NAT-4) is no DRAM traffic
-        c.read(a1.page ? a1.page : tb1, ALL_BANKS, "in1 tiles (accessor)");
+        if (has_def(k, "AMM_IN1_TRB8")) {
+            // BLK's TRB8 read (1D only): per column, 8 reads of q tiles each down the K strip; NoC0 (RISCV_0) at the
+            // MRISC doors (addr_noc 0), static VC, <= 16 KB per command (host-gated)
+            c.read(def_u(k, "AMM_IN1_TRB8", 1) * (a1.page ? a1.page : tb1), ALL_BANKS,
+                   "in1 [N, K] K strips (AMM_IN1_TRB8: 8 reads of q tiles per column)");
+        } else {
+            c.read(a1.page ? a1.page : tb1, ALL_BANKS, "in1 tiles (accessor)");
+        }
     }
     size_t off = 33 + a1.len + asp.len + ao.len;
     if (has_def(k, "FUSE_BIAS")) {
