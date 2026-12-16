@@ -215,3 +215,25 @@ every arm. Word errors and picture rows not read (whisper only on yyz2-c31u02 fr
 Left: (1) 8 forwards against 4 on the lost scenes unless a record answers it; (2) speed defaults list against the
 card's 'No cache or spectrum if doing reference' and 'LCM/simple, 8-12 steps'; (3) the ref2va file's job on blx04
 (kit not written; rule of message id 6516); (4) full measure on yyz2-c31u02 from 04:30 PST.
+
+## State 03:00 PST 12-16 (run 7842, after the ROWS notes)
+
+- Step 2a posted 02:58 PST (ROWS note): the speed defaults of a served v1t voice job, from code. Off: Sol attention
+  (policy.py:170-172, 322-329; pipeline_minimax_h3.py:4456-4464), step cache (MINIMAX_H3_STEP_CACHE), no forecast
+  exists, no LoFi rows on v1t. On and exact: AdaLN tables, dynamic length, prompt / keyframe / reference-row reuse.
+  The low-res split only with the request keys. So the card's 'No cache or spectrum if doing reference' is kept by
+  a served one-pass voice job; no arm needed. Sampler default Euler (card: 'LCM/simple, 8-12 steps').
+- Records (task 1947) answer 8 forwards with Euler: lost (streamer seed 42 0.008; xp-af 0.091 / 0.028 / 0.064;
+  xd-af 0.051 / 0.165 / 0.143).
+- Step 2b sent: chain t1952-c21e (run 7842), tag t1952e-lcm1, yyz2-c21u08 broker job 253, label r4, arms
+  s8l, sd8l-af (9 steps = 8 forwards, one pass, LCM) and s4l, sd4l-af (5 steps = 4 forwards, the served one pass
+  with LCM), seeds 42-44. When it ends: copy `out/r4/voice/{audio-*.npy,rows.jsonl,done-*.json}` to
+  `/home/smarton/fasth3/data/t1952/out/r4/voice/`, run first1952.py (out `first-r4.jsonl`), ROWS note.
+- Serving's answer (note 95ad91e94f7c505d, 02:45 PST): served voice jobs with first + last run on twin
+  h3-10eros-max-r2v with v1t.safetensors (the hybrid); H3_VOICE_CARD is False; the card's ref2va file would be staged
+  as `models/v1/v1tva.safetensors` (V1_TURBO_VOICE_FILE), read by the hidden twin h3-10eros-max-va-r2v on a test job
+  asking 'vacard'. So the ref2va arm is the one serving can turn on with no tree change: report its sha256, the load
+  keys, what must be warmed and the seconds beside the hybrid from the same job.
+- Milestone served-tree-rows of o954 receipted 03:00 PST (task 1946's ROWS note of 01:06 PST).
+- Next: the blx04 kit for the ref2va arm (`tt-project/t1952/run1952b.sh`, own blx04-submit.sh), sent only while the
+  yyz2-c21u08 broker is busy or once blx04 has serving's reload fix (message id 6516).

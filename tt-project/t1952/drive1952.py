@@ -80,6 +80,13 @@ ARMS = {
 # repeated to twice its length; sn = the streamer scene with the voice encoded at its own length (no pad to 604 hops).
 _S = (4, {K + "PROMPT_KEYFRAMES": "1", **SPLIT, K + "LOWRES_STEPS": "3"})
 ARMS.update({a: _S for a in ("st", "st2", "sd-af", "sd2-af", "wo-af", "wo2-af", "sn", "sdn-af", "won-af")})
+# one pass with the card's sampler ('LCM/simple, 8-12 steps'): 8 forwards against 4 on the two lost scenes, same noise
+ARMS.update(
+    {a: (9, {K + "PROMPT_KEYFRAMES": "1", K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "0"}) for a in ("s8l", "sd8l-af")}
+)
+ARMS.update(
+    {a: (5, {K + "PROMPT_KEYFRAMES": "1", K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "0"}) for a in ("s4l", "sd4l-af")}
+)
 
 
 def _own_length(arm):  # task 1952: the voice encoded at its own length, as the authors do (no zero-pad to 604 hops)
@@ -325,7 +332,7 @@ def _run(mesh_device):
             cut = ", in a sweet, bubbly voice with a soft Japanese accent"
             assert cut in prompt
             prompt = prompt.replace(cut, "")
-        elif arm in ("xl-af", "xd-af", "xc-af", "xw", "sd-af", "sd2-af", "sdn-af"):
+        elif arm in ("xl-af", "xd-af", "xc-af", "xw", "sd-af", "sd2-af", "sdn-af", "sd8l-af", "sd4l-af"):
             momo, woman = scenes[False][0], scenes[True][0]
             line_m = "\"Stop it, you're gonna make me... no, I'm already blushing!\""
             line_w = '"The quick delivery arrives on Tuesday morning before the market opens."'
@@ -333,7 +340,7 @@ def _run(mesh_device):
             assert line_w in woman and head_m.endswith("accent: ")
             if arm == "xl-af":
                 prompt = woman.replace(line_w, line_m)
-            elif arm in ("xd-af", "sd-af", "sd2-af", "sdn-af"):
+            elif arm in ("xd-af", "sd-af", "sd2-af", "sdn-af", "sd8l-af", "sd4l-af"):
                 prompt = "She says clearly, in a calm voice: " + momo[momo.index(line_m) :]
             elif arm == "xc-af":
                 prompt = (
