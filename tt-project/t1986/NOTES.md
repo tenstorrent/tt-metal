@@ -27,6 +27,11 @@ Rows before the device read (10:24 PST, authors' code on CPU, read name authors-
 - blx04 queue at 10:24 PST: task 1971's job 122 runs, sulphur's job 123 waits; my submit is refused until no other owner's job waits.
 - After the job: `bash tt-project/t1986/read1986.sh` does step 2 and 3 below in one go.
 
+- 10:25:23 PST: blx04 broker job 124 submitted (behind sulphur's job 123, which was running). When the chain ends it writes
+  chain-steps.log and chain.done. Then `bash tt-project/t1986/post1986.sh` (latents beside the authors' with cmp1986.py, the read,
+  the pair copy; output in /home/smarton/fasth3/data/t1986/post.log). cmp1986.py was checked on task 1940's device record: it gives
+  the PCC 0.9687 on record for the device's audio rows after the small pass against the authors' pass-1 latent.
+
 Next steps, in order:
 1. When chain.done exists: read out/v1t/done-p31-s42.json (noise_same_as_t1940, stages), the job's seconds from run-*.log.
 2. Read: bash tt-project/t1981/stage-read1981.sh authors-erosmax-same 32000 \
