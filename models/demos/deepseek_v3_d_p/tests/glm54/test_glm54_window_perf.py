@@ -15,10 +15,10 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_shared_window import _state, LIMIT
-from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank import CHUNK, _scalar, _config
+from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_shared_window import LIMIT, _state
+from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank import CHUNK, _config, _scalar
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import two_bank_mesh_params
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, WINDOW_FORMATS
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS, TwoBankIndex
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import get_num_dram_banks, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -88,6 +88,7 @@ def test_window_allocation(mesh_device):
         ),
     )
     assert saving > 0
+    assert candidate["L1"] == baseline["L1"] and candidate["L1_SMALL"] == baseline["L1_SMALL"]
 
 
 @pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
@@ -128,7 +129,7 @@ def test_window_update_perf(mesh_device, monkeypatch):
     mode = ttnn.experimental.WindowTransfer
     meta = [_scalar(mesh, v) for v in (slot, LIMIT - CHUNK, LIMIT)]
 
-    def ring():
+    def ring(layer=layer):
         for m in index.ring_write_metadata(meta):
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache,
@@ -143,10 +144,31 @@ def test_window_update_perf(mesh_device, monkeypatch):
                 rope=values[1],
             )
 
-    def shared():
+    def shared(layer=layer):
         state.transfer(meta, layer, mode.RESTORE)
         state.write(values, index.workspace_metadata(meta), 1)
         state.transfer(meta, layer, mode.SAVE)
+
+    def stage(fused, *, reuse_metadata=False):
+        extent = index.workspace_metadata(meta) if reuse_metadata else None
+        state.transfer(meta, 0, mode.RESTORE)
+        for i in range(28):
+            state.write(values, extent if reuse_metadata else index.workspace_metadata(meta), 1)
+            if i == 27:
+                state.transfer(meta, i, mode.SAVE)
+            elif fused:
+                state.transfer(meta, i, mode.SAVE_RESTORE)
+            else:
+                state.transfer(meta, i, mode.SAVE)
+                state.transfer(meta, i + 1, mode.RESTORE)
+
+    def ring_stage():
+        for i in range(28):
+            ring(i)
+
+    def separate():
+        state.transfer(meta, 26, mode.SAVE)
+        state.transfer(meta, 27, mode.RESTORE)
 
     def measure(tid, replays):
         t0 = time.perf_counter_ns()
@@ -179,6 +201,12 @@ def test_window_update_perf(mesh_device, monkeypatch):
         shared=shared,
         restore=lambda: state.transfer(meta, layer, mode.RESTORE),
         save=lambda: state.transfer(meta, layer, mode.SAVE),
+        separate=separate,
+        paired=lambda: state.transfer(meta, 26, mode.SAVE_RESTORE),
+        ring_stage=ring_stage,
+        serial_stage=lambda: stage(False),
+        pair_only_stage=lambda: stage(True),
+        fused_stage=lambda: stage(True, reuse_metadata=True),
         empty_save=lambda: state.transfer(empty, layer, mode.SAVE),
     )
     with ExitStack() as stack:
@@ -202,8 +230,13 @@ def test_window_update_perf(mesh_device, monkeypatch):
             # timings, where only the final replay waits on the host.
             for replays in (1, 20):
                 samples = {k: [] for k in programs}
-                for _ in range(24):
-                    for name in ("ring", "shared", "shared", "ring", "restore", "save", "empty_save"):
+                # Standalone overlap pays every transfer. Never subtract SDPA
+                # time here. Each stage sample includes one host completion.
+                order = list(programs)
+                for i in range(24):
+                    for name in order if i % 2 == 0 else reversed(order):
                         samples[name].append(measure(traces[name], replays))
                 for name, x in samples.items():
                     report(label + " " + name, x, replays)
+                    if name.endswith("_stage"):
+                        report(label + " " + name + "_per_layer", [v / 28 for v in x], replays)

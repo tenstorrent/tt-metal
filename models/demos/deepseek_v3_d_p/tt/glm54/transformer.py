@@ -233,19 +233,17 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # A stage sending the loop handoff sends its top-k sets there.
         return super().forwards_indexer_indices and not self.sends_loop_handoff
 
+    def _consecutive_pass2(self, k: int) -> bool:
+        """One stage forward supplies one slot and chunk to every block."""
+        if not 0 <= k < len(self.steps) - 1:
+            return False
+        step, nxt = self.steps[k : k + 2]
+        return step.kind == nxt.kind == "layer" and step.loop_pass == nxt.loop_pass == 2 and nxt.layer == step.layer + 1
+
     def _pass2_presends_next(self, k: int) -> bool:
-        """Whether loop pass-2 step ``k`` pre-sends for the next step: that step is this instance's pass-2 run of the
-        next layer and reuses the same pass-1 top-k set (A5), so it receives the same rows
-        (TtGlm54LoopMLA.pass2_attention)."""
-        step = self.steps[k]
-        nxt = self.steps[k + 1] if k + 1 < len(self.steps) else None
-        return (
-            nxt is not None
-            and nxt.kind == "layer"
-            and nxt.loop_pass == step.loop_pass
-            and nxt.layer == step.layer + 1
-            and pass1_index_set(self._model_config, nxt.layer) == pass1_index_set(self._model_config, step.layer)
-        )
+        return self._consecutive_pass2(k) and pass1_index_set(
+            self._model_config, self.steps[k + 1].layer
+        ) == pass1_index_set(self._model_config, self.steps[k].layer)
 
     def _run_layers(self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **kw):
         """The blocks in schedule order (``self.steps``): each loop pass's blocks then its gate, which reads the pass
@@ -264,6 +262,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         indexer_indices = seed_indexer_indices if reuse else None
         # The input of the loop pass in flight (x_{k-1}), held for that pass's gate.
         pass_input = None
+        # Local to this forward (and thus to one trace body). Never keep a
+        # prepared bit on the model across chunks, slots, or aborted calls.
+        prepared = False
+        writer_metadata = None
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
                 name = f"gate{step.loop_pass}"
@@ -285,18 +287,38 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
                 index_set = pass1_index_set(self._model_config, step.layer)
+                # All fused boundaries use the same batch-zero write extent.
+                # Derive it on device once inside this forward, so each replay
+                # reads the current chunk. Host-only eager calls derive it in MLA.
+                if (
+                    writer_metadata is None
+                    and self.shared_window is not None
+                    and self.shared_window.fuse
+                    and kw.get("metadata") is not None
+                ):
+                    writer_metadata = layer.mla._two_bank.workspace_metadata(kw["metadata"])
+                prepare_next = (
+                    self.shared_window is not None and self.shared_window.lookahead and self._consecutive_pass2(k)
+                )
                 h, _ = layer(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
                     indexer_indices=self.loop_index_sets[index_set],
-                    attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
+                    attention=functools.partial(
+                        layer.mla.pass2_attention,
+                        index_set=index_set,
+                        writer_metadata=writer_metadata,
+                        window_prepared=prepared,
+                        prepare_next=prepare_next,
+                    ),
                     # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
                     ack_layer_idx=loop_ack_id(step.layer, step.loop_pass, self._num_model_layers),
                     next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
+                prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
                 ret = layer(

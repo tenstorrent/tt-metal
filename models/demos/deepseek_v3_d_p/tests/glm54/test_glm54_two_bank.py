@@ -541,8 +541,9 @@ class _Stage:
             sets.append(ttnn.clone(idx))
         return sets
 
-    def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None):
+    def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False):
         mla = self.pass2[layer]
+        scheduled = consecutive and self.window is not None and self.window.lookahead
         index_set = pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
@@ -554,7 +555,12 @@ class _Stage:
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[index_set],
             metadata=metadata,
-            attention=functools.partial(mla.pass2_attention, index_set=index_set),
+            attention=functools.partial(
+                mla.pass2_attention,
+                index_set=index_set,
+                window_prepared=scheduled and layer == LOOP_LAYERS[1],
+                prepare_next=scheduled and layer == LOOP_LAYERS[0],
+            ),
         )
 
 
@@ -588,7 +594,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
                 _byte_rows(striped_cache_to_host(stage.window.history, stage.mesh, SP_AXIS)).unsqueeze(1)
             )
         for L in LOOP_LAYERS:
-            out = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets), start)
+            out = stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, consecutive=True), start)
             outputs[(slot, L)].append(out[:, : end - start])
             if stage.window:
                 rings[(slot, L)].append(stage.workspace_chunk(start, end))
@@ -648,9 +654,17 @@ def _check_last_chunk_determinism(stage, chunk, prefix=None):
     def step():
         if prefix is not None:
             stage.reset_history(prefix)
-        return [stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata) for L in LOOP_LAYERS]
+        return [
+            stage.pass2_forward(L, None, None, None, sets, hidden[L], metadata, consecutive=True) for L in LOOP_LAYERS
+        ]
 
-    failure = check_determinism(stage.mesh, step, lambda: TracedStep(stage.mesh, step))
+    def attach(controller):
+        for mla in stage.pass2.values():
+            mla.set_trace_controller(controller)
+
+    failure = check_determinism(
+        stage.mesh, step, lambda: TracedStep(stage.mesh, step, attach=attach, detach=lambda: attach(None))
+    )
     for t in sets + metadata + list(hidden.values()):
         ttnn.deallocate(t)
     assert failure is None, f"slot {slot} chunk {start}: pass 2 is not deterministic: {failure}"
@@ -751,8 +765,25 @@ def test_two_bank_traced(mesh_device, window_format):
     with every ring row set to a sentinel (NaN bytes), so a replay that skips a ring write leaves the sentinel and
     differs from eager, and a row that reads a ring row its chunk did not write turns NaN and fails the comparison."""
     stage = _Stage(mesh_device, window_format)
-    L = LOOP_LAYERS[0]
+    # Keep the standalone capture for the ring and serial paths. Capture
+    # the producer and its actual consumer together for a scheduled window.
+    paired = stage.window is not None and stage.window.lookahead
+    layers = LOOP_LAYERS if paired else LOOP_LAYERS[:1]
     schedule = SCHEDULES["two_slots"]
+
+    def inputs(slot, start, end):
+        return [stage.to_device(_chunk_rows(slot, layer, 2, start, end), start) for layer in layers]
+
+    def forward(sets, hidden, metadata):
+        return [
+            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=paired)
+            for layer, x in zip(layers, hidden, strict=True)
+        ]
+
+    def attach(controller):
+        for mla in stage.pass2.values():
+            mla.set_trace_controller(controller)
+
     ring = torch.zeros(RING_BASE + 128 if stage.window else stage.capacity, dtype=torch.bool)
     ring[RING_BASE:] = True
     stage.fill_rings(RING_SENTINEL_BYTE)
@@ -760,45 +791,41 @@ def test_two_bank_traced(mesh_device, window_format):
     for slot, start, end in schedule:
         sets = stage.pass1_chunk(slot, start, end)
         metadata = [_scalar(mesh_device, v) for v in (slot, start, end)]
-        hidden = stage.to_device(_chunk_rows(slot, L, 2, start, end), start)
-        eager.append(stage.output_to_torch(stage.pass2_forward(L, slot, start, end, sets, hidden, metadata), start))
+        outputs = forward(sets, inputs(slot, start, end), metadata)
+        eager.append([stage.output_to_torch(t, start) for t in outputs])
     ttnn.synchronize_device(mesh_device)
     eager_cache = _byte_rows(stage.persistent_cache())
     assert (eager_cache[:, :, ring] != RING_SENTINEL_BYTE).any(), "the eager schedule wrote no ring row"
     # Persistent inputs the capture reads; their contents change between replays.
     slot0, start0, end0 = schedule[0]
     p_meta = [_scalar(mesh_device, v) for v in (slot0, start0, end0)]
-    p_hidden = stage.to_device(_chunk_rows(slot0, L, 2, start0, end0), start0)
+    p_hidden = inputs(slot0, start0, end0)
     p_sets = [ttnn.clone(s) for s in stage.pass1_chunk(slot0, start0, end0)]
-    stage.pass2_forward(L, None, None, None, p_sets, p_hidden, p_meta)  # warm at capture shapes
-    ttnn.synchronize_device(mesh_device)
-    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    out = stage.pass2_forward(L, None, None, None, p_sets, p_hidden, p_meta)
-    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    ttnn.synchronize_device(mesh_device)
-    stage.fill_rings(RING_SENTINEL_BYTE)  # the warm-up and capture forwards wrote ring rows: reset them
-    filled = _byte_rows(stage.persistent_cache())
-    assert (filled[:, :, ring] == RING_SENTINEL_BYTE).all(), "the ring rows were not reset to the sentinel"
-    assert torch.equal(filled[:, :, ~ring], eager_cache[:, :, ~ring]), "resetting the rings changed bank A"
-    try:
+    with TracedStep(
+        mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
+    ) as trace:
+        trace.capture()
+        stage.fill_rings(RING_SENTINEL_BYTE)
+        filled = _byte_rows(stage.persistent_cache())
+        assert (filled[:, :, ring] == RING_SENTINEL_BYTE).all(), "the ring rows were not reset to the sentinel"
+        assert torch.equal(filled[:, :, ~ring], eager_cache[:, :, ~ring]), "resetting the rings changed bank A"
         for k, (slot, start, end) in enumerate(schedule):
-            for src, dst in zip(stage.pass1_chunk(slot, start, end), p_sets):
+            for src, dst in zip(stage.pass1_chunk(slot, start, end), p_sets, strict=True):
                 ttnn.copy(src, dst)
-            for dst, v in zip(p_meta, (slot, start, end)):
+            for dst, v in zip(p_meta, (slot, start, end), strict=True):
                 ttnn.copy(_scalar(mesh_device, v), dst)
-            ttnn.copy(stage.to_device(_chunk_rows(slot, L, 2, start, end), start), p_hidden)
-            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-            # Every row, padding included: padding rows read only ring rows their own chunk wrote.
-            got = stage.output_to_torch(out, start)
-            assert torch.equal(got, eager[k]), f"traced replay of slot {slot} chunk {start} differs from eager"
+            for src, dst in zip(inputs(slot, start, end), p_hidden, strict=True):
+                ttnn.copy(src, dst)
+            trace.replay()
+            for layer, out, expected in zip(layers, trace.output, eager[k], strict=True):
+                got = stage.output_to_torch(out, start)
+                assert torch.equal(got, expected), f"L{layer} traced slot {slot} chunk {start} differs from eager"
             logger.info(f"[{window_format}] traced replay slot {slot} chunk {start}-{end}: bit-identical to eager")
         traced_cache = _byte_rows(stage.persistent_cache())
         differ = (traced_cache != eager_cache).any(-1)  # [slots, layers, CAPACITY]
         assert (
             not differ.any()
         ), f"cache rows after the traced schedule differ from eager: {differ.nonzero()[:4].tolist()}"
-    finally:
-        ttnn.release_trace(mesh_device, tid)
 
 
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
@@ -830,7 +857,12 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
                     actual_end=end,
                     indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
                     next_step=next_step,
-                    attention=functools.partial(stage.pass2[L].pass2_attention, index_set=0),
+                    attention=functools.partial(
+                        stage.pass2[L].pass2_attention,
+                        index_set=0,
+                        prepare_next=bool(stage.window and stage.window.lookahead and next_step),
+                        window_prepared=bool(stage.window and stage.window.lookahead and not next_step),
+                    ),
                 )
                 outs.append(stage.output_to_torch(out, start))
             for t in sets:

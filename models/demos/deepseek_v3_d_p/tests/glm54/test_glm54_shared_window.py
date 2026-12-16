@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_two_bank import (
     ring_writes_model,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, WindowLayout
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, WINDOW_FORMATS
+from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS, TwoBankIndex
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache, striped_cache_to_host
 
@@ -46,6 +46,27 @@ def test_fixed_sources(banks):
                 seen.add((chip, bank, addr))
     assert Counter(counts.values()) == {29: 28, 28: 4}
     assert LAYOUT.history_rows == 3712
+
+
+@pytest.mark.parametrize("history_first", [False, True])
+def test_attention_semaphore_ownership(monkeypatch, history_first):
+    from models.demos.deepseek_v3_d_p.tt.tt_ccl import TT_CCL
+
+    owner = object.__new__(TT_CCL)
+    owner.mesh_device = owner.sub_device_crs = None
+    owner.layer_shared = {}
+    reserved = [object(), object()]
+    owner._unclaimed_attention_semaphores = reserved.copy()
+    extra = object()
+    monkeypatch.setattr(ttnn, "create_global_semaphore", lambda *args: extra)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh: None)
+    if history_first:
+        assert owner.get_window_history_semaphore() is reserved[0]
+    dense = owner.get_ring_attention_semaphores()
+    history = owner.get_window_history_semaphore()
+    assert {history, *dense} == {extra, *reserved}
+    assert owner.get_window_history_semaphore() is history
+    assert owner.get_ring_attention_semaphores() is dense
 
 
 def test_window_addressing():
@@ -219,11 +240,50 @@ def test_history_transfer(mesh_device):
     assert torch.equal(expected, _bytes(h, mesh))
     assert torch.equal(before, _bytes(state.workspace, mesh))
 
+    # Capture the paired call once and vary device scalars. Save owner 31
+    # wraps to restore owner 0 for (slot 1, layer 3). With start=5120 both
+    # directions can land at chip 31. Check the entire allocation on every
+    # replay, including padding and all unselected entries.
+    for layer in (0, 3, 26):
+        meta = [_scalar(mesh, v) for v in (0, 0, 0)]
+        state.transfer(meta, layer, mode.SAVE_RESTORE)
+        owner, base = state.layout.entry(0, layer + 1)
+        expected[owner, base : base + 128].zero_()
+        ttnn.synchronize_device(mesh)
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        state.transfer(meta, layer, mode.SAVE_RESTORE)
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        try:
+            for slot, s, e in [(1, 5120, 5344), (32, 5216, 10336), (0, 96, 97), (1, 0, 32), (32, 10208, 10337)]:
+                # Seed the successor from a different poisoned workspace.
+                seed = poison()
+                src, pos = state.layout.entry(slot, layer + 1)
+                prev = torch.arange(max(0, s - 127), s)
+                if s:
+                    start = max(0, s - 128)
+                    state.transfer([_scalar(mesh, v) for v in (slot, start, s)], layer + 1, mode.SAVE)
+                    rows = torch.arange(start, s)
+                    expected[src, pos + rows % 128] = seed[_rows(start, rows)]
+                else:
+                    expected[src, pos : pos + 128].zero_()
+                before = poison()
+                for x, v in zip(meta, (slot, s, e)):
+                    ttnn.copy(_scalar(mesh, v), x)
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                dst, off = state.layout.entry(slot, layer)
+                fresh = torch.arange(max(s, e - 128), e)
+                expected[dst, off + fresh % 128] = before[_rows(s, fresh)]
+                before[_rows(s, prev)] = expected[src, pos + prev % 128]
+                assert torch.equal(expected, _bytes(h, mesh)), (slot, layer, s, "paired history")
+                assert torch.equal(before, _bytes(state.workspace, mesh)), (slot, layer, s, "paired workspace")
+        finally:
+            ttnn.release_trace(mesh, tid)
+
     # Slot 33 starts in the unused final entry of owner 28. A missing
     # boundary check would modify observable padding rather than another allocation.
     for invalid in [(33, 0, 32), (0, 32, 0), (0, 0, CHUNK + 1)]:
         meta = [_scalar(mesh, v) for v in invalid]
-        for transfer in (mode.RESTORE, mode.SAVE):
+        for transfer in (mode.RESTORE, mode.SAVE, mode.SAVE_RESTORE):
             state.transfer(meta, 0, transfer)
             assert torch.equal(expected, _bytes(h, mesh))
             assert torch.equal(before, _bytes(state.workspace, mesh))

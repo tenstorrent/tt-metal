@@ -157,7 +157,7 @@ class SparseKvDispatchPlanner:
         self._inbox = {}
         self._replay = {}
         self._buffers = {}
-        self._managers = {}  # query rows -> sub-device manager of grids(query rows)
+        self._managers = {}  # query rows for prefix sends, or "history" for the history-only split
         self._join_tile = None  # see join_dispatch
         # layer index -> (plan, buffer parity): the plan whose prefix rows the previous attention step already sent,
         # beside its attention, into that buffer (None: the dense gather buffer)
@@ -272,6 +272,20 @@ class SparseKvDispatchPlanner:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
         return self._managers[query_rows]
+
+    def history_prefetch_manager(self):
+        """On the 12x10 grid a history-only transfer needs just the top row.
+        Keep its 108-core attention split with the other mesh-owned managers.
+        """
+        key = "history"
+        if key not in self._managers:
+
+            def rows(first, last):
+                rect = ttnn.CoreRange(ttnn.CoreCoord(0, first), ttnn.CoreCoord(11, last))
+                return ttnn.SubDevice([ttnn.CoreRangeSet([rect])])
+
+            self._managers[key] = self.mesh_device.create_sub_device_manager([rows(1, 9), rows(0, 0)], 0)
+        return self._managers[key]
 
     def join_dispatch(self, query_rows: int):
         """With prefetch_manager(query_rows) loaded: a one-tile op on one dispatch core. Launches go out in order, each

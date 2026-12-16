@@ -179,6 +179,23 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
     ]
 
 
+def test_history_and_prefix_boundaries(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    model._model_config = glm_5_4_hf_config()
+    model.steps, _ = _stage(monkeypatch, 26, 28, (2,))
+    transfers = {k for k in range(len(model.steps)) if model._consecutive_pass2(k)}
+    sends = {k for k in range(len(model.steps)) if model._pass2_presends_next(k)}
+    assert transfers == set(range(27))
+    assert transfers - sends == {3, 7, 11, 15, 19, 23}
+    assert len(sends) == 21
+    for successor in (LoopStep("gate", 2), LoopStep("layer", 1, 27), LoopStep("layer", 2, 28)):
+        model.steps = [LoopStep("layer", 2, 26), successor]
+        assert not model._consecutive_pass2(0)
+        assert not model._pass2_presends_next(0)
+
+
 def test_transformer_handoff_roles():
     import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 

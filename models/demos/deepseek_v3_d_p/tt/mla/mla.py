@@ -706,6 +706,8 @@ class ttMLA:
         # kv_only (last layer) never reaches SDPA, so it needs no ring/gather buffers. Sparse (DSA) uses
         # sparse_sdpa + the transient _gather_kvpe_prefix gather — neither the ring_mla chunked scratch nor
         # the ring-joint-SDPA buffers — so it allocates none of these regardless of is_chunked.
+        if not kv_only and not self._has_indexer:
+            self._ring_semaphores = self.tt_ccl.get_ring_attention_semaphores()
         if kv_only or self._has_indexer:
             pass
         elif self.is_chunked:
@@ -1429,7 +1431,7 @@ class ttMLA:
             scale=self.scale,
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=None if self.tp_shard_kv else self.sp_axis,
             mesh_device=self.mesh_device,
@@ -2728,7 +2730,7 @@ class ttMLA:
             program_config=self._get_sdpa_program_config(seq_len_local),
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=self.sp_axis,
             mesh_device=self.mesh_device,

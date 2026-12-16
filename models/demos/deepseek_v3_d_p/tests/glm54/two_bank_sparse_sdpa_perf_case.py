@@ -5,6 +5,7 @@
 
 import functools
 import gc
+import json
 import time
 from unittest.mock import patch
 
@@ -514,8 +515,13 @@ class TwoBankSparseSdpaPerfCase:
         """Seed the ring with the previous chunk, if any."""
         if not self.prior:
             return
-        period = RING_PERIOD_CHUNKS * CHUNK_TOKENS
         rows = self._packed_rows(2000)
+        meta = [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
+        self._seed_window(rows, meta)
+        free([rows, meta])
+
+    def _seed_window(self, rows, meta):
+        period = RING_PERIOD_CHUNKS * CHUNK_TOKENS
         if self.window:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 self.window.workspace,
@@ -526,13 +532,77 @@ class TwoBankSparseSdpaPerfCase:
                 kv_actual_global=0,
                 cluster_axis=None,
             )
-            meta = [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
             for layer in self.ids:
                 self.window.transfer(meta, layer - self.config.loop_first_layer, ttnn.experimental.WindowTransfer.SAVE)
-            free(meta)
         else:
             self._write_chunk(rows, self.ring_base + period + (self.prior - CHUNK_TOKENS) % period)
-        free(rows)
+
+    def measure_boundary(self, *, transformer_block: bool) -> None:
+        """Time a real producer and consumer in addition to the isolated CI roles.
+        Reseed the prior chunk before every sample, outside the timed trace.
+        """
+        from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+
+        first, second = self.groups[0][:2]
+        if transformer_block and second not in self.transformer_blocks:
+            return  # Only a single block exists in the isolated full-role fixture.
+        rows = self._packed_rows(2000) if self.prior else None
+        meta = (
+            [replicated_uint32_scalar(self.mesh, v) for v in (0, self.prior - CHUNK_TOKENS, self.prior)]
+            if self.prior
+            else None
+        )
+        scheduled = self.window is not None and self.window.lookahead
+
+        def pair():
+            extent = None
+            if self.window and self.window.fuse:
+                extent = self.mla_by_layer[first]._two_bank.workspace_metadata(self.metadata)
+            outputs = []
+            for layer in (first, second):
+                kw = self._step_kwargs(layer, presend and layer == first)
+                kw["attention"] = functools.partial(
+                    kw["attention"],
+                    window_prepared=scheduled and layer == second,
+                    prepare_next=scheduled and layer == first,
+                    writer_metadata=extent,
+                )
+                if transformer_block:
+                    out, _ = self.transformer_blocks[layer].forward(self.hidden_raw, self.rope, self.cache, **kw)
+                else:
+                    out = self.mla_by_layer[layer].forward(self.hidden, self.rope, self.cache, **kw)
+                outputs.append(out)
+            return outputs
+
+        try:
+            for presend in (True, False):
+                if self.prior:
+                    self._seed_window(rows, meta)
+                with TracedStep(self.mesh, pair, attach=self.attach, detach=self.detach) as trace:
+                    trace.capture()
+                    times = []
+                    for _ in range(29):
+                        if self.prior:
+                            self._seed_window(rows, meta)
+                        ttnn.synchronize_device(self.mesh)
+                        start = time.perf_counter_ns()
+                        trace.replay()
+                        times.append((time.perf_counter_ns() - start) / 1e6)
+                    print(
+                        "BOUNDARY_MS",
+                        json.dumps(
+                            dict(
+                                profile=self.profile,
+                                prior=self.prior,
+                                block=transformer_block,
+                                presend=presend,
+                                scheduled=scheduled,
+                                samples=times[5:],
+                            )
+                        ),
+                    )
+        finally:
+            free([rows, meta])
 
     def _step_kwargs(self, layer: int, presend: bool):
         """Only pre-send to a consecutive layer reusing this pass-1 top-k set."""

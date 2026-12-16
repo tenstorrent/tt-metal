@@ -8,9 +8,12 @@ No migration consumer may read an entry concurrently with an update.
 For gated comparisons, set TT_GLM54_EXPERIMENTAL_SHARED_WINDOW=1 before
 building the model and keep it fixed through trace replay. The default
 four-chunk ring and the fixed histories have different physical slot strides.
+With shared storage, TT_GLM54_WINDOW_OVERLAP=1 and TT_GLM54_WINDOW_FUSE=1
+independently schedule history alongside SDPA and pair consecutive transfers.
 TT_GLM54_WINDOW_METRICS=1 prints allocator snapshots around capture.
 """
 
+import os
 from dataclasses import dataclass
 
 import ttnn
@@ -88,20 +91,24 @@ class SharedWindow:
         self.history = allocate(layout.history_rows * layout.chips)
         key = ("glm54_workspace", self.sp_axis, layout.chunk, self.history.dtype, self.history.shape[-1])
         self.workspace = mla.tt_ccl.get_layer_shared(key, lambda: allocate(2 * layout.chunk))
-        core = ttnn.CoreCoord(0, 0)
+        self.semaphore = mla.tt_ccl.get_window_history_semaphore()
 
-        def gather_semaphore():
-            # The loop consumes the entire L1_SMALL reservation. Reserve a
-            # dedicated word in ordinary L1 on the transfer worker at model
-            # construction, before any capture or transient activation.
-            sem = ttnn.create_global_semaphore(
-                mesh, ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), 0, ttnn.BufferType.L1
-            )
-            # No peer may increment the tree before all initializations land.
-            ttnn.synchronize_device(mesh)
-            return sem
+        self.fuse = os.getenv("TT_GLM54_WINDOW_FUSE") == "1"
+        grid = mesh.compute_with_storage_grid_size()
+        self.overlap = os.getenv("TT_GLM54_WINDOW_OVERLAP") == "1" and (grid.x, grid.y) == (12, 10)
 
-        self.semaphore = mla.tt_ccl.get_layer_shared("glm54_window_semaphore", gather_semaphore)
+    @property
+    def lookahead(self) -> bool:
+        return self.fuse or self.overlap
+
+    def save(self, metadata, layer: int, prepare_next: bool) -> None:
+        mode = ttnn.experimental.WindowTransfer
+        if prepare_next and self.fuse:
+            self.transfer(metadata, layer, mode.SAVE_RESTORE)
+        else:
+            self.transfer(metadata, layer, mode.SAVE)
+            if prepare_next:
+                self.transfer(metadata, layer + 1, mode.RESTORE)
 
     def shards(self, slot, layer):
         return self.layout.shards(

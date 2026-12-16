@@ -12,6 +12,9 @@ In the opt-in shared layout the planner alone sees a two-chunk suffix beyond the
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import torch
 
 import ttnn
@@ -25,6 +28,18 @@ from models.demos.deepseek_v3_d_p.tt.mla.two_bank import (
     window_kv_format,
 )
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
+
+
+@dataclass(frozen=True)
+class _HistoryPrefetch:
+    save_and_restore: Callable
+    prefix: Callable | None
+
+    def __call__(self) -> None:
+        # Both fabric users run in order on the same communication sub-device.
+        self.save_and_restore()
+        if self.prefix is not None:
+            self.prefix()
 
 
 class TtGlm54LoopMLA(ttMLA):
@@ -49,6 +64,8 @@ class TtGlm54LoopMLA(ttMLA):
                 self._window = self.tt_ccl.get_layer_shared(key, lambda: SharedWindow(self))
             else:
                 self._window = window_factory(self)
+            if self._window.overlap:
+                self._history_manager = self._dispatch.history_prefetch_manager()
 
     def _pass2_distinct_rows(self) -> int:
         """Each pass-2 query can select its window in addition to the pass-1 top-k."""
@@ -130,6 +147,14 @@ class TtGlm54LoopMLA(ttMLA):
             slot = dict(slot, workspace=self._window.workspace)
         return super()._kv_send(storage, output, plan, part, slot)
 
+    def _beside_prefetch(self, prefetch, attention):
+        if isinstance(prefetch, _HistoryPrefetch) and prefetch.prefix is None:
+            with self._sub_device_manager(self._history_manager):
+                out = attention()
+                prefetch()
+                return out
+        return super()._beside_prefetch(prefetch, attention)
+
     def pass2_attention(
         self,
         *,
@@ -146,6 +171,9 @@ class TtGlm54LoopMLA(ttMLA):
         metadata=None,
         injected=False,
         next_step=None,
+        writer_metadata=None,
+        window_prepared: bool = False,
+        prepare_next: bool = False,
         **_,
     ):
         """Loop pass-2 attention core (A2-A6, two_bank.py; ttMLA's attention-core signature): this chunk's KV goes to
@@ -183,8 +211,11 @@ class TtGlm54LoopMLA(ttMLA):
             ]
         if self._window is not None:
             local_layer = self.layer_idx - self.config.loop_first_layer
-            self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
-            self._window.write(tt_kvpe, index.workspace_metadata(metadata), self.tp_shard_kv_axis)
+            if not window_prepared:
+                self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
+            if writer_metadata is None:
+                writer_metadata = index.workspace_metadata(metadata)
+            self._window.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         else:
             for write in index.ring_write_metadata(metadata):
                 self._update_kv_cache(
@@ -225,6 +256,20 @@ class TtGlm54LoopMLA(ttMLA):
             part,
             self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
         )
+        prefetch = self._pass2_presend(
+            next_step,
+            plan,
+            parity,
+            kvpe_cache=kvpe_cache,
+            cache_user_id=cache_user_id,
+            cache_layer_idx=cache_layer_idx,
+            metadata=metadata,
+        )
+        # Only a scheduled successor can consume a prepared workspace. The
+        # first restore, last save and standalone calls stay serial.
+        overlap = prepare_next and self._window.overlap
+        if overlap:
+            prefetch = _HistoryPrefetch(lambda: self._window.save(metadata, local_layer, True), prefetch)
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,
             kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
@@ -232,18 +277,10 @@ class TtGlm54LoopMLA(ttMLA):
             kvpe_cache=kvpe_cache,
             seq_len_local=seq_len_local,
             compact=True,
-            prefetch=self._pass2_presend(
-                next_step,
-                plan,
-                parity,
-                kvpe_cache=kvpe_cache,
-                cache_user_id=cache_user_id,
-                cache_layer_idx=cache_layer_idx,
-                metadata=metadata,
-            ),
+            prefetch=prefetch,
         )
-        if self._window is not None:
-            self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.SAVE)
+        if self._window is not None and not overlap:
+            self._window.save(metadata, local_layer, prepare_next)
         if host_metadata:
             for t in metadata:
                 ttnn.deallocate(t)

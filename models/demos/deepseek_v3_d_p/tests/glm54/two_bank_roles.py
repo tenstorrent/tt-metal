@@ -3,6 +3,8 @@
 
 """Time and report GLM-5.4 two-bank roles for MLA and TransformerBlock benchmarks."""
 
+import os
+
 from models.common.ci_failure import PerfGateFailure, assert_perf_gate
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
@@ -15,6 +17,8 @@ def measure_roles(case, roles, *, transformer_block=False):
     for role in roles:
         step = case.role_steps(role, transformer_block=transformer_block)
         measured[role] = measure_host(case.mesh, step, attach=case.attach, detach=case.detach)
+    if "first_full" in roles and os.getenv("TT_GLM54_WINDOW_METRICS") == "1":
+        case.measure_boundary(transformer_block=transformer_block)
     return measured
 
 

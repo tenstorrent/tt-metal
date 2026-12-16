@@ -201,19 +201,21 @@ class _Rig:
                     num_users=slots,
                     bank_aligned=aligned,
                 ),
-                index=None
-                if n_index == 0
-                else init_kvpe_cache(
-                    kvpe_cache_head_dim=config.index_head_dim,
-                    mesh_device=mesh_device,
-                    seq_len=cache_seq,
-                    mesh_shape=list(mesh_device.shape),
-                    sp_axis=SP_AXIS,
-                    tp_axis=TP_AXIS,
-                    num_kvpe_cache_layers=n_index,
-                    num_users=slots,
-                    dtype=ttnn.bfloat8_b,
-                    bank_aligned=aligned,
+                index=(
+                    None
+                    if n_index == 0
+                    else init_kvpe_cache(
+                        kvpe_cache_head_dim=config.index_head_dim,
+                        mesh_device=mesh_device,
+                        seq_len=cache_seq,
+                        mesh_shape=list(mesh_device.shape),
+                        sp_axis=SP_AXIS,
+                        tp_axis=TP_AXIS,
+                        num_kvpe_cache_layers=n_index,
+                        num_users=slots,
+                        dtype=ttnn.bfloat8_b,
+                        bank_aligned=aligned,
+                    )
                 ),
             )
             rt.compile(self.caches[name])
@@ -237,6 +239,42 @@ class _Rig:
 
 def _record(rt, slot, start, end):
     return rt._meta_words_dev((slot, start, end))
+
+
+def _check_g2_completion(rig):
+    """Inspect the live slot at the actual eager ack and enforce ack before FFN."""
+    from models.demos.deepseek_v3_d_p.tests.glm54.test_glm54_shared_window import _bytes, _rows
+
+    model = rig.rt["G2"].model
+    window = model.shared_window
+    sink = rig.sinks["G2"]
+    complete = sink.layers_completed
+    pending = []
+
+    def check_history(first, last, slot, start, end):
+        assert not pending and last == first + 1
+        layer = ACKS["G2"].index(first)
+        owner, base = window.layout.entry(slot, layer)
+        history = _bytes(window.history, rig.mesh)
+        scratch = _bytes(window.workspace, rig.mesh)
+        current = torch.arange(end - 128, end)
+        assert torch.equal(history[owner, base + current % 128], scratch[_rows(start, current)])
+        if window.lookahead and layer == 0 and start:
+            owner, base = window.layout.entry(slot, 1)
+            carry = torch.arange(start - 127, start)
+            assert torch.equal(history[owner, base + carry % 128], scratch[_rows(start, carry)])
+        pending.append(first)
+        complete(first, last, slot, start, end)
+
+    sink.layers_completed = check_history
+    for block, ack in zip(model.layers, ACKS["G2"], strict=True):
+
+        def checked_ffn(*args, expected=ack, run=block._ffn_half, **kwargs):
+            assert pending == [expected]
+            pending.clear()
+            return run(*args, **kwargs)
+
+        block._ffn_half = checked_ffn
 
 
 @pytest.mark.parametrize(
@@ -270,6 +308,8 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=False, names=["U", *STAGES])
     rt = rig.rt
     _stage("eager runtimes built and compiled", t0, mesh_device)
+    if rt["G2"].model.shared_window is not None:
+        _check_g2_completion(rig)
     g2_forward = rt["G2"].model.forward
     g2_bank_a = {}
 
