@@ -75,7 +75,7 @@ Without the capture, the tests that need it skip. `ALPAMAYO_NUM_LAYERS=N` builds
 | `pcc/test_expert.py` | expert mask and positions, action in-proj, velocity at each flow step, the 10-step flow |
 | `e2e/test_e2e.py` | the whole model with a forced 128-token CoT; a free-running smoke run |
 
-The teacher-forced tests force the same CoT and flow noise through both models, so the outputs differ only by the TT numerics. Gates: PCC ≥ 0.99, CCC ≥ 0.99 on the actions, and a trajectory error below 0.12 m. The block tests also run on seeded random weights (`-k random`), which can expose numerics problems the trained weights hide.
+The teacher-forced tests force the same CoT and flow noise through both models, so the outputs differ only by the TT numerics. Gates: PCC ≥ 0.99, CCC ≥ 0.99 on the actions, and a trajectory error below 0.12 m, at `FULL_PRECISION` (`tt/model_config.py`). Where a test's blocks run below it, as they do by default (see Details), the outputs that compound many layers are gated lower on purpose: the vision tower at 0.96; decode logits at 0.90; late decoded K/V rows at 0.93; on random weights, single expert velocity steps at PCC 0.80 and CCC 0.60; the 10-step flow's CCC at 0.97; the end-to-end actions at PCC 0.98 and CCC 0.90; and a trajectory error below 0.5 m. Single vision blocks, the projector, the prompt's K/V and the checkpoint's velocity keep 0.99. The block tests also run on seeded random weights (`-k random`), which can expose numerics problems the trained weights hide.
 
 ### The official capture
 
@@ -101,12 +101,12 @@ Full depth, checkpoint weights:
 
 | | PCC |
 |---|---|
-| Vision tower + projector (16:9 / 4:3) | 99.22 % / 99.03 % |
-| Decode logits, 128 forced steps, min / mean | 99.74 % / 99.94 % |
-| Actions after the flow | 99.92 % |
-| Trajectory | 3.45 cm max error at 6.4 s |
+| Vision tower + projector (16:9 / 4:3) | 98.17 % / 97.54 % |
+| Decode logits, 128 forced steps, min / mean | 92.83 % / 97.86 % |
+| Actions after the flow | 99.23 % |
+| Trajectory | 34 cm max error at 6.4 s |
 
-The vision tower, with bf8 weights at HiFi2 and the device's fast GELU, is the least accurate block. TT and the official model pick the same token on 96.9 % of the forced decode steps; the rest are near-ties.
+At the default low precision TT and the official model pick the same token on 76.6 % of the forced decode steps. With `ALPAMAYO_PRECISION=full` (bf8 weights, a bf16 cache, bf16 vision activations, HiFi2 with fp32 accumulation everywhere), the tower reaches 99.22 % / 99.03 %, the logits 99.74 % / 99.94 %, the actions 99.92 %, the trajectory error 3.45 cm, and the token agreement 96.9 %.
 
 ## Project Structure
 
@@ -236,7 +236,7 @@ Alpamayo2Edge(
 
 - Entry point: `Alpamayo2EdgeTT.from_pretrained(device)` in `tt/model.py`; `infer(inputs, seed=...)` runs one prompt. Use it as a context manager, so its traces are freed.
 - Batch 1, one trajectory per prompt.
-- Precision: bf16 activations, bfloat8_b matmul weights, HiFi2 everywhere (`tt/model_config.py`); the flow's actions stay fp32.
+- Precision (`Precision` in `tt/model_config.py`, `LOW_PRECISION` by default): bfloat4_b weights in the decode step, the vocabulary head and the expert layers, bfloat8_b in the prefill, the vision tower and the expert's action projections; a bfloat8_b KV cache; bf8 vision activations, bf16 elsewhere; LoFi matmuls with bf16 accumulation, except the vocabulary head's, the last-token selector's and the action projections', which stay at HiFi2 with fp32 accumulation; norms, SDPA and the rotary embedding at HiFi2. The flow's actions stay fp32. `ALPAMAYO_PRECISION`, read when the model is built, takes a preset (`low` or `full`) and then single knobs: `vision_act`, `kv` (bf16, bf8); `decode_w`, `lm_head_w`, `expert_w` (bf8, bf4); `vision_fid`, `prefill_fid`, `decode_fid`, `expert_fid` (hifi2, lofi); `vision_acc`, `prefill_acc`, `decode_acc`, `expert_acc` (fp32, bf16). For example `ALPAMAYO_PRECISION=decode_w=bf8,kv=bf16` or `ALPAMAYO_PRECISION=full,decode_w=bf4`.
 
 ### Known limits
 

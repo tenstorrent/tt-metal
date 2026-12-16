@@ -12,11 +12,11 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import KV_PAGE_ROWS
 class TtLayerKVCache:
     """One layer's keys and values ``[1, kv_heads, max_len, head_dim]`` in DRAM, by cache index,
     preallocated so the prefill, decode and action expert's flow traces always write the same buffers.
-    ``TtLanguageModel`` keeps one per layer. bf16: the action expert attends over these keys and values
-    too, and writes its own at the last rows.
+    ``TtLanguageModel`` keeps one per layer, in ``dtype``; the action expert attends over
+    these keys and values too, and writes its own at the last rows.
     """
 
-    def __init__(self, device, config: TextConfig, max_len: int):
+    def __init__(self, device, config: TextConfig, max_len: int, dtype: ttnn.DataType):
         assert max_len % KV_PAGE_ROWS == 0, f"a {max_len}-row cache does not split into {KV_PAGE_ROWS}-row pages"
         self.num_kv_heads = config.kv_heads
         self.head_dim = config.head_dim
@@ -25,7 +25,7 @@ class TtLayerKVCache:
         def zeros():
             return ttnn.from_torch(
                 torch.zeros(shape),
-                dtype=ttnn.bfloat16,
+                dtype=dtype,
                 layout=ttnn.TILE_LAYOUT,
                 device=device,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -48,6 +48,16 @@ class TtLayerKVCache:
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
         )
+
+    def fill(self, keys, values, start: int):
+        """Writes ``[1, kv_heads, rows, head_dim]`` keys and values at cache index ``start``. ``fill_cache``
+        requires the rows in the cache's dtype, so others are converted first. Does not consume ``keys`` or
+        ``values``."""
+        for rows, cache in ((keys, self.keys), (values, self.values)):
+            converted = rows if rows.dtype == cache.dtype else ttnn.typecast(rows, cache.dtype)
+            ttnn.fill_cache(cache, converted, 0, update_idx=start)
+            if converted is not rows:
+                ttnn.deallocate(converted)
 
     @staticmethod
     def host_index(index: int) -> ttnn.Tensor:

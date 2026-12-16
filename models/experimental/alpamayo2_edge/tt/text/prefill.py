@@ -19,7 +19,10 @@ class PrefillChunk:
     sin: ttnn.Tensor
 
 
-def prefill_chunks(rows: int, cos: list[ttnn.Tensor], sin: list[ttnn.Tensor]) -> list[PrefillChunk]:
+def prefill_chunks(rows: int, chunk_rows: int, cos: list[ttnn.Tensor], sin: list[ttnn.Tensor]) -> list[PrefillChunk]:
     """The chunks of a ``rows``-row prefill (``prefill_chunk_spans``) with each one's device rotary tables, as
     ``host_prefill_tables`` splits them."""
-    return [PrefillChunk(start, n, c, s) for (start, n), c, s in zip(prefill_chunk_spans(rows), cos, sin, strict=True)]
+    return [
+        PrefillChunk(start, n, c, s)
+        for (start, n), c, s in zip(prefill_chunk_spans(rows, chunk_rows), cos, sin, strict=True)
+    ]

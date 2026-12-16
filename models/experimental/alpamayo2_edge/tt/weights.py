@@ -24,10 +24,10 @@ def linear_bias(state_dict, name, out_features=None):
     return F.pad(b, (0, (out_features or b.shape[0]) - b.shape[0]))
 
 
-def as_weight(tensor, device):
+def as_weight(tensor, device, dtype=WEIGHT_DTYPE):
     """A ``[in, out]`` matmul weight, tiled in DRAM."""
     return ttnn.as_tensor(
-        tensor, dtype=WEIGHT_DTYPE, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 

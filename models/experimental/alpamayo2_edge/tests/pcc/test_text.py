@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from loguru import logger
 
 import ttnn
-from models.experimental.alpamayo2_edge.tests._util import pcc
+from models.experimental.alpamayo2_edge.tests._util import LOGITS_PCC, PRECISION, TEXT_PRECISION, gate, pcc
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
@@ -27,6 +27,10 @@ from models.experimental.alpamayo2_edge.tt.trace import logits_to_torch
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.experimental.alpamayo2_edge.validation.forced_cot import driving_text_cot
 from models.tt_dit.utils.check import assert_quality
+
+# Lowered on purpose below the standard cases.PCC when the text blocks run below FULL_PRECISION: at the default
+# precision late decoded K/V rows drop to about 0.954 on random weights. The prompt's K/V keep the standard gate.
+DECODE_KV_PCC = gate(PCC, 0.93, TEXT_PRECISION)
 
 
 def _prompt_embeddings(model: TtLanguageModel, inputs, vision: torch.Tensor, rows: int, device) -> ttnn.Tensor:
@@ -58,11 +62,13 @@ def test_language_model(device, cfg, sample_inputs, official):
     assert official["tokens"][0].tolist() == forced
     logger.info(f"S={seq}, {steps} forced CoT tokens, {cfg.text.layers} layers")
 
-    model = TtLanguageModel.from_checkpoint(device, cfg, MAX_CACHE_LEN)
+    model = TtLanguageModel.from_checkpoint(device, cfg, PRECISION, MAX_CACHE_LEN)
     sampler = TtTokenSampler(device, cfg.tokens, model.vocab)
-    cos, sin = host_prefill_tables(cfg.text, inputs.position_ids[:, 0], rows)
-    chunks = prefill_chunks(rows, [ttnn.to_device(c, device) for c in cos], [ttnn.to_device(s, device) for s in sin])
-    selector = ttnn.to_device(TtLanguageModel.host_last_token_selector(seq, rows), device)
+    cos, sin = host_prefill_tables(cfg.text, inputs.position_ids[:, 0], rows, model.chunk_rows)
+    chunks = prefill_chunks(
+        rows, model.chunk_rows, [ttnn.to_device(c, device) for c in cos], [ttnn.to_device(s, device) for s in sin]
+    )
+    selector = ttnn.to_device(model.host_last_token_selector(seq, rows), device)
     logits = [
         logits_to_torch(
             model.prefill(_prompt_embeddings(model, inputs, official["vision"], rows, device), chunks, selector)
@@ -106,9 +112,11 @@ def test_language_model(device, cfg, sample_inputs, official):
     )
 
     # Written so that a NaN PCC fails too.
-    failing = (~(pccs >= PCC)).nonzero().flatten().tolist()
-    assert not failing, f"steps {failing} have logits PCC below {PCC}: {pccs[failing].tolist()}"
+    failing = (~(pccs >= LOGITS_PCC)).nonzero().flatten().tolist()
+    assert not failing, f"steps {failing} have logits PCC below {LOGITS_PCC}: {pccs[failing].tolist()}"
     for key, (expected, actual) in kv.items():
         assert_quality(expected[:, :, :seq], actual[:, :, :seq], pcc=PCC)
-        failing = (~(row_pccs[key] >= PCC)).nonzero().flatten().tolist()
-        assert not failing, f"{key}: decode rows {failing} have PCC below {PCC}: {row_pccs[key][failing].tolist()}"
+        failing = (~(row_pccs[key] >= DECODE_KV_PCC)).nonzero().flatten().tolist()
+        assert (
+            not failing
+        ), f"{key}: decode rows {failing} have PCC below {DECODE_KV_PCC}: {row_pccs[key][failing].tolist()}"

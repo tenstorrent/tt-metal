@@ -17,7 +17,9 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 )
 
 
-def host_prefill_tables(config, position_ids: torch.Tensor, rows: int) -> tuple[list[ttnn.Tensor], list[ttnn.Tensor]]:
+def host_prefill_tables(
+    config, position_ids: torch.Tensor, rows: int, chunk_rows: int
+) -> tuple[list[ttnn.Tensor], list[ttnn.Tensor]]:
     """Each chunk's ``cos`` and each chunk's ``sin`` ``[1, 1, chunk rows, head_dim]`` of a ``rows``-row
     prefill of prompt positions ``[3, prompt_len]``, on host; the padding rows rotate by angle zero."""
     cos, sin = mrope_cos_sin(config, position_ids)
@@ -28,7 +30,7 @@ def host_prefill_tables(config, position_ids: torch.Tensor, rows: int) -> tuple[
     def tiles(t, start, n):
         return ttnn.from_torch(t[None, None, start : start + n], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
-    spans = prefill_chunk_spans(rows)
+    spans = prefill_chunk_spans(rows, chunk_rows)
     return [tiles(cos, *span) for span in spans], [tiles(sin, *span) for span in spans]
 
 

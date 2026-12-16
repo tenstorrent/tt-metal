@@ -21,13 +21,12 @@ import torch.nn.functional as F
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import VisionConfig
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import round_up_to_tile, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, round_up_to_tile, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
-    OUT_PROJ_MATMUL,
-    QKV_MATMUL,
     residual_grid,
     sharded_memory_config,
+    vision_matmuls,
 )
 from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout
 from models.experimental.alpamayo2_edge.tt.vision.linear import TtVisionLinear
@@ -39,7 +38,7 @@ def heads_width(config) -> int:
 
 
 class TtVisionAttention(LightweightModule):
-    def __init__(self, device, config: VisionConfig, state_dict, prefix):
+    def __init__(self, device, config: VisionConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         self.num_heads = config.heads
         self.head_dim = config.hidden // config.heads
@@ -59,20 +58,23 @@ class TtVisionAttention(LightweightModule):
             # call, and its default scale would use the padded head_dim.
             return pad_heads(t * self.scale if name == "q_proj" else t)
 
+        matmuls = vision_matmuls(precision)
         qkv = ("q_proj", "k_proj", "v_proj")
         self.qkv = TtVisionLinear(
             device,
             torch.cat([proj(n, "weight") for n in qkv]).T.contiguous(),
             torch.cat([proj(n, "bias") for n in qkv]),
-            QKV_MATMUL,
+            matmuls.qkv,
             self.residual,
+            precision,
         )
         self.out_proj = TtVisionLinear(
             device,
             pad_heads(state_dict[f"{prefix}out_proj.weight"].T).contiguous(),
             state_dict[f"{prefix}out_proj.bias"],
-            OUT_PROJ_MATMUL,
+            matmuls.out_proj,
             self.residual,
+            precision,
         )
 
         self.device = device

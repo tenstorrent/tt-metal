@@ -6,16 +6,21 @@
 
 Prefill runs the prompt in chunks of rows, each through every layer before the next, so one
 chunk's activations stay in L1; decode runs one new token, padded to a tile row. Each mode keeps its
-own copy of the matmul weights, bfloat8_b in DRAM at the precision settings of ``tt/model_config.py``:
-prefill reads them interleaved, decode and the lm_head width-sharded over the DRAM banks
-(``TtDecodeLinear``).
+own copy of the matmul weights in DRAM: prefill's bfloat8_b, read interleaved; decode's and the lm_head's in
+their ``Precision`` dtypes, width-sharded over the DRAM banks (``TtDecodeLinear``). The configs that depend on
+the ``Precision`` are picked by the functions below.
 """
 
 import math
 
 import ttnn
 from models.experimental.alpamayo2_edge.tt.matmul_config import DecodeMatmulConfig, MatmulConfig
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, sdpa_program_config, sharded_norm_program_config
+from models.experimental.alpamayo2_edge.tt.model_config import (
+    TILE,
+    MatmulPrecision,
+    sdpa_program_config,
+    sharded_norm_program_config,
+)
 
 # Whatever the prefill reads or builds over the whole prompt: the frames' patches, the token ids and
 # gather rows, the gathered input embeddings, the per-chunk rotary tables and the last-token selector.
@@ -29,75 +34,98 @@ DECODE_ROWS = TILE
 MAX_CACHE_LEN = 4096
 # Prefill pads the prompt to a multiple of these rows. Causal attention keeps the padding rows out of
 # every prompt row. Their cache rows lie past the prompt, and each decode step writes its own row before
-# decode attention reads up to it, so no step reads a padding row. A multiple of 128 rows splits into
-# fc1's two equal passes of whole tiles (``PREFILL_FC1_MATMUL.passes``).
+# decode attention reads up to it, so no step reads a padding row.
 PREFILL_ROW_ALIGN = 128
 # Measured on a P100 over the driving prompt's chunks. A last chunk shorter than a query chunk runs as
 # one partial block.
 SDPA_PREFILL_Q_CHUNK = 256
 SDPA_PREFILL_K_CHUNK = 256
-# Rows of a prefill chunk, bounded by L1: the MLP's 9216-wide intermediate of a chunk is its largest
-# live set. Chunk starts are multiples of it, and the chunked SDPA needs them to be multiples of its
-# query and key chunk sizes.
-PREFILL_CHUNK_ROWS = 2048
 # Rows per page when the chunked SDPA reads a layer's contiguous cache as a paged one
 # (``TtLayerKVCache``): one KV head's run of rows, so the cache length must be a multiple of it.
 KV_PAGE_ROWS = 256
 
 
-# Measured per matmul on a P100 on 2048- and 1280-row chunks with the input and output in L1
-# interleaved. They run on the device's whole grid
-# (``prefill_grid``): its rows of cores take a chunk's tile rows, its columns the output columns. On
-# a whole 2048-row chunk no 2D multicast fc1 fits its circular buffers in L1, so fc1 runs the chunk in
-# passes of at most ``max_rows``, and its fp32 accumulation buffer covers ``out_block_h`` of a core's
-# tile rows at a time, which leaves room for the decoder's residual stream and normed input in L1.
+def prefill_chunk_rows(prefill: MatmulPrecision) -> int:
+    """Rows of a prefill chunk, bounded by L1: the MLP's 9216-wide intermediate of a chunk is its largest live
+    set. Chunk starts are multiples of it, and the chunked SDPA needs them to be multiples of its query and key
+    chunk sizes."""
+    if not prefill.fp32_accumulation:
+        # The driving prompt in one chunk, the most measured to fit on a P100 at LoFi: a second chunk of a few
+        # hundred rows costs nearly as much as a full one, its matmuls bound by reading the weights.
+        return 3328
+    return 2048
+
+
+# Measured per matmul on a P100 with the input and output in L1 interleaved, on the device's whole grid
+# (``prefill_grid``): its rows of cores take a chunk's tile rows, its columns the output columns.
 PREFILL_QKV_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
 PREFILL_O_PROJ_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
-PREFILL_FC1_MATMUL = MatmulConfig(in0_block_w=4, transpose_mcast=False, max_rows=1280, out_block_h=2)
 PREFILL_FC2_MATMUL = MatmulConfig(in0_block_w=8, transpose_mcast=False)
-# Tile rows per core of an fc1 pass on a P100 (1280 rows over 10 core rows), the most measured to fit.
+# Tile rows per core of an fc1 pass, the most measured to fit on a P100 (1280 rows over 10 core rows).
 PREFILL_FC1_TILE_ROWS_PER_CORE = 4
+
+
+def prefill_fc1_matmul(prefill: MatmulPrecision) -> MatmulConfig:
+    """No 2D multicast fc1 fits a whole chunk's circular buffers in L1, so fc1 runs a chunk in passes of at most
+    ``max_rows``, leaving room for the decoder's residual stream and normed input."""
+    if not prefill.fp32_accumulation:
+        # bf16 accumulation halves the accumulation buffer, so whole per-core blocks fit; 832-row passes are the
+        # largest that fit beside a 3328-row chunk. Measured at LoFi.
+        return MatmulConfig(in0_block_w=4, out_subblock_w=3, transpose_mcast=False, max_rows=832)
+    # The fp32 accumulation buffer covers ``out_block_h`` of a core's tile rows at a time.
+    return MatmulConfig(in0_block_w=4, transpose_mcast=False, max_rows=1280, out_block_h=2)
 
 
 def prefill_grid(device) -> ttnn.CoreGrid:
     """The prefill matmuls' grid: every core of the device (11 x 10 on a P100)."""
     grid = device.compute_with_storage_grid_size()
-    check_fc1_pass_fits(grid)
     return ttnn.CoreGrid(x=grid.x, y=grid.y)
 
 
-def check_fc1_pass_fits(device_grid):
+def check_fc1_pass_fits(fc1: MatmulConfig, grid: ttnn.CoreGrid):
     """The prefill matmul configs are measured on a P100; fail here, not inside an op, on a grid where
     fc1's passes hold more tile rows per core than were measured to fit in L1."""
-    tile_rows = math.ceil(PREFILL_FC1_MATMUL.max_rows // TILE / device_grid.y)
+    tile_rows = math.ceil(fc1.max_rows // TILE / grid.y)
     assert tile_rows <= PREFILL_FC1_TILE_ROWS_PER_CORE, (
-        f"fc1 passes of {PREFILL_FC1_MATMUL.max_rows} rows hold {tile_rows} tile rows per core over "
-        f"{device_grid.y} core rows, more than the {PREFILL_FC1_TILE_ROWS_PER_CORE} measured to fit in L1"
+        f"fc1 passes of {fc1.max_rows} rows hold {tile_rows} tile rows per core over "
+        f"{grid.y} core rows, more than the {PREFILL_FC1_TILE_ROWS_PER_CORE} measured to fit in L1"
     )
 
 
 # Decode's residual stream is width-sharded over this many cores of the grid's first row. One row keeps the
 # shard grid a rectangle, which the sharded RMSNorm needs; the decode matmuls read and write the same layout.
 DECODE_RESIDUAL_CORES = 8
-# The MLP intermediate's cores: fc1 writes it there and fc2 reads it from there, and its relu and square
-# run on them, the fastest core count measured for that op.
+# The MLP intermediate's cores: fc1 writes it there and its relu and square run on them, the fastest core count
+# measured for that op. fc2 reads it there or, resharded, on the residual's cores (``decode_fc2_matmul``).
 DECODE_MLP_CORES = 32
-# Cores per DRAM bank and input blocks measured per matmul on a P100 for one decode token, with the
-# activation on the residual's cores (the MLP's on DECODE_MLP_CORES), within a microsecond of the
-# fastest input core count for each.
+# Cores per DRAM bank and input blocks measured per matmul on a P100 for one decode token, within a microsecond of
+# the fastest input core count for each.
 DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=2)
 DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=2, in0_block_w=2)
 DECODE_FC1_MATMUL = DecodeMatmulConfig(
     input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=1, output_cores=DECODE_MLP_CORES
 )
-DECODE_FC2_MATMUL = DecodeMatmulConfig(
-    input_cores=DECODE_MLP_CORES, workers_per_bank=3, in0_block_w=2, output_cores=DECODE_RESIDUAL_CORES
-)
-# The fewest column chunks of the vocabulary whose lm_head output fits a core's L1. Every chunk runs with
-# LM_HEAD_MATMUL; its input core count is the one measured fastest on a P100, so the final norm's output
-# is resharded to it.
+
+
+def decode_fc2_matmul(weights: ttnn.DataType) -> DecodeMatmulConfig:
+    if weights == ttnn.bfloat4_b:
+        # Measured fastest reading the intermediate from the residual's cores, at LoFi with bf16 accumulation.
+        return DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=2, in0_block_w=4)
+    return DecodeMatmulConfig(
+        input_cores=DECODE_MLP_CORES, workers_per_bank=3, in0_block_w=2, output_cores=DECODE_RESIDUAL_CORES
+    )
+
+
+# The fewest column chunks of the vocabulary whose lm_head output fits a core's L1.
 LM_HEAD_CHUNKS = 2
-LM_HEAD_MATMUL = DecodeMatmulConfig(input_cores=64, workers_per_bank=3, in0_block_w=2)
+
+
+def lm_head_matmul(weights: ttnn.DataType) -> DecodeMatmulConfig:
+    """Every vocabulary chunk's. The input core count is the one measured fastest on a P100, so the final
+    norm's output is resharded to it."""
+    if weights == ttnn.bfloat4_b:
+        return DecodeMatmulConfig(input_cores=64, workers_per_bank=4, in0_block_w=4)
+    return DecodeMatmulConfig(input_cores=64, workers_per_bank=3, in0_block_w=2)
 
 
 def width_sharded_memory_config(device, width: int, cores: int) -> ttnn.MemoryConfig:
@@ -136,9 +164,10 @@ def prefill_rows(prompt_len: int) -> int:
     return math.ceil(prompt_len / PREFILL_ROW_ALIGN) * PREFILL_ROW_ALIGN
 
 
-def prefill_chunk_spans(rows: int) -> list[tuple[int, int]]:
-    """``(first row, rows)`` of each chunk of a ``rows``-row prefill; the last chunk is the remainder."""
-    return [(start, min(PREFILL_CHUNK_ROWS, rows - start)) for start in range(0, rows, PREFILL_CHUNK_ROWS)]
+def prefill_chunk_spans(rows: int, chunk_rows: int) -> list[tuple[int, int]]:
+    """``(first row, rows)`` of each ``chunk_rows``-row chunk of a ``rows``-row prefill; the last chunk is the
+    remainder."""
+    return [(start, min(chunk_rows, rows - start)) for start in range(0, rows, chunk_rows)]
 
 
 def sdpa_prefill_program_config(device):
@@ -157,5 +186,9 @@ def decode_heads_memory_config(head_dim: int):
     )
 
 
-def sdpa_decode_program_config(device):
+def sdpa_decode_program_config(device, cache_dtype: ttnn.DataType):
+    if cache_dtype == ttnn.bfloat8_b:
+        # Measured faster on a P100 than the op's own choice over a bf8 cache.
+        return sdpa_program_config(device, 0, 256)
+    # Zero chunk sizes let the op pick them for the cache length.
     return sdpa_program_config(device, 0, 0)

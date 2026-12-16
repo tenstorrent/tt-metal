@@ -8,17 +8,18 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, TextConfig
 from models.experimental.alpamayo2_edge.common.weights import load_weights
-from models.experimental.alpamayo2_edge.tt.model_config import TILE, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import TILE, Precision, matmul_compute_config
 from models.experimental.alpamayo2_edge.tt.text.decode_linear import TtDecodeLinear
 from models.experimental.alpamayo2_edge.tt.text.decoder_layer import TtTextDecoderLayer
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     LM_HEAD_CHUNKS,
-    LM_HEAD_MATMUL,
     PREFILL_MEMORY_CONFIG,
     decode_norm_kwargs,
     decode_residual_memory_config,
+    lm_head_matmul,
+    prefill_chunk_rows,
     prefill_chunk_spans,
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
@@ -34,9 +35,13 @@ class TtLanguageModel(LightweightModule):
     tokens in a prompt's image rows. Both return the next token's logits as one row-major row.
     """
 
-    def __init__(self, device, config: TextConfig, state_dict, lm_head_state_dict, max_cache_len: int):
+    def __init__(
+        self, device, config: TextConfig, precision: Precision, state_dict, lm_head_state_dict, max_cache_len: int
+    ):
         super().__init__()
-        self.layers = [TtTextDecoderLayer(device, config, state_dict, f"layers.{i}.") for i in range(config.layers)]
+        self.layers = [
+            TtTextDecoderLayer(device, config, precision, state_dict, f"layers.{i}.") for i in range(config.layers)
+        ]
         self.norm = TtTextRMSNorm(device, config, state_dict, "norm.")
         self.residual_memory_config = decode_residual_memory_config(device, config.hidden)
         self.decode_norm = decode_norm_kwargs(device, config.hidden)
@@ -46,12 +51,20 @@ class TtLanguageModel(LightweightModule):
         assert (
             chunk * LM_HEAD_CHUNKS == vocab and chunk % TILE == 0
         ), f"{vocab} columns do not split into {LM_HEAD_CHUNKS}"
+        # The vocabulary head keeps HiFi2 with fp32 accumulation; only its weights follow ``precision``.
+        self.compute_config = matmul_compute_config(device)
         self.lm_head = [
-            TtDecodeLinear(device, lm_head[:, i * chunk : (i + 1) * chunk].contiguous(), LM_HEAD_MATMUL)
+            TtDecodeLinear(
+                device,
+                lm_head[:, i * chunk : (i + 1) * chunk].contiguous(),
+                lm_head_matmul(precision.lm_head_weights),
+                precision.lm_head_weights,
+                self.compute_config,
+            )
             for i in range(LM_HEAD_CHUNKS)
         ]
-        self.caches = [TtLayerKVCache(device, config, max_cache_len) for _ in range(config.layers)]
-        self.compute_config = matmul_compute_config(device)
+        self.caches = [TtLayerKVCache(device, config, max_cache_len, precision.kv_cache) for _ in range(config.layers)]
+        self.chunk_rows = prefill_chunk_rows(precision.prefill)
         # Converted on the host first: ``as_tensor`` straight to the device stalls on a row-major table this large.
         self.embed_tokens = ttnn.to_device(
             ttnn.from_torch(state_dict["embed_tokens.weight"], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
@@ -60,11 +73,14 @@ class TtLanguageModel(LightweightModule):
         )
 
     @classmethod
-    def from_checkpoint(cls, device, cfg: Alpamayo2EdgeConfig, max_cache_len: int) -> "TtLanguageModel":
+    def from_checkpoint(
+        cls, device, cfg: Alpamayo2EdgeConfig, precision: Precision, max_cache_len: int
+    ) -> "TtLanguageModel":
         """The language model on ``cfg.model_dir``'s weights, down to ``cfg.text.layers`` layers."""
         return cls(
             device,
             cfg.text,
+            precision,
             load_weights(cfg.model_dir, "vlm.model.language_model.", num_layers=cfg.text.layers),
             load_weights(cfg.model_dir, "vlm.lm_head."),
             max_cache_len,
@@ -75,12 +91,15 @@ class TtLanguageModel(LightweightModule):
         x = ttnn.embedding(token_ids, self.embed_tokens, layout=ttnn.TILE_LAYOUT, memory_config=memory_config)
         return ttnn.reshape(x, (1, 1, x.shape[-2], x.shape[-1]))
 
-    @staticmethod
-    def host_last_token_selector(prompt_len: int, rows: int) -> ttnn.Tensor:
+    def chunk_spans(self, rows: int) -> list[tuple[int, int]]:
+        """``(first row, rows)`` of each prefill chunk of a ``rows``-row prompt."""
+        return prefill_chunk_spans(rows, self.chunk_rows)
+
+    def host_last_token_selector(self, prompt_len: int, rows: int) -> ttnn.Tensor:
         """Picks the prompt's last token out of a ``rows``-row prefill's last chunk, on host: ``[1, 1, TILE,
         last chunk rows]``, row 0 one-hot at the token's row. A prompt pads to a multiple of
         ``PREFILL_ROW_ALIGN`` rows, fewer than a prefill chunk, so the last token is always in the last chunk."""
-        start, chunk_rows = prefill_chunk_spans(rows)[-1]
+        start, chunk_rows = self.chunk_spans(rows)[-1]
         assert start < prompt_len <= rows, f"a {prompt_len}-token prompt does not end in the last chunk of {rows} rows"
         selector = torch.zeros(1, 1, TILE, chunk_rows)
         selector[0, 0, 0, prompt_len - 1 - start] = 1.0

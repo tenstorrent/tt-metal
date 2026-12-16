@@ -10,22 +10,22 @@ from models.experimental.alpamayo2_edge.tt.expert.model_config import (
     EXPERT_FC2_MATMUL,
     EXPERT_MEMORY_CONFIG,
 )
-from models.experimental.alpamayo2_edge.tt.model_config import RELU_SQUARE, matmul_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import RELU_SQUARE, Precision
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 
 
 class TtExpertMLP(LightweightModule):
     """The language model's ``fc2(relu(fc1(x)) ** 2)`` at the expert's width, over its action tokens."""
 
-    def __init__(self, device, config: TextConfig, state_dict, prefix):
+    def __init__(self, device, config: TextConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         fc1 = linear_weight(state_dict, f"{prefix}fc1")
         assert fc1.shape[-1] == config.mlp, f"fc1 is {fc1.shape[-1]} wide, the config's MLP {config.mlp}"
-        self.fc1 = as_weight(fc1, device)
-        self.fc2 = as_weight(linear_weight(state_dict, f"{prefix}fc2"), device)
+        self.fc1 = as_weight(fc1, device, precision.expert_weights)
+        self.fc2 = as_weight(linear_weight(state_dict, f"{prefix}fc2"), device, precision.expert_weights)
         grid = device.compute_with_storage_grid_size()
         self.grid = ttnn.CoreGrid(x=grid.x, y=grid.y)
-        self.compute_config = matmul_compute_config(device)
+        self.compute_config = precision.expert.compute_config(device)
 
     def forward(self, x):
         """Does not consume ``x``; the relu and square overwrite fc1's output in one op."""

@@ -4,6 +4,7 @@
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import TextConfig
+from models.experimental.alpamayo2_edge.tt.model_config import Precision
 from models.common.lightweightmodule import LightweightModule
 from models.experimental.alpamayo2_edge.tt.text.attention import TtTextAttention
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
@@ -23,12 +24,12 @@ class TtTextDecoderLayer(LightweightModule):
     the stream is live while the MLP's intermediate is.
     """
 
-    def __init__(self, device, config: TextConfig, state_dict, prefix):
+    def __init__(self, device, config: TextConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         self.input_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}input_layernorm.")
-        self.self_attn = TtTextAttention(device, config, state_dict, f"{prefix}self_attn.")
+        self.self_attn = TtTextAttention(device, config, precision, state_dict, f"{prefix}self_attn.")
         self.post_attention_layernorm = TtTextRMSNorm(device, config, state_dict, f"{prefix}post_attention_layernorm.")
-        self.mlp = TtTextMLP(device, config, state_dict, f"{prefix}mlp.")
+        self.mlp = TtTextMLP(device, config, precision, state_dict, f"{prefix}mlp.")
         self.prefill_norm = {"memory_config": PREFILL_MEMORY_CONFIG}
         self.decode_norm = decode_norm_kwargs(device, config.hidden)
 
@@ -36,8 +37,7 @@ class TtTextDecoderLayer(LightweightModule):
         ttnn.add_(x, attn)
         ttnn.deallocate(attn)
         normed = self.post_attention_layernorm(x, **norm)
-        mlp = mlp_forward(normed)
-        ttnn.deallocate(normed)
+        mlp = mlp_forward(normed)  # frees normed
         ttnn.add_(x, mlp)
         ttnn.deallocate(mlp)
         return x

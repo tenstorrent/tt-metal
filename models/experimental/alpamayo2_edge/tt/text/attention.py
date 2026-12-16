@@ -7,7 +7,7 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.common.config import TextConfig
 from models.common.lightweightmodule import LightweightModule
-from models.experimental.alpamayo2_edge.tt.model_config import matmul_compute_config, sdpa_compute_config
+from models.experimental.alpamayo2_edge.tt.model_config import Precision, matmul_compute_config, sdpa_compute_config
 from models.experimental.alpamayo2_edge.tt.weights import as_weight, linear_weight
 from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
@@ -33,7 +33,7 @@ class TtTextAttention(LightweightModule):
     the chunk's end; decode writes one token's at its cache index and attends to the cache up to it.
     """
 
-    def __init__(self, device, config: TextConfig, state_dict, prefix):
+    def __init__(self, device, config: TextConfig, precision: Precision, state_dict, prefix):
         super().__init__()
         self.device = device
         self.prefill_grid = prefill_grid(device)
@@ -47,12 +47,17 @@ class TtTextAttention(LightweightModule):
         o_proj = linear_weight(state_dict, f"{prefix}o_proj")
         self.qkv = as_weight(qkv, device)
         self.o_proj = as_weight(o_proj, device)
-        self.qkv_decode = TtDecodeLinear(device, qkv, DECODE_QKV_MATMUL)
-        self.o_proj_decode = TtDecodeLinear(device, o_proj, DECODE_O_PROJ_MATMUL)
+        decode_compute = precision.decode.compute_config(device)
+        self.qkv_decode = TtDecodeLinear(device, qkv, DECODE_QKV_MATMUL, precision.decode_weights, decode_compute)
+        self.o_proj_decode = TtDecodeLinear(
+            device, o_proj, DECODE_O_PROJ_MATMUL, precision.decode_weights, decode_compute
+        )
         self.qkv_width = self.qkv.shape[-1]
         self.hidden = config.hidden
-        self.matmul_compute_config = matmul_compute_config(device)
+        self.prefill_compute_config = precision.prefill.compute_config(device)
+        self.rotary_compute_config = matmul_compute_config(device)
         self.sdpa_compute_config = sdpa_compute_config(device)
+        self.sdpa_decode_program_config = sdpa_decode_program_config(device, precision.kv_cache)
 
     def forward_prefill(self, x, chunk: PrefillChunk, cache: TtLayerKVCache):
         """``x`` ``[1, 1, chunk.rows, hidden]`` at cache index ``chunk.start``: writes the chunk's keys and
@@ -64,7 +69,7 @@ class TtTextAttention(LightweightModule):
             self.qkv,
             memory_config=PREFILL_MEMORY_CONFIG,
             program_config=PREFILL_QKV_MATMUL.program_config(rows, self.qkv_width, self.prefill_grid),
-            compute_kernel_config=self.matmul_compute_config,
+            compute_kernel_config=self.prefill_compute_config,
         )
         q, k, v = ttnn.experimental.nlp_create_qkv_heads(
             qkv,
@@ -75,15 +80,14 @@ class TtTextAttention(LightweightModule):
         )
         ttnn.deallocate(qkv)
         q_rot = ttnn.experimental.rotary_embedding_hf(
-            q, chunk.cos, chunk.sin, compute_kernel_config=self.matmul_compute_config
+            q, chunk.cos, chunk.sin, compute_kernel_config=self.rotary_compute_config
         )
         k_rot = ttnn.experimental.rotary_embedding_hf(
-            k, chunk.cos, chunk.sin, compute_kernel_config=self.matmul_compute_config
+            k, chunk.cos, chunk.sin, compute_kernel_config=self.rotary_compute_config
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
-        ttnn.fill_cache(cache.keys, k_rot, 0, update_idx=chunk.start)
-        ttnn.fill_cache(cache.values, v, 0, update_idx=chunk.start)
+        cache.fill(k_rot, v, chunk.start)
         ttnn.deallocate(k_rot)
         ttnn.deallocate(v)
         attn = cache.chunked_attention(
@@ -102,7 +106,7 @@ class TtTextAttention(LightweightModule):
             self.o_proj,
             memory_config=PREFILL_MEMORY_CONFIG,
             program_config=PREFILL_O_PROJ_MATMUL.program_config(rows, self.hidden, self.prefill_grid),
-            compute_kernel_config=self.matmul_compute_config,
+            compute_kernel_config=self.prefill_compute_config,
         )
         ttnn.deallocate(concat)
         return out
@@ -121,10 +125,10 @@ class TtTextAttention(LightweightModule):
         )
         ttnn.deallocate(qkv)
         q_rot = ttnn.experimental.rotary_embedding_hf(
-            q, cos, sin, is_decode_mode=True, compute_kernel_config=self.matmul_compute_config
+            q, cos, sin, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
         )
         k_rot = ttnn.experimental.rotary_embedding_hf(
-            k, cos, sin, is_decode_mode=True, compute_kernel_config=self.matmul_compute_config
+            k, cos, sin, is_decode_mode=True, compute_kernel_config=self.rotary_compute_config
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -138,7 +142,7 @@ class TtTextAttention(LightweightModule):
             cache.values,
             cur_pos_tensor=cache_index,
             scale=self.scale,
-            program_config=sdpa_decode_program_config(self.device),
+            program_config=self.sdpa_decode_program_config,
             compute_kernel_config=self.sdpa_compute_config,
             # GQA decode writes interleaved only; the head concat reads height shards.
             memory_config=DECODE_MEMORY_CONFIG,
