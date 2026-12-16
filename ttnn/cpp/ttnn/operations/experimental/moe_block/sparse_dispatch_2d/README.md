@@ -9,6 +9,8 @@ The MoE block's dispatch: every chip's own rows go to the chips that hold one of
 - `xbuf` `[1, 1, N * S, W]` ROW_MAJOR, DRAM interleaved, per chip: chip `(r, c)`'s own S rows already at slots
   `(r * C + c) * S + t` (the MoE head writes them there). Filled in place: slot `home * S + t` lands on every chip
   the row's route word names; other slots are not touched.
+- `row_offset` (keyword, default 0): xbuf row of slot 0 - a call on one piece of a larger xbuf (`[1, 1, >= row_offset
+  + N * S, W]`), slot s at row `row_offset + s`. Slots are 21 bits (`N * S < 2^21`).
 - `route` `[1, 1, 1, RW * S]` uint32, per chip: a route word per own row. Up to 16 chips one word
   (`mask | order << 16 | link << 17`), beyond two (`mask`, `order | link << 1`). `order` 0 sends the row along its
   mesh row first (X), 1 along its column first (Y); `link` picks the fabric link of every hop.
@@ -55,7 +57,7 @@ args table (`common/args_table.hpp`) at their start.
 | Rows, metadata, plan, stage CBs | `2 group row_bytes`, `2 group 16`, `plan_bytes`, `3 x 2 x manifest_batch x 16`. |
 | Args CB (`CB_ARGS`) | 256 B a port core: the reader's and sender's blocks of values, copied in from the DRAM args table. |
 
-`compute_program_hash` covers the resources' `plan_key()`, `group`, `manifest_batch`, `pack` and the tensor specs; no
+`compute_program_hash` covers the resources' `plan_key()`, `group`, `manifest_batch`, `pack`, `row_offset` and the tensor specs; no
 address. Every address in the runtime args is a tensor base (xbuf, route, the semaphore words); the blocks hold
 them as fixups and the kernels add the addresses from their common args (`common/args_table.hpp`). A cache hit
 rewrites those common args and re-points the arena-backed CBs (`write_program_addresses`), every time. The mesh plan,

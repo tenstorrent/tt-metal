@@ -60,9 +60,173 @@ std::vector<uint32_t> client_runtime_args(
     return arguments;
 }
 
+std::vector<uint32_t> client_runtime_args_v2(
+    const tt::tt_fabric::FabricMuxV2Config& config,
+    const tt::tt_metal::CoreCoord& mux_virtual_core,
+    uint8_t logical_channel_id,
+    uint32_t flow_control_semaphore_id,
+    uint32_t teardown_semaphore_id) {
+    std::vector<uint32_t> arguments;
+    config.append_client_connection_rt_args(
+        mux_virtual_core,
+        logical_channel_id,
+        tt::tt_fabric::FabricMuxV2Config::ClientSemaphores{
+            .flow_control_sem_id = flow_control_semaphore_id, .teardown_sem_id = teardown_semaphore_id},
+        arguments);
+    return arguments;
+}
+
+void add_to_program_v2(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_metal::ProgramDescriptor& program_descriptor,
+    const tt::tt_fabric::FabricMuxV2Config& config,
+    const tt::tt_metal::CoreCoord& mux_logical_core,
+    const tt::tt_fabric::FabricNodeId& source_node_id,
+    const tt::tt_fabric::FabricNodeId& destination_node_id,
+    uint32_t link_index,
+    std::optional<tt::tt_metal::NOC> forwarder_noc) {
+    tt::tt_fabric::add_fabric_mux_v2_to_program(
+        mesh_device,
+        program_descriptor,
+        config,
+        mux_logical_core,
+        source_node_id,
+        destination_node_id,
+        link_index,
+        forwarder_noc.value_or(tt::tt_metal::NOC::RISCV_0_default));
+}
+
+void place_in_program_local_l1_v2(
+    tt::tt_fabric::FabricMuxV2Config& config,
+    tt::tt_metal::ProgramDescriptor& program_descriptor,
+    const tt::tt_metal::CoreRangeSet& mux_cores) {
+    config.place_in_program_local_l1(program_descriptor, mux_cores);
+}
+
+void bind_fabric_mux_v2(nb::module_& experimental_module) {
+    auto module = experimental_module.def_submodule(
+        "fabric_mux_v2",
+        "Experimental program-descriptor configuration for the transient dual-RISC fabric mux (V2): a forwarder on "
+        "RISCV_0 and a manager on RISCV_1 of one core, up to 64 logical channels; the mux terminates itself after "
+        "its last client closes. Clients use the device-side FabricMuxV2Sender.");
+
+    nb::class_<tt::tt_fabric::FabricMuxV2Config>(
+        module, "Config", "Computes the L1 memory map and client arguments of a fabric mux V2.")
+        .def(
+            nb::init<const tt::tt_metal::distributed::MeshDevice&, uint8_t, uint8_t, size_t, size_t, size_t, uint8_t>(),
+            nb::kw_only(),
+            nb::arg("mesh_device"),
+            nb::arg("num_channels"),
+            nb::arg("num_buffers_per_channel"),
+            nb::arg("channel_buffer_size_bytes"),
+            nb::arg("base_l1_address"),
+            nb::arg("usable_l1_end_address") = 0,
+            nb::arg("num_header_only_channels") = 0,
+            R"doc(
+            Configure the mux L1 memory map.
+
+            Args:
+                mesh_device: Mesh device whose fabric the mux connects to.
+                num_channels: Full-size logical channels (one a client); with the header-only ones at most 64.
+                num_buffers_per_channel: Buffers per channel.
+                channel_buffer_size_bytes: Bytes per buffer (header and payload), at most the fabric's channel buffer
+                    size and L1 aligned.
+                base_l1_address: First address of the mux memory map; 0 with place_in_program_local_l1.
+                usable_l1_end_address: Exclusive L1 ceiling; 0 selects the physical L1 end.
+                num_header_only_channels: Channels after the full-size ones (logical ids num_channels ..) whose
+                    buffers hold one packet header each, for clients that send header-only packets.
+
+            Raises:
+                RuntimeError: No channels or buffers, a buffer above the fabric's channel buffer size or not L1
+                    aligned, more channels than stream registers, or the memory map exceeds the L1 ceiling.
+            )doc")
+        .def(
+            "memory_map_end_address",
+            &tt::tt_fabric::FabricMuxV2Config::get_memory_map_end_address,
+            R"doc(
+            Return the exclusive end address of the mux L1 memory map.
+
+            Returns:
+                int: First L1 address after the mux memory map.
+            )doc")
+        .def(
+            "place_in_program_local_l1",
+            &place_in_program_local_l1_v2,
+            nb::kw_only(),
+            nb::arg("program_descriptor"),
+            nb::arg("mux_cores"),
+            R"doc(
+            Place the mux's L1 map in program-local L1: adds a circular buffer holding the map and a semaphore in
+            which the mux publishes its address, on mux_cores. The config must be built with base_l1_address 0.
+            Call before add_to_program for any of mux_cores, and before client_runtime_args.
+
+            Args:
+                program_descriptor: Descriptor that receives the circular buffer and semaphore.
+                mux_cores: The mux cores.
+            )doc");
+
+    module.def(
+        "add_to_program",
+        &add_to_program_v2,
+        nb::kw_only(),
+        nb::arg("mesh_device"),
+        nb::arg("program_descriptor"),
+        nb::arg("config"),
+        nb::arg("mux_logical_core"),
+        nb::arg("source_node_id"),
+        nb::arg("destination_node_id"),
+        nb::arg("link_index"),
+        nb::arg("forwarder_noc") = nb::none(),
+        R"doc(
+        Add the mux's forwarder (RISCV_0) and manager (RISCV_1) kernels on mux_logical_core to the descriptor,
+        connected to the fabric router towards destination_node_id on link_index.
+
+        Args:
+            mesh_device: Mesh device whose fabric the connection is resolved in.
+            program_descriptor: Descriptor that receives the kernels and the fabric connection resources.
+            config: Mux configuration.
+            mux_logical_core: Logical core hosting the mux.
+            source_node_id: Fabric node hosting the mux.
+            destination_node_id: Fabric node reached through the selected link.
+            link_index: Fabric link to the destination node.
+            forwarder_noc: NoC of the forwarder's downstream writes (the manager uses the other); None selects
+                RISCV_0_default.
+        )doc");
+
+    module.def(
+        "client_runtime_args",
+        &client_runtime_args_v2,
+        nb::kw_only(),
+        nb::arg("config"),
+        nb::arg("mux_virtual_core"),
+        nb::arg("logical_channel_id"),
+        nb::arg("flow_control_semaphore_id"),
+        nb::arg("teardown_semaphore_id"),
+        R"doc(
+        Build one client's runtime arguments for FabricMuxV2Sender::build_from_args. With the mux in program-local
+        L1, call this after Config.place_in_program_local_l1: the arguments then carry the semaphore the mux
+        publishes its L1 base in (built before, the client polls the mux's status at the wrong address and hangs).
+
+        Args:
+            config: Mux configuration.
+            mux_virtual_core: Virtual coordinates of the mux core.
+            logical_channel_id: The client's channel on the mux.
+            flow_control_semaphore_id: A semaphore (initial value 0) on the client core for the mux's credits.
+            teardown_semaphore_id: A semaphore (initial value 0) on the client core for the close handshake.
+
+        Returns:
+            list[int]: The client's runtime arguments (12 words).
+
+        Raises:
+            RuntimeError: logical_channel_id is outside the configured channel count.
+        )doc");
+}
+
 }  // namespace
 
 void bind_fabric_mux(nb::module_& experimental_module) {
+    bind_fabric_mux_v2(experimental_module);
+
     auto fabric_mux_module = experimental_module.def_submodule(
         "fabric_mux", "Experimental program-descriptor configuration for a program-local fabric mux.");
 
