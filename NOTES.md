@@ -260,3 +260,15 @@ State 05:21 PST 12-16 (run 7878).
   with the commit and numbers; result.json with `no_push` naming the landed commit.
 - Not threaded by this cut: text requests and ref2va still cut their low-res noise rows in `_denoise_lowres`
   (only a frame job that asked for the low-res stage gets them from the thread).
+
+## Final state (05:30 PST 12-16)
+
+- LANDED: a4828ebf596f on origin/ltx-rt (on top of 7e0d7e11c5af; the push did not rebase, so the head the device job and the
+  checks ran is the head that landed). Push marker tt-project/state/pushes/t1962-20261216-132439-243614.json.
+- Done after the landing: the landed note; `fasth3-gap-row beyond-list 0.13 a4828ebf596f 1962` (0.03 of cut A + 0.10 of this
+  cut; the row keeps one number); the note to sulphur (inbox id 6be1b44df54e974d: nothing to set, byte-identical);
+  result.json written with tt-project/t1962/mkresult.py (`mkresult.py done a4828ebf596f`).
+- Nothing left for this task. Follow-up handed off: the low-res start rows on the host thread for text and
+  reference-picture requests too (estimated 0.066 s a clip, byte-identical).
+- The next A/B kit should give each block its own pictures: here the second block of a round reused the first block's
+  picture encode (0.25 s), which the mirrored order cancels only over both rounds.
