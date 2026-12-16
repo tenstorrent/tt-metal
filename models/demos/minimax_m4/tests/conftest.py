@@ -34,8 +34,9 @@ def pytest_configure(config):
 
 
 def _visible_chips() -> int:
-    """Chips this process can open; 0 on a CPU-only runner (checked without touching the driver)."""
-    if not os.path.exists("/dev/tenstorrent"):
+    """Chips this process can open; 0 on a CPU-only runner (checked without touching the driver). M4_HOST_ONLY=1:
+    0 without asking the driver (ttnn.get_num_devices opens UMD; host runs on held nodes must not, t4 2026-12-16)."""
+    if os.environ.get("M4_HOST_ONLY") == "1" or not os.path.exists("/dev/tenstorrent"):
         return 0
     try:
         import ttnn

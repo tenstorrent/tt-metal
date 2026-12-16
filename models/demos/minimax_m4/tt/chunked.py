@@ -68,6 +68,9 @@ class M4Caches(KvCaches):
     # 1-element device user-id tensors the gather reads its slot from (P12: no program depends on the slot).
     gather_bufs: dict = field(default_factory=dict, repr=False)
     user_ids: dict = field(default_factory=dict, repr=False)
+    # Open index-group hand-off (runners/kv_chunk_table.py configs 02..09): ROW_MAJOR bf16 [users*layers, 1, 1, 512]
+    # interleaved, one 1 KiB page per fold slot; replicated, only SP chip 0's copy is exported. None = not migrated.
+    pool_window: ttnn.Tensor | None = field(default=None, repr=False)
 
     @property
     def latent_format(self):
@@ -79,7 +82,15 @@ class M4Caches(KvCaches):
 
 
 def allocate_m4_caches(
-    mesh_device, cfg, *, num_users: int, num_layers: int, max_seq_len: int, latent_dtype=ttnn.fp8_e4m3, sp_axis: int = 0
+    mesh_device,
+    cfg,
+    *,
+    num_users: int,
+    num_layers: int,
+    max_seq_len: int,
+    latent_dtype=ttnn.fp8_e4m3,
+    sp_axis: int = 0,
+    pool_window: bool = False,
 ) -> M4Caches:
     shape = tuple(mesh_device.shape)
     latent = init_kvpe_cache(
@@ -108,7 +119,28 @@ def allocate_m4_caches(
         tp_axis=1 - sp_axis,
         bank_aligned=True,
     )
-    return M4Caches(latent, keys, num_users, num_layers, max_seq_len)
+    caches = M4Caches(latent, keys, num_users, num_layers, max_seq_len)
+    if pool_window:
+        caches.pool_window = ttnn.from_torch(
+            torch.zeros(num_users * num_layers, 1, 1, 4 * cfg.idx_dim, dtype=torch.bfloat16),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+    return caches
+
+
+def open_group_select(pos: torch.Tensor, end: int, pool: int = 4) -> torch.Tensor:
+    """[sp, cl] row positions of a chunk ending at `end` -> [sp, pool, cl] one-hot rows: S[c, i, j] = 1 iff chip c's
+    row j holds position 4*(end // 4) + i < end, i.e. the open index group after the chunk (rows 0..k-1, k = end % 4).
+    sum_c S[c] @ raw[c] is the group's raw keys with rows >= k zero (all zero when end % 4 == 0); the group lies on
+    one chip (cl and starts are multiples of 4)."""
+    first = end - end % pool
+    want = first + torch.arange(pool)
+    hit = (pos[:, None, :] == want[None, :, None]) & (want[None, :, None] < end)
+    return hit.to(torch.float32)
 
 
 def prefix_slabs(nslab: int, total: int, mode: str | None = None) -> int:

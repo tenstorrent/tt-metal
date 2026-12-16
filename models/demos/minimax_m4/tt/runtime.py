@@ -370,7 +370,11 @@ class TtM4PrefillRuntime:
         n = self.config.num_layers if num_my_layers is None else int(num_my_layers)
         from models.demos.minimax_m4.tt.runners.kv_chunk_table import migrate_index_k
 
+        from models.demos.minimax_m4.tt.runners.kv_chunk_table import migrate_pool_state
+
         caches = (kv_cache.latent, kv_cache.keys) if migrate_index_k() else (kv_cache.latent,)
+        if migrate_pool_state():
+            caches += (kv_cache.pool_window,)
         return [KvCacheStage(int(t.buffer_address()), first, n) for t in caches]
 
     def build_kv_chunk_table(self, kv_cache, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
@@ -379,6 +383,7 @@ class TtM4PrefillRuntime:
         from models.demos.minimax_m4.tt.runners.kv_chunk_table import (
             build_and_serialize_kv_chunk_table,
             migrate_index_k,
+            migrate_pool_state,
         )
 
         c = self.config
@@ -392,6 +397,7 @@ class TtM4PrefillRuntime:
             path=path,
             stage_layouts=stage_layouts,
             include_index_k=migrate_index_k(),
+            include_pool_state=migrate_pool_state(),
         )
 
     # ------------------------------------------------------------------ test / bring-up read-back
@@ -419,6 +425,8 @@ class TtM4PrefillRuntime:
 
 
 def allocate_runtime_caches(mesh_device, cfg, config: M4RuntimeConfig) -> M4Caches:
+    from .runners.kv_chunk_table import migrate_pool_state
+
     return allocate_m4_caches(
         mesh_device,
         cfg,
@@ -426,4 +434,5 @@ def allocate_runtime_caches(mesh_device, cfg, config: M4RuntimeConfig) -> M4Cach
         num_layers=config.num_layers,
         max_seq_len=config.max_seq_len,
         latent_dtype=config.latent_dtype,
+        pool_window=migrate_pool_state(),
     )

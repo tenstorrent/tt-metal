@@ -12,6 +12,14 @@ Two configs, named by position like the M3 / blaze decode tables (the KV manager
     "01" index_k pooled 4:1 index keys in rotary_permutation(128, 64) order, bfp8 TILE, 128 wide.
                  One chunk = one 32-row tile row = 32 pooled keys = 128 tokens; 4 tiles * 1088 B = 4352 B.
 
+    "02".."09" pool_state_cp0..cp7 (PREFILL_M4_MIGRATE_POOL_STATE=1; reports/1m/open_group_handoff_scope_1216.md):
+                 the open 4-token index group's raw keys (x @ Wkey, fp32 -> BF16 RNE, no norm / RoPE) for a hand-off
+                 at n tokens: rows 0..k-1 = positions 4*(n//4) .. n-1 (k = n % 4), rows >= k zero (all zero at k = 0).
+                 One 1 KiB window per (layer, slot) in decode's byte order [shard 0-3][face 0-1][row 0-3][16 ch]
+                 BF16, one chunk covering [0, max_seq_len). Decode keeps a copy on each of its 8 CP chips and the
+                 KVM 0.10 format has no replicas, so there are 8 configs; prefill exports ONE window (SP chip 0) and
+                 all 8 configs point at it.
+
 Both configs address positions in TOKENS (index_k with chunk_n_tokens = 128), so one (layer, slot, position) means
 the same token span on both sides whatever their pooling granularity.
 
@@ -46,6 +54,55 @@ def migrate_index_k() -> bool:
     if v not in ("0", "1"):
         raise ValueError(f"PREFILL_M4_MIGRATE_INDEX_K must be 0 or 1, got {v!r}")
     return v == "1"
+POOL_STATE_COPIES = 8  # configs "02".."09" = pool_state_cp0..cp7 (decode's CP chips), appended in this order
+POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH = 4, 128  # one index group (pool 4) x idx_dim
+POOL_WINDOW_BYTES = POOL_WINDOW_ROWS * POOL_WINDOW_WIDTH * 2  # BF16: 1 KiB, one ROW_MAJOR page per (layer, slot)
+
+
+def migrate_pool_state() -> bool:
+    """PREFILL_M4_MIGRATE_POOL_STATE (default 0): export configs "02".."09" (the open index group). Must match the
+    decode roster and be identical on every rank (rank binding global_env)."""
+    v = os.environ.get("PREFILL_M4_MIGRATE_POOL_STATE", "0").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"PREFILL_M4_MIGRATE_POOL_STATE must be 0 or 1, got {v!r}")
+    return v == "1"
+
+
+def open_group(n_tokens: int) -> tuple[int, int]:
+    """(first position 4g, k) of the open index group after n_tokens: rows 0..k-1 = positions 4g .. n_tokens - 1."""
+    assert n_tokens >= 0
+    return n_tokens - n_tokens % POOL_WINDOW_ROWS, n_tokens % POOL_WINDOW_ROWS
+
+
+def pack_pool_window(raw):
+    """[k, 128] raw index keys (fp32, k < 4) -> the 1 KiB window as 512 BF16 in decode's byte order: the 4 (4, 32)
+    shard tiles back to back, each [face 0-1][row 0-3][16 ch]; element (row r, channel c) sits at
+    ((c // 32 * 2 + c % 32 // 16) * 4 + r) * 16 + c % 16. fp32 -> BF16 is round-to-nearest-even (torch). Rows >= k
+    are zero."""
+    import torch
+
+    k = raw.shape[0]
+    assert 0 <= k < POOL_WINDOW_ROWS and (k == 0 or raw.shape[1] == POOL_WINDOW_WIDTH), f"raw {tuple(raw.shape)}"
+    w = torch.zeros(POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH, dtype=torch.bfloat16)
+    w[:k] = raw.to(torch.float32).to(torch.bfloat16)
+    return w.view(POOL_WINDOW_ROWS, 4, 2, 16).permute(1, 2, 0, 3).reshape(-1)
+
+
+def unpack_pool_window(flat):
+    """Inverse of pack_pool_window: 512 BF16 -> [4, 128]."""
+    return flat.reshape(4, 2, POOL_WINDOW_ROWS, 16).permute(2, 0, 1, 3).reshape(POOL_WINDOW_ROWS, POOL_WINDOW_WIDTH)
+
+
+def pool_window_locations(*, base_addr, num_banks, num_users, stage_count, first_layer, page_bytes=POOL_WINDOW_BYTES):
+    """Yield (global_layer, slot, bank, byte_offset) of each (layer, slot) window in an interleaved DRAM buffer of
+    one page per fold slot = slot * stage_count + local_layer (page i on bank i % num_banks at base + i // num_banks
+    pages)."""
+    for slot in range(num_users):
+        for local_layer in range(stage_count):
+            fold = slot * stage_count + local_layer
+            yield first_layer + local_layer, slot, fold % num_banks, base_addr + (fold // num_banks) * page_bytes
+
+
 LATENT_ENTRY_TOKENS = 16  # entries per 32-row latent shard: ROWS_PER_BANK_CHUNK // LATENT_ENTRY_TOKENS
 
 
@@ -91,15 +148,24 @@ def chunk_locations(*, base_addr, num_banks, num_users, stage_count, first_layer
 
 
 def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp, chunk_size, pool_ratio, path,
-                                       stage_layouts=None, include_index_k: bool = True) -> str:
-    """Build the M4 table ("00" latent, plus "01" index_k when include_index_k) and export it to ``path``.
-    ``stage_layouts``: one gathered layout per ``kv_migration_stages`` entry (latent[, index_k]); None = this rank's
-    mesh alone."""
+                                       stage_layouts=None, include_index_k: bool = True,
+                                       include_pool_state: bool = False) -> str:
+    """Build the M4 table ("00" latent, plus "01" index_k when include_index_k, plus "02".."09" pool_state_cp0..7
+    when include_pool_state) and export it to ``path``. ``stage_layouts``: one gathered layout per
+    ``kv_migration_stages`` entry (latent[, index_k][, pool_window]); None = this rank's mesh alone."""
     seq = kv_cache.max_seq_len
     users = kv_cache.num_users
     pool = pool_ratio
     assert seq % chunk_size == 0, f"max_seq_len {seq} must be a multiple of chunk_size {chunk_size}"
     caches = [("latent", kv_cache.latent)] + ([("index_k", kv_cache.keys)] if include_index_k else [])
+    if include_pool_state:
+        if not include_index_k:
+            raise ValueError("pool_state configs 02..09 come after 00 latent and 01 index_k: enable index_k too")
+        pw = getattr(kv_cache, "pool_window", None)
+        if pw is None:
+            raise ValueError("include_pool_state needs kv_cache.pool_window (allocate_m4_caches(pool_window=True))")
+        if pw.dtype != ttnn.bfloat16 or pw.layout != ttnn.ROW_MAJOR_LAYOUT or pw.shape[-1] * 2 != POOL_WINDOW_BYTES:
+            raise ValueError(f"pool_window must be ROW_MAJOR bf16 rows of {POOL_WINDOW_BYTES} B, got {pw}")
     for name, t in caches:
         assert t.shape[0] == users * kv_cache.num_layers, f"{name} batch dim {t.shape[0]} != users * layers"
     if include_index_k and kv_cache.keys.dtype != ttnn.bfloat8_b:
@@ -117,12 +183,17 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
         stage_layouts = [
             [{"first_layer": 0, "count": num_layers, "base_addr": int(t.buffer_address()),
               "num_banks": BH_NUM_DRAM_BANKS, "host_name": socket.gethostname(), "fnids": fnids}]
-            for _, t in caches
+            for _, t in caches + ([("pool_window", kv_cache.pool_window)] if include_pool_state else [])
         ]
 
     from models.demos.common.prefill.runners.migration import validate_stage_layout_contiguous
 
-    assert len(stage_layouts) == len(specs), f"expected {len(specs)} gathered layouts, got {len(stage_layouts)}"
+    n_layouts = len(specs) + int(include_pool_state)
+    assert len(stage_layouts) == n_layouts, f"expected {n_layouts} gathered layouts, got {len(stage_layouts)}"
+    if include_pool_state and (validate_stage_layout_contiguous(stage_layouts[-1]) != total or any(
+            (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
+            for a, b in zip(stage_layouts[0], stage_layouts[-1]))):
+        raise RuntimeError("latent and pool_window layouts must cover the same per-stage layer ranges")
     total = validate_stage_layout_contiguous(stage_layouts[0])
     if len(specs) > 1 and (validate_stage_layout_contiguous(stage_layouts[1]) != total or any(
             (a["first_layer"], a["count"]) != (b["first_layer"], b["count"])
@@ -130,7 +201,11 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
         raise RuntimeError("latent and index_k layouts must cover the same per-stage layer ranges")
 
     table = ttnn.experimental.disaggregation.KvChunkAddressTable({
-        config_name(i): _make_config(total, seq, users, tok // k, nbytes // k) for i, (_, tok, nbytes, k) in enumerate(specs)})
+        **{config_name(i): _make_config(total, seq, users, tok // k, nbytes // k)
+           for i, (_, tok, nbytes, k) in enumerate(specs)},
+        # one [0, max_seq_len) chunk per (layer, slot): every hand-off moves the whole window
+        **{config_name(len(specs) + r): _make_config(total, seq, users, seq, POOL_WINDOW_BYTES)
+           for r in range(POOL_STATE_COPIES if include_pool_state else 0)}})
 
     hosts = set()
     for cid, (label, tok, nbytes, k) in enumerate(specs):
@@ -155,8 +230,28 @@ def build_and_serialize_kv_chunk_table(*, mesh_device, kv_cache, num_layers, sp,
                         loc.device_group_index = group
                         table.set(layer, pos + e * etok, slot, loc, cid)
 
+    if include_pool_state:  # all 8 decode copies read prefill's one window on SP chip 0
+        for stage in stage_layouts[-1]:
+            fid = stage["fnids"][0][0]
+            group = table.add_device_group([fid])
+            key = (int(fid.mesh_id), int(fid.chip_id))
+            if key not in hosts:
+                table.set_fabric_node_host(fid, host_name=stage.get("host_name") or f"host-{stage['host_tag']:08x}")
+                hosts.add(key)
+            for layer, slot, bank, addr in pool_window_locations(
+                    base_addr=stage["base_addr"], num_banks=stage["num_banks"], num_users=users,
+                    stage_count=stage["count"], first_layer=stage["first_layer"]):
+                for r in range(POOL_STATE_COPIES):
+                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
+                    loc.noc_addr = (bank << 32) | addr
+                    loc.size_bytes = POOL_WINDOW_BYTES
+                    loc.device_group_index = group
+                    table.set(layer, 0, slot, loc, len(specs) + r)
+
     ttnn.experimental.disaggregation.export_to_protobuf_file(table, path)
     k01 = f", 01 index_k {specs[1][1]} tok/{specs[1][2]} B" if len(specs) > 1 else ", index_k NOT exported"
+    if include_pool_state:
+        k01 += f", 02..09 pool_state_cp0..7 {POOL_WINDOW_BYTES} B [0, {seq})"
     logger.info(f"[migration] M4 KV chunk table -> {path} (configs 00 latent {specs[0][1] // specs[0][3]} tok/"
                 f"{specs[0][2] // specs[0][3]} B{k01}; stages={len(stage_layouts[0])}, layers={total}, "
                 f"entries={table.total_entries()})")

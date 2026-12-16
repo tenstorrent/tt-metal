@@ -8,7 +8,8 @@ M4_HOST_THREADS overrides (default 4).
 
 Host block-float round trips (bf4 / bf8 expert quantization in the goldens) go through ttnn's host conversion, which
 opens a MetalContext: on a runner without chips that needs a mock cluster. TT_METAL_MOCK_CLUSTER_DESC_PATH is set to
-the in-tree Blackhole Galaxy descriptor when there is no /dev/tenstorrent and it is unset.
+the in-tree Blackhole Galaxy descriptor when there is no /dev/tenstorrent and it is unset, and always with
+M4_HOST_ONLY=1 (host runs on held galaxies: the real UMD must not be opened, t4 2026-12-16).
 """
 
 import os
@@ -18,7 +19,8 @@ import pytest
 import torch
 
 _MOCK = Path(__file__).resolve().parents[5] / "tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors"
-if not os.path.exists("/dev/tenstorrent") and not os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+_HOST_ONLY = os.environ.get("M4_HOST_ONLY") == "1"
+if (_HOST_ONLY or not os.path.exists("/dev/tenstorrent")) and not os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
     os.environ["TT_METAL_MOCK_CLUSTER_DESC_PATH"] = str(_MOCK / "bh_galaxy_half_a_cluster_desc.yaml")
 
 
