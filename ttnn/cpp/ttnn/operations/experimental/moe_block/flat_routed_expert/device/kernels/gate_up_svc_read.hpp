@@ -71,6 +71,14 @@ struct GateUpSvcReads {
         desc_l1 = moe_block_args::arg(svc_at + 4);
         desc_noc = get_noc_addr(sx, sy, desc_l1);
         staging = moe_block_args::arg(svc_at + 8);
+        if constexpr (flat_options::schedule_scratch_bytes >= 1024u) {
+            // Page 1 of this core's NCRISC scratch holds [loads, ids..., entries, x...].
+            // Page 2 is private until finish() drains all writes. Only call_base and seq persist.
+            constexpr uint32_t mailbox_words = 2 + flat_options::max_experts + schedule_page::kMaxEntries;
+            static_assert(sizeof(uint32_t) * mailbox_words <= flat_options::schedule_scratch_bytes);
+            static_assert(320u <= flat_options::schedule_scratch_bytes);
+            staging = reinterpret_cast<uint32_t>(list) + flat_options::schedule_scratch_bytes;
+        }
         invalidate_l1_cache();
 
         if (total == 0) {

@@ -983,7 +983,9 @@ FlatProgramHandles add_flat_routed_expert_program(
                      "svc_gu on a mesh requires per-chip combine descriptors");
             const auto& seats = svc->seats.at(mesh_index);
 
-            const uint32_t staging = svc_staging_for(mesh_device, cfg.y_l1);
+            // The NCRISC owns two scratch pages. Use the second when the first covers
+            // the entire gate/up mailbox. Keep a separate buffer for tiny layouts.
+            const uint32_t staging = dyn_half >= 1024u ? 0u : svc_staging_for(mesh_device, cfg.y_l1);
             const uint32_t fan = bench_env_u32("FLAT_SVC_GU_FAN", 0u);
             const uint32_t dma_cap = bench_env_u32("FLAT_SVC_GU_DMA_CAP", 2u);
             log_info(

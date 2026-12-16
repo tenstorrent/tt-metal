@@ -307,10 +307,9 @@ if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_
     os.environ["TRIAGE_OUTPUT_DIR"] = os.environ["TT_TRIAGE_OUTPUT_DIR"]
 # Env-overridable so re-bisecting does not need a rebuild. #54834's fix removed the AttnRes floor
 # that used to make this a narrow band; what is left is MLA's chunked-attention ceiling.
-# Keep K3 ring MLA headroom. The DRISC reader needs space above the model's
-# normal reservation. One gate/up layout uses one 320-byte staging area
-# and two 64-byte control lines. Preserve an explicit override as usual.
-_svc_extra = 448 if ADAPTER.name == "kimi_k3" else 1024
+# K3 ring MLA needs the rest of L1. Only the two control lines persist.
+# Temporary stream descriptors use the tail of the gate/up mailbox.
+_svc_extra = 128 if ADAPTER.name == "kimi_k3" else 1024
 _L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size)) + _svc_extra
 # A model on the MoE block (tt/moe_impl.py) needs a fabric payload of one combine row; its L1_SMALL_SIZE already holds
 # the block's persistent words.
