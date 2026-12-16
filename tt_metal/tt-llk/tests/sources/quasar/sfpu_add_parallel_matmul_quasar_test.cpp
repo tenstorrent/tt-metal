@@ -44,9 +44,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_unpack_configure_binary_<p_unpacr::UNP_B, p_unpacr::UNP_A>(
-        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_unpack_configure_binary_<p_unpacr::UNP_B, p_unpacr::UNP_A>(
+            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_B_dst));
+    }
     {
         START_PERF_MEASURE("INIT")
         set_up_dest_dvalid_per_thread<dest_dvalid_client::UNPACK>({dest_dvalid_client::FPU, dest_dvalid_client::PACK});
@@ -114,8 +117,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_blocks   = RT_DIM / rt_block;
     const std::uint32_t num_sections = LOOP_FACTOR * num_blocks;
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -193,9 +199,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const DataFormat unpack_S_dst = static_cast<DataFormat>(formats.unpack_S_dst);
     const DataFormat pack_S_src   = static_cast<DataFormat>(formats.pack_S_src);
 
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+    }
     {
         START_PERF_MEASURE("INIT")
-        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         // FormatConfig has no unpack_T_* fields, so T is unpacked with S's format. Callers must keep
         // stimuli_T_format == stimuli_S_format or T will be read with the wrong format.
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
@@ -259,8 +269,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+    }
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math<->pack handshake.

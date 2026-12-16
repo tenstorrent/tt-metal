@@ -12,6 +12,7 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
+#define LLK_PERF_HW_STARTUP_ZONE // every thread of this kernel opens a HW_STARTUP zone, the SFPU stub included
 #include "sfpu_stub.h"
 
 #ifdef LLK_TRISC_UNPACK
@@ -38,19 +39,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     constexpr std::uint32_t SELECTED_UNPACKER = unpack_to_dest ? p_unpacr::UNP_DEST : p_unpacr::UNP_A;
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    else
-    {
-        _llk_unpack_configure_unary_<SELECTED_UNPACKER>(static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    if constexpr (unpack_to_dest)
-    {
-        _llk_unpack_dest_init_();
+        ZONE_SCOPED("HW_STARTUP")
+        if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
+        {
+            _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+                static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        }
+        else
+        {
+            _llk_unpack_configure_unary_<SELECTED_UNPACKER>(static_cast<DataFormat>(formats.unpack_A_dst));
+        }
+        if constexpr (unpack_to_dest)
+        {
+            _llk_unpack_dest_init_();
+        }
     }
     {
         START_PERF_MEASURE("INIT")
@@ -155,9 +159,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t INPUT_NUM_BLOCKS          = params.INPUT_NUM_BLOCKS;
 #endif
     // Every thread opens both zones even when it has no work here: the rendezvous waits for all four.
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    // llk_math_hw_configure runs for every form, unpack-to-DEST included.
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        // llk_math_hw_configure runs for every form, unpack-to-DEST included.
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (!unpack_to_dest)
@@ -259,12 +266,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res                     = params.buffer_Res;
 #endif
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
-        ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles_per_pack*/);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles_per_pack*/);
+    }
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.

@@ -51,10 +51,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape tensor_shape_B = ckernel::make_tensor_shape(in1_face_r_dim, in1_face_c_dim, num_faces_r_dim_B, num_faces_c_dim_B);
 #endif
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    // Matmul's hw startup takes the operands reversed: in0 (A) feeds SrcB and in1 (B) feeds SrcA.
-    _llk_unpack_configure_binary_<ckernel::p_unpacr::UNP_A, ckernel::p_unpacr::UNP_B>(
-        static_cast<DataFormat>(formats.unpack_B_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        // Matmul's hw startup takes the operands reversed: in0 (A) feeds SrcB and in1 (B) feeds SrcA.
+        _llk_unpack_configure_binary_<ckernel::p_unpacr::UNP_A, ckernel::p_unpacr::UNP_B>(
+            static_cast<DataFormat>(formats.unpack_B_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+    }
     {
         START_PERF_MEASURE("INIT")
         set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
@@ -116,9 +119,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr ckernel::TensorShape tensor_shape_B = ckernel::make_tensor_shape(in1_face_r_dim, in1_face_c_dim, num_faces_r_dim_B, num_faces_c_dim_B);
 #endif
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    }
     {
         START_PERF_MEASURE("INIT")
         // A partial last group would stay in a Dest section that is never handed to the SFPU.
@@ -289,6 +295,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<bfd_w_scale_hi>(srcs_shape, L1_ADDRESS(buffer_C[0]) + slice_bytes_16B, ckernel::to_underlying(fp32));
         ckernel::trisc::program_bfd<bfd_scratch>(srcs_shape, L1_ADDRESS(buffer_S[0]), ckernel::to_underlying(fp32));
     };
+    // This thread has no compute API route (#67660): its configure stays in INIT. The zone is empty and pairs with the
+    // other threads' HW_STARTUP in the report.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (full)
@@ -459,10 +470,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     constexpr bool active = PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE;
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (active)
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
+        ZONE_SCOPED("HW_STARTUP")
+        if constexpr (active)
+        {
+            _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
+        }
     }
     {
         START_PERF_MEASURE("INIT")

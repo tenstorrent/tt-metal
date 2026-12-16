@@ -21,6 +21,7 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
+#define LLK_PERF_HW_STARTUP_ZONE // every thread of this kernel opens a HW_STARTUP zone, the SFPU stub included
 #include "sfpu_stub.h"
 
 // Operand tiles staged per result tile: cond, true_val, false_val.
@@ -48,22 +49,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_A             = params.buffer_A;
 #endif
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
-        // If Dst is 32b and MATH uses FPU datacopy (MOVA2D → ELWADD fallback), we need both SrcA and SrcB formats configured.
-        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    else
-    {
-        _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
-    }
-    if constexpr (unpack_to_dest)
-    {
-        // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
-        // bank offset reset to 0 keeps every section at DEST tile 0.
-        _llk_unpack_dest_init_();
+        ZONE_SCOPED("HW_STARTUP")
+        if constexpr (is_fp32_dest_acc_en && !unpack_to_dest)
+        {
+            // If Dst is 32b and MATH uses FPU datacopy (MOVA2D → ELWADD fallback), we need both SrcA and SrcB formats configured.
+            _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+                static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        }
+        else
+        {
+            _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
+        }
+        if constexpr (unpack_to_dest)
+        {
+            // The to-dest placers carry no synchronization: the dest-dvalid handshake brackets them, and the DEST
+            // bank offset reset to 0 keeps every section at DEST tile 0.
+            _llk_unpack_dest_init_();
+        }
     }
     {
         START_PERF_MEASURE("INIT")
@@ -171,12 +175,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     DataFormat src_format = static_cast<DataFormat>(formats.math);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+    }
     {
         START_PERF_MEASURE("INIT")
-        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
-
         if constexpr (!unpack_to_dest)
         {
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
@@ -310,12 +316,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_Res           = params.buffer_Res;
 #endif
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
-        ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*only the SFPU result tile*/);
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+        _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*only the SFPU result tile*/);
+    }
     {
         START_PERF_MEASURE("INIT")
 

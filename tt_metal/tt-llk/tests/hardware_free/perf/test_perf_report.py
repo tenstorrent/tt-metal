@@ -274,7 +274,42 @@ def test_l1_to_l1_four_trisc_rejects_mismatched_zone_counts():
         _stats_l1_to_l1(data)
 
 
-def _one_run_events(seed: int) -> pd.DataFrame:
+def _hw_startup_events(sfpu_has_zone=True):
+    """HW_STARTUP then TILE_LOOP on the four threads, as a kernel that times its hw startup records them."""
+    startup = [("unpack", 100, 130), ("math", 102, 118), ("pack", 101, 150)]
+    if sfpu_has_zone:
+        startup.append(("sfpu", 100, 100))
+    loop = [("unpack", 200, 205), ("pack", 255, 260), ("sfpu", 210, 250)]
+    return pd.concat(
+        [
+            _parallel_events(startup).assign(**{MARKER: "HW_STARTUP", "marker_id": 3}),
+            _parallel_events(loop),
+        ],
+        ignore_index=True,
+    )
+
+
+def test_l1_to_l1_four_trisc_reports_hw_startup_beside_the_phases():
+    result = _stats_l1_to_l1(ProfilerData(_hw_startup_events()))
+    prefix = PerfRunType.L1_TO_L1.name
+
+    assert set(result[MARKER]) == {"HW_STARTUP", "TILE_LOOP"}
+    startup = result[result[MARKER] == "HW_STARTUP"].iloc[0]
+    # unpack's zone start (100) to pack's zone end (150); the sfpu thread's empty zone adds no time.
+    assert startup[stat_column(prefix, MEAN)] == 50
+    assert startup[stat_column(f"{prefix}[FPU]", MEAN)] == 50
+    assert startup[stat_column(f"{prefix}[SFPU]", MEAN)] == 0
+
+
+def test_l1_to_l1_four_trisc_rejects_hw_startup_missing_on_sfpu():
+    # The SFPU thread opens an empty HW_STARTUP too: the report pairs every zone across the threads.
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        ValueError, match="must be present and paired.*HW_STARTUP"
+    ):
+        _stats_l1_to_l1(ProfilerData(_hw_startup_events(sfpu_has_zone=False)))
+
+
+def _one_run_events(seed: int, markers=_MARKERS) -> pd.DataFrame:
     """One run's raw profiler events: a ZONE_START/ZONE_END pair per (thread,
     marker), in the raw-event shape Profiler.get_data returns on hardware.
     Durations vary with ``seed`` so repeated runs give real (non-NaN) mean/std.
@@ -283,7 +318,7 @@ def _one_run_events(seed: int) -> pd.DataFrame:
     ts = 100
     # Marker-major, as on hardware: the entry rendezvous means every thread closes INIT before any
     # opens TILE_LOOP, and assert_zones_dont_overlap enforces exactly that.
-    for marker, mid in _MARKERS:
+    for marker, mid in markers:
         for thread in _THREADS:
             dur = 10 + mid * 5 + seed  # distinct per marker, varies per run
             for etype, offset in (("ZONE_START", 0), ("ZONE_END", dur)):
@@ -303,7 +338,7 @@ def _one_run_events(seed: int) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _run_hw_free(monkeypatch, run_types, run_count):
+def _run_hw_free(monkeypatch, run_types, run_count, markers=_MARKERS):
     """Run PerfConfig.run() end-to-end with no chip; return the produced frame."""
     # Class-level execution config: execute-only (skip build, don't pytest.skip),
     # counters off, artefacts dir unused (get_elf_text_size is stubbed).
@@ -327,7 +362,7 @@ def _run_hw_free(monkeypatch, run_types, run_count):
     calls = {"n": 0}
 
     def fake_get_data(test_name, variant_id, location):
-        df = _one_run_events(calls["n"])
+        df = _one_run_events(calls["n"], markers)
         calls["n"] += 1
         return ProfilerData(df)
 
@@ -388,6 +423,23 @@ def test_run_single_run_drops_empty_std(monkeypatch):
     frame = _run_hw_free(monkeypatch, [PerfRunType.MATH_ISOLATE], run_count=1)
     assert stat_column("MATH_ISOLATE", MEAN) in frame.columns
     assert stat_column("MATH_ISOLATE", STD) not in frame.columns
+
+
+def test_run_reports_a_hw_startup_row_for_every_run_type(monkeypatch):
+    markers = (("HW_STARTUP", 2), *_MARKERS)
+    frame = _run_hw_free(
+        monkeypatch,
+        [PerfRunType.MATH_ISOLATE, PerfRunType.UNPACK_ISOLATE],
+        run_count=2,
+        markers=markers,
+    )
+
+    assert set(frame[MARKER]) == {"HW_STARTUP", "INIT", "TILE_LOOP"}
+    startup = frame[frame[MARKER] == "HW_STARTUP"]
+    for run_type in ("MATH_ISOLATE", "UNPACK_ISOLATE"):
+        assert startup[stat_column(run_type, MEAN)].notna().all()
+    unknown = sorted(set(frame.columns) - _SCHEMA_NAMES - DROPPED_COLUMNS)
+    assert not unknown, f"run() produced columns not in OUTPUT_SCHEMA: {unknown}"
 
 
 def test_run_rejects_empty_stats_for_requested_run_type(monkeypatch):
@@ -1029,6 +1081,30 @@ def test_non_rendezvous_zones_are_exempt():
         ("pack", "UNINIT", 2, 950, 1000)
     ]
     assert_zones_dont_overlap(ProfilerData(_zones(*events)))
+
+
+def test_hw_startup_before_the_phases_is_not_an_overlap():
+    # HW_STARTUP has no entry rendezvous: each thread opens it as soon as it starts, and the slowest one closes it
+    # before INIT's entry rendezvous releases any thread.
+    events = [
+        ("unpack", "HW_STARTUP", 3, 100, 130),
+        ("math", "HW_STARTUP", 3, 102, 118),
+        ("pack", "HW_STARTUP", 3, 101, 150),
+    ]
+    events += [(t, "INIT", 0, 160, 200) for t in _THREADS]
+    events += [(t, "TILE_LOOP", 1, 210, 900) for t in _THREADS]
+    assert_zones_dont_overlap(ProfilerData(_zones(*events)))
+
+
+def test_init_opening_before_hw_startup_closes_is_an_overlap():
+    events = [(t, "HW_STARTUP", 3, 100, 150 if t == "pack" else 120) for t in _THREADS]
+    events += [(t, "INIT", 0, 130, 200) for t in _THREADS]
+    events += [(t, "TILE_LOOP", 1, 210, 900) for t in _THREADS]
+    with pytest.raises(  # allow-pytest.raises: no expect_error fixture in LLK suite
+        AssertionError,
+        match="the last HW_STARTUP closed at 150 but the first INIT opened at 130",
+    ):
+        assert_zones_dont_overlap(ProfilerData(_zones(*events)))
 
 
 # trisc.cpp wraps every thread's kernel in ZONE_SCOPED("KERNEL"), so on hardware the phases

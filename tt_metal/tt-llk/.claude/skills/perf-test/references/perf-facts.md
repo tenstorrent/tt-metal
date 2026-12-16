@@ -52,8 +52,10 @@ comparison.
   zones (`counters.h`: the profiler zone plus, in counter builds, the counter
   window);
   `KERNEL` is the zone `trisc.cpp` wraps around every profiler build.
-- `UNINIT` (e.g. `fast_tilize_bh_test.cpp`, `fast_untilize_test.cpp`) is a
-  bare `ZONE_SCOPED` zone with no entry rendezvous: it is listed in
+- `HW_STARTUP` (the Quasar kernels that run `compute_kernel_hw_startup`'s
+  configure calls before `INIT`) and `UNINIT` (e.g. `fast_tilize_bh_test.cpp`,
+  `fast_untilize_test.cpp`) are
+  bare `ZONE_SCOPED` zones with no entry rendezvous: both are listed in
   `NON_RENDEZVOUS_MARKERS` (`helpers/perf/schema.py`), or the cross-thread
   overlap check fails. `L1_TO_L1` pairs unpack's zone start with pack's zone
   end, so a zone that only one thread fills is still opened, empty, on every
