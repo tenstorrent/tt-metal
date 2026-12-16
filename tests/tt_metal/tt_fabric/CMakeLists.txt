@@ -66,6 +66,24 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Fabric capture's device-free tests. test_common_libs gives them tt_metal's include directories, which the manifest's
+# model headers need.
+add_executable(fabric_capture_unit_tests ${FABRIC_CAPTURE_UNIT_TESTS_SRC})
+
+target_link_libraries(
+    fabric_capture_unit_tests
+    PRIVATE
+        fabric_capture_core
+        test_common_libs
+)
+
+set_target_properties(
+    fabric_capture_unit_tests
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 add_executable(fabric_manifest_unit_tests ${FABRIC_MANIFEST_UNIT_TESTS_SRC})
 
 target_link_libraries(
@@ -101,6 +119,8 @@ target_link_libraries(
         fabric_visualizer_common
         tt_metal
         test_common_libs
+        # Capture's checks run capture on each fixture's manifest, and find the chips through capture's UMD code.
+        fabric_capture_umd
 )
 
 target_include_directories(
