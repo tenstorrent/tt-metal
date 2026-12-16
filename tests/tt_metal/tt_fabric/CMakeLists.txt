@@ -310,6 +310,32 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Functional tests against the host RDMA services a running model published (ttnn.host_rdma_services).
+add_executable(host_rdma_driver ${CMAKE_CURRENT_SOURCE_DIR}/host_rdma_driver/host_rdma_driver.cpp)
+target_link_libraries(
+    host_rdma_driver
+    PRIVATE
+        tt_metal
+        test_common_libs
+        protobuf::libprotobuf
+)
+target_include_directories(
+    host_rdma_driver
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/tt_metal
+    SYSTEM
+    PRIVATE
+        ${PROJECT_BINARY_DIR}/tt_metal/impl/internal/disaggregation # protobuf/kv_chunk_address_table.pb.h
+)
+set_target_properties(
+    host_rdma_driver
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 # Reuse the shared test PCH (gtest + heavy tt-metalium headers) for all targets in this dir.
 foreach(
     _fabric_test_target
@@ -323,6 +349,7 @@ foreach(
         bench_unicast
         test_addrgen_write
         test_bandwidth_telemetry_validation
+        host_rdma_driver
 )
     tt_reuse_precompile_headers(${_fabric_test_target} metal_test_pch)
 endforeach()
