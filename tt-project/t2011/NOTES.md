@@ -103,3 +103,32 @@ Next wake, in this order:
    N and NE follow. `ttp obligation progress o1081` with the rows file.
 4. Held-out seeds only for at most 2 passing arms: chain2011.sh held D:51,52 <arm>:51,52. Then the second ROWS note, INDEX.txt,
    the terminal reply on thread 301cc257529f9b3f, `ttp obligation receipt o1081`, result.json with message, cells, no_push.
+
+## State at 15:12 PST, run 8129: still in line on blx04, analysis written
+- 14:50 PST update (move the pilot to yyz2-c21u08 if feasible): route refused at 14:54 and 14:55 PST, answered at 14:58 PST.
+  Read only there: broker idle, READY, no HOLD, device recovered 13:45 PST. NOT feasible for this clip: the lane's
+  models/flash holds only fl2va_bf16, the cache only transformer_resident_adaln_flash_fl2va_bf16_914cbb9c38f9, no voice
+  inputs; ref2va_bf16 is 27.9 GB (6 shards) plus a leaf cache of about 62 GiB; /mnt/raid had 216 G free against the 200 G
+  floor (205 GiB stop line). Nothing sent or written there. The pilot stays on blx04; the thread reply must say so.
+- blx04 at 15:05 PST: chain t2011-pilot (pid 1639410, run 8087's log) alive, try 33, rank 2 behind task 2003's chain
+  (job2003.sh lofi6 / voice); out/ empty. The 16:00 PST rows depend on that line.
+- New files: analyze2011.py (self-tested on synthetic clips: refusal before the freeze, sheet, masks, rows, side, stills,
+  blind) and snd2011.sh (speech words and ECAPA likeness on yyz2-c31u02, CPU only; not run yet).
+- Fixed BEFORE any sparse arm is read (in analyze2011.py, copied into masks-s<seed>.json at the freeze): floor 0.25/255
+  for a zero baseline (ratio = F_arm / max(F_dense, floor)); static fail over 1.10 x dense; lamp 'off dense' over
+  2 grey levels; a lamp 'switches in dense' when its window's luma spans 8 grey levels or more.
+- Reads, in this order (PY=python_env/bin/python, A=tt-project/t2011/analyze2011.py, each through harness/bin/fasth3-cpu):
+  1. `$PY $A sheet D 42` -> look at /home/smarton/fasth3/private/flash-sparse-schedule/sheet-D-s42.png ONLY; write
+     boxes-s42.json there: {"left_lamp": [x0,y0,x1,y1], "right_lamp": [...], "face": [...], "hands": null or box,
+     "detail": [...], "subject": [[...], ...], optional "blind_crops": [[x,y],[x,y]]}. From first.png (a reference, not
+     frame 0): left window light near x 150, y 215; right framed window x 940-1170, y 90-430, lights near x 1090, y 320;
+     face x 430-720, y 0-380; chain x 500-680, y 390-570; no hands. Draw the boxes from D's frames.
+  2. `$PY $A masks 42 <boxes-s42.json>` (refuses a second run), look at masks-s42-overlay.png.
+  3. `$PY $A rows 42 M234 [N NE]`, `$PY $A side 42 <arm> "<label>"`, `$PY $A blind 42 <arm>` (judge A/B before opening
+     blind/key/<token>.json), `$PY $A stills 42 <arm> <frame>...`.
+  4. Dispatch table, sigmas, mask density, seconds: out/<arm>/results.jsonl (table, table_ok, steps, sections, masks,
+     load1, aiclk) and out/setup.jsonl.
+  5. Speech and voice: `ttp occupancy yyz2-c31u02 --step test`, then `bash tt-project/t2011/snd2011.sh t2011-pilot D:42
+     M234:42 N:42 NE:42`; if the route is down: 'unknown'.
+  6. VBench only through harness/bin/fasth3-score (list file, detached).
+  Held-out seeds: masks are frozen per seed from that seed's dense clip (`masks 51 ...`, `masks 52 ...`) before its arms.
