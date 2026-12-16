@@ -22,6 +22,7 @@
 
 #include "bank_manager.hpp"
 #include "impl/allocator/bank_layout.hpp"
+#include "impl/allocator/banked_region.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/allocator/allocator_types.hpp"
@@ -116,9 +117,6 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     TT_ASSERT(bank_id == shuffled_bank_id.size());
     TT_ASSERT(bank_id_to_bank_offset.size() == num_l1_banks);
     TT_ASSERT(small_bank_id_to_bank_offset.size() == num_l1_small_banks);
-    layouts_[BufferType::L1] = std::move(l1_layout);
-    // Present even without an L1_SMALL region, so a lookup there reports no bank instead of no layout.
-    layouts_[BufferType::L1_SMALL] = std::move(l1_small_layout);
 
     // There is only l1_bank_size bytes available for L1 buffers to be allocated in
     uint64_t l1_bank_size = config_->worker_l1_size - config_->l1_unreserved_base;
@@ -139,16 +137,21 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
         deps_map[AllocatorID{0}] = lockstep_deps;
         l1_deps = BankManager::AllocatorDependencies{deps_map};
     }
-    l1_manager_ = std::make_unique<BankManager>(
+    set_region(
         BufferType::L1,
-        bank_id_to_bank_offset,
-        allocatable_l1_size,
-        interleaved_address_limit,
-        config_->l1_alignment,
-        config_->dram_alignment,
-        config_->l1_unreserved_base,
-        config_->disable_interleaved,
-        l1_deps);
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::L1,
+                bank_id_to_bank_offset,
+                allocatable_l1_size,
+                interleaved_address_limit,
+                config_->l1_alignment,
+                config_->dram_alignment,
+                config_->l1_unreserved_base,
+                config_->disable_interleaved,
+                l1_deps),
+            .layout = std::move(l1_layout),
+        });
     log_debug(
         tt::LogMetal,
         "Configured partition params: worker_l1_size:0x{:X}, "
@@ -175,15 +178,21 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     TT_ASSERT(
         (config_->l1_unreserved_base + config_->l1_small_size) <= config_->worker_l1_size,
         "L1 small region extends past L1 size");
-    l1_small_manager_ = std::make_unique<BankManager>(
+    // Present even with l1_small_size == 0, as a region without banks.
+    set_region(
         BufferType::L1_SMALL,
-        small_bank_id_to_bank_offset,
-        config_->l1_small_size,
-        small_interleaved_address_limit,
-        config_->l1_alignment,
-        config_->dram_alignment,
-        small_alloc_offset,
-        config_->disable_interleaved);
+        BankedRegion{
+            .manager = std::make_unique<BankManager>(
+                BufferType::L1_SMALL,
+                small_bank_id_to_bank_offset,
+                config_->l1_small_size,
+                small_interleaved_address_limit,
+                config_->l1_alignment,
+                config_->dram_alignment,
+                small_alloc_offset,
+                config_->disable_interleaved),
+            .layout = std::move(l1_small_layout),
+        });
 }
 
 L1BankingAllocator::L1BankingAllocator(const AllocatorConfig& alloc_config) : AllocatorImpl(alloc_config) {
