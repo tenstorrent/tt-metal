@@ -5,3 +5,8 @@ voice B + first + last, one pass, 8 forwards, prompts long/short, seeds 43/46/44
 - Out: /home/smarton/fasth3/data/t1966/out/cf/voice8 (rows.jsonl, audio-*.npy, clip-*.mp4).
 - Next: bash t1966/stage-measure1966.sh (detached under ttp lock --cpu yyz2-c31u02), then table1966.py, 'ROWS card file' note.
 - Job 1 (hybrid) rows: t1964/rows1964.jsonl, whose1964.jsonl.
+
+## 12-16 PST status (run 7898)
+- Job 2 (card file, blx04 job 037) done and measured: ROWS-card-file.txt, rows1966.jsonl, table1966.py. Card file 3 of 3 voice B at 0.30 on both prompts; hybrid short 3 of 3, long 1 of 3. 'ROWS card file' note posted.
+- Job 3 (length job): kit in len/ (run1966l.sh, drive1966l.py, chain1966l.sh, env1966l.yaml, prompts, stage-measure1966l.sh, measure1966l.sh, table1966l.py), prompts3/. Staged to /home/smarton/fasth3/data/t1966l/job. Chain `chain1966l` detached (label len, 12 cells, length-15 last), waits at the blx04 broker (another FastH3 job holds the one place; submit retried every 30 s).
+- Next: when state/runs/7898/chain1966l.rc exists: bash len/stage-measure1966l.sh (detached under ttp lock --cpu yyz2-c31u02), python3 len/table1966l.py data/t1966l/rows/out/rows.jsonl t1964/whose1964.jsonl len/rows1966l.jsonl, post 'ROWS length job' (say 'one clip per cell'), box-hours, ledger, tp-commit --check, result.json.
