@@ -600,6 +600,15 @@ bool Plan::wmc_dram_bound() const {
     return terms.part >= kWmcDramBoundRatio * others;
 }
 
+// Whether the base design's injectors read their shares bank by bank (the weight reader's CONV2D_WMC_BANK_READS):
+// the PIPE wave, with no more injectors reading at once, over all N groups, than kWmcBankReaders.
+bool Plan::wmc_bank_reads() const {
+    if (!(kind == PlanKind::Base && wmc() && wmc_pipe() && !head_first)) {
+        return false;
+    }
+    return g_n * std::min(wmc_shares(), wmc_dram_readers()) <= kWmcBankReaders;
+}
+
 i64 Plan::wmc_dram_readers() const {
     if (head_first) {
         return kind == PlanKind::NeoChannels ? head_shares() : head_readers();

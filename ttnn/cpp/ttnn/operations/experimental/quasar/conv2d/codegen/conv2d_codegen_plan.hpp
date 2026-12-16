@@ -70,6 +70,8 @@ inline constexpr i64 kWmcMaxRects = 3;
 // built with it (CONV2D_WMC_HEAD_MAX_SHARES) and checks it against the words it declares.
 inline constexpr i64 kHeadMaxShares = 9;
 inline constexpr i64 kWmcDramReaders = 6;
+// The injectors reading at once up to which each reads its share bank by bank (the DRAM's banks: one a reader).
+inline constexpr i64 kWmcBankReaders = 2;
 // PADGRID's STAIR: the most passes a NEO runs. The compute kernel keeps a table of them (it is built with the cap,
 // stair_max_passes, and checks that the table fits its stack).
 inline constexpr i64 kPadgridStairMaxPasses = 8;
@@ -176,6 +178,7 @@ struct Plan {
     bool wmc() const;
     bool wmc_dram_bound() const;
     i64 wmc_dram_readers() const;
+    bool wmc_bank_reads() const;
     bool wmc_pipe() const;
     bool wmc_bias_inject() const;
     i64 wmc_shares() const;

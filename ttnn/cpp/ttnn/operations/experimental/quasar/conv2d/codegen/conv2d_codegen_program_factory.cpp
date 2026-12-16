@@ -482,7 +482,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_WMC_SELF", wmc_self},
              {"CONV2D_WMC_DCHAIN", wmc_dchain},
              {"CONV2D_WMC_BIAS", wmc_bias},
-             {"CONV2D_WMC_PIPE", plan.wmc_pipe()}});
+             {"CONV2D_WMC_PIPE", plan.wmc_pipe()},
+             {"CONV2D_WMC_BANK_READS", plan.wmc_bank_reads()}});
         weight_reader.compiler_options.defines = defines_of(flags);
     }
     weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_weight"}, "cb_weight"));
