@@ -20,13 +20,17 @@
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
-// (scores, biased scores) [H, T, E] fp32 TILE.
+// (scores, biased scores) [H, T, E] fp32 TILE; or with top_k > 0, the fused router (sigmoid scores; the top-k and
+// weights in the same program, the scores kept in L1; router_topk_fused_supported): (routing, an unused tile), the
+// routing as moe_router_topk's [H, T, 3 top_k] UINT16 TILE.
 struct MoeRouterScoresDeviceOperation {
     struct operation_attributes_t {
         bool apply_sigmoid = true;
+        uint32_t top_k = 0;
+        float route_scale = 1.0f;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
-        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid); }
+        static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale");
+        auto attribute_values() const { return std::forward_as_tuple(apply_sigmoid, top_k, route_scale); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -49,6 +53,10 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
     MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
     CoreCoord grid_size);
+
+// Whether the fused router (MoeRouterScoresDeviceOperation with top_k > 0) runs this shape on grid_size's cores.
+bool router_topk_fused_supported(
+    const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size);
 
 // (scores [H, T, E] fp32 TILE, selected / selected_values: ttnn.topk's ids / values of the biased scores
 // [H, T, top_k + 1] UINT32 / fp32 TILE (not stable: ties are resolved here), biased scores [H, T, E] fp32 TILE) ->
@@ -160,17 +168,20 @@ struct MoePackRowsDeviceOperation {
         const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
 };
 
-// A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each batch of rows is written
-// (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
-// coordinates) is incremented once.
+// A ring reduce-scatter of ring_size positions (ring position ring_index) consuming the combine's output in the same
+// program: the rows are written in the order it reads them (per ring step, per batch: kernels/combine_order.hpp), and
+// the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC coordinates) is incremented once per
+// (step, batch) group, once every combine core's writes of the group have landed.
 struct CombineSignal {
     std::vector<CoreCoord> cores;
     uint32_t semaphore = 0;
+    uint32_t ring_size = 0;
+    uint32_t ring_index = 0;
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
-// whole tiles (written batch after batch), with an optional signal per batch. num_batches = 1 and no signal: the plain
-// combine.
+// whole tiles (written batch after batch), or in the signal's order with a signal per group. num_batches = 1 and no
+// signal: the plain combine.
 tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
@@ -184,7 +195,12 @@ tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
 namespace ttnn::prim {
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
-    const ttnn::Tensor& x, const ttnn::Tensor& gate, const ttnn::Tensor& bias, bool apply_sigmoid);
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& gate,
+    const ttnn::Tensor& bias,
+    bool apply_sigmoid,
+    uint32_t top_k = 0,
+    float route_scale = 1.0f);
 
 ttnn::Tensor moe_router_topk(
     const ttnn::Tensor& scores,

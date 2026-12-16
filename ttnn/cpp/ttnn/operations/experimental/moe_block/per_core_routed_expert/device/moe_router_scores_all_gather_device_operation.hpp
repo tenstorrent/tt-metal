@@ -25,8 +25,10 @@ struct MoeRouterScoresAllGatherParams {
     ttnn::experimental::prim::AllGatherAsyncParams all_gather;
     ttnn::experimental::prim::AllGatherAsyncInputs all_gather_inputs;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid");
-    auto attribute_values() const { return std::forward_as_tuple(scores.apply_sigmoid); }
+    static constexpr auto attribute_names = std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale");
+    auto attribute_values() const {
+        return std::forward_as_tuple(scores.apply_sigmoid, scores.top_k, scores.route_scale);
+    }
 };
 
 struct MoeRouterScoresAllGatherInputs {
@@ -36,7 +38,7 @@ struct MoeRouterScoresAllGatherInputs {
     Tensor rows;  // the tensor to all-gather
 };
 
-// (scores, biased scores, gathered rows)
+// (scores, biased scores, gathered rows); with the fused top-k (scores.top_k > 0): (routing, unused, gathered rows)
 using MoeRouterScoresAllGatherResult = std::vector<Tensor>;
 using MoeRouterScoresAllGatherResultSpec = std::vector<tt::tt_metal::TensorSpec>;
 
@@ -98,7 +100,8 @@ struct MoeRouterScoresAllGatherDeviceOperation {
 
 namespace ttnn::prim {
 
-// (scores, biased scores, rows gathered along dim over cluster_axis)
+// (scores, biased scores, rows gathered along dim over cluster_axis); top_k > 0: the fused router's (routing, unused,
+// gathered rows)
 std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -113,6 +116,8 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel);
+    std::optional<uint32_t> num_buffers_per_channel,
+    uint32_t top_k = 0,
+    float route_scale = 1.0f);
 
 }  // namespace ttnn::prim
